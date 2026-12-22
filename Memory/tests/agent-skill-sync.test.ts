@@ -13,7 +13,7 @@ import { createSourceRegistry } from "../src/agent-source/adapters/source-regist
 import { listenMemoryHttpServer, closeMemoryHttpServer } from "../src/server/http.js";
 import { importedSkillContentHash } from "../src/storage/imported-skill.js";
 import { PanelLogReader } from "../src/storage/panel-log-read.js";
-import { journalWithdrawals, pendingSkillAccess } from "../src/storage/skill-permissions.js";
+import { journalWithdrawals, pendingSkillAccess, pendingWithdrawals } from "../src/storage/skill-permissions.js";
 import { cleanupPrefix } from "../src/storage/skill-copies.js";
 import type { AgentSkillReconcileSkill } from "../src/service/import/agent-skill-library.js";
 
@@ -120,6 +120,65 @@ it("S05/S06 fences pending access before commit and after a same-body regrant", 
   expect(repos.isImportedSkillEligibleForEmbedding(repos.memories.get(first!.id)!)).toBe(true);
   recall.revalidate();
   expect(recall.allowed(first!.id)).toBe(false);
+});
+
+it("deduplicates discovery across attempts and replays a later disconnect before a grant", async () => {
+  const { service, db: { db } } = fixture.createTestService();
+  const repos = new Repositories(db);
+  const skills = [skill(11), skill(12)];
+  const result = service.reconcileAgentSkills({ ...source, skills });
+  const ids = result.skills.map((item) => item.memoryId!);
+  for (let attempt = 0; attempt < 2; attempt++) {
+    const observe = service.skillRestrictionObserver(source.sourceAgentId);
+    skills.forEach((file) => observe(blocked(file)));
+  }
+  expect(pendingWithdrawals(db).flatMap(([, rows]) => rows)).toHaveLength(2);
+  expect(pendingSkillAccess(db).records).toEqual(new Set(ids));
+
+  db.pragma("query_only=ON");
+  try {
+    expect(() => service.reconcileAgentSkills({
+      ...source, complete: false, disconnected: true, skills: []
+    })).toThrow(/readonly/i);
+  } finally {
+    db.pragma("query_only=OFF");
+  }
+  await service.reconcileAgentSkills({ ...source, skills, scanControl: {} });
+  expect(service.agentSkillsDisconnected(source.sourceAgentId)).toBe(true);
+  expect(pendingWithdrawals(db)).toHaveLength(0);
+  for (const id of ids) {
+    expect(db.prepare("SELECT visible,permission_revision FROM skill_instances WHERE current_id=?").get(id))
+      .toEqual({ visible: 0, permission_revision: 2 });
+    expect(repos.runtime.getKv(cleanupPrefix + id)?.value).toMatchObject({ done: true, revision: 2 });
+  }
+});
+
+it("limits automatic replay to 64 withdrawals and leaves history cleanup to a scan", async () => {
+  const { service, db: { db } } = fixture.createTestService();
+  const skills = Array.from({ length: 65 }, (_, n) => skill(n));
+  service.reconcileAgentSkills({ ...source, skills });
+  const pendingHistory = () => db.prepare(
+    "SELECT count(*) FROM runtime_kv WHERE key GLOB ? AND json_extract(value_json,'$.done')=0"
+  ).pluck().get(cleanupPrefix + "*");
+  vi.useFakeTimers({ toFake: ["setTimeout", "clearTimeout"] });
+  try {
+    db.pragma("query_only=ON");
+    expect(() => service.reconcileAgentSkills({ ...source, skills: skills.map(blocked) })).toThrow(/readonly/i);
+    db.pragma("query_only=OFF");
+    vi.advanceTimersByTime(250);
+    expect(pendingHistory()).toBe(64);
+    expect(pendingSkillAccess(db).instances.size).toBe(1);
+    vi.advanceTimersByTime(250);
+    expect(pendingWithdrawals(db)).toHaveLength(0);
+    expect(pendingHistory()).toBe(65);
+  } finally {
+    db.pragma("query_only=OFF");
+    vi.useRealTimers();
+  }
+  await service.reconcileAgentSkills({ ...source, skills: skills.map(blocked), scanControl: {} });
+  expect(pendingHistory()).toBe(0);
+  expect(db.prepare("SELECT count(*) FROM skill_instances WHERE visible=0 AND permission_revision=2").pluck().get())
+    .toBe(65);
 });
 
 it("S08/S09 persists cleanup across interruption, old snapshots and repeated withdrawals", async () => {

@@ -918,6 +918,7 @@ export function migrate(db: Database.Database): void {
       addColumnIfMissing(db, "skill_display", "fallback_label", "TEXT");
       addColumnIfMissing(db, "skill_display", "work_rule", "INTEGER NOT NULL DEFAULT 0");
       addColumnIfMissing(db, "skill_display", "issues_json", "TEXT");
+      addColumnIfMissing(db, "skill_display", "generation_json", "TEXT");
       addColumnIfMissing(db, "skill_display", "failure_id", "TEXT");
       db.exec('CREATE TRIGGER IF NOT EXISTS skill_panel_learning AFTER UPDATE OF work_rule,failure_id ON skill_display ' +
         'WHEN OLD.work_rule IS NOT NEW.work_rule OR OLD.failure_id IS NOT NEW.failure_id ' +

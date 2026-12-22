@@ -147,6 +147,7 @@ export interface MemoryRuntimeClient {
   listMemoryLogs(input: MemoryApiLogsInput, signal?: AbortSignal): Promise<MemoryApiLogsOutput>;
   getPanelOverview(): Promise<PanelOverviewOutput>;
   getPanelAnalysis(): Promise<PanelAnalysisOutput>;
+  countSkills?(input: PanelItemsInput, signal: AbortSignal): Promise<number>;
   listPanelItems(input: PanelItemsInput, signal?: AbortSignal, events?: SkillBrowseEvents): Promise<PanelItemsOutput>;
   listPanelTaskSummaries?(input: PanelTasksInput, signal?: AbortSignal): Promise<PanelTaskSummariesOutput | PanelTasksOutput>;
   listPanelTasks(input: PanelTasksInput, signal?: AbortSignal): Promise<PanelTasksOutput>;
@@ -353,6 +354,15 @@ export function createHttpMemoryRuntimeClient(config: RuntimeConfig): MemoryRunt
 
     async getPanelAnalysis() {
       return requestJson({ config, path: "/api/v1/panel/analysis", schema: PanelAnalysisOutputSchema });
+    },
+
+    // Totals must not replace the active Skill browse view or cancel a page read.
+    async countSkills(input, signal) {
+      const path = withQuery("/api/v1/panel/items", PanelItemsInputSchema.parse({ ...input, layer: "Skill", page: 1 }));
+      const result = await panelQueue.request(path, shared => requestJson({
+        config, path, schema: PanelItemsOutputSchema, init: { signal: shared }
+      }), signal);
+      return result.total;
     },
 
     async listPanelItems(input, signal, events) {

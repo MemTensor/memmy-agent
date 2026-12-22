@@ -1,5 +1,5 @@
 import { creditFailure } from "./credit-failure.js";
-import { checkModelSend, interactiveModelSignal, isBackgroundModelRequest } from "./request-scope.js";
+import { acceptsModelStep, checkModelSend, interactiveModelSignal, isBackgroundModelRequest } from "./request-scope.js";
 import { ModelExecutionInterruptedError, modelExecutionContinuity } from "./execution-continuity.js";
 import { creditCheckpoint } from "./credit-checkpoint.js";
 import { createMemoryLogger, memoryErrorFields } from "../logging/logger.js";
@@ -78,7 +78,7 @@ export async function postJsonWithRetry<T>(
   requestSignal?.throwIfAborted();
   const checkpoint = creditCheckpoint(input.operation, input.body);
   const completed = checkpoint?.read();
-  if (completed !== undefined) return completed as T;
+  if (completed !== undefined && checkpoint && acceptsModelStep(checkpoint.key)) return completed as T;
   if (isBackgroundModelRequest()) await modelExecutionContinuity.waitForBackgroundAdmission();
   const executionAbort = new AbortController();
   const execution = modelExecutionContinuity.watch(error => executionAbort.abort(error));
@@ -109,7 +109,7 @@ async function postJsonAttempts<T>(
     if (interrupted) throw interrupted;
     // Background admission or retry backoff can outlive the originating claim.
     assertCurrentJobLease();
-    checkModelSend(input.actualModelContext?.source === "account");
+    checkModelSend(input.actualModelContext?.source === "account", checkpoint?.key);
     const controller = new AbortController();
     const attemptSignal = AbortSignal.any([signal, controller.signal]);
     let response: Response | undefined;
@@ -145,7 +145,7 @@ async function postJsonAttempts<T>(
           );
         }
         const result = parseJsonResponse<T>(input.provider, response, text);
-        checkpoint?.save(result);
+        if (checkpoint && acceptsModelStep(checkpoint.key)) checkpoint.save(result);
         // A complete response can already be available when the process resumes.
         interruption();
         return result;

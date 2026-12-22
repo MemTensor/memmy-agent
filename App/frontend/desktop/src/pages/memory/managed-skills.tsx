@@ -19,7 +19,8 @@ import { usePanelLoad } from "./use-panel-load.js";
 import { usePanelViewStatus } from "./panel-view-status.js";
 import { usePanelPoll } from "./use-panel-poll.js";
 import { usePanelVisible, usePanelReadGuard } from "./panel-visibility.js";
-import { OTHER_MEMORY_SOURCE_AGENT } from "./memory-agent-filter.js";
+import { skillScope, useSkillCounts, type SkillStatus } from "./skill-filters.js";
+import { memmyGroup } from "./skill-navigation.js";
 import { clearMemoryPanelCache } from "./memory-panel-cache.js";
 import type { MemoryReferenceOpenRequest } from "./memory-reference-tags.js";
 import { toMemoryDetailErrorMessage } from "./memory-detail-error.js";
@@ -27,7 +28,6 @@ import {
   Drawer,
   LearningContext,
   SkillList,
-  skillSources,
   sourceName,
   type Detail,
   type SkillGroup,
@@ -55,6 +55,7 @@ const choice = z.object({
 });
 const group = z.object({
   instance: z.string(),
+  openInstance: z.string().optional(),
   choices: z.array(choice),
   availableSources: z.array(z.string()).optional()
 });
@@ -75,7 +76,14 @@ function matchesDetail(a: Skill, b: Skill) {
 }
 function display(x: z.infer<typeof choice>): Skill {
   const readable = (value?: string) => (value && !/·\s*[0-9A-F]{4,64}\s*$/i.test(value) ? value : undefined);
-  const fallback = (english: boolean) => readable(x.fallbackLabel) || sourceName(x.source, english);
+  const product = readable(x.fallbackLabel)?.trim();
+  const fallback = (english: boolean) =>
+    product &&
+    !/[_/\\]|^[a-f0-9]{4,}$|^[a-z0-9]+(?:-[a-z0-9]+)+$|技能接入中|技能学习中|Setting up skill|Learning in progress/i.test(
+      product
+    )
+      ? product
+      : sourceName(x.source, english);
   const title = { "zh-CN": readable(x.displayTitle["zh-CN"]), "en-US": readable(x.displayTitle["en-US"]) };
   const description = x.displayDescription;
   return {
@@ -83,13 +91,10 @@ function display(x: z.infer<typeof choice>): Skill {
     state: x.status === "activated" ? "active" : x.status === "archived" ? "archived" : "candidate",
     time: x.updatedAt,
     created: x.createdAt,
-    title: [
-      title["zh-CN"] || title["en-US"] || fallback(false),
-      title["en-US"] || title["zh-CN"] || fallback(true)
-    ],
+    title: [title["zh-CN"] || fallback(false), title["en-US"] || fallback(true)],
     description: [
-      description["zh-CN"] || description["en-US"] || messageCatalogs["zh-CN"]["memory.skills.noDescription"],
-      description["en-US"] || description["zh-CN"] || messageCatalogs["en-US"]["memory.skills.noDescription"]
+      description["zh-CN"] || messageCatalogs["zh-CN"]["memory.skills.noDescription"],
+      description["en-US"] || messageCatalogs["en-US"]["memory.skills.noDescription"]
     ]
   };
 }
@@ -98,7 +103,7 @@ function readGroup(metadata: unknown): SkillGroup {
   const choices = data.choices.map(display);
   const item = choices.find((c) => c.instance === data.instance);
   if (!item) throw new Error("Invalid skill instance");
-  return { item, choices };
+  return { item, choices, openInstance: data.openInstance };
 }
 type Opened = { item: Detail; choices: Skill[] };
 function readDetail({ item }: GetMemoryOutput): Opened {
@@ -144,6 +149,7 @@ export function ManagedSkills({
     page: number;
     query: string;
     filter: string;
+    status: SkillStatus;
   }>();
   const [recovering, setRecovering] = useState(false);
   const requestedPage = useRef(1);
@@ -157,6 +163,9 @@ export function ManagedSkills({
   const [error, setError] = useState<string>();
   const [query, setQuery] = useState(""),
     [filter, setFilter] = useState("");
+  const [status, setStatus] = useState<SkillStatus>("all");
+  const scope = skillScope(query, filter, available);
+  const totals = useSkillCounts(client, scope, filter, visible);
   const [opened, setOpened] = useState<Opened>(),
     [revoked, setRevoked] = useState(false);
   const [readingTask, setReadingTask] = useState("");
@@ -165,7 +174,7 @@ export function ManagedSkills({
   const listing = useRef<AbortController | null>(null),
     reading = useRef<AbortController | null>(null);
   const checking = useRef<AbortController | null>(null);
-  const mutating = useRef(false);
+  const mutating = useRef<symbol | null>(null);
   const panel = useRef<HTMLDivElement>(null);
   const previousFocus = useRef<HTMLElement | null>(null);
   const current = opened?.item;
@@ -183,7 +192,13 @@ export function ManagedSkills({
     if (!canRead()) return;
     if (
       reason === "poll" &&
-      (listing.current || !list || error || mutating.current || query !== list.query || filter !== list.filter)
+      (listing.current ||
+        !list ||
+        error ||
+        mutating.current ||
+        query !== list.query ||
+        filter !== list.filter ||
+        status !== list.status)
     )
       return;
     activeTiming.current?.end("superseded");
@@ -196,7 +211,7 @@ export function ManagedSkills({
             ? "initial"
             : query !== list.query
               ? "search"
-              : filter !== list.filter
+              : filter !== list.filter || status !== list.status
                 ? "filter"
                 : error
                   ? "retry"
@@ -221,14 +236,9 @@ export function ManagedSkills({
       timing.submit();
       const result = await client.listPanelItems(
         {
-          layer: "Skill",
+          ...scope,
           page,
-          ...(query.trim() ? { q: query.trim() } : {}),
-          ...(filter === OTHER_MEMORY_SOURCE_AGENT
-            ? { excludedSourceAgents: skillSources }
-            : filter
-              ? { sourceAgent: filter }
-              : {})
+          ...(status !== "all" ? { status } : {})
         },
         request.signal,
         {
@@ -250,23 +260,54 @@ export function ManagedSkills({
       );
       timing.received();
       if (request.signal.aborted || !canRead()) return timing.end("cancelled");
+      const sources = group.safeParse(result.items[0]?.metadata).data?.availableSources;
+      if (sources) {
+        setAvailable(sources);
+        // A new installation can appear between enumerating sources and querying
+        // the union. Never publish the page under an incomplete exclusion list.
+        if (
+          filter === memmyGroup &&
+          JSON.stringify(skillScope(query, filter, sources)) !== JSON.stringify(scope)
+        )
+          return timing.end("superseded");
+      }
       if (result.page > 1 && (result.page - 1) * 20 >= result.total) {
         requestedPage.current = Math.max(1, Math.ceil(result.total / 20));
         return void refresh();
       }
-      if (reason === "poll" && lastItems.current === result.items) return timing.end("completed", result.page);
+      if (reason === "poll" && lastItems.current === result.items && result.total === list?.total)
+        return timing.end("completed", result.page);
       lastItems.current = result.items;
       const records = result.items.map((item) => readGroup(item.metadata));
       requestedPage.current = result.page;
-      const sources = group.safeParse(result.items[0]?.metadata).data?.availableSources;
-      if (sources || (!filter && !query)) setAvailable(sources ?? []);
+      const membership = (items: SkillGroup[]) =>
+        JSON.stringify(items.map((r) => r.choices.map((c) => [c.instance, c.state, c.permissionRevision])));
+      const changed =
+        list &&
+        list.filter === filter &&
+        list.query === query &&
+        list.page === result.page &&
+        list.status === status &&
+        membership(list.records) !== membership(records);
+      totals.update(
+        status,
+        result.total,
+        !!changed ||
+          reason === "refresh" ||
+          mutating.current !== null ||
+          (!!sources && JSON.stringify([...sources].sort()) !== JSON.stringify([...available].sort()))
+      );
       setList((old) => {
         const prior = new Map(old?.records.map((r) => [r.item.instance, r]));
         const stable = records.map((r) => {
           const prev = prior.get(r.item.instance);
-          return prev && JSON.stringify(prev.choices) === JSON.stringify(r.choices) ? prev : r;
+          return prev &&
+            prev.openInstance === r.openInstance &&
+            JSON.stringify(prev.choices) === JSON.stringify(r.choices)
+            ? prev
+            : r;
         });
-        return { records: stable, page: result.page, total: result.total, query, filter, timing };
+        return { records: stable, page: result.page, total: result.total, query, filter, status, timing };
       });
       setError(undefined);
       view.clear();
@@ -291,6 +332,7 @@ export function ManagedSkills({
   }
   function clearList() {
     lastItems.current = null;
+    totals.reset();
     setList(undefined);
     setAvailable([]);
     setError(undefined);
@@ -314,7 +356,7 @@ export function ManagedSkills({
   );
   const submit = usePanelLoad({
     query,
-    identity: [client, filter],
+    identity: [client, filter, status, JSON.stringify(scope.excludedSourceAgents)],
     load: refresh,
     invalidate: () => listing.current?.abort()
   });
@@ -336,10 +378,11 @@ export function ManagedSkills({
     close();
     firstChange.current = true;
     requestedPage.current = 1;
-    setAvailable([]);
+    clearList();
     setBusy(false);
-    mutating.current = false;
+    mutating.current = null;
     return () => {
+      mutating.current = null;
       stopReading();
       activeTiming.current?.end("cancelled");
       listing.current?.abort();
@@ -361,9 +404,9 @@ export function ManagedSkills({
           document.querySelectorAll<HTMLElement>(
             readingTask
               ? ".sk-full-task button:enabled"
-              : ".sk-detail button:enabled, .sk-detail textarea, .memmy-notification button"
+              : ".sk-detail button:enabled:not([tabindex='-1']), .sk-detail [role=tabpanel], .sk-detail textarea, .memmy-notification button"
           )
-        ).filter((element) => !element.closest("[inert]"));
+        ).filter((element) => !element.closest("[inert], [hidden]"));
         const position = elements.findIndex((element) => element === document.activeElement);
         if (
           elements.length &&
@@ -559,7 +602,8 @@ export function ManagedSkills({
     if (!canRead() || !current || current.loadState || revoked || mutating.current) return false;
     const x = current;
     checking.current?.abort();
-    mutating.current = true;
+    const operation = Symbol();
+    mutating.current = operation;
     setBusy(true);
     try {
       const access = await resource(x.instance, "access");
@@ -587,14 +631,19 @@ export function ManagedSkills({
           track(buildMemoryUiDeletedEvent(tracking));
         } else await open(x.instance, true);
       }
-      await refresh();
+      // Filters can change during the write, and the client can change during the detail read.
+      if (!canRead()) return false;
+      await submit();
       return true;
     } catch (e) {
       if (canRead()) report(e);
       return false;
     } finally {
-      mutating.current = false;
-      if (canRead()) setBusy(false);
+      // A retained page may be hidden, but only the operation that acquired the lock can release it.
+      if (mutating.current === operation) {
+        mutating.current = null;
+        setBusy(false);
+      }
     }
   }
   const requests = useRef(new Map<string, string>());
@@ -644,7 +693,7 @@ export function ManagedSkills({
             ...old,
             records: old.records.map((r) =>
               r.choices.some((x) => x.instance === instance)
-                ? { item: merge(r.item), choices: r.choices.map(merge) }
+                ? { ...r, item: merge(r.item), choices: r.choices.map(merge) }
                 : r
             )
           }
@@ -674,7 +723,11 @@ export function ManagedSkills({
         busy={busy}
         toggle={() =>
           void change(
-            current.state === "candidate" ? "approve" : current.state === "archived" ? "reactivate" : "archive"
+            current.state === "candidate"
+              ? "approve"
+              : current.state === "archived"
+                ? "reactivate"
+                : "archive"
           )
         }
         remove={async () => {
@@ -695,6 +748,14 @@ export function ManagedSkills({
       <LearningContext.Provider value={{ inFlight, retry }}>
         <SkillList
           records={list?.records ?? []}
+          status={status}
+          counts={totals.counts}
+          chooseStatus={(next) => {
+            if (next === status) return;
+            listing.current?.abort();
+            requestedPage.current = 1;
+            setStatus(next);
+          }}
           search={query}
           filter={filter}
           setSearch={(q) => {
@@ -703,6 +764,7 @@ export function ManagedSkills({
             requestedPage.current = 1;
           }}
           setFilter={(s) => {
+            if (s === filter) return;
             listing.current?.abort();
             setFilter(s);
             requestedPage.current = 1;

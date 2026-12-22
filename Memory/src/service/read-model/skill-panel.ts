@@ -31,7 +31,7 @@ const select = `FROM skill_instances i JOIN skill_display d ON i.id=d.instance_i
   JOIN skill_defaults g ON i.group_id=g.group_id WHERE i.visible=1
     AND NOT EXISTS(SELECT 1 FROM skill_dirty WHERE id=i.current_id)`;
 const validRule = "(d.work_rule=" + externalDisplayRule + " OR (d.work_rule=" + displayRuleVersion + " AND d.rule_version=" + displayRuleVersion + "))";
-function match(db: Database.Database, input: Filter) {
+function visibility(db: Database.Database, input: Filter) {
   const params: string[] = [];
   let where = "";
   const hidden = withdrawnIds(db);
@@ -43,6 +43,14 @@ function match(db: Database.Database, input: Filter) {
     where += " AND i.owner=?";
     params.push(input.namespace.userId);
   }
+  return { params, where };
+}
+
+// A source and a search term must match the same installation. They select
+// which group to show and which copy to open, not which peers count as active.
+function match(input: Filter) {
+  const params: string[] = [];
+  let where = "";
   if (input.sourceAgent === "memmy-agent") where += " AND i.source IN ('memmy','computer_history')";
   else if (input.sourceAgent) {
     where += " AND i.source=?";
@@ -51,10 +59,6 @@ function match(db: Database.Database, input: Filter) {
   if (input.excludedSourceAgents?.length) {
     where += " AND i.source NOT IN (SELECT value FROM json_each(?))";
     params.push(JSON.stringify(input.excludedSourceAgents));
-  }
-  if (input.status) {
-    where += " AND i.status=?";
-    params.push(input.status);
   }
   if (input.q?.trim()) {
     where += ` AND (instr(lower(i.name),?)>0 OR (${validRule} AND (instr(lower(coalesce(json_extract(d.title,'$."zh-CN"'),'')),?)>0
@@ -65,16 +69,52 @@ function match(db: Database.Database, input: Filter) {
   return { params, where };
 }
 
+// Apply access restrictions before computing the status, and restrict incremental
+// reads to the changed groups. All tabs rank the same representative, including
+// when that installation is paused. The live action target is chosen separately.
+function candidates(
+  db: Database.Database,
+  input: Filter,
+  columns: string,
+  subset?: { groups: string[] } | { instances: string[] }
+) {
+  const scope = visibility(db, input);
+  const filter = match(input);
+  const params = [...filter.params, ...scope.params];
+  let where = scope.where;
+  if (subset) {
+    const ids = "SELECT value FROM json_each(?)";
+    where += "groups" in subset
+      ? ` AND i.group_id IN (${ids})`
+      : ` AND i.group_id IN (SELECT group_id FROM skill_instances WHERE id IN (${ids}))`;
+    params.push(JSON.stringify("groups" in subset ? subset.groups : subset.instances));
+  }
+  const status = input.status
+    ? `, CASE WHEN max(i.status='activated') OVER (PARTITION BY i.group_id) THEN 'activated'
+        WHEN min(i.status='archived') OVER (PARTITION BY i.group_id) THEN 'archived'
+        ELSE 'resolving' END AS group_status`
+    : "";
+  let sql = `SELECT ${columns}, (1${filter.where}) AS matched${status} ${select} ${where}`;
+  if (input.status) {
+    sql = `SELECT * FROM (${sql}) WHERE group_status=?`;
+    params.push(input.status);
+  }
+  return { sql, params };
+}
+
 export function skillMembers(db: Database.Database, input: Filter, groups?: string[]) {
-  const { params, where } = match(db, input);
-  const subset = groups ? " AND i.group_id IN (SELECT value FROM json_each(?))" : "";
-  if (groups) params.push(JSON.stringify(groups));
+  const { sql, params } = candidates(
+    db,
+    input,
+    "i.id,i.updated_at,i.group_id,(i.id=g.instance_id) AS preferred,(i.source='memmy') AS is_memmy",
+    groups && { groups }
+  );
   return timePanelStage("members", () => db
     .prepare(
       `SELECT id FROM (
-    SELECT i.id,i.updated_at,i.group_id,row_number() OVER (PARTITION BY i.group_id
-      ORDER BY (i.id=g.instance_id) DESC, (i.source='memmy') DESC, i.updated_at DESC, i.id) AS rank
-    ${select} ${where} ${subset}) card WHERE rank=1 ORDER BY ${skillCardOrder}`
+    SELECT id,updated_at,group_id,row_number() OVER (PARTITION BY group_id
+      ORDER BY preferred DESC,is_memmy DESC,updated_at DESC,id) AS rank
+    FROM (${sql}) WHERE matched) card WHERE rank=1 ORDER BY ${skillCardOrder}`
     )
     .pluck()
     .all(...params) as string[]);
@@ -122,23 +162,20 @@ export function skillPanelDelta(db: Database.Database, since: number, input: Fil
   return { revision, rebuild: rebuild || !!matching?.size, pages };
 }
 export function skillCount(db: Database.Database, input: Filter) {
-  const { params, where } = match(db, input);
+  const { sql, params } = candidates(db, input, "i.group_id");
   return Number(
     db
-      .prepare("SELECT count(DISTINCT i.group_id) " + select + where)
+      .prepare(`SELECT count(DISTINCT group_id) FROM (${sql}) WHERE matched`)
       .pluck()
       .get(...params)
   );
 }
+type Choice = Row & { matched: number };
 function choices(db: Database.Database, ids: string[], filter: Filter) {
-  const { params, where } = match(db, filter);
+  const { sql, params } = candidates(db, filter, "i.*,d.*", { instances: ids });
   return db
-    .prepare(
-      `SELECT i.*,d.* ${select} ${where}
-    AND i.group_id IN (SELECT group_id FROM skill_instances WHERE id IN (SELECT value FROM json_each(?)))
-    ORDER BY ${skillSourceOrder}`
-    )
-    .all(...params, JSON.stringify(ids)) as Row[];
+    .prepare(`SELECT * FROM (${sql}) i ORDER BY ${skillSourceOrder}`)
+    .all(...params) as Choice[];
 }
 function visibleCopy(row: Row) {
   const copy = displayFromRow(row);
@@ -189,16 +226,16 @@ function summary(row: Row) {
 export function skillPage(db: Database.Database, ids: string[], input: Filter): PanelMemoryListItem[] {
   if (!ids.length) return [];
   const rows = timePanelStage("pageQuery", () => choices(db, ids, input));
-  const scope = match(db, { namespace: input.namespace });
+  const scope = visibility(db, input);
   const availableSources = timePanelStage("pageQuery", () => db
     .prepare("SELECT DISTINCT i.source " + select + scope.where)
     .pluck()
     .all(...scope.params));
   return timePanelStage("assembly", () => assembleSkillPage(ids, rows, availableSources));
 }
-function assembleSkillPage(ids: string[], rows: Row[], availableSources: unknown[]): PanelMemoryListItem[] {
+function assembleSkillPage(ids: string[], rows: Choice[], availableSources: unknown[]): PanelMemoryListItem[] {
   const byId = new Map(rows.map((r) => [r.id, r]));
-  const byGroup = new Map<string, Row[]>();
+  const byGroup = new Map<string, Choice[]>();
   for (const row of rows) {
     const members = byGroup.get(row.group_id) ?? [];
     members.push(row);
@@ -206,15 +243,23 @@ function assembleSkillPage(ids: string[], rows: Row[], availableSources: unknown
   }
   return ids.flatMap((id) => {
     const row = byId.get(id);
-    if (!row) return [];
+    if (!row?.matched) return [];
+    const members = byGroup.get(row.group_id)!;
+    const target =
+      row.status === "activated"
+        ? row
+        : members.find((m) => m.matched && m.status === "activated") ??
+          members.find((m) => m.matched && m.status === "resolving") ??
+          row;
     return [
       {
         ...summary(row),
         metadata: {
           source: row.source,
           instance: row.id,
+          openInstance: target.id,
           availableSources,
-          choices: byGroup.get(row.group_id)!.map(option)
+          choices: members.map(option)
         }
       }
     ];

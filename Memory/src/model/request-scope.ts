@@ -117,10 +117,14 @@ async function runWithDeadline<T>(run: () => Promise<T>, timeoutMs: number, pare
 }
 
 // A queued request may have waited for model admission since it was prepared.
-const sendGuard = new AsyncLocalStorage<(account: boolean) => void>();
-export function withModelSendGuard<T>(guard: (account: boolean) => void, run: () => T): T {
-  return sendGuard.run(guard, run);
+type SendGuard = (account: boolean, step?: string) => void;
+const sendGuard = new AsyncLocalStorage<{ send: SendGuard; valid?: (step: string) => boolean }>();
+export function withModelSendGuard<T>(send: SendGuard, run: () => T, valid?: (step: string) => boolean): T {
+  return sendGuard.run({ send, valid }, run);
 }
-export function checkModelSend(account: boolean) {
-  sendGuard.getStore()?.(account);
+export function checkModelSend(account: boolean, step?: string) {
+  sendGuard.getStore()?.send(account, step);
+}
+export function acceptsModelStep(step: string) {
+  return sendGuard.getStore()?.valid?.(step) ?? true;
 }

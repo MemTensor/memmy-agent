@@ -123,3 +123,14 @@ it("distinguishes reasons without logging a rejected value or erasing its good t
   expect(bad.issues.map((x) => x.reason)).toEqual(["missing", "empty", "language", "length"]);
   expect(JSON.stringify(result.issues)).not.toContain("Draft Reports");
 });
+
+it.each(["title", "description", "triggerContext"] as const)("compares cumulative edits at the %s threshold", (field) => {
+  for (const size of [3, 11, 50]) {
+    const before = { title: "", description: "", triggerContext: "", body: "", [field]: "字".repeat(size) };
+    const minimum = Math.max(2, Math.ceil(size * 0.3));
+    const edit = (n: number) => ({ ...before, [field]: "改".repeat(n) + "字".repeat(size - n) });
+    expect(needsDisplayRefresh(before, edit(minimum - 1))).toBe(false);
+    expect(needsDisplayRefresh(edit(minimum - 1), edit(minimum))).toBe(false);
+    expect(needsDisplayRefresh(before, edit(minimum))).toBe(true);
+  }
+});

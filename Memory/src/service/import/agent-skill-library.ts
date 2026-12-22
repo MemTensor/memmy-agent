@@ -3,7 +3,7 @@ import { recallRevision } from "../../storage/recall-index.js";
 import { SkillSourceIndex } from "./skill-source-index.js";
 import { runSkillSteps, scanMetrics, type ScanMetrics, type SkillScanControl, type SkillSteps } from "./skill-sync.js";
 import {
-  acknowledgeWithdrawal, hideSkill, journalWithdrawals, pendingWithdrawals, type Withdrawal
+  acknowledgeWithdrawal, hideSkill, withdrawalSnapshot, type Withdrawal
 } from "../../storage/skill-permissions.js";
 import { createMemoryLogger, memoryErrorFields } from "../../logging/logger.js";
 import { isBusy } from "../../storage/fts-maintenance.js";
@@ -169,16 +169,21 @@ export class AgentSkillLibrary<Deps extends SkillMaintenanceDeps = AgentSkillLib
     const visible = db.prepare(`SELECT id,current_id,permission_revision FROM skill_instances
       WHERE owner=? AND source=? AND installation=? AND visible=1`);
     let legacy: Map<string, Withdrawal> | undefined;
+    let register: ReturnType<typeof withdrawalSnapshot>["register"] | undefined;
+    const fence = (event: Withdrawal) => {
+      if (register) register([event]);
+      else register = withdrawalSnapshot(db, owner, source, [event]).register;
+    };
     return (skill: AgentSkillReconcileSkill) => {
       const reason = restriction(skill);
       if (!reason) return;
       const event = visible.get(owner, source, skill.sourceSkillId) as
         Pick<Withdrawal, "id" | "current_id" | "permission_revision"> | undefined;
-      if (event) journalWithdrawals(db, [{ ...event, owner, source, reason }]);
+      if (event) fence({ ...event, owner, source, reason });
       else {
         legacy ??= this.unprojected(source, owner);
         const row = legacy.get(skill.sourceSkillId) ?? legacy.get(skill.sourceSkillPath);
-        if (row) journalWithdrawals(db, [{ ...row, reason }]);
+        if (row) fence({ ...row, reason });
       }
     };
   }
@@ -239,9 +244,13 @@ export class AgentSkillLibrary<Deps extends SkillMaintenanceDeps = AgentSkillLib
     }
     request = { ...request, sourceAgentId, skills: observations };
     if (observations.length) control.progress?.(0, observations.length);
+    // A locked replay or legacy repair must not prevent fencing a second withdrawal.
+    const removals = this.withdrawals(request, sourceAgentId, userId);
+    const { previous: pending, receipt } = withdrawalSnapshot(db, userId, sourceAgentId, removals);
+    metrics.restrictions += removals.length;
     const index = new SkillSourceIndex(repos, sourceAgentId, userId);
     yield* index.load();
-    yield* this.replay(sourceAgentId, metrics, index);
+    for (const [key, rows] of pending) yield* this.replayWithdrawal(key, rows, metrics, index);
     for (const identity of index.legacy) {
       yield {
         phase: "prepare",
@@ -280,9 +289,6 @@ export class AgentSkillLibrary<Deps extends SkillMaintenanceDeps = AgentSkillLib
     }
     yield* cleanSkillCopies(repos, userId, sourceAgentId, metrics);
 
-    const removals = this.withdrawals(request, sourceAgentId, userId);
-    const receipt = journalWithdrawals(db, removals);
-    metrics.restrictions += removals.length;
     const previous = this.connectionState(sourceAgentId);
     const stored = repos.runtime.getKv(agentSkillInstallationsKey(sourceAgentId));
     const eventId = request.connectionEventId?.trim();
@@ -654,58 +660,77 @@ export class AgentSkillLibrary<Deps extends SkillMaintenanceDeps = AgentSkillLib
   }
 
   /** Replay a rolled-back withdrawal before any later grant. Idempotent across restarts. */
-  recoverWithdrawals(source?: string) {
-    runSkillSteps(this.deps.repos,this.replay(source,scanMetrics()));
+  recoverWithdrawals(previous = withdrawalSnapshot(this.deps.repos.db).previous, limit = Infinity) {
+    const metrics = scanMetrics();
+    let failure: unknown;
+    for (const [key, rows] of previous) {
+      try {
+        if (runSkillSteps(this.deps.repos, this.replayWithdrawal(key, rows, metrics, undefined, limit))) return true;
+      } catch (error) {
+        if (isBusy(error)) throw error;
+        failure ??= error;
+      }
+    }
+    if (failure) throw failure;
+    return false;
   }
 
-  private *replay(source: string | undefined, metrics: ScanMetrics, index?: SkillSourceIndex): SkillSteps<void> {
+  private *replayWithdrawal(
+    key: string,
+    rows: Withdrawal[],
+    metrics: ScanMetrics,
+    index?: SkillSourceIndex,
+    limit = Infinity
+  ): SkillSteps<boolean> {
     const { repos } = this.deps;
     const { db } = repos;
-    for (const [key, rows] of pendingWithdrawals(db)) {
-      if (source && rows[0]?.source !== source) continue;
-      for (let offset = 0; offset < rows.length; offset += 50) {
-        const batch = rows.slice(offset, offset + 50);
-        yield {
-          phase: "permissions",
-          write: () => {
-            const at = this.deps.nowIso();
-            for (const event of batch) {
-              const active = db
-                .prepare(
-                  "SELECT 1 FROM skill_instances WHERE id=? AND current_id=? AND source=? AND permission_revision=? AND visible=1"
-                )
-                .get(event.id, event.current_id, event.source, event.permission_revision);
-              const row = repos.memories.getWithoutVectors(event.current_id);
-              if (!active && (!event.recordVersion || row?.version !== event.recordVersion)) continue;
-              if (event.owner && row && row.userId !== event.owner) continue;
-              if (!row || isDeleted(row)) {
-                hideSkill(repos, event.current_id);
-                continue;
-              }
-              if (event.reason === "disconnected")
-                this.recordConnection(
-                  { sourceAgentId: event.source, skills: [], complete: false, disconnected: true },
-                  at
-                );
-              const versions =
-                index?.owner === row.userId
-                  ? index.versions(importedSkillSourceIdentity(row))
-                  : repos.memories
-                      .listImportedSkillsForSource(event.source, {
-                        sourceSkillId: importedSkillSourceIdentity(row),
-                        withoutVectors: true
-                      })
-                      .filter((v) => v.userId === row.userId);
-              const desired = desiredFromSource(event.reason, importedSkillArchiveReason(row) === "user");
-              this.applyState(row, desired, at, "agent_skill_withdrawal_recovered");
-              this.supersedeOtherVersions(row.id, versions, desired, at);
+    const active = db.prepare(
+      "SELECT 1 FROM skill_instances WHERE id=? AND owner=? AND current_id=? AND source=? AND permission_revision=? AND visible=1"
+    );
+    const legacy = db.prepare(
+      "SELECT 1 FROM memories WHERE id=? AND user_id=? AND version=? AND " +
+      "memmy_imported_skill_agent_id(json_extract(properties_json,'$.internal_info.source_agent_id'))=?"
+    );
+    const matches = (e: Withdrawal) => e.recordVersion !== undefined
+      ? legacy.get(e.current_id, e.owner, e.recordVersion, e.source)
+      : active.get(e.id, e.owner, e.current_id, e.source, e.permission_revision);
+
+    // Skip committed chunks without a write lock. Recheck the binding after admission.
+    const remaining = rows.filter(matches);
+    for (let offset = 0; offset < remaining.length;) {
+      if (metrics.replayed >= limit) return true;
+      const batch = remaining.slice(offset, offset + Math.min(16, limit - metrics.replayed));
+      yield {
+        phase: "permissions",
+        write: () => {
+          const at = this.deps.nowIso();
+          for (const event of batch) {
+            if (!matches(event)) continue;
+            if (event.reason === "disconnected")
+              this.recordConnection({ sourceAgentId: event.source, skills: [], complete: false, disconnected: true }, at);
+            const row = repos.memories.getWithoutVectors(event.current_id);
+            if (!row || isDeleted(row)) {
+              hideSkill(repos, event.current_id);
+              continue;
             }
+            if (row.userId !== event.owner) continue;
+            const identity = importedSkillSourceIdentity(row);
+            const versions = index?.owner === event.owner && index.source === event.source
+              ? index.versions(identity)
+              : repos.memories
+                  .listImportedSkillsForSource(event.source, { sourceSkillId: identity, withoutVectors: true })
+                  .filter((v) => v.userId === event.owner);
+            const desired = desiredFromSource(event.reason, importedSkillArchiveReason(row) === "user");
+            this.applyState(row, desired, at, "agent_skill_withdrawal_recovered");
+            this.supersedeOtherVersions(row.id, versions, desired, at);
           }
-        };
-        metrics.replayed += batch.length;
-      }
-      acknowledgeWithdrawal(db, key);
+        }
+      };
+      offset += batch.length;
+      metrics.replayed += batch.length;
     }
+    acknowledgeWithdrawal(db, key);
+    return false;
   }
 
   // Record the permission transition in the source savepoint. The full projection,

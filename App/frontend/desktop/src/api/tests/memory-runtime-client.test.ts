@@ -332,3 +332,22 @@ describe("local management detail route",()=>{
     }
   });
 });
+
+it("reads skill counts outside the current browse view and preserves each exclusion", async () => {
+  const fetchMock = vi.fn(async (_input: RequestInfo | URL) => Response.json({
+    items: [], page: 1, pageSize: 20, total: 41, totalPages: 3, hasNext: true, hasPrev: false,
+    serverTime: "2026-07-12T10:00:00.000Z"
+  }));
+  vi.stubGlobal("fetch", fetchMock);
+  const client = createHttpMemoryRuntimeClient(runtimeConfig);
+  const count = () => client.countSkills!({
+    layer: "Skill", status: "activated", q: "report", excludedSourceAgents: ["codex","custom"]
+  }, new AbortController().signal);
+  expect(await Promise.all([count(),count()])).toEqual([41,41]);
+  expect(fetchMock).toHaveBeenCalledTimes(1);
+  const url = new URL(String(fetchMock.mock.calls[0]![0]));
+  expect(url.pathname).toBe("/api/v1/panel/items");
+  expect(url.searchParams.getAll("excludedSourceAgents")).toEqual(["codex","custom"]);
+  expect(url.searchParams.get("status")).toBe("activated");
+  expect(url.searchParams.get("page")).toBe("1");
+});

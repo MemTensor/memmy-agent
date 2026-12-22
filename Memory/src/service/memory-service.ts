@@ -609,8 +609,9 @@ export class MemoryService {
       processors: {
         skillMaintenance: async job => {
           if (!skillMaintenanceEnabled()) throw new SummaryModelUnconfiguredError();
+          const config = this.config;
           await runSkillJob(this.skillCatalog, job, this.llm, {
-            language: this.config.language?.startsWith("zh") ? "zh" : "en",
+            get language() { return config.language?.startsWith("zh") ? "zh" as const : "en" as const; },
             save: (row, guide, language) => {
               const at = nowIso();
               const internal = row.properties.internal_info;
@@ -2404,16 +2405,16 @@ export class MemoryService {
 
   private withdrawalReplay?: NodeJS.Timeout;
   private scheduleSkillWithdrawalReplay(attempt = 0) {
-    if (this.withdrawalReplay || this.mode === "cloud" || attempt >= 3) return;
+    if (this.withdrawalReplay || this.mode === "cloud" || this.budgetAbort.signal.aborted || !this.repos.db.open) return;
     this.withdrawalReplay = setTimeout(() => {
       this.withdrawalReplay = undefined;
       if (!this.budgetAbort.signal.aborted && this.repos.db.open) this.replaySkillWithdrawals(attempt + 1);
-    }, 250 * 4 ** attempt);
+    }, Math.min(30_000, 250 * 4 ** Math.min(attempt, 4)));
     this.withdrawalReplay.unref();
   }
   private replaySkillWithdrawals(attempt = 0) {
     try {
-      this.agentSkills.recoverWithdrawals();
+      if (this.agentSkills.recoverWithdrawals(undefined, 64)) this.scheduleSkillWithdrawalReplay();
     } catch (error) {
       // The independent journal still excludes these installations from reads and writes.
       serviceLogger.warn("agent_skill.withdrawal_pending", memoryErrorFields(error));

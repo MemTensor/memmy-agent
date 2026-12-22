@@ -1,5 +1,5 @@
 import { hideSkill, withdrawnIds } from "./skill-permissions.js";
-import { planSkillJobs, retireSkillJobs } from "./skill-jobs.js";
+import { displayGeneration, planSkillJobs, retireSkillJobs } from "./skill-jobs.js";
 import { orderSkillJobs, skillDefaultJoin, skillInstanceOrder } from "./skill-order.js";
 import { savedSkillLanguage, localizeGuide } from "../algorithm/skill-display.js";
 import { randomUUID } from "node:crypto";
@@ -65,6 +65,7 @@ export interface Display {
   rule_version: number;
   work_rule: number;
   issues_json: string | null;
+  generation_json: string | null;
   failure_id: string | null;
   repair_pending: number;
   fallback_label: string | null;
@@ -495,7 +496,11 @@ export class SkillCatalog {
     }
     const native = !data.imported && completeDisplay(data.native);
     const reusable = !upgrade && old?.display_source_hash === data.hash;
-    const saved = old && !upgrade ? storedPresentation(old, data.retrieval) : undefined;
+    const generation = old && displayGeneration(old);
+    if (same && generation?.rule === rule) return;
+    // A second edit compares against the last successful copy, never partial
+    // fields from a discarded generation.
+    const saved = old && !upgrade ? generation?.original ?? storedPresentation(old, data.retrieval) : undefined;
     const manual = data.edited && !reusable && !!old?.display_source_hash && saved && completeDisplay(saved);
     // Never replace the successful comparison baseline for a previously accepted small edit.
     if (manual && same && previous?.visible) {
@@ -562,7 +567,7 @@ export class SkillCatalog {
       ON CONFLICT(instance_id) DO UPDATE SET title=excluded.title,description=excluded.description,current_content_hash=excluded.current_content_hash,
       display_source_hash=excluded.display_source_hash,display_source=excluded.display_source,display_status=excluded.display_status,
       generated_at=excluded.generated_at,rule_version=excluded.rule_version,repair_pending=excluded.repair_pending,fallback_label=excluded.fallback_label,
-      work_rule=excluded.work_rule,
+      work_rule=excluded.work_rule,generation_json=NULL,
       issues_json=CASE WHEN @keep AND skill_display.work_rule=excluded.work_rule THEN skill_display.issues_json END,
       failure_id=CASE WHEN @keep THEN skill_display.failure_id END,
       due=CASE WHEN @keep THEN skill_display.due END,

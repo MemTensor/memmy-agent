@@ -6,6 +6,7 @@ import {
   correctionVersion,
   displayRuleVersion,
   storedPresentation,
+  type Presentation,
   type DisplayInput
 } from "../algorithm/skill-presentation.js";
 import type { MemoryRow } from "../types.js";
@@ -54,22 +55,51 @@ export function retireSkillJobs(repos: Repositories, instanceId: string, keepGui
     .run(new Date().toISOString(), scope(instanceId), keepGuide, keepDisplay);
 }
 
+// The public columns may still include the previous copy. Only this generation's
+// verified fields may count towards completion after a substantial edit.
+export function displayGeneration(display: Display) {
+  if (!display.generation_json) return;
+  const value = JSON.parse(display.generation_json) as {
+    hash: string; rule: number; original: Presentation; fields: Presentation;
+  };
+  if (value.hash === display.current_content_hash && value.rule === display.work_rule) return value;
+}
+
+function displayJobStatus(display: Display) {
+  if (display.display_status === "compare") return "compare";
+  if (displayGeneration(display) || !completeDisplay(storedPresentation(display))) return "pending";
+  // Reverting to a failed edit restores its failure but not its generation.
+  // The complete copy still belongs to the last successful baseline.
+  if (
+    (display.display_status === "failed" || display.display_status === "credit_uncertain") &&
+    display.display_source_hash && display.display_source_hash !== display.current_content_hash
+  ) return "compare";
+  return "ready";
+}
+
 export function needsDisplayJob(display: Display) {
-  // An edited skill can still show its previous copy while comparison is pending.
-  return display.display_status === "compare" || !completeDisplay(storedPresentation(display));
+  return displayJobStatus(display) !== "ready";
 }
 
 // A charge belongs to the installation and effective content, not a particular
 // permission, display rule or lease. Keep historic evidence after a replacement.
-export function contentJobs(repos: Repositories, item: Instance, display: Display) {
+export function contentJobs(repos: Repositories, item: Instance, display: Display, guideHash?: string) {
+  const kind = guideHash ? "skill_guide_upgrade" : "skill_display";
   const ids = repos.db
     .prepare(
-      "SELECT id FROM evolution_jobs WHERE job_type='skill_display' AND scope_key=? AND user_id=? " +
-        "AND json_extract(payload_json,'$.instanceId')=? AND json_extract(payload_json,'$.contentHash')=? ORDER BY rowid DESC"
+      "SELECT id FROM evolution_jobs WHERE job_type=? AND scope_key=? AND user_id=? " +
+        "AND json_extract(payload_json,'$.instanceId')=? AND json_extract(payload_json,?)=? ORDER BY rowid DESC"
     )
     .pluck()
-    .all(scope(item.id), item.owner, item.id, display.current_content_hash) as string[];
+    .all(kind, scope(item.id), item.owner, item.id, guideHash ? "$.guideHash" : "$.contentHash",
+      guideHash ?? display.current_content_hash) as string[];
   return ids.map((id) => repos.runtime.getJob(id)!);
+}
+
+function hasDispatchResponse(job: EvolutionJobRecord) {
+  const { dispatchStep, modelSteps } = job.payload;
+  return typeof dispatchStep === "string" && !!modelSteps && typeof modelSteps === "object" &&
+    Object.hasOwn(modelSteps, dispatchStep);
 }
 
 export function uncertain(job: EvolutionJobRecord) {
@@ -77,7 +107,7 @@ export function uncertain(job: EvolutionJobRecord) {
     job.blockedReason === "credit_uncertain" ||
     job.payload.uncertainCharge === true ||
     (!!job.payload.displayDispatch &&
-      !job.payload.modelSteps &&
+      !hasDispatchResponse(job) &&
       (job.status !== "leased" || job.payload.displayDispatch !== job.leaseToken)) ||
     creditFailure(job.blockedReason, job.lastError) === "CREDIT_CALL_UNCERTAIN"
   );
@@ -182,9 +212,9 @@ export function enqueueManual(repos: Repositories, item: Instance, display: Disp
   });
   repos.db
     .prepare(
-      "UPDATE skill_display SET display_status='pending',failure_id=NULL,attempts=0 WHERE instance_id=?"
+      "UPDATE skill_display SET display_status=?,failure_id=NULL,attempts=0 WHERE instance_id=?"
     )
-    .run(item.id);
+    .run(displayJobStatus(display), item.id);
   return job.id;
 }
 
@@ -208,21 +238,25 @@ export function planSkillJobs(
     let key = stableHash([jobType, item.owner, targetMemoryId, identity, guideHash]);
     let current: EvolutionJobRecord | undefined;
     let repairOf: EvolutionJobRecord | undefined;
-    if (jobType === "skill_display") {
-      const jobs = contentJobs(repos, item, display);
-      // A process may have died after sending an account request but before
-      // recording its result. Keep the task and all available billing evidence.
-      for (const previous of jobs) {
-        if (!uncertain(previous) || !["queued", "failed"].includes(previous.status)) continue;
-        db.prepare(
-          "UPDATE evolution_jobs SET status='dead_letter',blocked_reason='credit_uncertain',updated_at=? " +
-            "WHERE id=? AND status IN ('queued','failed')"
-        ).run(at, previous.id);
-        previous.status = "dead_letter";
-        previous.blockedReason = "credit_uncertain";
-      }
-      const hold = jobs.find(uncertain);
-      const relevant = jobs.filter((j) => j.blockedReason !== "superseded");
+    const jobs = contentJobs(repos, item, display, guideHash);
+    // A process may have died after sending an account request but before
+    // recording its result. Keep the task and all available billing evidence.
+    for (const previous of jobs) {
+      if (!uncertain(previous) || !["queued", "failed"].includes(previous.status)) continue;
+      db.prepare(
+        "UPDATE evolution_jobs SET status='dead_letter',blocked_reason='credit_uncertain',updated_at=? " +
+          "WHERE id=? AND status IN ('queued','failed')"
+      ).run(at, previous.id);
+      previous.status = "dead_letter";
+      previous.blockedReason = "credit_uncertain";
+    }
+    const hold = jobs.find(uncertain);
+    const relevant = jobs.filter((j) => j.blockedReason !== "superseded");
+    if (jobType === "skill_guide_upgrade") {
+      if (hold) return hold;
+      const leased = relevant.find(j => j.status === "leased");
+      if (leased) return leased;
+    } else {
       const active = relevant.find(
         (j) =>
           ["queued", "failed", "leased"].includes(j.status) &&
