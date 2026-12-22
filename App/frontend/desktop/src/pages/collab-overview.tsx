@@ -1,5 +1,5 @@
 import type { RuntimeConfig } from "@memmy/local-api-contracts";
-import { ArrowLeft, ChevronDown, ChevronLeft, ChevronRight, Link2, Repeat2, Search, Trash2 } from "lucide-react";
+import { ArrowLeft, ChevronDown, ChevronLeft, ChevronRight, Link2, Quote, Repeat2, Search, Trash2 } from "lucide-react";
 import { useEffect, useLayoutEffect, useMemo, useRef, useState, type CSSProperties, type ReactNode } from "react";
 import { createProjectMemoryReader, MEMORY_TOPIC_PAGE_SIZE, type MemoryEntry, type MemoryExperience, type MemorySource, type MemoryTopic, type MemoryTopicPreview, type ProjectMemoryReader } from "../api/project-memory-reader.js";
 import { boardCache, lostProjectAccess, type BoardCache } from "../app/collab-board-cache.js";
@@ -9,7 +9,7 @@ import { ConfirmDialog } from "../components/confirm-dialog.js";
 import { useTranslation } from "../i18n/use-translation.js";
 import { memberColor } from "./collab-member-color.js";
 import { CollabSourceConversation, CollabSourceReader, firstQuestion, isToolOutput, type SourceReference } from "./collab-source-conversation.js";
-import { activityDay, activityDays, newestFirst, overviewActivity, readOverviewCache, readPreview, refreshOverview, removeOverviewTopic, type ActivityKind, type OverviewResult } from "./collab-overview-data.js";
+import { activityDay, activityDays, newestFirst, overviewActivity, readAllTopicsCache, readOverviewCache, readPreview, refreshAllTopics, refreshOverview, removeCachedTopic, type ActivityKind, type OverviewResult } from "./collab-overview-data.js";
 import { InlineText, parseSteps, proseParagraphs } from "./collab-overview-prose.js";
 import styles from "./collab-overview.module.css";
 import boardStyles from "./collab-page.module.css";
@@ -91,7 +91,7 @@ function useOverview(cache: BoardCache, reader: ProjectMemoryReader, projectId: 
   const preview = useMemo(() => loaded ? undefined : readPreview(cache, windowDays), [cache, windowDays, loaded]);
   const result = { data: loaded ?? preview, failed: current?.failed, retry: () => retry((n) => n + 1) };
   const forgetTopic = (topicId: string) => {
-    const data = removeOverviewTopic(cache, topicId);
+    const data = removeCachedTopic(cache, topicId);
     setState((before) => before?.data ? { cache, data: data ?? { ...before.data,
       total: Math.max(0, before.data.total - 1), topics: before.data.topics.filter((topic) => topic.id !== topicId) } } : before);
   };
@@ -214,7 +214,7 @@ export function CollabOverview({ config, project, members, cache = boardCache(""
   }, [tip]);
 
   if (view.kind === "all") return <div className={styles.overview}>{back("overview")}
-    <AllTopics reader={reader} page={allPage} setPage={setAllPage} query={allQuery}
+    <AllTopics cache={cache} projectId={project.id} reader={reader} page={allPage} setPage={setAllPage} query={allQuery}
       onQueryChange={changeAllQuery} roster={roster} onOpen={(id) => open(id, "all")} />
   </div>;
   if (view.kind === "detail") return <div className={styles.overview}>{back(view.from)}
@@ -324,36 +324,25 @@ export function CollabOverview({ config, project, members, cache = boardCache(""
   </div>;
 }
 
-const byUpdateTime = (left: MemoryTopicPreview, right: MemoryTopicPreview) =>
-  (Date.parse(right.update_time) || 0) - (Date.parse(left.update_time) || 0);
-
-function AllTopics({ reader, page, setPage, query, onQueryChange, roster, onOpen }: {
-  reader: ProjectMemoryReader; page: number; setPage: (page: number) => void;
+function AllTopics({ cache, projectId, reader, page, setPage, query, onQueryChange, roster, onOpen }: {
+  cache: BoardCache; projectId: string; reader: ProjectMemoryReader; page: number; setPage: (page: number) => void;
   query: string; onQueryChange: (query: string) => void; roster: Members; onOpen: (id: string) => void;
 }) {
   const { t } = useTranslation();
   const dates = useDates();
-  // The cloud lists topics in storage order, so read every page before sorting by last update.
-  const read = useMemo(() => async (signal: AbortSignal) => {
-    const topics: MemoryTopicPreview[] = [];
-    let total = 0;
-    for (let current = 1; ; current++) {
-      const result = await reader.list(current, signal);
-      if (result.space_bound === false) return { spaceBound: false, topics: [], total: 0 };
-      topics.push(...result.topics);
-      total = result.total;
-      if (!result.topics.length || current * MEMORY_TOPIC_PAGE_SIZE >= total) break;
-    }
-    return { spaceBound: true, topics: [...topics].sort(byUpdateTime), total: Math.max(total, topics.length) };
-  }, [reader]);
+  const read = useMemo(() => (signal: AbortSignal) => refreshAllTopics(cache, reader, signal).catch((error) => {
+    if (!signal.aborted && !cache.controller.signal.aborted && lostProjectAccess(error)) removeCollabProject(projectId);
+    throw error;
+  }), [cache, projectId, reader]);
   const result = useRead(read);
+  const data = result.data ?? readAllTopicsCache(cache);
   const keyword = query.trim().toLowerCase();
   const topics = useMemo(() => {
-    const all = result.data?.topics ?? [];
+    const all = data?.topics ?? [];
     if (!keyword) return all;
     return all.filter((topic) => topic.topic_name.toLowerCase().includes(keyword) ||
-      topicPeople(topic, roster).some(({ name }) => name.toLowerCase().includes(keyword)));
-  }, [result.data, keyword, roster]);
+      people(topic.userIds, roster).some(({ name }) => name.toLowerCase().includes(keyword)));
+  }, [data, keyword, roster]);
   const pages = Math.max(1, Math.ceil(topics.length / MEMORY_TOPIC_PAGE_SIZE));
   const currentPage = Math.min(page, pages);
   const visible = topics.slice((currentPage - 1) * MEMORY_TOPIC_PAGE_SIZE, currentPage * MEMORY_TOPIC_PAGE_SIZE);
@@ -361,25 +350,24 @@ function AllTopics({ reader, page, setPage, query, onQueryChange, roster, onOpen
   return <section>
     <div className={`${styles.cardHead} ${styles.allHead}`}>
       <h3>{t("collab.overview.all")}</h3>
-      {result.data?.spaceBound !== false ? <label className={boardStyles.searchBox}>
+      {data?.spaceBound !== false ? <label className={boardStyles.searchBox}>
         <Search size={14} aria-hidden="true" className={boardStyles.searchIcon} />
         <input type="search" value={query} placeholder={searchLabel} aria-label={searchLabel}
           onChange={(event) => onQueryChange(event.target.value)}
           onKeyDown={(event) => { if (event.key === "Escape") onQueryChange(""); }} />
       </label> : null}
     </div>
-    {!result.data ? <LoadState failed={result.failed} retry={result.retry} /> : !result.data.spaceBound
+    {!data ? <LoadState failed={result.failed} retry={result.retry} /> : !data.spaceBound
       ? <div className={styles.empty}><strong>{t("collab.overview.unboundTitle")}</strong>{t("collab.overview.unbound")}</div>
       : <>
       <div className={styles.items}>{visible.map((topic, i) => {
-        const latest = [...(topic.timeline ?? [])].sort(newestFirst)[0];
         const featured = !keyword && currentPage === 1 && i === 0;
         return <button type="button" key={topic.id} className={styles.topicCard} data-featured={featured || undefined} onClick={() => onOpen(topic.id)}>
           {featured ? <span className={styles.eyebrow}>{t("collab.overview.recentlyUpdated")}</span> : null}
           <strong>{topic.topic_name}</strong>
           {topic.topic_summary ? <span className={styles.sum}>{topic.topic_summary}</span> : null}
-          {latest ? <span className={styles.latest}><i className={styles.pulse} /><span>{latest.content}</span></span> : null}
-          <span className={styles.cardFoot}><Avatars members={topicPeople(topic, roster).slice(0, 3)} small />
+          {topic.latestProgress !== undefined ? <span className={styles.latest}><i className={styles.pulse} /><span>{topic.latestProgress}</span></span> : null}
+          <span className={styles.cardFoot}><Avatars members={people(topic.userIds, roster).slice(0, 3)} small />
             <time dateTime={topic.update_time}>{dateLabel(dates.day, topic.update_time)}</time></span>
         </button>;
       })}</div>
@@ -397,6 +385,7 @@ function AllTopics({ reader, page, setPage, query, onQueryChange, roster, onOpen
 const sourceConversation = (source: MemorySource) => source.conversation_key?.trim() || source.conversation_id?.trim();
 // The cloud also cites tool output; only what a person said can name a source or be read as an excerpt.
 const sourceQuote = (source: MemorySource) => {
+  if (source.role && source.role !== "user" && source.role !== "assistant") return "";
   const text = source.quote?.trim() || source.content?.trim();
   return text && !isToolOutput(text) ? text : "";
 };
@@ -436,11 +425,10 @@ function citationIndex(topic: MemoryTopic) {
   return index;
 }
 
+type SourceConversation = { conversation: string; title: string; references: SourceReference[] };
 type SourceSelection = { trigger: HTMLButtonElement } & (
   { kind: "quotes"; sources: MemorySource[] } | {
-    kind: "conversation"; conversation: string; title: string; reference?: SourceReference;
-    /** The conversations one entry cited, so the panel can move between them. */
-    siblings: MemorySource[]; index: number;
+    kind: "conversation"; conversations: SourceConversation[]; conversationIndex: number; referenceIndex: number;
   }
 );
 
@@ -485,19 +473,30 @@ function TopicDetail({ id, reader, roster, initialTopic, canDelete, onDeleted }:
     const time = task ? source.source_last_active_at?.trim() || peer?.source_last_active_at?.trim() : citation?.time;
     return { title: task || (citation?.quote ? plainExcerpt(citation.quote) : t("collab.overview.sourceConversation")), time, count: citation?.count ?? 0 };
   };
-  const titleFor = (source: MemorySource) => summary(source).title;
   const referenceOf = (source: MemorySource) => {
-    const quote = sourceQuote(source);
-    return quote ? { quote, messageId: source.message_id?.trim(), role: source.role ?? undefined } : undefined;
+    if (source.role && !["user", "assistant", "tool"].includes(source.role)) return;
+    const quote = source.quote?.trim() || source.content?.trim();
+    const messageId = source.message_id?.trim();
+    return quote || messageId ? { quote, messageId, role: source.role ?? undefined } : undefined;
   };
-  // An entry opens the first conversation it cited; the others are one step away in the panel header.
-  const openEntrySource = (sources: MemorySource[], trigger: HTMLButtonElement) => {
-    const siblings = sources.filter((source) => sourceConversation(source));
-    const source = siblings[0];
-    if (!source) { setSelectedSource({ kind: "quotes", sources, trigger }); return; }
-    setSelectedSource({ kind: "conversation", conversation: sourceConversation(source)!, title: titleFor(source),
-      reference: referenceOf(source), trigger, siblings, index: 0 });
+  const openSourceConversations = (conversations: SourceConversation[], trigger: HTMLButtonElement) => {
+    setSelectedSource({ kind: "conversation", conversations, trigger, conversationIndex: 0, referenceIndex: 0 });
   };
+  const openEntrySource = (entrySources: MemorySource[], trigger: HTMLButtonElement) => {
+    const conversations = new Map<string, SourceConversation>();
+    for (const source of entrySources) {
+      const conversation = sourceConversation(source);
+      if (!conversation) continue;
+      const reference = referenceOf(source);
+      const existing = conversations.get(conversation);
+      if (!existing) conversations.set(conversation, { conversation, title: summary(source).title, references: reference ? [reference] : [] });
+      else if (reference) existing.references.push(reference);
+    }
+    if (conversations.size) openSourceConversations([...conversations.values()], trigger);
+    else setSelectedSource({ kind: "quotes", sources: entrySources, trigger });
+  };
+  const activeConversation = selectedSource?.kind === "conversation"
+    ? selectedSource.conversations[selectedSource.conversationIndex] : undefined;
   const entrySourceButton = (entry: MemoryEntry) => {
     const sources = entrySources(entry);
     return sources.length ? <button type="button" className={styles.entrySource}
@@ -692,7 +691,7 @@ function TopicDetail({ id, reader, roster, initialTopic, canDelete, onDeleted }:
             const detail = [owners.map((member) => member.name).join(" · "), time ? dateLabel(dates.day, time) : "",
               count ? t("collab.overview.sourceSupports", { count }) : ""].filter(Boolean).join(" · ");
             return <button type="button" key={conversation} className={styles.source}
-              onClick={(event) => setSelectedSource({ kind: "conversation", conversation, title, trigger: event.currentTarget, siblings: [], index: 0 })}>
+              onClick={(event) => openSourceConversations([{ conversation, title, references: [] }], event.currentTarget)}>
               {owners.length ? <Avatars members={owners.slice(0, 1)} small /> : null}
               <span className={styles.sourceText}><b>{title}</b>
                 {detail ? <span>{detail}</span> : null}</span>
@@ -704,13 +703,17 @@ function TopicDetail({ id, reader, roster, initialTopic, canDelete, onDeleted }:
     </div>
     {entriesPanel ? <EntriesReader key={entriesPanel} kind={entriesPanel} topicName={topic.topic_name} entries={entriesOf(entriesPanel)}
       render={(entry) => renderEntry(entriesPanel, entry)} onClose={closeEntries} suspended={!!selectedSource} /> : null}
-    {selectedSource?.kind === "conversation" ? <SourceMessages key={selectedSource.conversation} reader={reader}
-      conversation={selectedSource.conversation} title={selectedSource.title} reference={selectedSource.reference}
-      position={selectedSource.siblings.length > 1 ? { index: selectedSource.index, count: selectedSource.siblings.length,
-        onChange: (index) => {
-          const source = selectedSource.siblings[index]!;
-          setSelectedSource({ ...selectedSource, conversation: sourceConversation(source)!, title: titleFor(source), reference: referenceOf(source), index });
-        } } : undefined}
+    {selectedSource?.kind === "conversation" && activeConversation ? <SourceMessages key={activeConversation.conversation} reader={reader}
+      conversation={activeConversation.conversation} title={activeConversation.title}
+      reference={activeConversation.references[selectedSource.referenceIndex]}
+      position={selectedSource.conversations.length > 1 ? {
+        index: selectedSource.conversationIndex, count: selectedSource.conversations.length,
+        onChange: (conversationIndex) => setSelectedSource({ ...selectedSource, conversationIndex, referenceIndex: 0 })
+      } : undefined}
+      citationPosition={activeConversation.references.length > 1 ? {
+        index: selectedSource.referenceIndex, count: activeConversation.references.length,
+        onChange: (referenceIndex) => setSelectedSource({ ...selectedSource, referenceIndex })
+      } : undefined}
       onClose={closeSource} /> : null}
     {selectedSource?.kind === "quotes" ? <CollabSourceReader title={t("collab.overview.entrySources")} onClose={closeSource}>
       {selectedSource.sources.map((source, index) => {
@@ -739,20 +742,25 @@ function TopicDetail({ id, reader, roster, initialTopic, canDelete, onDeleted }:
   </article>;
 }
 
-function SourceMessages({ reader, conversation, title, reference, position, onClose }: {
+type SourcePosition = { index: number; count: number; onChange: (index: number) => void };
+
+function SourceMessages({ reader, conversation, title, reference, position, citationPosition, onClose }: {
   reader: ProjectMemoryReader;
   conversation: string;
   title: string;
   reference?: SourceReference;
-  /** Where this conversation sits among the ones an entry cited. */
-  position?: { index: number; count: number; onChange: (index: number) => void };
+  position?: SourcePosition;
+  citationPosition?: SourcePosition;
   onClose: () => void;
 }) {
   const { t } = useTranslation();
   const read = useMemo(() => (signal: AbortSignal) => reader.messages(conversation, signal), [reader, conversation]);
   const { data, failed, retry } = useRead(read);
+  const fallbackQuote = reference?.role !== "tool" && reference?.quote && !isToolOutput(reference.quote) ? reference.quote : "";
   // A conversation with no task and no excerpt is named by its earliest question once the messages are in.
-  const named = data && title === t("collab.overview.sourceConversation") ? firstQuestion(data) || title : title;
+  const named = data && title === t("collab.overview.sourceConversation")
+    ? firstQuestion(data, t("collab.overview.sourceRedactedLink")) || title
+    : title;
   const actions = position ? <span className={styles.sourceSwitch}>
     <button type="button" className={boardStyles.readerAction} aria-label={t("collab.overview.previousSource")}
       disabled={position.index === 0} onClick={() => position.onChange(position.index - 1)}><ChevronLeft size={16} aria-hidden="true" /></button>
@@ -760,9 +768,35 @@ function SourceMessages({ reader, conversation, title, reference, position, onCl
     <button type="button" className={boardStyles.readerAction} aria-label={t("collab.overview.nextSource")}
       disabled={position.index === position.count - 1} onClick={() => position.onChange(position.index + 1)}><ChevronRight size={16} aria-hidden="true" /></button>
   </span> : null;
-  return <CollabSourceConversation title={named} subtitle={reference || position ? t("collab.overview.entrySources") : undefined}
-    actions={actions} onClose={onClose} messages={data} reference={reference} fallback={<>
-      {reference?.quote ? <div className={styles.evidence}><blockquote>{reference.quote}</blockquote></div> : null}
+  const stepCitation = (step: number) => {
+    if (!citationPosition) return;
+    const index = citationPosition.index + step;
+    if (index >= 0 && index < citationPosition.count) citationPosition.onChange(index);
+  };
+  const navigation = citationPosition ? <div className={styles.citationBar}>
+    <div className={styles.citationPosition}>
+      <span className={styles.citationIcon}><Quote size={14} aria-hidden="true" /></span>
+      <span aria-live="polite">{t("collab.overview.citationPosition", { index: citationPosition.index + 1, count: citationPosition.count })}</span>
+    </div>
+    <div className={styles.citationActions} role="group" aria-label={t("collab.overview.citationNavigation")}
+      onKeyDown={(event) => {
+        if (event.key !== "ArrowLeft" && event.key !== "ArrowRight") return;
+        event.preventDefault();
+        stepCitation(event.key === "ArrowLeft" ? -1 : 1);
+      }}>
+      <button type="button" className={boardStyles.readerAction} aria-label={t("collab.overview.previousCitation")}
+        title={t("collab.overview.previousCitation")} aria-disabled={citationPosition.index === 0} onClick={() => stepCitation(-1)}>
+        <ChevronLeft size={16} aria-hidden="true" />
+      </button>
+      <button type="button" className={boardStyles.readerAction} aria-label={t("collab.overview.nextCitation")}
+        title={t("collab.overview.nextCitation")} aria-disabled={citationPosition.index === citationPosition.count - 1} onClick={() => stepCitation(1)}>
+        <ChevronRight size={16} aria-hidden="true" />
+      </button>
+    </div>
+  </div> : null;
+  return <CollabSourceConversation title={named} subtitle={reference || position || citationPosition ? t("collab.overview.entrySources") : undefined}
+    actions={actions} navigation={navigation} onClose={onClose} messages={data} reference={reference} fallback={<>
+      {fallbackQuote ? <div className={styles.evidence}><blockquote>{fallbackQuote}</blockquote></div> : null}
       {failed ? <div className={styles.sourceState} role="alert">
         {t("collab.overview.sourceFailed")}
         <Button size="sm" variant="ghost" onClick={retry}>{t("collab.retry")}</Button>

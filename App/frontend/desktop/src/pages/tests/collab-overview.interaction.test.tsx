@@ -350,6 +350,69 @@ describe("the project overview", () => {
     expect(document.activeElement).toBe(decisionButton);
   });
 
+  it("navigates and highlights citations within a source conversation without reloading it", async () => {
+    const topic = makeTopic();
+    const conversation_key = "scoped-source-key";
+    topic.decisions[0]!.sources = [
+      { conversation_key, message_id: "measure" },
+      { conversation_id: "codex:2", message_id: "review" },
+      { conversation_key },
+      { conversation_key, message_id: "legacy-id", role: "assistant", quote: "先展示缓存" }
+    ];
+    const messages = vi.fn(async (conversation: string) => Response.json({
+      message_detail_list: conversation === conversation_key ? [
+        { role: "user", message_id: "measure", content: "先测一下耗时？" },
+        { role: "assistant", content: "列表耗时超过两秒。" },
+        { role: "user", content: "缓存怎么做？" },
+        { role: "assistant", content: "先展示缓存，后台检查更新。" }
+      ] : [{ role: "user", message_id: "review", content: "再回归一次。" }]
+    }));
+    vi.spyOn(globalThis, "fetch").mockImplementation(async (input, init) => {
+      const path = new URL(String(input)).pathname;
+      if (path.endsWith("/get/message")) return messages(JSON.parse(String(init?.body)).conversation_id);
+      return path.endsWith("/topic_1") ? Response.json(topic) : Response.json({ topics: [topic], total: 1 });
+    });
+    const scroll = vi.spyOn(HTMLElement.prototype, "scrollIntoView");
+    await render();
+    await click(topic.topic_name);
+    await click("查看来源");
+
+    const dialog = document.body.querySelector("[data-collab-reader]")!;
+    const cited = () => dialog.querySelector("[data-source-message]");
+    const previous = dialog.querySelector<HTMLButtonElement>("[aria-label='上一条引用']")!;
+    const next = dialog.querySelector<HTMLButtonElement>("[aria-label='下一条引用']")!;
+    const first = cited();
+    expect(dialog.textContent).toContain("引用 1 / 2");
+    expect(first?.textContent).toContain("先测一下耗时？");
+    expect(first?.getAttribute("aria-current")).toBe("true");
+    expect(scroll.mock.contexts.at(-1)).toBe(first);
+    expect(previous.getAttribute("aria-disabled")).toBe("true");
+
+    await act(async () => next.click());
+    expect(document.body.querySelector("[data-collab-reader]")).toBe(dialog);
+    expect(dialog.textContent).toContain("引用 2 / 2");
+    expect(dialog.textContent).toContain("发布联调任务");
+    expect(cited()?.textContent).toContain("先展示缓存，后台检查更新。");
+    expect(cited()?.textContent).toContain("当前引用");
+    expect(first?.hasAttribute("data-source-message")).toBe(false);
+    expect(scroll.mock.contexts.at(-1)).toBe(cited());
+    expect(scroll).toHaveBeenLastCalledWith({ block: "start", behavior: "smooth" });
+    expect(next.getAttribute("aria-disabled")).toBe("true");
+    await act(async () => next.click());
+    expect(dialog.textContent).toContain("引用 2 / 2");
+
+    await act(async () => previous.click());
+    expect(cited()).toBe(first);
+    expect(scroll.mock.contexts.at(-1)).toBe(first);
+    expect(messages.mock.calls).toEqual([[conversation_key]]);
+
+    await act(async () => dialog.querySelector<HTMLButtonElement>("[aria-label='下一条来源']")!.click());
+    const otherDialog = document.body.querySelector("[data-collab-reader]")!;
+    expect(otherDialog.querySelector("[data-source-message]")?.textContent).toContain("再回归一次。");
+    expect(otherDialog.querySelector("[aria-label='下一条引用']")).toBeNull();
+    expect(messages.mock.calls).toEqual([[conversation_key], ["codex:2"]]);
+  });
+
   it.each([50, 200])("opens %i source messages without a shared board task", async (count) => {
     const topic = makeTopic();
     const source = { conversation_key: "info-only", source_shared: false, message_id: "m1" };
@@ -371,12 +434,14 @@ describe("the project overview", () => {
     await click("查看来源");
     const reader = document.body.querySelector("[data-collab-reader]")!;
     expect(reader.textContent).toContain(`来源消息 ${count - 1}`);
+    expect(reader.querySelector("[data-source-message]")?.textContent).toContain("来源消息 1");
     expect(reader.textContent?.includes("来源会话最多可读 200 条消息")).toBe(count === 200);
   });
 
   it("shows the whole conversation with the cited turn marked, leaving tool output out", async () => {
     const topic = makeTopic();
-    topic.decisions[0]!.sources = [{ conversation_key: "scoped-source-key", message_id: "reply", quote: "仅作摘录" }];
+    const citedId = "9007199254740995";
+    topic.decisions[0]!.sources = [{ conversation_key: "scoped-source-key", message_id: citedId, quote: "仅作摘录" }];
     const row = (role: string, content: string, second: number, message_id?: string) => ({
       role, content, message_id, chat_time: `2026-12-14T10:00:0${second}Z`
     });
@@ -385,8 +450,11 @@ describe("the project overview", () => {
       row("user", JSON.stringify("请验证发布流程。"), 2),
       row("assistant", JSON.stringify([{ type: "text", text: "=== build output === run build [长内容已截断]" }]), 3),
       row("assistant", JSON.stringify("[可能含凭据的内容未上传]"), 4),
-      row("assistant", JSON.stringify([{ type: "text", text: "**已验证发布流程。**" }]), 5, "reply"),
-      row("user", "后一轮问题", 6)
+      row("tool", "保留工具角色的返回内容。", 5),
+      row("assistant", '[{"type":"input_text","text":"Script completed\\nWall time 0.5 seconds\\nOutput:\\n"},{"type":"input_text","text":"Warning: truncated output\\n旧工具返回', 6),
+      row("assistant", "已开始核对。", 7),
+      row("assistant", JSON.stringify([{ type: "text", text: "**已验证发布流程。**" }]), 8, citedId),
+      row("user", "后一轮问题", 9)
     ].reverse();
     vi.spyOn(globalThis, "fetch").mockImplementation(async input => {
       const path = new URL(String(input)).pathname;
@@ -399,17 +467,22 @@ describe("the project overview", () => {
     const reader = document.body.querySelector("[data-collab-reader]")!;
     const turn = reader.querySelector("[data-source-reference]")!;
     expect(turn.querySelector("[data-collab-role=user]")?.textContent).toBe("请验证发布流程。");
-    expect(turn.querySelector("strong")?.textContent).toBe("已验证发布流程。");
+    const cited = turn.querySelector("[data-source-message]")!;
+    expect(cited.querySelector("strong")?.textContent).toBe("已验证发布流程。");
+    expect(cited.textContent).toContain("当前引用");
+    expect(cited.textContent).not.toContain("已开始核对。");
     expect(turn.querySelector("[data-collab-role=agent]")?.textContent).not.toContain("build output");
     expect(turn.querySelector("details")).toBeNull();
     expect(turn.textContent).not.toContain("build output");
     expect(turn.textContent).not.toContain("可能含凭据的内容未上传");
-    expect(turn.textContent).toContain("本条来源");
+    expect(turn.textContent).not.toContain("保留工具角色的返回内容");
+    expect(turn.textContent).not.toContain("旧工具返回");
+    expect(turn.textContent).toContain("当前引用");
     expect(reader.querySelectorAll("[data-source-reference]")).toHaveLength(1);
     // Every reply names its speaker, not only the first one in the panel.
     const replies = [...reader.querySelectorAll("[data-collab-role=agent]")];
-    expect(replies).toHaveLength(2);
-    expect(replies.every((block) => block.querySelector("[class*=readerAgentHead]")?.textContent === "助手")).toBe(true);
+    expect(replies).toHaveLength(3);
+    expect(replies.every((block) => block.querySelector("[class*=readerAgentHead]")?.textContent?.startsWith("助手"))).toBe(true);
     expect(reader.textContent).toContain("前一轮问题");
     expect(reader.textContent).toContain("后一轮问题");
     expect([...reader.querySelectorAll("button")].some(button => button.textContent?.includes("查看会话"))).toBe(false);
@@ -435,6 +508,92 @@ describe("the project overview", () => {
     expect(turn.querySelector("[role=status]")?.textContent).toBe("这轮提问暂无可显示的回复");
     expect(turn.textContent).not.toContain("上一轮的答复。");
     expect(reader.textContent).toContain("上一轮的答复。");
+  });
+
+  it.each(["legacy", "original roles"])("uses the %s message structure to keep tool results out of the conversation", async mode => {
+    const topic = makeTopic();
+    const legacy = mode === "legacy";
+    const quote = "读取到的工具依据。";
+    const citedId = "9007199254740996";
+    topic.decisions[0]!.sources = [{ conversation_key: "scoped-source-key", message_id: citedId,
+      role: legacy ? "assistant" : "tool", quote }];
+    const block = (text: string) => JSON.stringify([{ type: "text", text }]);
+    const completed = "2026-12-14T10:00:02Z";
+    const messages = [
+      { role: "user", content: '{"question":"Show the summary"}', chat_time: "2026-12-14T10:00:01Z" },
+      { role: legacy ? "assistant" : "tool", content: block("另一个工具返回。"), chat_time: completed },
+      { role: "assistant", content: legacy ? '""' : "准备调用工具。", is_tool_call: legacy ? undefined : true, chat_time: completed },
+      { role: legacy ? "assistant" : "tool", content: block("### 任意格式的工具返回\n\n" + quote),
+        message_id: legacy ? undefined : citedId, chat_time: completed },
+      { role: "assistant", content: legacy ? [{ type: "output_text", text: "实际答复会用 [已脱敏] 标记名称。" }] : block('{"answer":"ok"}'),
+        is_tool_call: legacy ? undefined : false, chat_time: completed },
+      { role: "user", content: "继续", chat_time: "2026-12-14T10:00:03Z" },
+      { role: "assistant", content: block("The follow-up answer."), chat_time: "2026-12-14T10:00:04Z" }
+    ];
+    vi.spyOn(globalThis, "fetch").mockImplementation(async input => {
+      const path = new URL(String(input)).pathname;
+      if (path.endsWith("/get/message")) return Response.json({ message_detail_list: messages });
+      return path.endsWith("/topic_1") ? Response.json(topic) : Response.json({ topics: [topic], total: 1 });
+    });
+    await render();
+    await click(topic.topic_name);
+    await click("查看来源");
+    const reader = document.body.querySelector("[data-collab-reader]")!;
+    const citedTurn = reader.querySelector("[data-source-reference]")!;
+    expect(citedTurn.textContent).toContain("Show the summary");
+    expect(citedTurn.textContent).toContain("引用来自本轮的工具结果");
+    expect(citedTurn.textContent).toContain(legacy ? "实际答复会用 [已脱敏] 标记名称。" : '{"answer":"ok"}');
+    expect(reader.textContent).toContain("The follow-up answer.");
+    expect(reader.textContent).not.toContain("准备调用工具");
+    expect(reader.textContent).not.toContain("另一个工具返回");
+    expect(reader.textContent).not.toContain("任意格式的工具返回");
+    expect(reader.textContent).not.toContain(quote);
+    expect(reader.textContent).not.toContain("这段引用不在读回的消息里");
+  });
+
+  it("restores folded Markdown and renders typed dialogue blocks without control records", async () => {
+    const topic = makeTopic();
+    const cite = "旧版正文。";
+    topic.decisions[0]!.sources = [{ conversation_key: "scoped-source-key", quote: cite }];
+    const folded = [
+      cite, '::browser-complete{title="检查结束"}',
+      "### 1. 展示规则 按当前区域显示。",
+      "| 区域 | 结果 | | --- | ---: | | 小窗口 | 9 | | 大窗口 | 15 |",
+      "补充说明。 - **列数** 随窗口变化。 - **间距** 保持一致。",
+      "<oai-mem-citation>内部出处记录</oai-mem-citation>"
+    ].join(" ");
+    const messages = [
+      { role: "user", content: [{ type: "input_text", text: "https://example.[REDACTED:base64_secret]#ref=hidden，怎么安排？" }] },
+      { role: "assistant", content: JSON.stringify(folded) },
+      { role: "user", content: "继续" },
+      { role: "assistant", is_tool_call: false, content: [
+        { type: "reasoning", text: "模型内部内容" },
+        { type: "output_text", text: "### 已保留的标题\n\n- 保留手工列表\n- 保留示例 `::browser-complete{title=\"演示\"}`" },
+        { type: "tool_call", text: "工具调用正文" }
+      ] }
+    ];
+    vi.spyOn(globalThis, "fetch").mockImplementation(async input => {
+      const path = new URL(String(input)).pathname;
+      if (path.endsWith("/get/message")) return Response.json({ message_detail_list: messages });
+      return path.endsWith("/topic_1") ? Response.json(topic) : Response.json({ topics: [topic], total: 1 });
+    });
+    await render();
+    await click(topic.topic_name);
+    await click("查看来源");
+    const reader = document.body.querySelector("[data-collab-reader]")!;
+    const cited = reader.querySelector("[data-source-message]")!;
+    expect(cited.querySelector("h3")?.textContent).toBe("1. 展示规则");
+    expect(cited.querySelectorAll("table tbody tr")).toHaveLength(2);
+    expect(cited.querySelectorAll("li")).toHaveLength(2);
+    expect(cited.textContent).toContain("按当前区域显示。");
+    expect(cited.textContent).not.toContain("检查结束");
+    expect(cited.textContent).not.toContain("内部出处记录");
+    expect(reader.textContent).toContain("［链接已脱敏］，怎么安排？");
+    expect(reader.textContent).not.toContain("#ref=hidden");
+    expect(reader.querySelectorAll("h3")[1]?.textContent).toBe("已保留的标题");
+    expect(reader.querySelector("code")?.textContent).toBe('::browser-complete{title="演示"}');
+    expect(reader.textContent).not.toContain("模型内部内容");
+    expect(reader.textContent).not.toContain("工具调用正文");
   });
 
   it("opens sources without a board task and distinguishes a failed read from an empty result", async () => {
@@ -508,6 +667,42 @@ describe("the project overview", () => {
     await click("下一页");
     expect(names(host)).toEqual(["事项 4", "事项 3", "事项 2", "事项 1", "事项 0"]);
     expect(host.querySelector("[class*=eyebrow]")).toBeNull();
+  });
+
+  it("shows cached topics while refreshing, keeps them on failure, and replaces them on success", async () => {
+    const topic = makeTopic();
+    const responses: Array<(response: Response) => void> = [];
+    vi.spyOn(globalThis, "fetch").mockImplementation(async (input) => {
+      const url = new URL(String(input));
+      if (url.pathname.endsWith(`/topics/${topic.id}`)) return Response.json(topic);
+      if (url.searchParams.get("view") === "versions") return Response.json({ topics: [topic], total: 1 });
+      return new Promise<Response>((resolve) => responses.push(resolve));
+    });
+    const settle = async (response: Response) => {
+      expect(responses).toHaveLength(1);
+      await act(async () => { responses.shift()!(response); });
+    };
+    const card = () => host.querySelector("button[class*=topicCard]");
+
+    await render();
+    await click("全部 1 个事项");
+    expect(card()).toBeNull();
+    await settle(Response.json({ topics: [topic], total: 1 }));
+    await click(topic.topic_name);
+    await click("全部事项");
+    const cachedCard = card();
+    expect(cachedCard?.textContent).toContain(topic.topic_summary);
+    expect(host.textContent).not.toContain("加载中");
+    await settle(Response.json({}, { status: 503 }));
+    expect(card()).toBe(cachedCard);
+    expect(host.querySelector("[role='alert']")).toBeNull();
+
+    await click("概览");
+    await click("全部 1 个事项");
+    expect(card()?.textContent).toContain(topic.topic_summary);
+    const updatedTopic = { ...topic, topic_summary: "发布验证已更新。" };
+    await settle(Response.json({ topics: [updatedTopic], total: 1 }));
+    expect(card()?.textContent).toContain(updatedTopic.topic_summary);
   });
 
   it("filters all topic pages by title or member name and keeps the query when returning from a topic", async () => {
@@ -661,6 +856,8 @@ describe("the project overview", () => {
     await render();
     await click(topic.topic_name);
 
+    const headings = [...host.querySelectorAll("h3")].map((node) => node.textContent);
+    expect(headings).toContain("时间线 3");
     const days = [...host.querySelectorAll("[class*=tlDay]")].map((node) => node.textContent);
     expect(days).toHaveLength(2);
     expect(days[0]).toBe("今天");
@@ -772,7 +969,7 @@ describe("the project overview", () => {
     expect(dialog.textContent).toContain("删除「发布流程」后");
     expect(dialog.textContent).toContain("1 条决策");
     expect(dialog.textContent).toContain("0 条经验");
-    expect(dialog.textContent).toContain("2 条演变轨迹");
+    expect(dialog.textContent).toContain("2 条时间线记录");
     expect(dialog.textContent).toContain("原始会话不受影响");
     const confirm = [...dialog.querySelectorAll("button")].find((button) => button.textContent === "删除事项")!;
     await act(async () => {

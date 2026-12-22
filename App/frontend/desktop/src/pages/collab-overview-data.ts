@@ -1,6 +1,6 @@
 import { z } from "zod";
 import { lostProjectAccess, type BoardCache } from "../app/collab-board-cache.js";
-import { MEMORY_TOPIC_PAGE_SIZE, type MemoryEntry, type MemoryTopic, type ProjectMemoryReader } from "../api/project-memory-reader.js";
+import { MEMORY_TOPIC_PAGE_SIZE, type MemoryEntry, type MemoryTopic, type MemoryTopicPreview, type ProjectMemoryReader } from "../api/project-memory-reader.js";
 
 const DAY_MS = 86_400_000;
 const dateKey = new Intl.DateTimeFormat("sv-SE", { year: "numeric", month: "2-digit", day: "2-digit" });
@@ -30,12 +30,29 @@ interface OverviewCache {
 }
 let overviews = new WeakMap<BoardCache, OverviewCache>();
 
+type TopicListItem = Pick<MemoryTopicPreview, "id" | "topic_name" | "topic_summary" | "update_time"> & {
+  latestProgress?: string;
+  userIds: string[];
+};
+
+interface TopicList {
+  spaceBound: boolean;
+  topics: TopicListItem[];
+}
+
+let topicLists = new WeakMap<BoardCache, TopicList>();
+
 export function clearOverviewCache() {
   overviews = new WeakMap();
+  topicLists = new WeakMap();
 }
 
 /** Drops one topic locally after it was deleted; the next refresh reads the server list again. */
-export function removeOverviewTopic(cache: BoardCache, topicId: string) {
+export function removeCachedTopic(cache: BoardCache, topicId: string) {
+  const list = readAllTopicsCache(cache);
+  if (list?.topics.some((topic) => topic.id === topicId)) {
+    topicLists.set(cache, { ...list, topics: list.topics.filter((topic) => topic.id !== topicId) });
+  }
   const data = overviews.get(cache)?.data;
   overviews.delete(cache);
   cache.write("overview", undefined);
@@ -45,6 +62,40 @@ export function removeOverviewTopic(cache: BoardCache, topicId: string) {
 
 export function readOverviewCache(cache: BoardCache) {
   return overviews.get(cache)?.data;
+}
+
+export function readAllTopicsCache(cache: BoardCache) {
+  return cache.controller.signal.aborted ? undefined : topicLists.get(cache);
+}
+
+export async function refreshAllTopics(cache: BoardCache, reader: ProjectMemoryReader, viewSignal: AbortSignal) {
+  const signal = AbortSignal.any([cache.controller.signal, viewSignal]);
+  const list: TopicList = { spaceBound: true, topics: [] };
+  // The cloud lists topics in storage order, so sort only after all pages arrive.
+  for (let page = 1; ; page++) {
+    signal.throwIfAborted();
+    const result = await reader.list(page, signal);
+    if (result.space_bound === false) {
+      list.spaceBound = false;
+      list.topics = [];
+      break;
+    }
+    for (const topic of result.topics) {
+      const { id, topic_name, topic_summary, update_time, timeline, sources } = topic;
+      list.topics.push({
+        id, topic_name, topic_summary, update_time,
+        latestProgress: [...(timeline ?? [])].sort(newestFirst)[0]?.content,
+        userIds: [...new Set(sources.flatMap(({ user_id }) => user_id ?? []))]
+      });
+    }
+    if (!result.topics.length || page * MEMORY_TOPIC_PAGE_SIZE >= result.total) break;
+  }
+  signal.throwIfAborted();
+  list.topics.sort((left, right) => (time(right.update_time) || 0) - (time(left.update_time) || 0));
+  const previous = readAllTopicsCache(cache);
+  if (previous && JSON.stringify(previous) === JSON.stringify(list)) return previous;
+  topicLists.set(cache, list);
+  return list;
 }
 
 // A tab can leave and rejoin a read. Only losing the project cancels it.
