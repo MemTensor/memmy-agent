@@ -1,5 +1,6 @@
 import type { FastifyInstance } from "fastify";
 import { z } from "zod";
+import { PROJECT_MEMORY_MAX_REQUEST_BYTES } from "@memmy/agent-source-core/project-image";
 import { withErrorEnvelope } from "../../../../services/error-envelope.js";
 import * as contract from "../../../../services/project-memory/contracts.js";
 import type { LinkedProjectMemory } from "../../../../services/project-memory/linked-sessions.js";
@@ -80,7 +81,7 @@ export function registerProjectMemoryRoutes(app: FastifyInstance, deps: AgentRun
     service.validateRecall(service.account(), contract.validateRecall.parse(req.body))));
   app.post(base + "search", auth, withErrorEnvelope(async req =>
     service.search(service.account(), contract.search.parse(req.body))));
-  app.post(base + "add", auth, withErrorEnvelope(async (req, reply) => {
+  app.post(base + "add", { ...auth, bodyLimit: PROJECT_MEMORY_MAX_REQUEST_BYTES }, withErrorEnvelope(async (req, reply) => {
     const input = z.union([contract.add, contract.manualAdd]).parse(req.body);
     const account = service.account();
     const result = "memory_id" in input ? await service.addManual(account, input) : await service.add(account, input);

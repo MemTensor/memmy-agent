@@ -1,5 +1,5 @@
 /** Turn runtime routes. */
-import { CompleteTurnInputSchema, StartTurnInputSchema } from "@memmy/local-api-contracts";
+import { CompleteTurnInputSchema, PROJECT_MEMORY_MAX_REQUEST_BYTES, StartTurnInputSchema } from "@memmy/local-api-contracts";
 import { z } from "zod";
 import type { FastifyInstance } from "fastify";
 import { withErrorEnvelope } from "../../../../../services/error-envelope.js";
@@ -22,7 +22,7 @@ export function registerTurnRoutes(app: FastifyInstance, deps: AgentRuntimeRoute
 
   app.post(
     "/api/v1/turns/:turnId/complete",
-    { preHandler: deps.authenticateRuntimeToken },
+    { preHandler: deps.authenticateRuntimeToken, bodyLimit: PROJECT_MEMORY_MAX_REQUEST_BYTES },
     withErrorEnvelope(async (request, reply) => {
       const params = TurnParamsSchema.parse(request.params);
       const input = CompleteTurnInputSchema.parse(request.body);

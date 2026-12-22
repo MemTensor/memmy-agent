@@ -35,7 +35,7 @@ import {
   type MemoryLifecycleEventKey,
 } from "../analytics/memory-lifecycle-analytics.js";
 import type { MemmyMemoryClient } from "./client.js";
-import { renderL3WorldModelContext } from "@memmy/local-api-contracts";
+import { normalizeProjectImageUrl, PROJECT_MEMORY_MAX_REQUEST_BYTES, renderL3WorldModelContext } from "@memmy/local-api-contracts";
 import {
   normalizeWorkspaceRoot,
   workspaceHostIdFromInstallationId,
@@ -80,6 +80,7 @@ type SessionGeneration = {
 };
 
 type InteractiveTurn = MemmyMemoryTurnState & {
+  projectImages?: string[];
   generation: SessionGeneration;
   deadline: number;
   controller: AbortController;
@@ -326,6 +327,10 @@ export class MemmyMemoryHook extends AgentHook implements MemmyMemoryToolRuntime
           const response = await this.client.startTurn(turnId, startRequest, { signal, timeoutMs: INTERACTIVE_RECALL_TIMEOUT_MS });
           signal.throwIfAborted();
           this.assertCurrentTurn(turn);
+          // Only take images from this request, before recall packets are injected.
+          if (response.projectImagesEnabled === true && !internalTurnContext) {
+            turn.projectImages = currentProjectImages(messages.at(-1));
+          }
           this.prepareProjectRecall(ctx, messages, turn, sessionKey, sessionId, memoryTurnContext, response.projectMemory);
           turn.recallApplied = this.injectMemoryContext(messages, response?.injectedContext, memoryTurnContext);
           turn.episodeId = stringOrUndefined(response?.episodeId);
@@ -416,7 +421,14 @@ export class MemmyMemoryHook extends AgentHook implements MemmyMemoryToolRuntime
         metadata: { ...ctx.metadata },
       });
       this.forgetTurn(turn);
-      this.writes.enqueue(turn.generation, Buffer.byteLength(JSON.stringify(capture)) + Buffer.byteLength(turn.userText), async (signal) => {
+      let bytes = Buffer.byteLength(JSON.stringify(capture)) + Buffer.byteLength(turn.userText);
+      if (turn.projectImages) {
+        // Reserve space for the envelope and per-message metadata. Keep text if attachments cannot fit.
+        const total = bytes + turn.projectImages.reduce((n, url) => n + url.length + 64, 0);
+        if (total <= Math.min(this.writes.remainingBytes, PROJECT_MEMORY_MAX_REQUEST_BYTES - 64 * 1024)) bytes = total;
+        else turn.projectImages = undefined;
+      }
+      this.writes.enqueue(turn.generation, bytes, async (signal) => {
         turn.sessionId = await this.ensureSession(captureContext, sessionKey, turn.generation);
         signal.throwIfAborted();
         await this.captureTurn(turn, captureContext, capture, signal);
@@ -451,6 +463,7 @@ export class MemmyMemoryHook extends AgentHook implements MemmyMemoryToolRuntime
         sessionId: turn.sessionId,
         episodeId: turn.episodeId,
         query: turn.userText, answer, reasoningSummary, toolCalls, toolResults,
+        projectImages: turn.projectImages,
         sourceMemoryIds: turn.sourceMemoryIds ?? [],
         recallApplied: turn.recallApplied,
         usage, status,
@@ -1131,6 +1144,17 @@ function stripProtocolContextFromText(value: string): string {
 
 function containsProtocolContext(value: string): boolean {
   return /<(?:memmy_memory_context|memmy_memory_status|memos_context|memory_context|current_user_request)(?:\s[^>]*)?>/i.test(value);
+}
+
+function currentProjectImages(message?: JsonRecord): string[] | undefined {
+  if (message?.role !== "user" || message.internal_context || !Array.isArray(message.content)) return;
+  const images: string[] = [];
+  for (const part of message.content) {
+    if (part?.type !== "image_url") continue;
+    const url = normalizeProjectImageUrl(part.image_url?.url);
+    if (url) images.push(url);
+  }
+  return images.length ? images : undefined;
 }
 
 function lastUserText(messages: JsonRecord[]): string {

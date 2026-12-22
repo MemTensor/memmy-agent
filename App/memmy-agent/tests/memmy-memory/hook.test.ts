@@ -721,6 +721,31 @@ describe("MemmyMemoryHook", () => {
     expect(JSON.stringify((client.startTurn as any).mock.calls[0][1])).not.toContain("data:image");
   });
 
+  it.each([
+    { enabled: true, oversized: false }, { enabled: false, oversized: false }, { enabled: true, oversized: true }
+  ])("keeps text and sends eligible current user images on completion ($enabled, oversized $oversized)", async ({ enabled, oversized }) => {
+    const client = fakeClient();
+    const start = client.startTurn.getMockImplementation()!;
+    client.startTurn.mockImplementation(async (id, body) => ({
+      ...await start(id, body), projectImagesEnabled: enabled,
+    }));
+    const hook = new MemmyMemoryHook(client as any);
+    const spec = { sessionKey: "cli:picture", workspace: "/tmp/workspace" };
+    const url = "data:image/png;base64," + (oversized ? "A".repeat(10 * 1024 * 1024) : "iVBORw0KGgo=");
+    const image = (url: string) => ({ type: "image_url", image_url: { url } });
+    const messages = [
+      { role: "user", content: [image("data:image/gif;base64,R0lGODlh")] },
+      { role: "assistant", content: "Earlier reply" },
+      { role: "user", content: [image(url), image("https://example.com/a.png"), image("file:///private/image")] }
+    ];
+    await hook.beforeRun(new AgentHookContext({ spec, messages }));
+    await completeAndFlush(hook, new AgentHookContext({ spec }), { finalContent: "Done" });
+    expect(JSON.stringify(client.startTurn.mock.calls)).not.toContain("data:image");
+    const body = (client.completeTurn as any).mock.calls[0][1];
+    expect(body.projectImages).toEqual(enabled && !oversized ? [url] : undefined);
+    expect(body.query).toBe("[image]\n[image]\n[image]");
+  });
+
   it("passes raw protocol content to memory service for storage-side sanitization", async () => {
     const client = fakeClient();
     const hook = new MemmyMemoryHook(client as any, { workspace: "/tmp/workspace", userId: "user_hook_1" });

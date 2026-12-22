@@ -480,6 +480,7 @@ export const ProjectRecallSchema = z.object({
   tokenEstimate: z.number().int().nonnegative()
 });
 export { isStructuredProjectMemoryId } from "@memmy/agent-source-core/project-memory-id";
+export { normalizeProjectImageUrl, PROJECT_MEMORY_MAX_REQUEST_BYTES } from "@memmy/agent-source-core/project-image";
 const ProjectDegradationSchema = z.array(z.union([z.string(), UnknownRecordSchema]));
 export const ProjectCaptureSchema = z.object({
   submissions: z.array(z.object({
@@ -491,6 +492,7 @@ export const ProjectCaptureSchema = z.object({
 
 /** Schema for start turn output. */
 export const StartTurnOutputSchema = z.object({
+  projectImagesEnabled: z.boolean().optional(),
   projectMemory: ProjectRecallSchema.optional(),
   degraded: ProjectDegradationSchema.optional(),
   turnId: NonEmptyStringSchema,
@@ -507,6 +509,7 @@ export type StartTurnOutput = z.infer<typeof StartTurnOutputSchema>;
 
 /** Definition for complete turn input. */
 export const CompleteTurnInputSchema = RuntimeRequestFieldsSchema.extend({
+  projectImages: z.array(z.string()).optional(),
   sessionId: NonEmptyStringSchema,
   episodeId: NonEmptyStringSchema.optional(),
   query: NonEmptyStringSchema,

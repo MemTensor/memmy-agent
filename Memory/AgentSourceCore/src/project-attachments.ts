@@ -1,16 +1,11 @@
 import { isRecord, text } from "./source-turn.js";
+import { normalizeProjectImageUrl } from "./project-image.js";
 
 // Only inline user-provided images can be forwarded. Session text must never
 // cause Memmy to read a local file or instruct a server to fetch a URL.
 function imageData(value: string, images?: string[]): string {
-  const match = /^data:image\/(png|jpe?g|gif|webp);base64,([a-z0-9+/]+={0,2})$/iu.exec(value);
-  if (images && match) {
-    const encoded = match[2]!;
-    const remainder = encoded.length % 4;
-    if (remainder === 1 || (encoded.endsWith("=") && remainder !== 0)) return "[图片]";
-    const mime = match[1]!.toLowerCase().replace(/^jpg$/u, "jpeg");
-    images.push(`data:image/${mime};base64,${encoded}`);
-  }
+  const url = images && normalizeProjectImageUrl(value);
+  if (url) images.push(url);
   return "[图片]";
 }
 

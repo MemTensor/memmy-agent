@@ -28,6 +28,10 @@
       "types": "./dist/src/project-memory-id.d.ts",
       "default": "./dist/src/project-memory-id.js"
     },
+    "./project-image": {
+      "types": "./dist/src/project-image.d.ts",
+      "default": "./dist/src/project-image.js"
+    },
     "./scan-state": {
       "types": "./dist/src/scan-state.d.ts",
       "default": "./dist/src/scan-state.js"
