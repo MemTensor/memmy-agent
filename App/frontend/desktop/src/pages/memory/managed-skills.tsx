@@ -629,7 +629,9 @@ export function ManagedSkills({
           track(buildMemoryUiDeletedEvent(tracking));
         } else await open(x.instance, true);
       }
-      await refresh();
+      // Filters can change during the write, and the client can change during the detail read.
+      if (!canRead()) return false;
+      await submit();
       return true;
     } catch (e) {
       if (canRead()) report(e);

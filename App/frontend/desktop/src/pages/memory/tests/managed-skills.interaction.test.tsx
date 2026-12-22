@@ -90,12 +90,12 @@ async function render(duplicate = false, overrides: Partial<MemoryRuntimeClient>
       ),
     ...overrides
   });
-  const draw = (language: string) =>
+  const draw = (language: string, activeClient = client) =>
     act(async () =>
       root.render(
         <I18nProvider language={language}>
           <NotificationCenterProvider>
-            <SkillsSubPage client={client} onOpenMemoryReference={() => {}} />
+            <SkillsSubPage client={activeClient} onOpenMemoryReference={() => {}} />
           </NotificationCenterProvider>
         </I18nProvider>
       )
@@ -799,6 +799,181 @@ it("uses grouped totals across pages and preserves the active tab on an empty re
   );
   expect(container.querySelector(".sk-card")).toBeNull();
   expect(counts()).toEqual(["45", "0", "41", "4"]);
+});
+
+function singleSourceItem(option: ReturnType<typeof make>, availableSources: string[]) {
+  return {
+    ...skillPanelDetailFixture.item,
+    id: option.record,
+    metadata: { instance: option.instance, availableSources, choices: [{ ...option }] }
+  };
+}
+
+it.each(["before", "after"])("keeps the disabled tab current when archive completes %s switching tabs", async order => {
+  vi.useFakeTimers();
+  const pdf = { ...make("codex"), name: "pdf" };
+  const word = { ...make("cursor"), name: "word" };
+  const rows = (status?: string) => [pdf, word].filter(x => !status || x.status === status);
+  const item = (x: typeof pdf) => singleSourceItem(x, ["codex", "cursor"]);
+  let finish!: () => void;
+  const archiveSkill = vi.fn(async (id: string) => {
+    await new Promise<void>(resolve => { finish = resolve; });
+    pdf.status = "archived";
+    return { ok: true as const, id, status: "archived" as const, serverTime: time };
+  });
+  const listPanelItems = vi.fn<MemoryRuntimeClient["listPanelItems"]>(async ({ status }) =>
+    panelItemsOutput(rows(status).map(item))
+  );
+  const { container, click } = await render(false, {
+    archiveSkill,
+    listPanelItems,
+    countSkills: async ({ status }) => rows(status).length,
+    checkPanelView: async () => ({ updated: false }),
+    getPanelMemory: async () => ({ ...skillPanelDetailFixture, item: item(pdf) })
+  });
+  const visible = () => Array.from(container.querySelectorAll(".sk-card"), n => n.getAttribute("data-card"));
+  await click("[data-tab=activated]");
+  await click('[data-card="pdf"] .sk-open');
+  await click(".sk-status-action");
+  expect(archiveSkill).toHaveBeenCalledWith(pdf.record);
+  if (order === "before") await act(async () => finish());
+  await click(".memory-drawer__close");
+  await click("[data-tab=archived]");
+  if (order === "after") await act(async () => finish());
+
+  expect(container.querySelector("aside")).toBeNull();
+  expect(container.querySelector("[data-tab=archived]")?.getAttribute("aria-selected")).toBe("true");
+  expect(visible()).toEqual(["pdf"]);
+  expect(Array.from(container.querySelectorAll(".sk-count"), n => n.textContent)).toEqual(["2", "0", "1", "1"]);
+  expect(listPanelItems.mock.calls.at(-1)![0].status).toBe("archived");
+  listPanelItems.mockClear();
+  await act(async () => vi.advanceTimersByTimeAsync(31_000).then(() => {}));
+  expect(listPanelItems).toHaveBeenCalled();
+  expect(listPanelItems.mock.calls.every(([input]) => input.status === "archived")).toBe(true);
+  expect(visible()).toEqual(["pdf"]);
+  await click("[data-tab=activated]");
+  expect(visible()).toEqual(["word"]);
+  expect(archiveSkill).toHaveBeenCalledTimes(1);
+});
+
+it.each(["reactivate", "approve", "delete", "edit"])("refreshes the latest source and search after a late %s", async action => {
+  vi.useFakeTimers();
+  const pdf = { ...make("computer_history"), name: "pdf" };
+  if (action === "reactivate") pdf.status = "archived";
+  if (action === "approve") pdf.status = "resolving";
+  const word = { ...make("cursor"), name: "word" };
+  const item = (x: typeof pdf) => singleSourceItem(x, ["computer_history", "cursor"]);
+  const listPanelItems = vi.fn<MemoryRuntimeClient["listPanelItems"]>(async ({ sourceAgent, q }) =>
+    panelItemsOutput(
+      [pdf, word].filter(x => (!sourceAgent || x.source === sourceAgent) && (!q || x.name.includes(q))).map(item)
+    )
+  );
+  let finish!: () => void;
+  const write = vi.fn(async (operation: string, id: string) => {
+    await new Promise<void>(resolve => { finish = resolve; });
+    return { ok: true as const, id, status: "activated" as const, serverTime: time };
+  });
+  const { container, click } = await render(false, {
+    listPanelItems,
+    getPanelMemory: async () => ({ ...skillPanelDetailFixture, item: item(pdf) }),
+    reactivateSkill: id => write("reactivate", id),
+    approveObservedSkill: id => write("approve", id),
+    updateObservedSkill: async id => ({ ...(await write("edit", id)), version: 5 }),
+    deleteMemory: async id => {
+      await write("delete", id);
+      return { id, ok: true, kind: "skill", status: "deleted", changeSeq: 1, syncCursor: "", serverTime: time };
+    }
+  });
+  await click('[data-card="pdf"] .sk-open');
+  if (action === "delete") {
+    await click(".memory-delete-button");
+    await click(".memory-delete-button");
+  } else if (action === "edit") {
+    await click(".sk-edit");
+    await click(".sk-text button[type=submit]");
+  } else await click(".sk-status-action");
+  expect(write).toHaveBeenCalledWith(action, pdf.record);
+  await click(".memory-drawer__close");
+  await click(".sk-filter-trigger");
+  await click('.sk-origin-menu [data-source-key="cursor"]');
+  const box = container.querySelector<HTMLInputElement>("input[type=search]")!;
+  await act(async () => {
+    Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, "value")!.set!.call(box, "word");
+    box.dispatchEvent(new Event("input", { bubbles: true }));
+  });
+  listPanelItems.mockClear();
+  await act(async () => finish());
+  expect(listPanelItems.mock.calls[0]![0]).toMatchObject({ sourceAgent: "cursor", q: "word", page: 1 });
+  await act(async () => vi.advanceTimersByTimeAsync(300).then(() => {}));
+  expect(listPanelItems).toHaveBeenCalledTimes(1);
+  expect(container.querySelector("aside")).toBeNull();
+  expect(container.querySelectorAll(".sk-card")).toHaveLength(1);
+  expect(container.querySelector('[data-card="word"]')).not.toBeNull();
+  expect(write).toHaveBeenCalledTimes(1);
+});
+
+it("refreshes the requested page and falls back if an archive removes the last card on a page", async () => {
+  const items = Array.from({ length: 21 }, (_, i) => {
+    const name = "skill-" + i;
+    return singleSourceItem({ ...make("codex"), instance: name, record: name, name }, ["codex"]);
+  });
+  let finish!: () => void;
+  const listPanelItems = vi.fn<MemoryRuntimeClient["listPanelItems"]>(async ({ page = 1 }) => {
+    const total = items.length;
+    const totalPages = Math.ceil(total / 20);
+    return {
+      ...panelItemsOutput(items.slice((page - 1) * 20, page * 20)),
+      page, total, totalPages, hasPrev: page > 1, hasNext: page < totalPages
+    };
+  });
+  const { container, click } = await render(false, {
+    listPanelItems,
+    getPanelMemory: async () => ({ ...skillPanelDetailFixture, item: items[0]! }),
+    archiveSkill: async id => {
+      await new Promise<void>(resolve => { finish = resolve; });
+      items.splice(items.findIndex(x => x.id === id), 1);
+      return { ok: true, id, status: "archived", serverTime: time };
+    }
+  });
+  await click("[data-tab=activated]");
+  await click('[data-card="skill-0"] .sk-open');
+  await click(".sk-status-action");
+  await click(".memory-drawer__close");
+  await click(next);
+  expect(container.querySelector(".sk-card")?.getAttribute("data-card")).toBe("skill-20");
+  listPanelItems.mockClear();
+  await act(async () => finish());
+  expect(listPanelItems.mock.calls.map(([input]) => input.page)).toEqual([2, 1]);
+  expect(container.querySelectorAll(".sk-card")).toHaveLength(20);
+  expect(container.querySelector('[data-card="skill-0"]')).toBeNull();
+  expect(container.querySelector("[data-tab=activated] .sk-count")?.textContent).toBe("20");
+});
+
+it("ignores a post-archive detail read that completes after the client changes", async () => {
+  const pdf = make("codex");
+  const item = () => singleSourceItem(pdf, ["codex"]);
+  let finish!: () => void;
+  const { container, click, draw } = await render(false, {
+    listPanelItems: async () => panelItemsOutput([item()]),
+    getPanelMemory: async () => {
+      if (pdf.status === "archived") await new Promise<void>(resolve => { finish = resolve; });
+      return { ...skillPanelDetailFixture, item: item() };
+    },
+    archiveSkill: async id => {
+      pdf.status = "archived";
+      return { ok: true, id, status: "archived", serverTime: time };
+    }
+  });
+  await click(".sk-open");
+  await click(".sk-status-action");
+  const listPanelItems = vi.fn(async () => panelItemsOutput([]));
+  await draw("zh-CN", createMemoryRuntimeClientStub({
+    listPanelItems, manageRecordedSkill: vi.fn(), getPanelMemory: vi.fn()
+  }));
+  listPanelItems.mockClear();
+  await act(async () => finish());
+  expect(listPanelItems).not.toHaveBeenCalled();
+  expect(container.querySelector("aside")).toBeNull();
 });
 
 it("keeps the PDF card in place, opens an enabled copy and only changes tabs on the last archive", async () => {
