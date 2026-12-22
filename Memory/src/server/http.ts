@@ -1,5 +1,6 @@
 import { DesktopProjectMemory, EvaluationProjectMemoryWriter, awaitLocalRecall, hasProjectRecall, mixProjectRecall, prepareProjectRecall } from "./project-memory.js";
 import { isLocalMemoryId, isStructuredProjectMemoryId } from "@memmy/agent-source-core/project-memory-id";
+import { normalizeProjectImageUrl, PROJECT_MEMORY_MAX_REQUEST_BYTES } from "@memmy/agent-source-core/project-image";
 import type { ProjectRecallSnapshot } from "../service/retrieval/retrieval-service.js";
 import { isAgentSourceImportMemoryAdd, isImportedSkillObservation } from "../service/import/memory-import-pipeline.js";
 import type { AgentSkillReconcileRequest } from "../service/import/agent-skill-library.js";
@@ -273,7 +274,9 @@ export function createMemoryHttpServer(options: MemoryHttpServerOptions): Server
         writeJson(response, 200, { authenticated: true, authVersion: 1 });
         return;
       }
-      const body = await readJson(request);
+      const projectCompletion = authenticated?.kind === "local" && request.method === "POST"
+        && /^\/api\/v1\/(?:turns\/[^/]+|source-turns)\/complete$/.test(url.pathname);
+      const body = await readJson(request, projectCompletion ? PROJECT_MEMORY_MAX_REQUEST_BYTES : undefined);
       if (viewerRequest) {
         const viewerResult = await routeViewerRequest({
           service: options.service,
@@ -863,6 +866,9 @@ async function routeRequest(
         return service.startTurn({ ...publicRequest, turnId, prepareProjectRecall: parallel.prepared });
       });
       const { local: result, found } = await awaitLocalRecall(local, parallel.cloud);
+      // A newly bound project can have an empty recall. Use the turn scope, not the number of hits.
+      const acceptsImages = (scope?: Record<string, unknown>) => typeof scope?.recall_scope === "string"
+        && !evaluationConfig && service.memoryAddEnabled();
       if (!result) {
         const eventId = `project:${stableHash([request.sessionId, turnId])}`;
         const fallback = { injectedContext: { markdown: "", sections: [] }, sourceMemoryIds: [], hits: [],
@@ -870,7 +876,7 @@ async function routeRequest(
           contextPacketId: eventId, searchEventId: eventId, serverTime: new Date().toISOString(),
         };
         return publicStartTurnResponse(await finishProjectRecall(service, fallback, found, { ...request, turnId },
-          { limit, budget: request.contextBudget, mode: "turn_start", startedAt }));
+          { limit, budget: request.contextBudget, mode: "turn_start", startedAt }), acceptsImages(found));
       }
       scheduleAutoWorkerForEvolution(result, autoWorker);
       const projectResult = found ?? await recall(result.turnId);
@@ -880,7 +886,7 @@ async function routeRequest(
           ...publicRequest, turnId: result.turnId, recordEvent: false, prepareProjectRecall: { available: Promise.resolve(available) }
         })
       });
-      return publicStartTurnResponse(ranked);
+      return publicStartTurnResponse(ranked, acceptsImages(projectResult));
     });
   }
 
@@ -904,6 +910,7 @@ async function routeRequest(
     const request = strictEnvelopeWithPrincipal({ ...input, namespace }, scopedPrincipal) as unknown as SourceTurnCompleteRequest;
     requireStringField(request, "query", "source-turn.complete");
     requireStringField(request, "answer", "source-turn.complete");
+    validateProjectImages(request.projectImages);
     const evaluation = evaluationConfig && request.channel === "hook" && request.status !== "cancelled"
       ? new EvaluationProjectMemoryWriter(evaluationConfig) : undefined;
     const completeSourceTurn = () => service.completeSourceTurn({
@@ -952,6 +959,7 @@ async function routeRequest(
     requireStringField(request, "sessionId", "turn.complete");
     requireStringField(request, "query", "turn.complete");
     requireStringField(request, "answer", "turn.complete");
+    validateProjectImages(request.projectImages);
     const turnId = decodeMatchSegment(turnComplete, 1);
     const evaluation = evaluationConfig && request.status !== "cancelled"
       ? new EvaluationProjectMemoryWriter(evaluationConfig) : undefined;
@@ -1635,10 +1643,11 @@ async function finishProjectRecall<T extends LocalRecallResult>(
     ? { projectMemory: { ...mixed.projectMemory, replay } } : {}), status: [...result.status, ...rankingStatus] };
 }
 
-function publicStartTurnResponse(result: unknown): Record<string, unknown> {
+function publicStartTurnResponse(result: unknown, projectImagesEnabled: boolean): Record<string, unknown> {
   const record = responseRecord(result);
   return {
     turnId: record.turnId,
+    ...(projectImagesEnabled ? { projectImagesEnabled } : {}),
     contextPacketId: record.contextPacketId,
     sessionId: record.sessionId,
     searchEventId: record.searchEventId,
@@ -1743,7 +1752,13 @@ function responseRecord(value: unknown): Record<string, unknown> {
   return isRecord(value) ? value : {};
 }
 
-async function readJson(request: IncomingMessage): Promise<unknown> {
+function validateProjectImages(images: unknown) {
+  if (images !== undefined && (!Array.isArray(images) || images.some(url => !normalizeProjectImageUrl(url)))) {
+    throw new MemoryServiceError("invalid_argument", "projectImages must contain inline PNG, JPEG, GIF or WebP images");
+  }
+}
+
+async function readJson(request: IncomingMessage, maxBytes = 2 * 1024 * 1024): Promise<unknown> {
   if (request.method === "GET" || request.method === "HEAD") {
     return {};
   }
@@ -1752,7 +1767,7 @@ async function readJson(request: IncomingMessage): Promise<unknown> {
   for await (const chunk of request) {
     const buffer = Buffer.isBuffer(chunk) ? chunk : Buffer.from(chunk);
     size += buffer.length;
-    if (size > 2 * 1024 * 1024) {
+    if (size > maxBytes) {
       throw new MemoryServiceError("invalid_argument", "request body is too large");
     }
     chunks.push(buffer);

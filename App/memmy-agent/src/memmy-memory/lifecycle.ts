@@ -36,6 +36,8 @@ export class MemoryWriteQueue {
   private count = 0;
   private bytes = 0;
 
+  get remainingBytes(): number { return 10 * 1024 * 1024 - this.bytes; }
+
   enqueue(
     key: object,
     bytes: number,
@@ -45,7 +47,7 @@ export class MemoryWriteQueue {
   ): boolean {
     if (
       this.controller.signal.aborted ||
-      (!closing && (this.count >= 100 || this.bytes + bytes > 10 * 1024 * 1024))
+      (!closing && (this.count >= 100 || bytes > this.remainingBytes))
     ) {
       onError(new Error("memory background queue capacity exceeded; capture was not stored"));
       return false;

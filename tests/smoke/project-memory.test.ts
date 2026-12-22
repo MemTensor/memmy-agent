@@ -319,6 +319,10 @@ it("captures a Memmy turn, recalls it from Codex, and routes a native completion
   });
   const state = createAppStateStore({ databasePath: join(root, "desktop.db") });
   const mock = createMockProjectGateway();
+  const writes: unknown[] = [];
+  mock.addHook("preHandler", async request => {
+    if (request.url === "/api/memmy/project-memory/add") writes.push(request.body);
+  });
   const gateway = await mock.listen({ host: "127.0.0.1", port: 0 });
   vi.stubEnv("MEMMY_PROJECT_MEMORY_GATEWAY_URL", gateway);
   const desktop = Fastify();
@@ -356,9 +360,16 @@ it("captures a Memmy turn, recalls it from Codex, and routes a native completion
     const source = "memmy-agent", query = "Which response means duplicate share?", answer = "HTTP 409";
     const memmy = await post("sessions/open", { source, sessionId: "memmy-1", workspaceId: "workspace-1" });
     const turn = { source, sessionId: memmy.sessionId, turnId: "turn-1", query };
-    await post("turns/start", turn);
-    const stored = await post("turns/turn-1/complete", { ...turn, answer, toolCalls: [{ id: "call-1", name: "rollback", input: { version: "v1" } }], toolResults: [{ toolCallId: "call-1", output: "restored-v1" }] });
+    expect((await post("turns/start", turn)).projectImagesEnabled).toBe(true);
+    const image = "data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAwMCAO+ip1sAAAAASUVORK5CYII=";
+    const stored = await post("turns/turn-1/complete", { ...turn, answer, projectImages: [image],
+      toolCalls: [{ id: "call-1", name: "rollback", input: { version: "v1" } }], toolResults: [{ toolCallId: "call-1", output: "restored-v1" }] });
     expect(stored.projectMemory.submissions.map(x => x.project_id)).toEqual(["A","B"]);
+    expect(writes).toHaveLength(2);
+    for (const write of writes) expect(write).toMatchObject({ messages: expect.arrayContaining([
+      expect.objectContaining({ role: "user", content: [{ type: "text", text: query }, { type: "image_url", image_url: { url: image } }] })
+    ]) });
+    expect(JSON.stringify(service.storedTurnForProjectMemory(stored.rawTurnId))).not.toContain("data:image");
     const taskId = stored.projectMemory.submissions[0].task_id;
     const status = await fetch(desktopUrl + "/api/project-memory/status/" + encodeURIComponent(taskId), {
       headers: { "x-memmy-local-token": "local-test" },
@@ -441,6 +452,7 @@ it("captures a Memmy turn, recalls it from Codex, and routes a native completion
         sessionId: opened!.sessionId, turnId: "turn-" + sessionId, query: "409",
         contextHints: sessionId === "first-prompt" ? { workspaceDir: bound } : undefined };
       const recalled = await post("turns/start", start);
+      expect(!!recalled.projectImagesEnabled).toBe(boundProjects.length > 0);
       const selected: string[] = recalled.projectMemory?.selectedIds ?? [];
       const projectForTopic = state.db.prepare("SELECT project FROM project_memory_references WHERE account=? AND source=? AND conversation=? AND turn=? AND memory=?");
       expect([...new Set(selected.filter(id => id.startsWith("topic_")).map(id =>

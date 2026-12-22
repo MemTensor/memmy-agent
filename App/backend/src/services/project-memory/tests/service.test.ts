@@ -37,6 +37,61 @@ afterEach(async () => { await app.close(); db.close(); });
 const post = (path: string, body: object) => app.inject({ method: "POST", url: "/api/project-memory/" + path, headers: { "x-memmy-local-token": "local" }, payload: body });
 const bind = (id: string, paths = ["/work/repo"], workspaces: string[] = []) => svc.scope.replace(account!, id, workspaces, paths);
 
+const imagePart = (url: string) => ({ type: "image_url", image_url: { url } });
+const png = imagePart("data:image/png;base64,iVBORw0KGgo=");
+
+it("forwards ordered user image parts, strips injected text and includes the images in retry identity", async () => {
+  bind("A");
+  await post("search", query);
+  gateway.mockClear();
+  const jpeg = imagePart("data:image/jpeg;base64,/9j/AAAA");
+  const content = [
+    png, { type: "text", text: "Compare <memmy_project_quote>private</memmy_project_quote>images" },
+    jpeg, { type: "text", text: "<memmy_memory_context>hidden" },
+    imagePart("data:image/gif;base64,R0lGODlh"), { type: "text", text: "private</memmy_memory_context>" }
+  ];
+  const body = { ...add, messages: [{ role: "user", message_id: "u", content }, add.messages[1]] };
+  const response = await post("add", body);
+  expect(response.statusCode).toBe(200);
+  expect(response.json().submissions[0].task_id).toBe("task-A");
+  expect(gateway.mock.calls[0]![3].messages).toMatchObject([
+    { id: "u", role: "user", content: [png, { type: "text", text: "Compare images" }, jpeg] },
+    { role: "assistant", content: "Fixed" }
+  ]);
+  expect(db.prepare("SELECT request FROM project_memory_submissions").get()?.request).toBeNull();
+  expect((await post("add", body)).json()).toEqual(response.json());
+  content[0] = jpeg;
+  expect((await post("add", body)).statusCode).toBe(409);
+  expect(gateway).toHaveBeenCalledTimes(1);
+});
+
+it("accepts image-only manual project adds above the default Fastify body limit", async () => {
+  bind("A");
+  const content = [imagePart("data:image/webp;base64,UklGRgAA" + "A".repeat(1024 * 1024))];
+  const response = await post("add", { ...origin, memory_id: "picture", chat_time: "2026-12-01T00:00:00Z", content });
+  expect(response.statusCode).toBe(200);
+  expect(gateway.mock.calls[0]![3].messages[0]).toMatchObject({ role: "user", content });
+});
+
+it("rejects unsupported project images and non-user arrays before submission", async () => {
+  bind("A");
+  await post("search", query);
+  gateway.mockClear();
+  const invalid = [
+    ...["assistant", "system", "tool"].map(role => ({ role, content: [png] })),
+    ...["https://example.com/a.png", "file:///tmp/a.png", "data:image/svg+xml;base64,YQ==",
+      "data:image/png;base64,", "data:image/png;base64,%%%", "data:image/png;base64,a==", "data:image/png;base64,a"]
+      .map(url => ({ role: "user", content: [imagePart(url)] })),
+    { role: "user", content: [] }, { role: "user", content: [{ type: "text", text: " " }] },
+    { role: "user", content: [{ type: "file", file_data: "private" }] },
+    { role: "user", content: [png], tool_call_id: "t" }
+  ];
+  for (const message of invalid) {
+    expect((await post("add", { ...add, messages: [message] })).statusCode).toBe(400);
+  }
+  expect(gateway).not.toHaveBeenCalled();
+});
+
 it("checks native task sharing before writes and again before retrying a queued turn", async () => {
   bind("A");
   const session = { ...origin, source: "memmy-agent", conversation_id: "session_1" };
@@ -45,11 +100,12 @@ it("checks native task sharing before writes and again before retrying a queued 
   svc.setTaskAccess(access);
   await post("search", { ...query, ...session });
   gateway.mockClear();
-  expect((await post("add", { ...add, ...session })).json()).toEqual({ submissions: [] });
+  const imageTurn = { ...add, ...session, messages: [{ role: "user", content: [png] }] };
+  expect((await post("add", imageTurn)).json()).toEqual({ submissions: [] });
   expect(gateway).not.toHaveBeenCalled();
   included = true;
   gateway.mockRejectedValueOnce(new Error("offline"));
-  await post("add", { ...add, ...session });
+  await post("add", imageTurn);
   expect(gateway).toHaveBeenCalledWith("bearer-alice", "POST", "add", expect.objectContaining({
     source: "memmy-agent", conversation_id: "memmy-agent:session_1"
   }));

@@ -30,18 +30,40 @@ function interleave(batches: { items: Data[] }[]) {
     .sort((a, b) => a.rank - b.rank).map(({ item }) => item);
 }
 
-function cleanMessage(text: string) {
+function cleanMessage(text: string, packet?: { open?: string }) {
   // Only host-visible dialogue is eligible. Also strip packets quoted by an assistant.
-  return text.replace(/<(memmy_memory_context|memmy_memory_status|memos_context|memory_context|project_memory_context|memmy_project_quote|memmy_internal_prompt)\b[^>]*>[\s\S]*?(?:<\/\1\s*>|$)/gi, "")
+  if (packet?.open) text = `<${packet.open}>` + text;
+  return text.replace(/<(memmy_memory_context|memmy_memory_status|memos_context|memory_context|project_memory_context|memmy_project_quote|memmy_internal_prompt)\b[^>]*>[\s\S]*?(?:(<\/\1\s*>)|$)/gi,
+    (_, tag, close) => {
+      if (packet) packet.open = close ? undefined : tag;
+      return "";
+    })
     .replace(/<memmy_(?:runtime_context|memory_ref)\b[^>]*\/?>/gi, "")
     .replace(/<\/?current_user_request\b[^>]*>/gi, "").trim();
 }
 
-function projectMessages(s: Session & { turn_id: string }, messages: ProjectAdd["messages"],
+type AddMessage = ProjectAdd["messages"][number];
+
+function cleanContent(content: AddMessage["content"]) {
+  if (typeof content === "string") return cleanMessage(content);
+  // A quoted packet may open in one text part and end after an image in another.
+  const packet: { open?: string } = {};
+  const parts: typeof content = [];
+  for (const part of content) {
+    if (part.type === "image_url") {
+      if (!packet.open) parts.push(part);
+    } else {
+      const text = cleanMessage(part.text, packet);
+      if (text) parts.push({ type: "text", text });
+    }
+  }
+  return parts.length ? parts : "";
+}
+
+function projectMessages<T extends AddMessage>(s: Session & { turn_id: string }, messages: T[],
   times?: { started: string; completed: string }) {
   return messages.map(({ message_id, ...message }, index) => ({
     ...message,
-    content: cleanMessage(message.content),
     chat_time: message.chat_time ?? (message.role === "user" ? times?.started : times?.completed),
     id: message_id ?? hash([s.source, s.conversation_id, s.turn_id, index])
   })).filter(message => message.content || message.role === "tool" || message.tool_calls?.length);
@@ -52,13 +74,13 @@ function linkedTurnStart(turn: LinkedMemoryTurn): string | undefined {
     ?? turn.messages.find(message => message.chat_time)?.chat_time;
 }
 
-function linkedMessages(turn: LinkedMemoryTurn, start: string | undefined): ProjectAdd["messages"] {
+function linkedMessages(turn: LinkedMemoryTurn, start: string | undefined) {
   let previous = start;
   // MemOS sorts each Add by chat_time. Resolve missing times and backward clock jumps so a tool result follows its call.
   return turn.messages.map(message => {
     const time = message.chat_time;
     if (time && (!previous || Date.parse(time) >= Date.parse(previous))) previous = time;
-    return { ...message, chat_time: previous };
+    return { ...message, content: cleanMessage(message.content), chat_time: previous };
   });
 }
 
@@ -239,7 +261,8 @@ export class ProjectMemoryService {
     const key = [a.id, s.source, s.conversation_id, s.turn_id];
     const times = this.db.prepare("UPDATE project_memory_turns SET completed=coalesce(completed,?) WHERE account=? AND source=? AND conversation=? AND turn=? RETURNING started,completed")
       .get(new Date().toISOString(), ...key)!;
-    const messages = projectMessages(s, s.messages, { started: String(times.started), completed: String(times.completed) });
+    const messages = projectMessages(s, s.messages.map(m => ({ ...m, content: cleanContent(m.content) })),
+      { started: String(times.started), completed: String(times.completed) });
     if (!messages.length) return { submissions: [] };
     const submissions = await Promise.all(ids.map(async project_id => {
       if (!await this.canSubmitTask(a, project_id, s)) return null;

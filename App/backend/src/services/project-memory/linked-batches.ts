@@ -1,10 +1,11 @@
 import { createHash } from "node:crypto";
 import { projectQuestionText } from "@memmy/agent-source-core";
+import { projectUserContent } from "@memmy/agent-source-core/project-image";
 import type { Tiktoken } from "tiktoken";
-import type { ProjectAdd } from "./contracts.js";
+import type { LinkedMemoryTurn } from "./contracts.js";
 
 export const ADD_TOKEN_LIMIT = 40_000;
-type Message = Omit<ProjectAdd["messages"][number], "message_id"> & { id: string };
+type Message = Omit<LinkedMemoryTurn["messages"][number], "message_id"> & { id: string };
 type Entry = { message: Message; images?: readonly string[] };
 type Envelope = { source: string; project_ids: string[]; conversation_id: string; submission_id: string };
 type Size = (entry: Entry) => number;
@@ -34,10 +35,7 @@ export function linkedEncoder() {
 
 function wire({ message, images }: Entry, measure = false) {
   if (!images?.length) return message;
-  return { ...message, content: [
-    { type: "text", text: message.content },
-    ...images.map(url => ({ type: "image_url", image_url: { url: measure ? "" : url } }))
-  ] };
+  return { ...message, content: projectUserContent(message.content, measure ? images.map(() => "") : images) };
 }
 
 function fragmentId(id: string, index: number) {

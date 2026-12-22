@@ -35,7 +35,7 @@ Codex 按当前侧栏归属分组。桌面端提供项目清单时，未分配�
 
 ### 关联任务的附件与分片
 
-Codex 和 Claude Code 的关联读取会在脱敏前分离用户消息中的内嵌图片。文字保留图片占位符，PNG、JPEG、GIF 和 WebP 图片随用户消息的 `content` 数组以 `image_url.url` 数据 URL 传给 MemOS，由视觉模型异步处理。普通任务列表和网关的原文回读只显示文本。上线时先更新支持数组的 memmy-cloud 网关，再更新客户端。
+Codex 和 Claude Code 的关联读取会在脱敏前分离用户消息中的内嵌图片。文字保留图片占位符，PNG、JPEG、GIF 和 WebP 图片随用户消息的 `content` 数组以 `image_url.url` 数据 URL 传给 MemOS，由视觉模型异步处理。普通任务列表和云服务的原文回读只显示文本。上线时先更新支持数组的 Memmy 云服务，再更新客户端。
 
 用户消息中的结构化文件和带路径的文件块只保留引用。优先使用路径，缺少路径时使用文件名或文件标识。客户端不会根据会话中的路径读取本地文件。没有文件标记的粘贴文本按用户正文处理。工具读取文件后返回的内容仍属于工具轨迹。
 
@@ -85,6 +85,32 @@ memmyMemory:
 消息支持 `user`、`assistant`、`tool` 和 `system`。`assistant.tool_calls` 保存名称和输入，`tool.tool_call_id` 关联调用，`tool.content` 保存输出。新轮次缺少 `chat_time` 或消息 ID 时服务会补齐，重试沿用首次记录，提交到网关时使用字段 `id`。历史导入逐条传原始时间和稳定 ID。
 
 Memmy 的 `memmy_memory_search` 返回混排结果。主题、决策、经验和时间线保留网关原始 ID，例如 `topic_xxx` 和 `decision_xxx`。这些 ID 可直接传给 `memmy_memory_get`，由 Backend 定位当前轮次的项目并通过网关访问 MemOS 的 `GET /get/memory/{memory_id}`。消息也保留原始 ID，来源会话由本轮引用解析。窗口和消息可用 `source_read` 读取原始字段。相同 ID 指向多个来源时，Backend 返回冲突。
+
+### 实时写入图片
+
+本机 `POST /api/project-memory/add` 接受 JSON，请求体上限为 10 MiB（含 Base64 和其他字段）。先调用 `/search` 确定本轮项目范围，再使用相同的 `source`、`conversation_id` 和 `turn_id` 提交。以下示例包含一张 1×1 的 PNG 图片。
+
+```json
+{
+  "source": "codex",
+  "conversation_id": "session-1",
+  "turn_id": "turn-1",
+  "submission_id": "submission-1",
+  "messages": [
+    {
+      "role": "user",
+      "content": [
+        { "type": "text", "text": "请看这张图片" },
+        { "type": "image_url", "image_url": { "url": "data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAwMCAO+ip1sAAAAASUVORK5CYII=" } }
+      ]
+    }
+  ]
+}
+```
+
+仅 `user` 可传非空的 `content` 数组，支持纯图片和多张图片。手动写入同一路径时，传 `source`、`cwd`、`memory_id`、`chat_time` 和顶层 `content`，也可选传 `conversation_id`。图片须使用 PNG、JPEG、GIF 或 WebP 的 Base64 数据 URL。接口不读取文件路径、不下载外部链接，也不接收 multipart 表单。字符串 `content` 继续按文本处理。重试时应保留原内容和提交 ID，包括每张图片。
+
+内置 Agent 在 `/api/v1/turns/start` 返回 `projectImagesEnabled=true` 时，才会把当前用户消息内嵌的图片放入完成事件的 `projectImages` 数组。检索和普通记忆使用文字占位符。图片超过请求或后台队列预算时，Agent 保留文本。向云服务提交前仍会检查本轮绑定和任务分享设置。`/api/v1/memory/add` 和 `/api/project-memory/import` 继续使用文本。
 
 ## 混排与评测
 

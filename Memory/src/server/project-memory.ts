@@ -1,4 +1,5 @@
 import { MemoryServiceError } from "../utils/error.js";
+import { projectUserContent } from "@memmy/agent-source-core/project-image";
 import { fileURLToPath } from "node:url";
 import { isAbsolute } from "node:path";
 import { z } from "zod";
@@ -81,10 +82,10 @@ export class DesktopProjectMemory {
     return this.call("add", {
       ...this.session(request, request.sessionId), turn_id: turnId, submission_id: native?.turnId ?? turnId,
       messages: [
-        { role: "user", content: request.query, chat_time: native?.startedAt },
+        { role: "user", content: projectUserContent(request.query, request.projectImages), chat_time: native?.startedAt },
         ...projectToolMessages(request.toolCalls, request.toolResults, native),
         { role: "assistant", content: request.answer, chat_time: native?.completedAt }
-      ].filter(m => m.role === "tool" || "tool_calls" in m || m.content?.trim())
+      ].filter(m => m.role === "tool" || "tool_calls" in m || Array.isArray(m.content) || m.content?.trim())
     });
   }
 
