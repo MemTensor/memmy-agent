@@ -848,6 +848,35 @@
 .source svg { flex: none; color: var(--ov-ink-4); }
 
 .sourceBody { overscroll-behavior: contain; }
+.sourceBody [data-source-message] {
+  border-radius: 10px;
+  background-color: color-mix(in srgb, var(--collab-accent) 13%, var(--color-background-paper));
+  box-shadow: inset 3px 0 var(--collab-accent);
+  scroll-margin-block: 16px;
+  animation: sourceArrival 850ms ease-out;
+}
+.sourceReply[data-source-message] { padding: 10px 14px; }
+.sourceCitationLabel {
+  display: flex;
+  white-space: normal;
+  margin-bottom: 4px;
+}
+.sourceCitation {
+  display: inline-flex;
+  padding: 2px 6px;
+  border-radius: 5px;
+  background: color-mix(in srgb, var(--collab-accent) 16%, transparent);
+  color: var(--collab-accent-deep);
+  font-size: 11.5px;
+  font-weight: 650;
+  line-height: 1.4;
+}
+@keyframes sourceArrival {
+  from { background-color: color-mix(in srgb, var(--collab-accent) 28%, var(--color-background-paper)); }
+}
+@media (prefers-reduced-motion: reduce) {
+  .sourceBody [data-source-message] { animation: none; }
+}
 .sourceState { display: flex; flex-wrap: wrap; gap: 8px; align-items: center; }
 .sourceNote {
   margin: 0;
@@ -902,6 +931,43 @@
   font-variant-numeric: tabular-nums;
 }
 .sourceSwitch button:disabled { opacity: .35; cursor: default; }
+.citationBar {
+  display: flex;
+  flex: none;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+  padding: 5px 22px;
+  border-bottom: 1px solid var(--collab-line-soft);
+  background: var(--collab-surface);
+  color: var(--collab-accent-deep);
+}
+.citationPosition, .citationActions {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+}
+.citationPosition {
+  font-size: 12.5px;
+  font-weight: 650;
+  font-variant-numeric: tabular-nums;
+}
+.citationIcon {
+  display: grid;
+  flex: none;
+  place-items: center;
+  width: 24px;
+  height: 24px;
+  border-radius: 6px;
+  background: color-mix(in srgb, var(--collab-accent) 16%, transparent);
+}
+.citationActions button {
+  border: 1px solid var(--collab-line-soft);
+  background: var(--color-background-paper);
+  color: var(--collab-accent-deep);
+}
+.citationActions button[aria-disabled="true"] { opacity: .35; cursor: default; }
+.citationActions button[aria-disabled="true"]:hover { background: var(--color-background-paper); }
 .overview .entrySource, .entryList .entrySource {
   display: inline-flex;
   align-items: center;

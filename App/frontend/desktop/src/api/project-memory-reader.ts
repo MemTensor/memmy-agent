@@ -59,6 +59,7 @@ const sourceMessage = z.object({
   role: z.string(),
   content: z.string().or(z.array(z.unknown())).nullish(),
   chat_time: text,
+  is_tool_call: z.boolean().nullish(),
   message_id: z.string().nullish(),
   id: z.string().nullish()
 });
