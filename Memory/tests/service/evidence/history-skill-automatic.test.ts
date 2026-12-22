@@ -1,5 +1,5 @@
 import { randomUUID } from "node:crypto";
-import { retryVersion } from "../../../src/storage/skill-jobs.js";
+import { contentJobs, retryVersion } from "../../../src/storage/skill-jobs.js";
 import { afterEach, describe, expect, it } from "vitest";
 import { DEFAULT_MEMMY_CONFIG, type LlmClient } from "../../../src/index.js";
 import type { LlmMessage, LlmCompletionOptions } from "../../../src/model/types.js";
@@ -407,7 +407,9 @@ it("debounces human edits in a separate worker and advances the baseline only on
  panel();expect(base()).toBeUndefined();expect(catalog.display(id)).toBeUndefined();
 });
 
-it.each(["failed", "credit_uncertain", "partial"])("keeps a substantial edit recoverable through %s and a manual retry", async reason => {
+it.each(["failed", "credit_uncertain", "partial"].flatMap(reason => [
+  { reason, reverted: false }, { reason, reverted: true }
+]))("retries a substantial edit after $reason (reverted: $reverted)", async ({ reason, reverted }) => {
   const previous = {
     displayTitle: { "en-US": "Review Release Changes", "zh-CN": "复核发布改动" },
     displayDescription: { "en-US": "Review release notes and record issues.", "zh-CN": "检查发布说明并记录问题。" }
@@ -427,9 +429,7 @@ it.each(["failed", "credit_uncertain", "partial"])("keeps a substantial edit rec
     expectedVersion: row.version
   }, { namespace });
   // Drain the independent embedding/index work while the display job is debounced.
-  const businessTime = catalog.get(id)!.updated_at;
   await service.runWorkerOnce(10);
-  const saved = catalog.repos.memories.get(row.id)!;
   const requests: Array<Record<string, Record<string, string>>> = [];
   let repaired = false;
   llm.completeJson = async <T extends Record<string, unknown>>(messages: LlmMessage[]) => {
@@ -454,25 +454,60 @@ it.each(["failed", "credit_uncertain", "partial"])("keeps a substantial edit rec
   const count = requests.length;
   expect(count).toBe(reason === "credit_uncertain" ? 1 : 3);
   repaired = true;
+  const originalVersion = retryVersion(catalog.get(id)!, failure);
+  if (reverted) {
+    const failedEdit = catalog.repos.memories.get(row.id)!;
+    const temporary = service.updateExternalEvidenceSkill(row.id, {
+      body: failedEdit.memoryValue + "\nTemporary correction.", expectedVersion: failedEdit.version
+    }, { namespace });
+    service.updateExternalEvidenceSkill(row.id, {
+      body: failedEdit.memoryValue, expectedVersion: temporary.version
+    }, { namespace });
+  }
   service.reconcileWorkerStartup();
   await run();
   expect(requests).toHaveLength(count);
-  const input = { instance: id, version: retryVersion(catalog.get(id)!, failure), operationId: randomUUID() };
+  const saved = catalog.repos.memories.get(row.id)!;
+  const item = catalog.get(id)!;
+  const current = catalog.display(id)!;
+  expect(current).toMatchObject({
+    display_status: failure.display_status, failure_id: oldJob.id, current_content_hash: failure.current_content_hash,
+    generation_json: reverted ? null : failure.generation_json
+  });
+  expect(current.display_source_hash).not.toBe(current.current_content_hash);
+  expect(contentJobs(catalog.repos, item, current)).toEqual([oldJob]);
+  const input = { instance: id, version: retryVersion(item, current), operationId: randomUUID() };
+  if (reverted) {
+    expect(input.version).not.toBe(originalVersion);
+    expect(await service.retrySkillLearning({ ...input, version: originalVersion })).toEqual({ status: "declined" });
+  }
   const responses = await Promise.all([input, input, { ...input, operationId: randomUUID() }].map(x => service.retrySkillLearning(x)));
   expect(responses.map(r => r.status)).toEqual(["accepted", "accepted", "declined"]);
+  expect(catalog.display(id)?.display_status).toBe(reverted ? "compare" : "pending");
+  expect(contentJobs(catalog.repos, item, current)).toHaveLength(2);
+  service.reconcileWorkerStartup();
   expect(await service.retrySkillLearning({ ...input, checkOnly: true })).toEqual({ status: "accepted" });
   await run();
   expect(requests).toHaveLength(count + 1);
   expect(requests.at(-1)?.displayDescription).toEqual({ "en-US": "string", "zh-CN": "string" });
   const done = catalog.display(id)!;
-  expect(done).toMatchObject({ display_status: "ready", generation_json: null, failure_id: null });
-  if (reason === "partial") {
+  expect(done).toMatchObject({
+    display_status: "ready", generation_json: null, failure_id: null, issues_json: null,
+    display_source_hash: current.current_content_hash
+  });
+  if (reason === "partial" && !reverted) {
     expect(requests.at(-1)?.displayTitle?.["zh-CN"]).toBeUndefined();
     expect(JSON.parse(done.title)["zh-CN"]).toBe("撰写测试总结");
+  } else {
+    expect(requests.at(-1)?.displayTitle?.["zh-CN"]).toBe("string");
+    expect(JSON.parse(done.title)["zh-CN"]).toBe(next.displayTitle["zh-CN"]);
   }
   expect(JSON.parse(done.description)).toEqual(next.displayDescription);
   expect(catalog.repos.runtime.getJob(oldJob.id)).toEqual(oldJob);
-  expect(catalog.get(id)?.updated_at).toBe(businessTime);
+  expect(catalog.get(id)).toMatchObject({
+    content_revision: item.content_revision, permission_revision: item.permission_revision,
+    updated_at: item.updated_at, status: item.status
+  });
   expect(catalog.repos.memories.get(saved.id)).toMatchObject({
     memoryValue: saved.memoryValue, updatedAt: saved.updatedAt, version: saved.version, status: saved.status
   });

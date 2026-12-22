@@ -65,9 +65,20 @@ export function displayGeneration(display: Display) {
   if (value.hash === display.current_content_hash && value.rule === display.work_rule) return value;
 }
 
+function displayJobStatus(display: Display) {
+  if (display.display_status === "compare") return "compare";
+  if (displayGeneration(display) || !completeDisplay(storedPresentation(display))) return "pending";
+  // Reverting to a failed edit restores its failure but not its generation.
+  // The complete copy still belongs to the last successful baseline.
+  if (
+    (display.display_status === "failed" || display.display_status === "credit_uncertain") &&
+    display.display_source_hash && display.display_source_hash !== display.current_content_hash
+  ) return "compare";
+  return "ready";
+}
+
 export function needsDisplayJob(display: Display) {
-  // An edited skill can still show its previous copy while comparison is pending.
-  return display.display_status === "compare" || !!displayGeneration(display) || !completeDisplay(storedPresentation(display));
+  return displayJobStatus(display) !== "ready";
 }
 
 // A charge belongs to the installation and effective content, not a particular
@@ -201,9 +212,9 @@ export function enqueueManual(repos: Repositories, item: Instance, display: Disp
   });
   repos.db
     .prepare(
-      "UPDATE skill_display SET display_status='pending',failure_id=NULL,attempts=0 WHERE instance_id=?"
+      "UPDATE skill_display SET display_status=?,failure_id=NULL,attempts=0 WHERE instance_id=?"
     )
-    .run(item.id);
+    .run(displayJobStatus(display), item.id);
   return job.id;
 }
 
