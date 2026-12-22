@@ -1400,7 +1400,14 @@ export function createCollabService(options: CollabServiceOptions): CollabServic
         next += 1;
         const session = pending[index]!;
         try {
-          const cloudSessionId = await uploadSession(stored.projectId, session, await preload(session));
+          const preloaded = await preload(session);
+          // The Codex sidebar can change while a batch is being read. Only explicit
+          // links may ignore the current project when we send the conversation.
+          if (session.sourceId === "codex" && !sessionInProject(stored, { ...session, groupId: null })) {
+            const current = await options.localSessions?.indexedCodexSessions?.();
+            if (current && current.get(session.conversationId)?.group?.id !== session.group?.id) continue;
+          }
+          const cloudSessionId = await uploadSession(stored.projectId, session, preloaded);
           synced[sessionKey(session)] = {
             cloudSessionId,
             updatedAt: session.updatedAt,
@@ -2498,9 +2505,11 @@ export function createCollabService(options: CollabServiceOptions): CollabServic
       const key = sessionKey({ sourceId, conversationId });
       // Prefer the current group for group links; uploaded records can resolve a session not in the local scan.
       const needsGroup = records.some(({ links }) => links.groups.some((group) => group.sourceId === sourceId));
-      const session = needsGroup ? await sessionByIdentity(sourceId, conversationId, { needGroup: true }) : null;
+      const index = needsGroup && sourceId === "codex" ? await options.localSessions?.indexedCodexSessions?.() : null;
+      const session = index ? index.get(conversationId)
+        : needsGroup ? await sessionByIdentity(sourceId, conversationId, { needGroup: true }) : null;
       return records.filter(({ links }) => {
-        const groupId = session?.group?.id ?? links.synced[key]?.groupId ?? null;
+        const groupId = index || session ? session?.group?.id ?? null : links.synced[key]?.groupId ?? null;
         return sessionInProject(links, { sourceId, conversationId, groupId });
       }).map(({ project }) => project);
     },

@@ -68,7 +68,8 @@ describe("collab page helpers", () => {
     expect(groupCheckState(links, "claude_code", view)).toBe("mixed");
 
     links = toggleGroupLink(links, "claude_code", view);
-    expect(links).toEqual({ groups: [{ sourceId: "claude_code", groupId: "/w/memmy-agent", excluded: [] }], sessions: [] });
+    expect(links).toEqual({ groups: [{ sourceId: "claude_code", groupId: "/w/memmy-agent", excluded: [] }],
+      sessions: [{ sourceId: "claude_code", conversationId: "a" }] });
     expect(groupCheckState(links, "claude_code", view)).toBe("checked");
 
     links = toggleSessionLink(links, sessions[1]!);
@@ -82,6 +83,31 @@ describe("collab page helpers", () => {
     expect(groupCheckState(links, "claude_code", view)).toBe("checked");
     links = toggleGroupLink(links, "claude_code", view);
     expect(links).toEqual(none);
+  });
+
+  it("keeps individually checked Codex sessions independent even when every row is checked", () => {
+    const a1 = session("codex", "a1", "First", "A");
+    const a2 = session("codex", "a2", "Second", "A");
+    const a3 = session("codex", "a3", "New", "A");
+    const moved = session("codex", "a1", "First", "B");
+    const b2 = session("codex", "b2", "Other", "B");
+    const view = groupAgentSessions([a1, a2], "codex", "").groups[0]!;
+    const individual = toggleSessionLink(toggleSessionLink(none, a1), a2);
+    expect(individual.groups).toEqual([]);
+    expect(groupCheckState(individual, "codex", view)).toBe("mixed");
+    expect(isSessionChecked(individual, a3)).toBe(false);
+    expect(isSessionChecked(individual, moved)).toBe(true);
+    expect(isSessionChecked(individual, b2)).toBe(false);
+
+    const whole = toggleGroupLink(toggleSessionLink(none, a1), "codex", view);
+    expect(isSessionChecked(whole, a3)).toBe(true);
+    expect(isSessionChecked(whole, moved)).toBe(true);
+    expect(isSessionChecked(whole, b2)).toBe(false);
+    expect(isSessionChecked(whole, session("codex", "a2", "Second", "B"))).toBe(false);
+    const removed = toggleSessionLink(whole, a1);
+    expect(removed.sessions).toEqual([]);
+    expect(isSessionChecked(removed, a1)).toBe(false);
+    expect(isSessionChecked(removed, moved)).toBe(false);
   });
 
   it("keys sessions by agent and conversation so equal IDs from two agents stay distinct", () => {

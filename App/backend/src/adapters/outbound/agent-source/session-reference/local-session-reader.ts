@@ -6,8 +6,10 @@
 import { statSync } from "node:fs";
 import type { SourceRegistry } from "@memmy/agent-source-readers/adapters/source-registry";
 import type { SourceAdapter } from "@memmy/agent-source-readers/adapters/types";
+import { codexMetadataVersion } from "./codex-projects.js";
+import { codexSessionFileFor, listCodexIndexSessions } from "./session-metadata/codex-index.js";
 import { rankLocalSessions } from "./local-session-rank.js";
-import { canReadArchive, readArchivedSession } from "./archived-rollout.js";
+import { canReadArchive, readArchivedSession, readIndexedRollout } from "./archived-rollout.js";
 import { CLAUDE_CODE_SOURCE_ID, discoverClaudeSessionFiles } from "./claude-session-file.js";
 import { readClaudeSessionFile } from "./claude-transcript.js";
 import { readRecentSessionsFromMetadata } from "./session-metadata/index.js";
@@ -113,6 +115,8 @@ export interface LocalSessionAvailableInput {
 
 /** Contract for local session reader. */
 export interface LocalSessionReader {
+  /** Full Codex index for group sync and delivery checks, independent of the recent picker page. */
+  indexedCodexSessions?(): Promise<ReadonlyMap<string, LocalSessionCandidate> | null>;
   /** The agents' sessions, most relevant first; answers from the last scan while a newer one runs. */
   available(input: LocalSessionAvailableInput): Promise<LocalSessionListing>;
   /** Rereads one session so an upload carries its latest turns. */
@@ -257,6 +261,8 @@ export function createLocalSessionReader(deps: CreateLocalSessionReaderDeps): Lo
   const perSource = new Map<string, { digest: string | null; sessions: LocalSession[] }>();
   /** Which agents the snapshot holds; it changes when permissions change. */
   let snapshotSources = "";
+  let codexSnapshot: { root: string; version: string | null } | undefined;
+  let codexIndex: { root: string; version: string; loadedAt: number; sessions: Map<string, LocalSessionCandidate> } | undefined;
   let snapshot: { loadedAt: number; sessions: LocalSession[] } | null = null;
   let loading: Promise<LocalSession[]> | null = null;
 
@@ -272,10 +278,22 @@ export function createLocalSessionReader(deps: CreateLocalSessionReaderDeps): Lo
    */
   async function currentDigests(list: readonly SourceAdapter[]): Promise<Map<string, string | null>> {
     const digests = new Map<string, string | null>();
+    if (!list.some(adapter => adapter.descriptor.sourceId === "codex")) {
+      codexSnapshot = undefined;
+      codexIndex = undefined;
+    }
     // One at a time: a digest costs a few milliseconds, serial work never saturates the I/O pool, and it does not
     // compete with real requests.
     for (const adapter of list) {
-      digests.set(adapter.descriptor.sourceId, await storeDigest(adapter.descriptor.dataPath));
+      const { sourceId, dataPath } = adapter.descriptor;
+      const digest = await storeDigest(dataPath);
+      if (sourceId === "codex") {
+        const version = codexMetadataVersion(dataPath);
+        codexSnapshot = { root: dataPath, version };
+        digests.set(sourceId, version === null || digest === null ? null : digest + version);
+      } else {
+        digests.set(sourceId, digest);
+      }
     }
     return digests;
   }
@@ -358,7 +376,8 @@ export function createLocalSessionReader(deps: CreateLocalSessionReaderDeps): Lo
    * snapshot counts as just verified and no disk is read at all.
    */
   async function allSessions(fresh: boolean): Promise<{ sessions: LocalSession[]; refreshing: boolean }> {
-    if (snapshot && now() - snapshot.loadedAt < snapshotTtlMs) {
+    const moved = codexSnapshot && codexMetadataVersion(codexSnapshot.root) !== codexSnapshot.version;
+    if (snapshot && !moved && now() - snapshot.loadedAt < snapshotTtlMs) {
       return { sessions: snapshot.sessions, refreshing: false };
     }
     const list = await adapters();
@@ -367,7 +386,7 @@ export function createLocalSessionReader(deps: CreateLocalSessionReaderDeps): Lo
       snapshot.loadedAt = now();
       return { sessions: snapshot.sessions, refreshing: false };
     }
-    if (snapshot && !fresh) {
+    if (snapshot && !fresh && !moved) {
       void scan(list, digests);
       return { sessions: snapshot.sessions, refreshing: true };
     }
@@ -377,11 +396,26 @@ export function createLocalSessionReader(deps: CreateLocalSessionReaderDeps): Lo
   /** This source's own file lookup; without it the answer is "unknown" and the caller relies on the scan result. */
   async function locateOne(adapter: SourceAdapter, conversationId: string): Promise<LocatedSessionFile | BlockedSession | null> {
     const locate = deps.locateSessionFile;
-    if (!locate) return null;
+    if (!locate) return adapter.descriptor.sourceId === "codex" ? codexSessionFileFor(adapter, conversationId) : null;
     return locate(adapter.descriptor.sourceId, conversationId).catch(() => null);
   }
 
   return {
+    async indexedCodexSessions() {
+      const adapter = (await adapters()).find(item => item.descriptor.sourceId === "codex");
+      if (!adapter) return null;
+      const root = adapter.descriptor.dataPath;
+      const version = codexMetadataVersion(root);
+      if (codexIndex?.root === root && codexIndex.version === version && now() - codexIndex.loadedAt < snapshotTtlMs) {
+        return codexIndex.sessions;
+      }
+      const indexed = await listCodexIndexSessions(adapter);
+      if (!indexed) return null;
+      const sessions = new Map(indexed.map(session => [session.conversationId, toCandidate(session)]));
+      if (version !== null) codexIndex = { root, version, loadedAt: now(), sessions };
+      return sessions;
+    },
+
     async available(input) {
       const sources = input.sourceIds?.length ? new Set(input.sourceIds) : null;
       const limit = Math.min(MAX_AVAILABLE_LIMIT, Math.max(1, Math.trunc(input.limit ?? DEFAULT_AVAILABLE_LIMIT)));
@@ -428,12 +462,13 @@ export function createLocalSessionReader(deps: CreateLocalSessionReaderDeps): Lo
       if (wanted.length > MAX_READ_MANY) {
         throw new LocalSessionReadError("invalid_argument", `At most ${MAX_READ_MANY} sessions per read`);
       }
-      // Sessions the index reports as archive-only need no scan (a scan never reads them); each is decompressed on
-      // demand, and only the ones that cannot be opened are listed separately as unreadable.
+      // Read indexed Codex history directly for project memory. The recent scan can
+      // miss older linked rollouts and never sees compressed files.
       const unreadable: string[] = [];
       const blocked: string[] = [];
       const readable: string[] = [];
-      const decompressed: LocalSession[] = [];
+      const indexed: LocalSession[] = [];
+      let grouper: SessionGrouper | undefined;
       for (const conversationId of wanted) {
         const located = await locateOne(adapter, conversationId);
         if (located && isBlockedSession(located)) {
@@ -441,17 +476,26 @@ export function createLocalSessionReader(deps: CreateLocalSessionReaderDeps): Lo
           blocked.push(conversationId);
           continue;
         }
+        if (located && !located.compressed && input.sourceId === "codex" && input.projectMemory) {
+          grouper ??= createSessionGrouper(adapter);
+          try {
+            indexed.push(await readIndexedRollout(adapter, grouper, conversationId, located.path, located.workspacePath ?? null, true));
+            continue;
+          } catch {
+            // A stale index can point at the old path. Try the ordinary adapter scan.
+          }
+        }
         if (!located || !stillCompressed(located)) {
           readable.push(conversationId);
           continue;
         }
         const session = await readArchive(adapter, conversationId, located, input.projectMemory);
-        if (session) decompressed.push(session);
+        if (session) indexed.push(session);
         else unreadable.push(conversationId);
       }
       const outcome = await readSessions(adapter, readable, sessionsPerSource, input.projectMemory);
       return {
-        sessions: [...outcome.sessions, ...decompressed],
+        sessions: [...outcome.sessions, ...indexed],
         missing: [...outcome.missing, ...blocked],
         unreadable
       };

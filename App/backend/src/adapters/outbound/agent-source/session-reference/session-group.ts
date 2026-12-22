@@ -2,11 +2,13 @@
  * Groups local sessions the way each agent organizes them, so a person can associate a whole group with an online
  * project: Codex projects, Cursor workspaces, WorkBuddy workspaces, and the working directory everywhere else.
  */
-import { readdirSync, readFileSync } from "node:fs";
+import { readFileSync } from "node:fs";
 import { dirname, join } from "node:path";
 import { fileURLToPath } from "node:url";
 import { DatabaseSync } from "node:sqlite";
 import type { SourceAdapter } from "@memmy/agent-source-readers/adapters/types";
+import { readCodexMembership, type CodexProject } from "./codex-projects.js";
+export { readCodexProjects, type CodexProject } from "./codex-projects.js";
 
 /** The organizing unit a session belongs to. Sessions outside every unit have no group. */
 export interface LocalSessionGroup {
@@ -19,12 +21,6 @@ export interface LocalSessionGroup {
 
 /** Decides each session's group for one agent; built once per scan. */
 export type SessionGrouper = (session: { workspacePath: string | null; conversationId: string }) => LocalSessionGroup | null;
-
-export interface CodexProject {
-  id: string;
-  name: string;
-  roots: string[];
-}
 
 /** WorkBuddy runs one-off tasks in ~/WorkBuddy/<date-time>; they are not a workspace. */
 const WORKBUDDY_PLAYGROUND = /\/WorkBuddy\/\d{4}-\d{2}-\d{2}-\d{2}-\d{2}-\d{2}\/?$/u;
@@ -83,10 +79,12 @@ export function createSessionGrouper(adapter: SourceAdapter): SessionGrouper {
   const directory = createDirectoryResolver();
   switch (adapter.descriptor.sourceId) {
     case "codex": {
-      const projects = readCodexProjects(dirname(adapter.descriptor.dataPath));
-      return ({ workspacePath }) => {
+      const membership = readCodexMembership(dirname(adapter.descriptor.dataPath));
+      return ({ workspacePath, conversationId }) => {
+        const assigned = membership?.byThread.get(conversationId);
+        if (assigned !== undefined) return assigned ? projectGroup(assigned) : null;
         const path = directory(workspacePath);
-        return projects ? codexProjectGroup(projects, path) : directoryGroup(path);
+        return membership ? codexProjectGroup(membership.projects, path) : directoryGroup(path);
       };
     }
     case "workbuddy":
@@ -119,21 +117,32 @@ export function cursorWorkspaceGroup(path: string | null): LocalSessionGroup | n
   return group;
 }
 
-/** The project whose root contains the directory; the longest root wins when projects nest. */
+function projectGroup(project: CodexProject): LocalSessionGroup {
+  return { id: project.id, label: project.name, path: null };
+}
+
+/** Prefer the deepest root, then its primary owner. Never grant a tie by sidebar position. */
 export function codexProjectGroup(projects: readonly CodexProject[], path: string | null): LocalSessionGroup | null {
   if (!path) {
     return null;
   }
-  let best: { project: CodexProject; length: number } | null = null;
+  let best: CodexProject | null = null;
+  let depth = -1;
+  let primary = false;
   for (const project of projects) {
-    for (const root of project.roots) {
-      const base = trimSeparators(root);
-      if (isSameOrInside(path, base) && base.length > (best?.length ?? -1)) {
-        best = { project, length: base.length };
+    for (const [index, root] of project.roots.entries()) {
+      const base = withForwardSlashes(root);
+      if (base.length < depth || !isSameOrInside(path, base)) continue;
+      if (base.length > depth || (index === 0 && !primary)) {
+        best = project;
+        depth = base.length;
+        primary = index === 0;
+      } else if ((index === 0) === primary && best !== project) {
+        best = null;
       }
     }
   }
-  return best ? { id: best.project.id, label: best.project.name, path: null } : null;
+  return best ? projectGroup(best) : null;
 }
 
 /** The main checkout of a git worktree, read from the `gitdir: <repo>/.git/worktrees/<name>` line in its .git file. */
@@ -204,35 +213,6 @@ function readCursorWorkspacePath(storagePath: string): string | null {
     return value.startsWith("file://") ? fileURLToPath(value) : value;
   } catch {
     return null;
-  }
-}
-
-/** Reads Codex projects from the newest state database, read-only; null when there is none. */
-export function readCodexProjects(codexHome: string): CodexProject[] | null {
-  let db: DatabaseSync | null = null;
-  try {
-    const file = readdirSync(codexHome)
-      .map((name) => ({ name, version: Number(/^state_(\d+)\.sqlite$/u.exec(name)?.[1] ?? Number.NaN) }))
-      .filter((entry) => Number.isFinite(entry.version))
-      .sort((left, right) => right.version - left.version)[0];
-    if (!file) {
-      return null;
-    }
-    db = new DatabaseSync(join(codexHome, file.name), { readOnly: true });
-    const rows = db.prepare(
-      "SELECT p.id AS id, p.name AS name, r.path AS path FROM projects p JOIN project_roots r ON r.project_id = p.id ORDER BY p.position, r.position"
-    ).all() as unknown as Array<{ id: string; name: string; path: string }>;
-    const projects = new Map<string, CodexProject>();
-    for (const row of rows) {
-      const project = projects.get(row.id) ?? { id: row.id, name: row.name, roots: [] };
-      project.roots.push(row.path);
-      projects.set(row.id, project);
-    }
-    return [...projects.values()];
-  } catch {
-    return null;
-  } finally {
-    db?.close();
   }
 }
 

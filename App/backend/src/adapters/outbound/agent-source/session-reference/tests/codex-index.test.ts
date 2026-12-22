@@ -11,6 +11,9 @@ import { dirname, join } from "node:path";
 import { DatabaseSync } from "node:sqlite";
 import { afterEach, describe, expect, it } from "vitest";
 import type { SourceAdapter } from "@memmy/agent-source-readers/adapters/types";
+import { createSourceRegistry } from "@memmy/agent-source-readers/adapters/source-registry";
+import { createLocalSessionReader } from "../local-session-reader.js";
+import { createSessionGrouper } from "../session-group.js";
 import { codexSessionFileFor, listCodexIndexSessions } from "../session-metadata/codex-index.js";
 
 let tempDir: string | undefined;
@@ -35,6 +38,58 @@ interface ThreadSeed {
 }
 
 describe("codex index listing", () => {
+  it("uses sidebar assignments even when the original cwd is also registered in the destination", async () => {
+    const { adapter, root } = setup({
+      threads: ["moved", "stays", "detached", "native", "unknown"].map(id => thread({ id, name: id, cwd: "/B" })),
+      projectRoots: [["A", "Alpha", "/A"], ["B", "Beta", "/B"]]
+    });
+    const db = new DatabaseSync(join(root, "state_5.sqlite"));
+    db.exec(`
+      ALTER TABLE threads ADD COLUMN project_id TEXT;
+      UPDATE threads SET project_id = 'A' WHERE id = 'native';
+      INSERT INTO project_roots VALUES ('A', '/B', 1);
+    `);
+    db.close();
+    const desktop = new DatabaseSync(join(root, ".codex-global-state.sqlite"));
+    desktop.exec("PRAGMA journal_mode=WAL; CREATE TABLE settings(scope TEXT, key TEXT PRIMARY KEY, value TEXT)");
+    const set = (key: string, value: unknown) =>
+      desktop.prepare("INSERT OR REPLACE INTO settings VALUES ('global', ?, ?)").run(key, JSON.stringify(value));
+    try {
+      set("app-server-project-id-by-legacy-project-id-by-host", { [`local:${root}`]: { oldA: "A" } });
+      set("thread-project-assignments", {
+        moved: { projectKind: "local", projectId: "oldA" },
+        unknown: { projectKind: "local", projectId: "removed" }
+      });
+      set("projectless-thread-ids", ["detached"]);
+      const reader = createLocalSessionReader({ registry: createSourceRegistry([adapter]), now: () => 0 });
+      const groups = async () => Object.fromEntries((await reader.available({})).sessions.map(s => [s.conversationId, s.group?.id]));
+      expect(await groups()).toEqual({ moved: "A", stays: "B", detached: undefined, native: "A", unknown: undefined });
+      expect(createSessionGrouper(adapter)({ conversationId: "moved", workspacePath: "/B" })).toEqual({
+        id: "A", label: "Alpha", path: null
+      });
+      // No new turn, no rollout mtime change, and still inside the normal snapshot TTL.
+      set("thread-project-assignments", { moved: { projectKind: "local", projectId: "B" } });
+      expect((await groups()).moved).toBe("B");
+      set("projectless-thread-ids", ["moved"]);
+      expect((await groups()).moved).toBeUndefined();
+    } finally {
+      desktop.close();
+    }
+  });
+
+  it("honors older JSON assignments and does not use sidebar order to resolve identical roots", async () => {
+    const { adapter, root } = setup({
+      threads: ["linked", "ambiguous"].map(id => thread({ id, name: id, cwd: "/shared" })),
+      projectRoots: [["A", "Alpha", "/shared"], ["B", "Beta", "/shared"]]
+    });
+    writeFileSync(join(root, ".codex-global-state.json"), JSON.stringify({
+      "thread-project-assignments": { linked: { projectKind: "local", projectId: "B" } }
+    }));
+    const sessions = await listCodexIndexSessions(adapter, 100);
+    expect(sessions?.find(s => s.conversationId === "linked")?.group?.id).toBe("B");
+    expect(sessions?.find(s => s.conversationId === "ambiguous")?.group).toBeNull();
+  });
+
   it("lists people's own threads with the title Codex gave them and the project they ran in", async () => {
     const { adapter } = setup({
       threads: [

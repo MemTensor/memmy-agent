@@ -35,13 +35,30 @@ export class LinkedProjectMemory {
     options.memory.setLinkedSessionAccess(async (project, credential, identity) => {
       if (options.getCollabAccount()?.credential !== credential) return "paused";
       const access = await options.agentAccess();
+      if (!access.granted || access.disabledAgents.includes(identity.sourceId)) return "paused";
       const links = await options.collab.getLinks(project);
       const { id: account, credential: activeCredential } = options.memory.account();
       if (activeCredential !== credential) return "paused";
       const saved = this.readSelection(account, project);
-      // Requests staged by older versions already have consent. Every send still checks the current association.
-      if (!selected(links, identity) || (saved && !selected(saved, identity))) return "unlinked";
-      return access.granted && !access.disabledAgents.includes(identity.sourceId) ? "linked" : "paused";
+      const covered = (candidate: LinkCandidate) => selected(links, candidate) && (!saved || selected(saved, candidate));
+      // Individual links follow the conversation, including after a move. A queued group ID,
+      // however, can be obsolete by the time the gateway accepts a retry.
+      if (covered({ ...identity, groupId: null })) return "linked";
+      if (identity.sourceId === "codex" && options.reader.indexedCodexSessions) {
+        const index = await options.reader.indexedCodexSessions();
+        const current = index ? index.get(identity.conversationId)
+          : (await options.reader.available({ sourceIds: ["codex"], limit: 500, fresh: true })).sessions
+            .find(session => session.conversationId === identity.conversationId);
+        if (!current) return "paused";
+        if (covered({ ...identity, groupId: current.group?.id ?? null })) return "linked";
+        // The queue is about to drop unsent turns. A move back without another
+        // message must allow a rescan. Accepted turns keep their receipts.
+        options.db.prepare(`UPDATE project_memory_linked_projects
+          SET checkpoints=json_remove(checkpoints, '$.' || json_quote(?)) WHERE account=? AND project=?`)
+          .run(sessionKey(identity), account, project);
+        return "unlinked";
+      }
+      return covered(identity) ? "linked" : "unlinked";
     });
   }
 
@@ -105,7 +122,7 @@ export class LinkedProjectMemory {
     const projects = db.prepare("SELECT project,selection,checkpoints FROM project_memory_linked_projects WHERE account=?")
       .all(account);
     if (!projects.length) return;
-    const { sessions } = await collab.listLocalSessions({ limit: 500 });
+    const { sessions: recent } = await collab.listLocalSessions({ limit: 500, fresh: true });
     const failures: unknown[] = [];
     for (const row of projects) {
       if (getCollabAccount()?.credential !== credential) return;
@@ -113,6 +130,11 @@ export class LinkedProjectMemory {
       const selection = selectionSchema.parse(JSON.parse(String(row.selection)));
       const checkpoints: Record<string, string> = JSON.parse(String(row.checkpoints));
       const links = await collab.getLinks(project);
+      // A whole group also covers older tasks outside the picker's recent page.
+      const useCodex = !access.disabledAgents.includes("codex")
+        && [...selection.groups, ...selection.sessions].some(link => link.sourceId === "codex");
+      const indexed = useCodex ? await reader.indexedCodexSessions?.() : null;
+      const sessions = indexed ? [...recent.filter(s => s.sourceId !== "codex"), ...indexed.values()] : recent;
       const candidates = new Map<string, string[]>();
       for (const session of sessions) {
         const identity = { ...session, groupId: session.group?.id ?? null };
@@ -130,7 +152,9 @@ export class LinkedProjectMemory {
               const turns = session.turns.flatMap(turn => turn.projectMemory ? [turn.projectMemory] : []);
               if (await memory.queueLinkedTurns(project, credential, { source, conversation_id: session.conversationId },
                 turns, session.group?.id ?? null)) {
-                checkpoints[sessionKey(session)] = session.updatedAt;
+                // Codex's index timestamps can differ from the last event in the rollout.
+                checkpoints[sessionKey(session)] = source === "codex"
+                  ? indexed?.get(session.conversationId)?.updatedAt ?? session.updatedAt : session.updatedAt;
               }
             }
           } catch (e) {
