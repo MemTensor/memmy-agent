@@ -364,6 +364,25 @@ describe("collab service", () => {
     expect(calls.find((call) => call.url.endsWith("/agent-sessions/available"))?.body).not.toMatchObject({ fresh: true });
   });
 
+  it("checks Codex membership again before uploading a group and keeps independent links across moves", async () => {
+    const at = "2026-10-22T01:00:00.000Z";
+    const local = ["a1", "a2", "a3"].map(id => localSession("codex", id, "A", at));
+    const current = new Map(local.map(s => [s.conversationId, localSession("codex", s.conversationId, "B", at)]));
+    const { fetcher, calls } = linkFetch(local);
+    const svc = service(fetcher, {
+      localSessions: { ...readersOf.get(fetcher)!, indexedCodexSessions: async () => current }
+    });
+    await svc.saveLinks("p-1", {
+      groups: [{ sourceId: "codex", groupId: "A", excluded: [] }],
+      sessions: [{ sourceId: "codex", conversationId: "a1" }]
+    });
+    await waitForUploads(svc, "p-1");
+    expect(uploadedIds(calls)).toEqual(["a1"]);
+    current.set("a2", local[1]!);
+    await svc.syncLinkedSessions();
+    expect(uploadedIds(calls)).toEqual(["a1", "a2"]);
+  });
+
   it.each([undefined, 1])("refreshes an older Claude share revision (%s) once, even without new activity", async (revision) => {
     const at = "2026-10-22T01:00:00.000Z";
     const claude = localSession("claude_code", "a1", "/repo", at);

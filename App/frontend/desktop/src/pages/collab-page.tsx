@@ -351,7 +351,7 @@ function findGroupLink(links: CollabLinks, sourceId: string, groupId: string) {
 /** Whether the picker shows a session as checked: covered by its whole group and not excluded, or linked on its own. */
 export function isSessionChecked(links: CollabLinks, session: LocalAgentSession): boolean {
   const group = session.group ? findGroupLink(links, session.sourceId, session.group.id) : undefined;
-  if (group) return !group.excluded.includes(session.conversationId);
+  if (group && !group.excluded.includes(session.conversationId)) return true;
   return links.sessions.some((link) => localSessionKey(link) === localSessionKey(session));
 }
 
@@ -362,31 +362,33 @@ export function groupCheckState(links: CollabLinks, sourceId: string, view: Sess
   return view.sessions.some((session) => isSessionChecked(links, session)) ? "mixed" : "unchecked";
 }
 
-/** Links the whole group, replacing its single-session links, or unlinks it entirely. */
+/** Individual links survive a move out of a linked group. Unchecking the entire group clears its visible members. */
 export function toggleGroupLink(links: CollabLinks, sourceId: string, view: SessionGroupView): CollabLinks {
-  const inGroup = new Set(view.sessions.map(localSessionKey));
-  const sessions = links.sessions.filter((link) => !inGroup.has(localSessionKey(link)));
   const group = findGroupLink(links, sourceId, view.group.id);
   if (group?.excluded.length) {
     // A mixed checkbox selects the entire group on click, just like a partially selected group of sessions.
-    return { groups: links.groups.map((link) => link === group ? { ...link, excluded: [] } : link), sessions };
+    return { ...links, groups: links.groups.map((link) => link === group ? { ...link, excluded: [] } : link) };
   }
   if (group) {
+    const inGroup = new Set(view.sessions.map(localSessionKey));
+    const sessions = links.sessions.filter((link) => !inGroup.has(localSessionKey(link)));
     return { groups: links.groups.filter((link) => !(link.sourceId === sourceId && link.groupId === view.group.id)), sessions };
   }
-  return { groups: [...links.groups, { sourceId, groupId: view.group.id, excluded: [] }], sessions };
+  return { ...links, groups: [...links.groups, { sourceId, groupId: view.group.id, excluded: [] }] };
 }
 
 /** Inside a linked group a session is excluded or included again; elsewhere it is linked on its own. */
 export function toggleSessionLink(links: CollabLinks, session: LocalAgentSession): CollabLinks {
   const group = session.group ? findGroupLink(links, session.sourceId, session.group.id) : undefined;
-  if (group) {
-    const excluded = group.excluded.includes(session.conversationId)
-      ? group.excluded.filter((id) => id !== session.conversationId)
-      : [...group.excluded, session.conversationId];
-    return { ...links, groups: links.groups.map((link) => (link === group ? { ...group, excluded } : link)) };
-  }
   const key = localSessionKey(session);
+  if (group) {
+    const excluded = group.excluded.filter((id) => id !== session.conversationId);
+    if (isSessionChecked(links, session)) excluded.push(session.conversationId);
+    return {
+      sessions: links.sessions.filter(link => localSessionKey(link) !== key),
+      groups: links.groups.map((link) => (link === group ? { ...group, excluded } : link))
+    };
+  }
   const linked = links.sessions.some((link) => localSessionKey(link) === key);
   return {
     ...links,

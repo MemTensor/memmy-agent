@@ -1624,9 +1624,12 @@ export function createCollabService(options: CollabServiceOptions): CollabServic
     }
     const local = preloaded
       ?? record(await readLocal((reader) => reader.read({ sourceId: session.sourceId, conversationId: session.conversationId })));
-    // An assignment can change between listing and reading the transcript.
-    if (session.sourceId === "codex" && local.group !== undefined
-      && !sessionInProject(stored, { ...session, groupId: toGroup(local.group)?.id ?? null })) return null;
+    // A move can happen while preloading the transcript. Explicit links follow the thread.
+    if (session.sourceId === "codex" && !sessionInProject(stored, { ...session, groupId: null })) {
+      if (local.group !== undefined && !sessionInProject(stored, { ...session, groupId: toGroup(local.group)?.id ?? null })) return null;
+      const current = await options.localSessions?.indexedCodexSessions?.();
+      if (current && !sessionInProject(stored, { ...session, groupId: current.get(session.conversationId)?.group?.id ?? null })) return null;
+    }
     const turns = list(local.turns).slice(-MAX_UPLOAD_TURNS).map(toUploadTurn);
     return putCloudSession(projectId, session.sourceId, session.conversationId, text(local.title), isoOrNull(local.updatedAt), turns);
   }
@@ -2558,7 +2561,9 @@ export function createCollabService(options: CollabServiceOptions): CollabServic
       const key = sessionKey({ sourceId, conversationId });
       // Prefer the current group for group links; uploaded records can resolve a session not in the local scan.
       const needsGroup = records.some(({ links }) => links.groups.some((group) => group.sourceId === sourceId));
-      const session = needsGroup ? await sessionByIdentity(sourceId, conversationId, { needGroup: true }) : null;
+      const index = needsGroup && sourceId === "codex" ? await options.localSessions?.indexedCodexSessions?.() : null;
+      const session = index ? index.get(conversationId)
+        : needsGroup ? await sessionByIdentity(sourceId, conversationId, { needGroup: true }) : null;
       return records.filter(({ links }) => {
         // A Codex thread moved out of a project must not inherit its last uploaded group.
         const groupId = sourceId === "codex" ? session?.group?.id ?? null

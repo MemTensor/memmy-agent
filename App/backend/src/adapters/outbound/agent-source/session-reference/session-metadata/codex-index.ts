@@ -19,10 +19,10 @@
  * table) this returns null and the caller falls back to the file scan: slower, but nothing is missed.</p>
  */
 import { statSync } from "node:fs";
-import { readdir } from "node:fs/promises";
 import { isAbsolute, dirname, join, resolve } from "node:path";
 import { DatabaseSync } from "node:sqlite";
 import type { SourceAdapter } from "@memmy/agent-source-readers/adapters/types";
+import { newestCodexIndex } from "../../../../../shared/codex-projects.js";
 import { createSessionGrouper } from "../session-group.js";
 import { finishSession, type SessionBuilder } from "../session-shape.js";
 import type { BlockedSession, LocatedSessionFile, LocalSession } from "../local-session-reader.js";
@@ -30,12 +30,22 @@ import type { BlockedSession, LocatedSessionFile, LocalSession } from "../local-
 /** Sessions a person started: outside these three sources plus realtime voice, every record is one Codex initiated itself. */
 const HUMAN_THREAD_SOURCES = ["user", "vscode", "automation", "realtime_voice"] as const;
 
-/** Rows of index read per list call at most: raise it once more than 200 rows is genuinely needed; the query itself
- * is not the bottleneck. */
-const MAX_INDEX_ROWS = 500;
-
-/** Index databases are named `state_<version>.sqlite`; the higher the version, the newer the database. */
-const STATE_DATABASE = /^state_(\d+)\.sqlite$/iu;
+/** A sidebar move can change only the desktop settings, leaving every rollout untouched. */
+export function codexMetadataVersion(sessionsRoot: string): string | null {
+  const home = dirname(sessionsRoot);
+  try {
+    const index = newestCodexIndex(home);
+    const desktop = join(home, ".codex-global-state");
+    const files = [index, desktop + ".sqlite"].flatMap(path => path ? [path, path + "-wal"] : []);
+    files.push(desktop + ".json");
+    return files.map(path => {
+      const info = statSync(path, { throwIfNoEntry: false });
+      return info ? `${path}:${info.ino}:${info.size}:${info.mtimeMs}:${info.ctimeMs}` : "";
+    }).join("|");
+  } catch {
+    return null;
+  }
+}
 
 interface ThreadRow {
   id: string;
@@ -56,10 +66,10 @@ interface OpenIndex {
 }
 
 /** Opens the newest index database; returns null when no usable database exists. */
-async function openIndex(codexHome: string): Promise<OpenIndex | null> {
+function openIndex(codexHome: string): OpenIndex | null {
   let database: DatabaseSync;
   try {
-    const file = await newestStateDatabase(codexHome);
+    const file = newestCodexIndex(codexHome);
     if (!file) return null;
     // Open read-only: nothing is ever written into the user's Codex database.
     database = new DatabaseSync(file, { readOnly: true });
@@ -83,20 +93,8 @@ async function openIndex(codexHome: string): Promise<OpenIndex | null> {
   }
 }
 
-/** The highest version among files such as `state_5.sqlite`; null when there is none. */
-async function newestStateDatabase(codexHome: string): Promise<string | null> {
-  const entries = await readdir(codexHome).catch(() => [] as string[]);
-  let best: { path: string; version: number } | null = null;
-  for (const name of entries) {
-    const version = Number(STATE_DATABASE.exec(name)?.[1] ?? Number.NaN);
-    if (!Number.isFinite(version)) continue;
-    if (!best || version > best.version) best = { path: join(codexHome, name), version };
-  }
-  return best?.path ?? null;
-}
-
 /** Builds a SELECT from the columns that exist, so a missing column in an older database raises no error. */
-function selectThreads(index: OpenIndex, limit: number): ThreadRow[] {
+function selectThreads(index: OpenIndex, limit?: number): ThreadRow[] {
   const { database, columns } = index;
   const column = (name: string, fallback: string): string => (columns.has(name) ? `"${name}"` : fallback);
   const ordering = columns.has("updated_at") ? "updated_at" : columns.has("updated_at_ms") ? "updated_at_ms" : "created_at";
@@ -119,7 +117,7 @@ function selectThreads(index: OpenIndex, limit: number): ThreadRow[] {
     + " FROM threads"
     + (where.length ? ` WHERE ${where.join(" AND ")}` : "")
     + ` ORDER BY ${ordering} DESC LIMIT ?`;
-  const rows = database.prepare(sql).all(Math.min(MAX_INDEX_ROWS, Math.max(1, limit))) as unknown as Array<Record<string, unknown>>;
+  const rows = database.prepare(sql).all(limit === undefined ? -1 : Math.max(1, limit)) as unknown as Array<Record<string, unknown>>;
   return rows.map((row) => ({
     id: text(row.id) ?? "",
     title: text(row.title) ?? "",
@@ -141,20 +139,20 @@ function selectThreads(index: OpenIndex, limit: number): ThreadRow[] {
  * a row that fails on open is worse than no row at all. This probe runs only for the page that was read (one stat per row) and does
  * not affect the query itself.</p>
  *
+ * @param limit Picker page size. Group sync omits this to include older indexed tasks.
  * @returns Session list; null when the index database cannot be read, and the caller falls back to the file scan.
  */
-export async function listCodexIndexSessions(adapter: SourceAdapter, limit: number): Promise<LocalSession[] | null> {
+export async function listCodexIndexSessions(adapter: SourceAdapter, limit?: number): Promise<LocalSession[] | null> {
   const sessionsRoot = adapter.descriptor.dataPath;
   const codexHome = dirname(sessionsRoot);
-  const index = await openIndex(codexHome);
+  const index = openIndex(codexHome);
   if (!index) return null;
   try {
     const rows = selectThreads(index, limit);
-    const codexHome = dirname(sessionsRoot);
     const grouper = createSessionGrouper(adapter);
     const sessions: LocalSession[] = [];
     for (const row of rows) {
-      if (sessions.length >= limit) break;
+      if (limit !== undefined && sessions.length >= limit) break;
       const file = existingSessionFile(codexHome, sessionsRoot, row.rolloutPath);
       if (!file) continue;
       const updatedAt = isoTime(row.updatedAtMs, row.updatedAt);
@@ -203,7 +201,7 @@ export async function codexSessionFileFor(
   if (!conversationId.trim()) return null;
   const sessionsRoot = adapter.descriptor.dataPath;
   const codexHome = dirname(sessionsRoot);
-  const index = await openIndex(codexHome);
+  const index = openIndex(codexHome);
   if (!index) return null;
   try {
     if (!index.columns.has("rollout_path")) return null;
@@ -215,7 +213,7 @@ export async function codexSessionFileFor(
     const recorded = text(row.rollout_path);
     if (isUserArchived(index, conversationId, recorded)) return { blocked: "userArchived" };
     const located = existingSessionFile(codexHome, sessionsRoot, recorded);
-    // The directory is only needed when reading through decompression: a plain path already carries the cwd from `session_meta`.
+    // Use the same directory for direct rollout reads and the indexed list.
     return located && hasCwd ? { ...located, workspacePath: text(row.cwd) } : located;
   } catch {
     return null;
