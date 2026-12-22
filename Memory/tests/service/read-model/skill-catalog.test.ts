@@ -4,9 +4,10 @@ import { join } from "node:path";
 import { createHash, randomUUID } from "node:crypto";
 import { afterEach, expect, it, vi } from "vitest";
 import { createMemoryServiceFixture } from "../../fixtures/memory-service-fixture.js";
+import { DEVICE_MEMORY_OWNER } from "../../../src/service/namespace/memory-owner.js";
 import { Repositories } from "../../../src/storage/repositories.js";
 import { SkillCatalog, displayFromRow } from "../../../src/storage/skill-catalog.js";
-import { skillMembers, skillPage, skillPanelResource } from "../../../src/service/read-model/skill-panel.js";
+import { skillCount, skillMembers, skillPage, skillPanelResource } from "../../../src/service/read-model/skill-panel.js";
 import { insertActiveSkillMemoryForTest } from "../../fixtures/evolution-fixture.js";
 import { DEFAULT_MEMMY_CONFIG, type LlmClient } from "../../../src/index.js";
 import { runSkillJob } from "../../../src/service/worker/skill-display.js";
@@ -102,6 +103,87 @@ it("groups before paging, isolates history and mutations, preserves the default 
   expect(new Set([...list().items, ...page.items].map((x) => x.id)).size).toBe(21);
   expect(service.panelOverviewSummary().counts.skills).toBe(21);
 });
+it("classifies the whole PDF group once and keeps its page slot through per-source changes", async () => {
+  const { db, scan, service, completeJson } = setup();
+  const pdf = skill("pdf", "pdf", "Fill in a PDF");
+  const neighbors = Array.from({ length: 22 }, (_, i) => ({
+    ...skill("other-" + i, "other-" + i, "Other " + i),
+    modifiedAt: i < 19 ? "2026-12-12T00:00:00.000Z" : "2026-12-08T00:00:00.000Z"
+  }));
+  const codex = scan([pdf, ...neighbors]).skills[0]!.memoryId!;
+  const older = { ...pdf, modifiedAt: "2026-12-01T00:00:00.000Z" };
+  const claude = scan([older], "claude_code").skills[0]!.memoryId!;
+  const cursor = scan([older], "cursor").skills[0]!.memoryId!;
+  const view = async (status: "activated" | "archived") => {
+    const first = PanelBrowsePageSchema.parse(
+      await service.browsePanel({ op: "create", filter: { layer: "Skill", status } }, {})
+    );
+    return async (page = 1) =>
+      PanelBrowsePageSchema.parse(await service.browsePanel({ op: "page", viewId: first.viewId, page }, {}));
+  };
+  const enabled = await view("activated");
+  const disabled = await view("archived");
+  const order = async () => (await enabled()).items!.map((item) => item.id);
+  const all = skillMembers(db.db, {});
+  const initial = await order();
+  expect(initial[19]).toBe(codex);
+  const rest = (await enabled(2)).items!;
+  expect(rest).toHaveLength(3);
+  const filter = { layer: "Skill", sourceAgent: "codex", q: "PDF" } as const;
+  for (const [id, remaining] of [[codex, 2], [claude, 1]] as const) {
+    service.archiveMemory(id, { namespace });
+    expect(await order()).toEqual(initial);
+    expect((await enabled(2)).items).toEqual(rest);
+    expect((await disabled()).total).toBe(0);
+    expect(skillMembers(db.db, {})).toEqual(all);
+    const row = (await enabled()).items![19]!;
+    const copies = row.metadata?.choices as { instance: string; status: string }[];
+    expect(copies).toHaveLength(3);
+    expect(copies.filter((c) => c.status === "activated")).toHaveLength(remaining);
+    expect(copies.find((c) => c.instance === row.metadata?.openInstance)?.status).toBe("activated");
+    const scoped = service.panelItems({ ...filter, status: "activated" });
+    expect(scoped.total).toBe(1);
+    expect(scoped.items[0]?.id).toBe(codex);
+    expect(scoped.items[0]?.metadata?.choices).toHaveLength(3);
+    expect(scoped.items[0]?.metadata?.openInstance).toBe(scoped.items[0]?.metadata?.instance);
+    expect(service.panelItems({ ...filter, status: "archived" }).total).toBe(0);
+    expect(skillCount(db.db, { ...filter, status: "archived" })).toBe(0);
+  }
+  service.archiveMemory(cursor, { namespace });
+  expect((await enabled()).total).toBe(22);
+  expect(await disabled()).toMatchObject({ total: 1, items: [{ id: codex }] });
+  expect(skillCount(db.db, { ...filter, status: "archived" })).toBe(1);
+  expect(skillMembers(db.db, {})).toEqual(all);
+  service.reactivateSkill(cursor, { namespace });
+  expect((await disabled()).total).toBe(0);
+  expect(await order()).toEqual(initial);
+  const reopened = await view("activated");
+  expect((await reopened()).total).toBe(23);
+  expect((await reopened()).items![19]!.metadata?.choices).toHaveLength(3);
+  expect(completeJson).not.toHaveBeenCalled();
+});
+
+it("derives tab membership only from readable copies and keeps pending distinct from disabled", () => {
+  const { db, scan } = setup();
+  const pdf = skill("pdf", "pdf", "Fill in a PDF");
+  const first = scan([pdf]).skills[0]!.memoryId!;
+  const second = scan([pdf], "cursor").skills[0]!.memoryId!;
+  const totals = () => (["activated", "resolving", "archived"] as const).map((status) =>
+    skillCount(db.db, { status, namespace: { ...namespace, userId: DEVICE_MEMORY_OWNER }, sourceAgent: "codex" }));
+  const set = db.db.prepare("UPDATE skill_instances SET status=? WHERE current_id=?");
+  set.run("archived", first);
+  set.run("resolving", second);
+  expect(totals()).toEqual([0, 1, 0]);
+  set.run("activated", second);
+  expect(totals()).toEqual([1, 0, 0]);
+  db.db.prepare("INSERT INTO skill_dirty VALUES (?)").run(second);
+  expect(totals()).toEqual([0, 0, 1]);
+  const ids = skillMembers(db.db, { status: "archived" });
+  expect(skillPage(db.db, ids, { status: "archived" })[0]?.metadata?.choices).toHaveLength(1);
+  expect(skillPage(db.db, ids, { status: "activated" })).toEqual([]);
+  expect(skillCount(db.db, { namespace: { ...namespace, userId: "unrelated" } })).toBe(0);
+});
+
 it.each(["report", ""])(
   "recognizes complete moves, never publishes ambiguous partial duplicates, and preserves copies separately (%s)",
   async (name) => {
