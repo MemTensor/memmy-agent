@@ -10,6 +10,7 @@ import { fileURLToPath, pathToFileURL } from "node:url";
 import { spawn, spawnSync } from "node:child_process";
 import { loadMemmyConfig } from "../config/index.js";
 import { MEMORY_PROTOCOL_VERSION, MEMORY_SERVICE_VERSION } from "../version.js";
+import { inspectServiceLockOwner } from "../server/service-lock-ownership.js";
 
 const DEFAULT_RELEASES_URL = "https://github.com/MemTensor/memmy-agent/releases";
 const INSTALL_LOCK_TIMEOUT_MS = 15_000;
@@ -446,20 +447,24 @@ function runtimeStateDirectory(home: string, pointer?: InstalledRuntimePointer):
 
 async function waitForServiceOwnerExit(serviceHome: string): Promise<void> {
   const deadline = Date.now() + SERVICE_STOP_TIMEOUT_MS;
+  const lockPath = join(serviceHome, "service.lock");
   while (true) {
-    const lock = await readJsonFile<{ pid?: number }>(join(serviceHome, "service.lock"));
-    if (!lock || (Number.isInteger(lock.pid) && !isProcessAlive(lock.pid!))) return;
+    const verdict = await inspectServiceLockOwner({
+      lockPath,
+      serviceHome,
+      expectedProtocolVersion: MEMORY_PROTOCOL_VERSION
+    });
+    if (verdict.reason === "incompatible-protocol") {
+      throw new Error(`Memory service at ${verdict.endpoint} runs protocol ${String(verdict.observedProtocolVersion)}, expected ${MEMORY_PROTOCOL_VERSION}; stop it before activating another runtime`);
+    }
+    // A pid reused by an unrelated process leaves a stale lock: the owner is gone.
+    if (verdict.ownership === "gone" || verdict.reason === "pid-reused") return;
+    // "ours" covers a live service, the window before the HTTP listener binds, and
+    // the shutdown window where HTTP is already closed but the lock is still held.
+    // "lock-replaced" means another installer wrote a new lock while we probed.
+    // None of these may be treated as an exit.
     if (Date.now() >= deadline) throw new Error("Memory service still owns its storage; stop it before activating another runtime");
     await new Promise((resolveDelay) => setTimeout(resolveDelay, 50));
-  }
-}
-
-function isProcessAlive(pid: number): boolean {
-  try {
-    process.kill(pid, 0);
-    return true;
-  } catch (error) {
-    return isNodeError(error) && error.code === "EPERM";
   }
 }
 
@@ -841,7 +846,7 @@ function registerAndStartUserService(home: string, serviceHome: string, start = 
   if (process.platform === "linux") {
     const unitPath = join(homedir(), ".config", "systemd", "user", "memmy-memory.service");
     mkdirSyncForLifecycle(dirname(unitPath));
-    writeFileSyncForLifecycle(unitPath, `[Unit]\nDescription=Memmy Memory Service\nAfter=network.target\n\n[Service]\nType=simple\nExecStart=${systemdEscape(launcher)}\nRestart=on-failure\nRestartSec=2\nStandardOutput=append:${join(logs, "service.log")}\nStandardError=append:${join(logs, "service-error.log")}\n\n[Install]\nWantedBy=default.target\n`);
+    writeFileSyncForLifecycle(unitPath, `[Unit]\nDescription=Memmy Memory Service\nAfter=network.target\nStartLimitIntervalSec=60s\nStartLimitBurst=5\n\n[Service]\nType=simple\nExecStart=${systemdEscape(launcher)}\nRestart=on-failure\nRestartSec=2\nStandardOutput=append:${join(logs, "service.log")}\nStandardError=append:${join(logs, "service-error.log")}\n\n[Install]\nWantedBy=default.target\n`);
     runLifecycle("systemctl", ["--user", "daemon-reload"]);
     runLifecycle("systemctl", ["--user", "enable", "--now", "memmy-memory.service"]);
     return;

@@ -378,6 +378,60 @@ describe("standalone Memory runtime installer", () => {
     await expect(install).resolves.toMatchObject({ buildId: "a".repeat(64) });
   });
 
+  it("keeps waiting during shutdown when HTTP is closed but service.lock is still owned", async () => {
+    const root = tempRoot();
+    const home = join(root, "home");
+    const flags = { home, skipServiceRegistration: true, skipHealthCheck: true, agents: [] };
+    await installMemoryRuntime({ ...flags, runtimeDirectory: createRuntimeDirectory(root, "2.1.3") });
+    const before = await currentInstalledRuntime(home);
+    const state = join(home, "memory-service");
+    const lockPath = join(state, "service.lock");
+    writeFileSync(lockPath, JSON.stringify({ pid: process.pid, host: "127.0.0.1", port: 18960, protocolVersion: 1 }));
+    writeFileSync(join(state, "runtime.json"), JSON.stringify({ pid: process.pid, protocolVersion: 1, status: "ready" }));
+    const fetchSpy = vi.spyOn(globalThis, "fetch").mockRejectedValue(new Error("ECONNREFUSED"));
+    const install = installMemoryRuntime({ ...flags,
+      runtimeDirectory: createRuntimeDirectory(root, "2.1.3", { buildId: "a".repeat(64), schemaVersion: 9 })
+    });
+    try {
+      await new Promise((resolve) => setTimeout(resolve, 700));
+      expect(await currentInstalledRuntime(home)).toEqual(before);
+      expect(existsSync(lockPath)).toBe(true);
+    } finally {
+      rmSync(lockPath);
+      fetchSpy.mockRestore();
+    }
+    await expect(install).resolves.toMatchObject({ buildId: "a".repeat(64) });
+  });
+
+  it("stops waiting promptly when a stale service.lock pid was reused", async () => {
+    const root = tempRoot();
+    const home = join(root, "home");
+    const flags = { home, skipServiceRegistration: true, skipHealthCheck: true, agents: [] };
+    await installMemoryRuntime({ ...flags, runtimeDirectory: createRuntimeDirectory(root, "2.1.3") });
+    const lockPath = join(home, "memory-service/service.lock");
+    writeFileSync(lockPath, JSON.stringify({ pid: process.pid, host: "127.0.0.1", port: 18960, protocolVersion: 1 }));
+    const stale = new Date(Date.now() - 10_000);
+    utimesSync(lockPath, stale, stale);
+    const fetchSpy = vi.spyOn(globalThis, "fetch").mockRejectedValue(new Error("ECONNREFUSED"));
+    try {
+      const started = Date.now();
+      await expect(installMemoryRuntime({ ...flags,
+        runtimeDirectory: createRuntimeDirectory(root, "2.1.3", { buildId: "a".repeat(64), schemaVersion: 9 })
+      })).resolves.toMatchObject({ buildId: "a".repeat(64) });
+      expect(Date.now() - started).toBeLessThan(4_000);
+    } finally {
+      fetchSpy.mockRestore();
+    }
+  });
+
+  it("includes restart-rate limits in the generated memory systemd unit", () => {
+    const source = readFileSync(new URL("../src/cli/runtime-installer.ts", import.meta.url), "utf8");
+    const unit = source.match(/writeFileSyncForLifecycle\(unitPath, `\[Unit\][\s\S]*?`\)/)?.[0] ?? "";
+    expect(unit).toContain("StartLimitIntervalSec=60s");
+    expect(unit).toContain("StartLimitBurst=5");
+    expect(unit).toContain("Restart=on-failure");
+  });
+
   it("rechecks the installed version after waiting for another installer", async () => {
     const root = tempRoot();
     const home = join(root, "home");

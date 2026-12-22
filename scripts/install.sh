@@ -274,7 +274,9 @@ mkdir -p "$SYSTEMD_USER_DIR"
 MEMORY_UNIT_TEMP="$SYSTEMD_USER_DIR/.memmy-memory.service.$$"
 {
   printf '[Unit]\n'
-  printf 'Description=Memmy Memory Service\n\n'
+  printf 'Description=Memmy Memory Service\n'
+  printf 'StartLimitIntervalSec=60s\n'
+  printf 'StartLimitBurst=5\n\n'
   printf '[Service]\n'
   printf 'Type=simple\n'
   printf 'Environment=%s\n' "$(systemd_quote "MEMMY_HOME=$MEMMY_HOME_DIR")"
