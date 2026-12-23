@@ -131,8 +131,14 @@ export class SkillRecall {
     for (const [id, original] of this.versions) {
       const row = byId.get(id);
       if (!this.live.isSkillSnapshotAuthorized(original, row, connections)) this.denied.add(id);
-      if (this.permissions.has(id) && row?.version !== original.version && row?.memoryValue === original.memoryValue && !row?.properties.internal_info.superseded_by_skill_id
-        && this.permissions.get(id) !== this.live.skillRevision(id,true)) this.denied.add(id);
+      // Supersession can strip the old body. Its installation still records an
+      // intervening withdrawal even when the successor is already authorized.
+      const prior = this.permissions.get(id);
+      if (prior && prior !== "null" && row && row.version !== original.version &&
+          !(row.deletedAt && row.properties.internal_info.deleted_current === true)) {
+        const permission = this.live.skillRevision(id, true);
+        if (permission !== "null" && permission !== prior) this.denied.add(id);
+      }
       // Do not write back a stale or already scrubbed body to logs or a replay cache.
       if (!row || row.deletedAt || row.status !== original.status || row.version !== original.version
         || row.memoryValue !== original.memoryValue || this.denied.has(id)) this.changed.add(id);
