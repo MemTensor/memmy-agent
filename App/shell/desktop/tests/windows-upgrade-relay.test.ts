@@ -444,6 +444,38 @@ describeOnWindows("Windows upgrade relay", () => {
     expect(log).toContain("source installDir crosses a reparse point");
   }, 15_000);
 
+  it("blocks on detached source and target processes without closing a sibling installation", async () => {
+    const root = await mkdtemp(join(tmpdir(), "memmy-install-guard-"));
+    temporaryDirectories.push(root);
+    const dirs = ["Memmy old", "Memmy", "Memmy other"].map((dir) => join(root, dir));
+    const start = async (dir: string) => {
+      await mkdir(dir, { recursive: true });
+      const exe = join(dir, "Memmy.exe");
+      await copyFile(join(process.env.SystemRoot ?? "C:\\Windows", "System32", "PING.EXE"), exe);
+      const child = spawn(exe, ["127.0.0.1", "-n", "60"], { windowsHide: true, stdio: "ignore" });
+      helperProcesses.push(child);
+      await new Promise<void>((resolve, reject) => {
+        child.once("spawn", resolve);
+        child.once("error", reject);
+      });
+      return child;
+    };
+    const [old, current, sibling] = await Promise.all(dirs.map(start));
+    const guard = (...args: string[]) => execFile("powershell.exe", [
+      "-NoProfile", "-NonInteractive", "-ExecutionPolicy", "Bypass",
+      "-File", join(dirname(relayScriptPath), "MemmyWindowsInstallGuard.ps1"),
+      "-SourceDir", dirs[0]!, "-TargetDir", dirs[1]!, ...args
+    ], { windowsHide: true });
+    await expect(guard("-CheckOnly")).rejects.toMatchObject({ code: 10 });
+    expect(old!.exitCode).toBeNull();
+    expect(current!.exitCode).toBeNull();
+    await guard("-GraceSeconds", "0");
+    expect(old!.exitCode).not.toBeNull();
+    expect(current!.exitCode).not.toBeNull();
+    await guard("-CheckOnly");
+    expect(sibling!.exitCode).toBeNull();
+  }, 40_000);
+
   it("waits for the running source installation before relocating", async () => {
     const fixture = await createRelayFixture(0, { relocate: true });
     const pingPath = join(process.env.SystemRoot ?? "C:\\Windows", "System32", "PING.EXE");
