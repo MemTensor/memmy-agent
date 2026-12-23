@@ -11,7 +11,7 @@ type Account = { id: string; credential: string };
 type Due = { account: string; project: string; submission: string; linked_conversation: string | null };
 const DELIVERY_WORKERS = 8;
 const LEGACY_UNKNOWN_CHECKS = 3;
-type Submission = { session: Session & { turn_id: string }; body: Data; link?: { groupId: string | null } };
+type Submission = { session: Session & { turn_id: string }; body: Data; link?: { groupId: string | null; recovery?: boolean } };
 type LinkedSessionAccess = (project: string, credential: string,
   identity: { sourceId: string; conversationId: string; groupId: string | null }) => Promise<"linked" | "paused" | "unlinked">;
 const error = (code: string, message: string) => Object.assign(new Error(message), { code });
@@ -19,7 +19,9 @@ const codeOf = (e: unknown) => e instanceof Error && "code" in e ? String(e.code
 const hash = (value: unknown) => createHash("sha256").update(JSON.stringify(value)).digest("hex");
 const rows = (value: unknown) => records.parse(value ?? []);
 const PROJECT_GROUPS = ["topics", "decisions", "experiences", "timelines", "episodes", "messages"] as const;
-const conversationId = (s: Session) => s.conversation_id.startsWith(s.source + ":") ? s.conversation_id : s.source + ":" + s.conversation_id;
+export const conversationId = (s: Session) => s.conversation_id.startsWith(s.source + ":") ? s.conversation_id : s.source + ":" + s.conversation_id;
+const accepted = (receipt?: Data) => Boolean(receipt?.task_id) || receipt?.status === "completed" || receipt?.status === "running";
+const stopDelivery = (receipt?: Data) => accepted(receipt) || Boolean(receipt?.requires_review) || receipt?.error === "input_token_limit_exceeded";
 const segment = (id: string) => {
   if (id === "." || id === "..") throw error("invalid_argument", "Invalid resource ID");
   return encodeURIComponent(id);
@@ -300,7 +302,7 @@ export class ProjectMemoryService {
 
   /** Persist the whole snapshot in chat order before the first request can reach MemOS. */
   async queueLinkedTurns(project: string, credential: string, session: Session, turns: readonly LinkedMemoryTurn[],
-    groupId: string | null): Promise<boolean> {
+    groupId: string | null, rejectedOnly = false): Promise<boolean> {
     const account = this.account();
     if (account.credential !== credential || this.localOnly()) return false;
     const link = { groupId };
@@ -328,27 +330,38 @@ export class ProjectMemoryService {
         // Never append new fragments to an accepted or uncertain original.
         const original = existing.get(account.id, envelope.submission_id, project);
         const receipt = original && JSON.parse(String(original.result));
-        if (original?.pending || receipt?.task_id || receipt?.requires_review) continue;
+        if (original?.pending || stopDelivery(receipt)) continue;
         const messages = projectMessages(s, linkedMessages(turn, start));
         const reply = messages.at(-1);
         if (!messages.some(message => message.role === "user") || reply?.role !== "assistant"
           || !reply.content || reply.tool_calls?.length) continue;
         const batches = linkedBatches(envelope, messages.filter(message => message.role !== "tool" || message.content),
           turn.images, tokenizer);
+        if (batches.length > 1 && receipt?.status === "acceptance_unknown") continue;
         const partId = (index: number) => hash([envelope.submission_id, "part", index]);
-        // An edited transcript must not re-submit an already split turn as a new whole.
-        if (batches.length === 1 && existing.get(account.id, partId(0), project)) continue;
+        // A split snapshot was persisted atomically. A new split boundary must
+        // never turn a previously delivered part into a fresh submission.
+        const split = existing.get(account.id, partId(0), project);
+        if (batches.length === 1 && split) continue;
         for (const [i, batch] of batches.entries()) {
           const body = { ...envelope, messages: batch };
-          if (batches.length > 1) body.submission_id = partId(i);
-          else if (receipt?.error === "invalid_argument" && original?.digest !== hash(body)) {
+          if (batches.length > 1) {
+            body.submission_id = partId(i);
+            if (split && !existing.get(account.id, body.submission_id, project)) continue;
+          } else if (receipt?.error === "invalid_argument" && original?.digest !== hash(body)) {
             // The old text-only payload was definitively rejected. A corrected
             // file reference or multimodal payload needs a fresh idempotency key.
             body.submission_id = hash([envelope.submission_id, "corrected", hash(body)]);
           }
-          this.queueSubmission(account, project, { session: s, link, body });
+          this.queueSubmission(account, project, { session: s, link, body }, rejectedOnly || receipt?.retry_rejected === 1);
         }
       }
+      // If the turn disappeared or its payload changed we cannot prove which
+      // content this receipt covers. Keep it for review without a recurring scan.
+      this.db.prepare(`UPDATE project_memory_submissions
+        SET result=json_set(json_remove(result, '$.retry_rejected'), '$.requires_review', json('true'))
+        WHERE account=? AND project=? AND linked_conversation=?
+          AND json_valid(result) AND json_extract(result, '$.retry_rejected')=1`).run(account.id, project, conversation);
       this.db.exec("COMMIT");
     } catch (e) {
       this.db.exec("ROLLBACK");
@@ -414,18 +427,34 @@ export class ProjectMemoryService {
     return this.sendSubmission(a, project, submission, true);
   }
 
-  private queueSubmission(a: Account, project: string, request: Submission): string {
+  private queueSubmission(a: Account, project: string, request: Submission, rejectedOnly = false): string {
     const { session, body, link } = request;
     const submission = String(body.submission_id);
     const key = [a.id, submission, project];
     const digest = hash(body);
-    const stored = this.db.prepare("SELECT digest,result,request FROM project_memory_submissions WHERE account=? AND submission=? AND project=?").get(...key);
+    const stored = this.db.prepare("SELECT digest,result,request,linked_conversation FROM project_memory_submissions WHERE account=? AND submission=? AND project=?").get(...key);
     const previous: Data | undefined = stored ? JSON.parse(String(stored.result)) : undefined;
+    if (stored && stored.digest !== digest) {
+      if (link) return submission;
+      throw error("conflict", "Submission ID already used with different messages");
+    }
+    if (stopDelivery(previous)) return submission;
+    // Unlinking removes pending bodies. Relinking an uncertain turn can only
+    // restore the original payload for a fresh receipt check.
+    if (link && (previous?.retry_rejected === 1 || (!rejectedOnly && previous?.status === "acceptance_unknown"))) {
+      if (!stored || stored.request || stored.linked_conversation !== conversationId(session)) return submission;
+      // Consume the upgrade marker and persist the lookup requirement together.
+      // A crash or lost response must resume with GET under the original key.
+      this.db.prepare(`UPDATE project_memory_submissions SET request=?, result=?, attempts=0, retry_at=0
+        WHERE account=? AND submission=? AND project=? AND request IS NULL`).run(
+        JSON.stringify({ ...request, link: { ...link, recovery: true } }),
+        previous.status === "acceptance_unknown" ? String(stored.result)
+          : JSON.stringify({ project_id: project, submission_id: submission, status: "acceptance_unknown" }), ...key);
+      return submission;
+    }
     // An associated session can be rescanned while its original snapshot is still in flight.
-    if (link && (stored?.request || previous?.task_id || previous?.requires_review
-      || (stored?.digest === digest && ["invalid_argument", "conflict"].includes(String(previous?.error))))) return submission;
-    if (stored && stored.digest !== digest) throw error("conflict", "Submission ID already used with different messages");
-    if (previous?.task_id) return submission;
+    if (link && (rejectedOnly || stored?.request
+      || ["invalid_argument", "conflict"].includes(String(previous?.error)))) return submission;
     this.db.prepare(`INSERT INTO project_memory_submissions(account,submission,project,digest,result,request,retry_at,linked_conversation)
       VALUES(?,?,?,?,?,?,?,?) ON CONFLICT(account,submission,project) DO UPDATE SET request=excluded.request,
       retry_at=excluded.retry_at,linked_conversation=excluded.linked_conversation WHERE project_memory_submissions.request IS NULL`)
@@ -442,11 +471,16 @@ export class ProjectMemoryService {
     const stored = this.db.prepare("SELECT result,request,attempts FROM project_memory_submissions WHERE account=? AND submission=? AND project=?").get(...key)!;
     const previous: Data = JSON.parse(String(stored.result));
     if (!stored.request) return Promise.resolve(previous);
+    if (stopDelivery(previous)) {
+      // A legacy row can still have a pending request alongside a final receipt.
+      this.db.prepare("UPDATE project_memory_submissions SET request=NULL,retry_at=NULL WHERE account=? AND submission=? AND project=?").run(...key);
+      return Promise.resolve(previous);
+    }
     const { session, body, link } = JSON.parse(String(stored.request)) as Submission;
     const unknown = { project_id: project, submission_id: submission, status: "acceptance_unknown" };
     const save = (result: Data) => {
       const row = { ...result, project_id: project, submission_id: submission };
-      const retry = !result.requires_review && (result.status === "acceptance_unknown"
+      const retry = !stopDelivery(result) && (result.status === "acceptance_unknown"
         || result.error === "rate_limited" || (Boolean(link) && result.error === "unauthorized"));
       const delay = Math.min(300_000, 5_000 * 2 ** Math.min(6, Number(stored.attempts)));
       this.db.prepare("UPDATE project_memory_submissions SET result=?, attempts=attempts+1, retry_at=CASE WHEN request IS NULL THEN NULL ELSE ? END, request=CASE WHEN ? THEN request ELSE NULL END WHERE account=? AND submission=? AND project=?")
@@ -488,12 +522,20 @@ export class ProjectMemoryService {
       return false;
     };
     const run = async () => {
-      let lookingUp = previous.status === "acceptance_unknown";
+      let lookingUp = previous.status === "acceptance_unknown" || link?.recovery === true;
       try {
         if (lookingUp) {
           if (!await authorized()) return unknown;
           const status = await this.request(a, "submissions/" + segment(submission) + "?project_id=" + segment(project));
-          if (status.task_id) return save(status);
+          if (((link?.recovery || status.project_id != null) && status.project_id !== project)
+            || ((link?.recovery || status.submission_id != null) && status.submission_id !== submission)) {
+            return save({ ...unknown, requires_review: true });
+          }
+          if (accepted(status)) return save(status);
+          if (status.requires_review || (status.status === "not_accepted" && status.in_flight === true)
+            || (link?.recovery && status.status !== "not_accepted" && status.status !== "acceptance_unknown")) {
+            return save({ ...unknown, requires_review: true });
+          }
           if (status.status !== "not_accepted") return unresolved(status, true);
           lookingUp = false;
         }
@@ -507,12 +549,15 @@ export class ProjectMemoryService {
           ? { ...message, id: hash(message.id).slice(0, 32) }
           : message);
         const result = await this.request(a, "add", { ...body, messages });
-        return result.task_id ? save(result) : unresolved(result, false);
+        return accepted(result) ? save(result) : unresolved(result, false);
       } catch (e) {
         const code = codeOf(e);
-        if (lookingUp) return save(previous);
+        if (lookingUp) {
+          if (link?.recovery && (code === "not_found" || code === "forbidden")) return save({ ...unknown, requires_review: true });
+          return save(previous);
+        }
         if (code === "conflict" && !link) { save({ status: "failed", error: code }); throw e; }
-        if (["invalid_argument", "unauthorized", "forbidden", "not_found", "conflict", "rate_limited"].includes(code)) {
+        if (["invalid_argument", "input_token_limit_exceeded", "unauthorized", "forbidden", "not_found", "conflict", "rate_limited"].includes(code)) {
           return save({ status: "failed", error: code });
         }
         return save(unknown);

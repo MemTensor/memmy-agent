@@ -194,6 +194,10 @@ export class EvaluationProjectMemoryWriter {
     } catch {
       throw failed();
     }
+    if (payload?.code === 40305) {
+      throw new MemoryServiceError("invalid_argument",
+        "Local memory was saved. Project memory input exceeds the token limit (40305). Shorten or split the input before retrying.", 413);
+    }
     if (!response.ok || payload?.code !== 0) throw failed(`HTTP ${response.status}`);
     const data = payload.data as Row | undefined;
     const taskId = string(data?.task_id).trim();

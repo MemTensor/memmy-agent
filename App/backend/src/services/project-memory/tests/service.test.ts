@@ -5,6 +5,7 @@ import { DatabaseSync } from "node:sqlite";
 import { afterEach, beforeEach, expect, it, vi } from "vitest";
 import { projectMemoryTestApp } from "../../../tests/project-memory-app.js";
 import { readCollaborationWorkspaces } from "../collaboration-workspaces.js";
+import { LinkedProjectMemory } from "../linked-sessions.js";
 import { ProjectMemoryService } from "../service.js";
 
 const schema = ["0031-project-memory.sql", "0032-project-memory-workspace-roots.sql", "0033-project-memory-references.sql",
@@ -601,7 +602,7 @@ it("counts only explicit unknown receipts from old gateways and never resends an
   expect(gateway.mock.calls.map(call => call[1])).toEqual(["POST", "GET", "GET", "GET", "GET", "POST"]);
 });
 
-it.each(["invalid_argument", "conflict"])("releases a rejected turn (%s) and skips it on rescan", async code => {
+it.each(["invalid_argument", "conflict", "input_token_limit_exceeded"])("releases a rejected turn (%s) and skips it on rescan", async code => {
   await stageLinked("failed");
   gateway.mockRejectedValueOnce(Object.assign(new Error(code), { code }));
   await svc.retryPending();
@@ -610,6 +611,191 @@ it.each(["invalid_argument", "conflict"])("releases a rejected turn (%s) and ski
   await stageLinked("failed");
   await dueNow();
   expect(gateway).toHaveBeenCalledTimes(2);
+});
+
+function migrateRejections() {
+  db.exec(readFileSync(new URL("../../../infrastructure/app-state-store/migrations/0037-project-memory-recheck-rejections.sql", import.meta.url), "utf8"));
+}
+
+const rejected = () => Object.assign(new Error("rejected"), { code: "invalid_argument" });
+
+it("stops a legacy 503 retry loop on the first explicit token-limit response and drains the next turn", async () => {
+  await stageLinked("token-budget");
+  gateway.mockRejectedValueOnce(new Error("old gateway returned 503"))
+    .mockResolvedValueOnce({ status: "not_accepted" })
+    .mockRejectedValueOnce(Object.assign(new Error("40305"), { code: "input_token_limit_exceeded" }));
+  await svc.retryPending();
+  await dueNow();
+  migrateRejections();
+  await stageLinked("token-budget");
+  await dueNow();
+  expect(gateway.mock.calls.map(call => call[1])).toEqual(["POST", "GET", "POST", "POST"]);
+  expect(linkedResults()[0]).toMatchObject({ status: "failed", error: "input_token_limit_exceeded" });
+  expect(linkedResults()[1].task_id).toBeTruthy();
+  expect(db.prepare("SELECT count(*) n FROM project_memory_submissions WHERE request IS NOT NULL").get()?.n).toBe(0);
+});
+
+it("discards stale queued bodies alongside accepted or protected receipts and never retries a conflict", async () => {
+  await stageLinked("stale", 6);
+  db.exec(`UPDATE project_memory_submissions SET result='{"status":"completed","memory_ids":[]}' WHERE rowid=1;
+    UPDATE project_memory_submissions SET result='{"status":"failed","task_id":"accepted","error":"invalid_argument"}' WHERE rowid=2;
+    UPDATE project_memory_submissions SET result='{"status":"acceptance_unknown","requires_review":true}' WHERE rowid=3;
+    UPDATE project_memory_submissions SET result='{"status":"failed","error":"conflict"}', request=NULL,retry_at=NULL WHERE rowid=4;
+    UPDATE project_memory_submissions SET result='{"status":"failed","error":"invalid_argument","task_id":"sent"}',request=NULL,retry_at=NULL WHERE rowid=5;
+    UPDATE project_memory_submissions SET result='{"status":"failed","error":"invalid_argument","requires_review":true}',request=NULL,retry_at=NULL WHERE rowid=6`);
+  migrateRejections();
+  await dueNow();
+  await stageLinked("stale", 6);
+  await dueNow();
+  expect(gateway).not.toHaveBeenCalled();
+  expect(linkedResults().some(row => row.retry_rejected)).toBe(false);
+  expect(db.prepare("SELECT count(*) n FROM project_memory_submissions WHERE request IS NOT NULL").get()?.n).toBe(0);
+});
+
+it("recovers a rejected image from an unchanged, still-linked session once without replaying its successful siblings", async () => {
+  db.exec(readFileSync(new URL("../../../infrastructure/app-state-store/migrations/0035-project-memory-linked-projects.sql", import.meta.url), "utf8"));
+  const sessions = ["image", "other"].map(conversationId => ({
+    sourceId: "codex", conversationId, updatedAt: "2026-12-23T03:35:00Z", group: null
+  }));
+  let linked = true;
+  const turn = (id: string, images?: string[]) => ({ projectMemory: { id, images, messages: [
+    { role: "user", content: "Question " + id }, { role: "assistant", content: "Done" }
+  ] } });
+  const turns = [turn("1", [png.image_url.url]), turn("2")];
+  const readMany = vi.fn().mockImplementation(async ({ conversationIds }) => ({
+    sessions: sessions.filter(s => conversationIds.includes(s.conversationId)).map(s => ({
+      ...s, turns: s.conversationId === "image" ? turns : [turn("3")]
+    }))
+  }));
+  const sync = new LinkedProjectMemory({
+    db, memory: svc, reader: { available: vi.fn(), read: vi.fn(), readMany },
+    collab: { listLocalSessions: vi.fn().mockResolvedValue({ sessions }),
+      getLinks: async () => ({ groups: [], sessions: linked ? sessions : [] }) },
+    getCollabAccount: () => ({ accountId: "alice", credential: "bearer-alice" }),
+    agentAccess: async () => ({ granted: true, disabledAgents: [] })
+  });
+  await sync.save("A");
+  await sync.sync();
+  gateway.mockImplementation(async (_auth, _method, _path, body) => {
+    if (body.conversation_id === "codex:other") return { task_id: "other" };
+    if (JSON.stringify(body.messages).includes(png.image_url.url)) throw rejected();
+    return { status: "completed", task_id: "already-done", memory_views: { project: { memory_ids: [] } } };
+  });
+  await svc.retryPending();
+  const original = gateway.mock.calls[0]![3];
+  expect(original.messages[0].content).toContainEqual(png);
+  expect(linkedResults()[0].error).toBe("invalid_argument");
+  expect(db.prepare("SELECT count(*) n FROM project_memory_submissions WHERE request IS NOT NULL").get()?.n).toBe(0);
+  migrateRejections();
+  gateway.mockClear();
+  readMany.mockClear();
+  linked = false;
+  await sync.sync();
+  expect(readMany).not.toHaveBeenCalled();
+  linked = true;
+  turns.push(turn("unseen"));
+  await sync.sync();
+  expect(readMany).toHaveBeenCalledWith(expect.objectContaining({ conversationIds: ["image"] }));
+  gateway.mockResolvedValueOnce({ project_id: "A", submission_id: original.submission_id, status: "not_accepted" })
+    .mockResolvedValueOnce({ task_id: "image-recovered", status: "running" });
+  await Promise.all([svc.retryPending(), svc.retryPending()]);
+  await sync.sync();
+  await dueNow();
+  expect(readMany).toHaveBeenCalledTimes(1);
+  expect(gateway.mock.calls.map(call => call[2])).toEqual([`submissions/${original.submission_id}?project_id=A`, "add"]);
+  expect(gateway.mock.calls[1]![3]).toEqual(original);
+  expect(linkedResults().map(row => row.task_id)).toEqual(["image-recovered", "already-done", "other"]);
+});
+
+it("only restores the exact rejected part of a split turn and consumes the marker even on another rejection", async () => {
+  svc.setLinkedSessionAccess(async () => "linked");
+  const stage = () => svc.queueLinkedTurns("A", "bearer-alice", origin, [{ id: "split", messages: [
+    { role: "user", content: "question" }, { role: "assistant", content: " word".repeat(45_000) }
+  ] }], null);
+  await stage();
+  gateway.mockResolvedValueOnce({ task_id: "accepted-but-failed", status: "failed" }).mockRejectedValueOnce(rejected());
+  await svc.retryPending();
+  expect(gateway.mock.calls.length).toBeGreaterThan(2);
+  const original = gateway.mock.calls[1]![3];
+  migrateRejections();
+  gateway.mockClear().mockResolvedValueOnce({ project_id: "A", submission_id: original.submission_id, status: "not_accepted" })
+    .mockRejectedValueOnce(rejected());
+  await stage();
+  await dueNow();
+  await stage();
+  await dueNow();
+  expect(gateway.mock.calls.map(call => call[1])).toEqual(["GET", "POST"]);
+  expect(gateway.mock.calls[1]![3]).toEqual(original);
+  expect(linkedResults()[0].task_id).toBe("accepted-but-failed");
+  expect(linkedResults()[1]).toMatchObject({ status: "failed", error: "invalid_argument" });
+});
+
+it("reconciles historical receipts after a restart, including a lost reply, without a second Add", async () => {
+  await stageLinked("restart");
+  gateway.mockRejectedValueOnce(rejected()).mockRejectedValueOnce(rejected());
+  await svc.retryPending();
+  const [first, second] = linkedResults();
+  migrateRejections();
+  await stageLinked("restart");
+  const reboot = () => {
+    svc = new ProjectMemoryService(db, () => ({ id: "alice", credential: "bearer-alice" }), { projectMemory: gateway });
+    svc.setLinkedSessionAccess(async () => "linked");
+  };
+  reboot();
+  gateway.mockClear().mockRejectedValueOnce(new Error("offline"))
+    .mockResolvedValueOnce({ ...first, task_id: "existing", status: "completed" })
+    .mockResolvedValueOnce({ ...second, status: "not_accepted" })
+    .mockRejectedValueOnce(new Error("lost Add response"))
+    .mockResolvedValueOnce({ ...second, task_id: "recovered", status: "running" });
+  await dueNow();
+  expect(gateway.mock.calls.map(call => call[1])).toEqual(["GET"]);
+  await dueNow();
+  reboot();
+  await dueNow();
+  await stageLinked("restart");
+  await dueNow();
+  expect(gateway.mock.calls.map(call => call[1])).toEqual(["GET", "GET", "GET", "POST", "GET"]);
+  expect(gateway.mock.calls[3]![3].submission_id).toBe(second.submission_id);
+  expect(linkedResults().map(row => row.task_id)).toEqual(["existing", "recovered"]);
+});
+
+it("rechecks permission between recovery lookup and Add, and reconciles again after relinking", async () => {
+  await stageLinked("permission", 1);
+  gateway.mockRejectedValueOnce(rejected());
+  await svc.retryPending();
+  const { project_id, submission_id } = linkedResults()[0];
+  migrateRejections();
+  await stageLinked("permission", 1);
+  gateway.mockClear().mockImplementationOnce(async () => {
+    svc.setLinkedSessionAccess(async () => "unlinked");
+    return { project_id, submission_id, status: "not_accepted" };
+  });
+  await dueNow();
+  expect(db.prepare("SELECT request FROM project_memory_submissions").get()?.request).toBeNull();
+  gateway.mockResolvedValueOnce({ project_id, submission_id, status: "running", task_id: "already-accepted" });
+  await stageLinked("permission", 1);
+  await dueNow();
+  expect(gateway.mock.calls.map(call => call[1])).toEqual(["GET", "GET"]);
+  expect(linkedResults()[0].task_id).toBe("already-accepted");
+});
+
+it("never posts mismatched, ambiguous, retired or changed historical submissions", async () => {
+  await stageLinked("uncertain", 5);
+  for (let i = 0; i < 5; i++) gateway.mockRejectedValueOnce(rejected());
+  await svc.retryPending();
+  const [, second] = linkedResults();
+  migrateRejections();
+  db.exec("UPDATE project_memory_submissions SET digest='different' WHERE rowid=5");
+  gateway.mockClear().mockResolvedValueOnce({ ...second, status: "not_accepted" })
+    .mockResolvedValueOnce({ ...second, status: "acceptance_unknown", in_flight: false })
+    .mockRejectedValueOnce(Object.assign(new Error("retired"), { code: "not_found" }))
+    .mockResolvedValueOnce({ status: "not_accepted" });
+  await stageLinked("uncertain", 5);
+  await dueNow();
+  await stageLinked("uncertain", 5);
+  await dueNow();
+  expect(gateway.mock.calls.map(call => call[1])).toEqual(["GET", "GET", "GET", "GET"]);
+  expect(linkedResults().every(row => row.requires_review)).toBe(true);
 });
 
 it("backs off a rate-limited turn and retries it in place even after not_accepted", async () => {

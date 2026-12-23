@@ -5,7 +5,7 @@ import { z } from "zod";
 import { MAX_READ_MANY, type LocalSessionReader } from "../../adapters/outbound/agent-source/session-reference/local-session-reader.js";
 import { linkedSessionKeys, sessionKey, type CollabLinks, type CollabService, type LinkCandidate } from "../collab-service.js";
 import { id } from "./contracts.js";
-import type { ProjectMemoryService } from "./service.js";
+import { conversationId, type ProjectMemoryService } from "./service.js";
 
 const selectionSchema = z.object({
   groups: z.array(z.object({ sourceId: z.string(), groupId: z.string(), excluded: z.array(z.string()) })),
@@ -144,10 +144,19 @@ export class LinkedProjectMemory {
       const indexed = useCodex ? await reader.indexedCodexSessions?.() : null;
       const sessions = indexed ? [...recent.filter(s => s.sourceId !== "codex"), ...indexed.values()] : recent;
       const candidates = new Map<string, string[]>();
+      const rejected = new Set(db.prepare(`SELECT DISTINCT linked_conversation FROM project_memory_submissions
+        WHERE account=? AND project=? AND json_valid(result) AND json_extract(result, '$.retry_rejected')=1`)
+        .all(account, project).map(item => item.linked_conversation));
+      const rejectedOnly = new Set<string>();
       for (const session of sessions) {
         const identity = { ...session, groupId: session.group?.id ?? null };
-        if (access.disabledAgents.includes(session.sourceId) || checkpoints[sessionKey(session)] === session.updatedAt
-          || !selected(selection, identity) || !selected(links, identity)) continue;
+        if (access.disabledAgents.includes(session.sourceId)) continue;
+        const key = sessionKey(session);
+        if (checkpoints[key] === session.updatedAt) {
+          if (!rejected.size || !rejected.has(conversationId({ source: session.sourceId, conversation_id: session.conversationId }))) continue;
+          rejectedOnly.add(key);
+        }
+        if (!selected(selection, identity) || !selected(links, identity)) continue;
         const ids = candidates.get(session.sourceId) ?? [];
         ids.push(session.conversationId);
         candidates.set(session.sourceId, ids);
@@ -159,7 +168,7 @@ export class LinkedProjectMemory {
             for (const session of batch.sessions) {
               const turns = session.turns.flatMap(turn => turn.projectMemory ? [turn.projectMemory] : []);
               if (await memory.queueLinkedTurns(project, credential, { source, conversation_id: session.conversationId },
-                turns, session.group?.id ?? null)) {
+                turns, session.group?.id ?? null, rejectedOnly.has(sessionKey(session)))) {
                 // Codex's index timestamps can differ from the last event in the rollout.
                 checkpoints[sessionKey(session)] = source === "codex"
                   ? indexed?.get(session.conversationId)?.updatedAt ?? session.updatedAt : session.updatedAt;
