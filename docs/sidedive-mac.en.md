@@ -1,0 +1,94 @@
+# Running Memmy SideDive on macOS
+
+[Overview](../README.md) · [中文使用说明](sky-dive-mac.md) · [Experimental branch](https://github.com/MemTensor/memmy-agent/tree/sidedive-experimental)
+
+## First launch
+
+Follow [Run from source](../README.md#run-from-source) on an unlocked Mac. Close private windows and start with a blank test document.
+
+- `node scripts/internal/mac/sky-dive-local.mjs --build` compiles the workspaces, agent and Swift helper. Leave the terminal open while Memmy runs. Quit Memmy to return to the prompt.
+- For later runs, double-click **启动 Memmy SideDive.command**. You can close the terminal once it reports that Memmy has started. Quit the development app and rerun the command with `--build` after changing code, branch or edition.
+- Set `MEMMY_APP_EDITION=intl` in the root `.env` for email sign-in, or `cn` for phone sign-in. A shell export takes precedence. Both editions use the same development profile. Sign out before changing editions.
+- Sign in or configure your own model during Memmy setup. Open **SideDive** in the sidebar to choose a model for computer control. Later, use the same page to change the shortcut, speed and panel position.
+
+## Models and speech
+
+[Models and costs](../README.md#models-and-costs) lists the four ways to connect. The third card has separate options for Memmy Cloud and a custom model.
+
+- **Local Codex**. Install and sign in to Codex separately. After you select this option, Memmy uses the local Codex executable to check sign-in and try a realtime connection with a blank image. The check does not read the desktop or microphone. Signing in alone does not guarantee access to `sd-fast`. Compatibility depends on your installed client and service access. This repository does not redistribute Codex.
+- **Qwen Omni**. Select **Use my own model**, then Qwen Omni Realtime. Supply a realtime model ID such as `qwen3.8-omni-flash-realtime`, the WebSocket endpoint and a key for the same region. This model handles speech directly.
+- **Memmy Cloud**. Sign in to use the configured task model and speech service. The model version and credit usage depend on the service configuration.
+- **OpenAI-compatible model**. Use a Chat Completions endpoint that accepts images and streams responses. Reuse compatible realtime transcription settings or configure them separately. One example for mainland China is `qwen3-asr-flash-realtime` at `wss://dashscope.aliyuncs.com/api-ws/v1/realtime`. Match the endpoint and key to your region. A file-only transcription API cannot accept this live stream.
+
+## Permissions and stopping
+
+![SideDive asks for Screen Recording, device control and microphone access on first use](media/sidedive/permissions-en.png)
+
+*Check the status on your own Mac. System labels and permission scopes vary by version.*
+
+**Screen Recording** lets SideDive see the current screen. **Device control** lets it use the keyboard and mouse. **Microphone** access enables spoken instructions. You can leave Computer History off.
+
+1. Follow the prompt into System Settings. If two apps are named Memmy, press **⌘ ⇧ G** in Finder and open `~/Library/Application Support/Memmy Development/` to locate the source build. macOS can request separate grants for this app and `/Applications/Memmy.app`.
+2. Review the scope shown by macOS. You may need to enable a switch or add the running app. On macOS 27.3.x, this implementation requires control across the Mac and all apps, including keyboard and mouse input. The system may ask you to confirm broad capabilities, including data access and keystroke recording. Stop setup if that scope is unsuitable.
+3. Restart Memmy if requested. Return to SideDive and select **Check again**. When you open the panel, the app checks locally that it can read a frame. If the screen is unavailable, verify the running app, screen lock and permissions before retrying.
+
+Press **⌘ D** to switch between speech and typing. Press **Esc twice** to stop a task. Close the panel to end the session. Check the target window for actions already sent to the system. Stopping cannot undo an edit or retract a sent message. To revoke access, quit the app and disable its permissions in System Settings.
+
+## Data and cleanup
+
+| Data | What happens |
+| --- | --- |
+| Screen and instructions | The selected service receives relevant screen images and instructions. Other displays may be visible. |
+| Speech | The remote realtime services used by Local Codex and Omni can receive raw audio. With separate transcription, the speech provider receives audio and the task model sees text and screen images. |
+| Conversation and preferences | The development app keeps local text records by account. Memmy memory receives text, summaries or preferences. SideDive recordings, screen images and mouse paths are excluded from this memory input. Processing and retrieval can use remote models. Relevant excerpts can be included in the current task. |
+| Custom keys | The source launcher encrypts settings with a key in the development profile. Treat the entire profile as sensitive. Packaged builds use Electron's OS-backed storage. |
+
+Opening a configured SideDive page or panel can start a preference lookup. Spoken task summaries can miss a number or name, and a lookup can finish after a task starts. Changing models leaves the account's saved memories in place.
+
+- In Memmy's memory sources, review the **Clear memory database** dialog before confirming. This affects the local memory database, import deduplication cache and sync progress for more than the current task. It does not remove account, model or key settings.
+- To start with a fresh development profile, quit the source app and move `~/Library/Application Support/Memmy Sky Dive Local/` to a secure backup location. The next launch creates a new profile. Keep the old folder private. It can contain settings, login state, text records and developer recordings.
+- Stopping a task or clearing local records cannot recall data already sent to a service. Revoke any keys you no longer need with the provider.
+
+## Development and checks
+
+| Code | Responsibilities |
+| --- | --- |
+| [Desktop page](../App/frontend/desktop/src/pages/sky-dive-page.tsx) | Onboarding, model choice, permissions and settings |
+| [Main process](../App/shell/desktop/src/main/sky-dive/) | Panel, speech, screen capture, annotations, actions and interruption |
+| [Provider adapters](../App/shell/desktop/src/main/sky-dive-memmy/) | Codex, Omni, cloud, custom models and transcription |
+| [Memory service](../App/backend/src/services/sky-dive-memory.ts) | Look up preferences and save task summaries |
+| [Native helper](../App/native-computer-use/) | Capture, input, permission checks and focus handling |
+| [Distribution checks](../App/shell/desktop/sky-dive-distribution.cjs) | Verify required files and remove development recording and diagnostic writers |
+
+Source paths retain the internal name `sky-dive`. After building, run these checks from the repository root. Swift unit tests require the full Xcode installation with XCTest.
+
+```bash
+npm exec -w @memmy/desktop -- vitest run sky-dive
+npm exec -w @memmy/frontend-desktop -- vitest run sky-dive
+npm exec -w @memmy/backend -- vitest run sky-dive-memory
+npm run test:packaging-guards
+node scripts/internal/mac/check-sky-dive.mjs
+swift test --package-path App/native-computer-use
+```
+
+After launching the source build once, run `node scripts/internal/mac/check-memmy-permissions.mjs --local --agent --frames` to display three test colors per monitor. Keep the desktop unlocked. `verified` means the capture and device control checks passed. Check for `microphone` set to `granted` separately. This test makes no model calls. Confirm actual input in a test app too.
+
+### Optional diagnostics
+
+Diagnostics and developer recording are off by default. Quit the development app, then run one of the following commands. Enable recording only in a test environment where everyone involved has consented and no private material is visible or audible.
+
+```bash
+MEMMY_SKY_DIVE_DIAGNOSTICS=1 node scripts/internal/mac/sky-dive-local.mjs
+MEMMY_SKY_DIVE_RECORDING_TOOLS=1 node scripts/internal/mac/sky-dive-local.mjs
+```
+
+The diagnostic log is `logs/sky-dive-diagnostics.jsonl` under the development profile. With recording enabled, showing the panel records all displays and the pointer. While listening, it also saves microphone audio. Close the panel to stop recording. Files are under `developer-recordings/`. If you previously opted in through `developer-recording.enabled`, set its contents to `0` and restart. Set `MEMMY_SKY_DIVE_RECORDING_TOOLS=0` to disable recording for one launch.
+
+### Troubleshooting
+
+- **No SideDive entry.** Check `git branch --show-current` and finish the main Memmy setup. Rebuild with `--build` if files are missing.
+- **Connection failure.** Verify sign-in, quota, model ID, endpoint and speech settings. A task stays with its selected provider.
+- **Input goes to another window.** Stop the task and try the same step in a blank document on one display. Then repeat on the second display. Check where the text went and whether the app received it more than once.
+- **Frontend tests report unavailable localStorage.** On Node.js 25 with experimental Web Storage enabled, set `NODE_OPTIONS=--no-experimental-webstorage` for the test command.
+
+When [reporting a problem](https://github.com/MemTensor/memmy-agent/issues), include the branch, output of `git rev-parse --short HEAD`, OS version, model, steps and observed result. Remove personal details, keys, sign-in data, paths and private screen content.

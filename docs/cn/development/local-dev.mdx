@@ -3,12 +3,14 @@ title: 本地开发与打包
 icon: Package
 ---
 
+在 Mac 上体验 SideDive 实验版，建议先看[独立开发目录的启动步骤](https://github.com/MemTensor/memmy-agent/blob/sidedive-experimental/README.zh-CN.md)。下文介绍完整的 Memmy 开发环境。
+
 ## 一键启动
 
 三步即可跑起来：
 
 ```bash
-git clone https://github.com/MemTensor/memmy-agent.git && cd memmy-agent
+git clone --single-branch --branch sidedive-experimental https://github.com/MemTensor/memmy-agent.git && cd memmy-agent
 cp .env.example .env         # 已预填云服务地址，开箱即用
 bash scripts/dev-start.sh    # 装依赖 → 构建 → 起全套服务
 ```
@@ -24,6 +26,14 @@ bash scripts/dev-start.sh    # 装依赖 → 构建 → 起全套服务
 Linux CLI 安装器另有门槛：只接受 Node.js 22.23.4 及以上的 22.x、24.22.1 及以上的 24.x，或 26.12.1 及以上的 26.x。其他主版本会被拒绝。这个检查只在 `scripts/install.sh` 里，不改变上面的本地开发要求。
 
 根目录 workspace 包括 `Migrations`、`AgentSourceCore`、`Knowledge`、`Memory`、`App/backend/local-api-contracts`、`App/backend`、`App/frontend/*`、`App/shell/desktop/interface`、`App/shell/*`。
+
+## macOS 权限
+
+在 macOS 14 及以上版本使用 SideDive 前，请安装包含 Swift 的 Xcode 命令行工具。`bash scripts/dev-start.sh` 和 `npm run dev:desktop` 会启动同一个 **Memmy**。在系统设置中为它开启屏幕录制、设备控制（辅助功能）和麦克风权限。macOS 27.3.x 需要允许控制整台 Mac 和所有 App。
+
+如果同时装了下载版，在访达按 **⌘ ⇧ G**，输入 `~/Library/Application Support/Memmy Development/` 找到源码版的 `Memmy.app`。下载版常用的路径是 `/Applications/Memmy.app`。两个版本的签名不同，macOS 可能分别要求授权。
+
+首次启动后，在仓库根目录运行 `node scripts/internal/mac/check-memmy-permissions.mjs --agent --frames`，可以核对取画和电脑操作进程的权限，并在每块屏幕上检查三次颜色变化。检查不会保存截图、访问麦克风或连接模型。看到 `status` 为 `verified`，表示屏幕录制、设备控制和画面检查通过。请另行确认 `microphone` 为 `granted`。
 
 ## 常用命令
 
