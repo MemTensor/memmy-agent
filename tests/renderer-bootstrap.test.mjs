@@ -71,6 +71,13 @@ function writeRealReactFixture({ duplicate = false, catchRenderError = false } =
 // The child probe has its own 15-second deadline; allow it to finish and report
 // the expected rejection before the outer test times out on a busy build host.
 describe('production renderer bootstrap guard', { timeout: 20_000 }, () => {
+  it('keeps startup styles free of remote stylesheet imports', () => {
+    const stylesheet = new URL('../App/frontend/desktop/src/prototype-utilities.css', import.meta.url);
+    const css = readFileSync(stylesheet, 'utf8');
+    const remoteImport = css.match(/@import\s+(?:url\(\s*)?["']?(?:https?:)?\/\//i);
+    expect(remoteImport?.[0]).toBeUndefined();
+  });
+
   it.each(['darwin', 'win32'])('executes real production React startup with one shared dispatcher on %s', platform => {
     const result = verify(writeRealReactFixture(), platform);
     expect(result.status).toBe(0);
