@@ -275,27 +275,73 @@ describe("SourcesSubPage memory service recovery", () => {
     expect(container.querySelector('button[aria-label="继续"]')).not.toBeNull();
   });
 
-  it("offers a single-source retry after a skill-only failure and dismisses feedback independently", async () => {
+  it("keeps skill-only sources out of the list across global rescans and dismisses only the visible warning", async () => {
     const clients = createClients(async () => healthy);
-    const source = { builtin: true, sourceId: "deepseek_harness", displayName: "DeepSeek Harness", available: false,
-      dataPath: "/fixture", status: "not_connected" as const, messageCount: 0, lastScannedAt: null };
-    clients.agentSources.listSources = vi.fn(async () => [source]);
+    const sources = ["Codex", "Cursor", "DeepSeek Harness", "WorkBuddy"].map((displayName, index) => ({
+      builtin: true, sourceId: displayName.toLowerCase().replace(" ", "_"), displayName, available: index >= 2,
+      dataPath: "/fixture", status: "not_connected" as const, messageCount: 0, lastScannedAt: index === 3 ? "2026-10-21" : null
+    }));
+    clients.agentSources.listSources = vi.fn(async () => sources);
     clients.config.updateOnboarding = vi.fn(async () => ({} as never));
-    const start = vi.fn(async () => ({ jobId: "retry" }));
+    const start = vi.fn(async () => ({ jobId: "next" }));
     clients.agentSources.startScan = start;
     await render(clients);
-    const completion = { jobId: "completed", sourceId: "all", succeeded: false, results: [{
-      sourceId: source.sourceId, discoveredConversations: 0, emittedMessages: 0, skipped: 0, errors: [], errorCount: 12,
+    const result = (sourceId: string, failed: number) => ({
+      sourceId, discoveredConversations: 0, emittedMessages: 0, skipped: 0, errors: [], errorCount: failed,
       skills: { checked: 0, imported: 0, created: 0, updated: 0, unchanged: 0, skipped: 0, format: 0, restricted: 0,
-        unknown: 0, failed: 12, reason: "busy" as const }
-    }] };
-    await act(async () => stateApi.dispatch(appActions.agentSourceScanCompleted(completion)));
-    await act(async () => stateApi.dispatch(appActions.agentSourceScanCompletionExpired(completion.jobId)));
-    expect(container.textContent).toContain("数据库繁忙，DeepSeek Harness 的 12 个技能未能保存");
-    const retry = [...container.querySelectorAll("button")].find(button => button.textContent === "重试");
-    expect(retry?.disabled).toBe(false);
-    await act(async () => retry!.click());
-    expect(start).toHaveBeenCalledWith(expect.objectContaining({ sourceId: source.sourceId }));
+        unknown: 0, failed, reason: "read" as const }
+    });
+    const finish = async (jobId: string, codex: number, cursor: number) => {
+      await act(async () => stateApi.dispatch(appActions.agentSourceScanCompleted({
+        jobId, sourceId: "all", succeeded: !(codex || cursor), results: [result("codex", codex), result("cursor", cursor)]
+      })));
+      const rows = [...container.querySelectorAll("article")];
+      expect(rows).toHaveLength(2);
+      expect(rows[0]?.textContent).toContain("DeepSeek Harness");
+      expect(rows[0]?.textContent).toContain("首次扫描");
+      expect(rows[1]?.textContent).toContain("WorkBuddy");
+      expect(rows[1]?.textContent).toContain("同步新增");
+      expect([...container.querySelectorAll("button")].some(button => button.textContent === "重试")).toBe(false);
+    };
+    const alert = () => container.querySelector(".skill-sync-warning .banner__body")?.textContent;
+    await finish("initial", 1, 1);
+    await act(async () => stateApi.dispatch(appActions.agentSourceScanCompletionExpired("initial")));
+    expect(alert()).toBe("对话已同步。Codex 和 Cursor 的部分技能文件访问异常，未能同步。");
+    const global = () => [...container.querySelectorAll("button")].find(button => button.textContent?.trim() === "同步新增")!;
+    await act(async () => global().click());
+    expect(start).toHaveBeenCalledWith(expect.objectContaining({ sourceId: "all" }));
+    expect(alert()).toContain("Codex 和 Cursor");
+    await finish("next", 0, 1);
+    expect(alert()).toBe("对话已同步。Cursor 的部分技能文件访问异常，未能同步。");
+    await act(async () => container.querySelector<HTMLButtonElement>(".skill-sync-warning .banner__dismiss")!.click());
+    await finish("next", 0, 1);
+    expect(alert()).toBeUndefined();
+    expect(container.querySelector(".banner-success")).toBeNull();
+    await finish("new-failure", 0, 2);
+    expect(alert()).toContain("Cursor");
+    await finish("recovered", 0, 0);
+    expect(alert()).toBeUndefined();
+    expect(container.querySelector(".banner-success")).not.toBeNull();
+  });
+
+  it("keeps unavailable installed sources removable and scan-disabled even with skill errors", async () => {
+    const clients = createClients(async () => healthy);
+    clients.agentSources.listSources = vi.fn(async () => [{
+      builtin: true, sourceId: "codex", displayName: "Codex", available: false, dataPath: "/fixture",
+      status: "plugin_installed" as const, messageCount: 0, lastScannedAt: null
+    }]);
+    await render(clients);
+    await act(async () => stateApi.dispatch(appActions.agentSourceScanCompleted({
+      jobId: "failed", sourceId: "codex", succeeded: false, results: [{
+        sourceId: "codex", discoveredConversations: 0, emittedMessages: 0, skipped: 0, errors: [], errorCount: 1,
+        skills: { checked: 0, imported: 0, created: 0, updated: 0, unchanged: 0, skipped: 0, format: 0, restricted: 0,
+          unknown: 0, failed: 1, reason: "busy" }
+      }]
+    })));
+    const buttons = [...container.querySelectorAll<HTMLButtonElement>("article button")];
+    expect(buttons.find(button => button.textContent?.includes("移除 Hook"))?.disabled).toBe(false);
+    expect(buttons.find(button => button.textContent?.includes("首次扫描"))?.disabled).toBe(true);
+    expect(container.querySelector("article")?.textContent).toContain("未检测到");
   });
 
   it("does not overlap probes while a health request is still pending", async () => {

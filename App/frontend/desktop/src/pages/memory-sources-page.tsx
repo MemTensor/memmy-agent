@@ -32,7 +32,8 @@ import { useAppState } from "../state/app-state.js";
 import { writePendingFirstEncounterTaskLaunch } from "./first-encounter-task-launch.js";
 import { AGENT_SOURCE_LOGOS } from "./agent-source-logos.js";
 import { formatAgentSourceScanRequestError } from "./agent-source-scan-error.js";
-import { canRetrySource, describeSync, describeSyncResult, syncSteps } from "./agent-source-sync-feedback.js";
+import "./memory-source-sync.css";
+import { describeSkillWarning, describeSync, describeSyncResult, syncSteps } from "./agent-source-sync-feedback.js";
 import { startAgentSourceScan } from "./memory-source-scan.js";
 import { clearMemoryPanelCache } from "./memory/memory-panel-cache.js";
 import {
@@ -174,8 +175,9 @@ export function MemorySourcesContent(props: MemorySourcesContentProps = {}) {
   const hasDeterminateScanProgress = sync.percent !== null;
   const feedback = !showScanProgress && !startup.blocked ? state.agentSources.scanFeedback : null;
   const result = feedback ? describeSyncResult(feedback, state.agentSources.items, t) : null;
-  const retryable = new Set(feedback?.results?.filter(canRetrySource).map(item => item.sourceId));
-  const visibleSources = visibleAgentSources(state.agentSources.items, retryable);
+  const skillWarning = !startup.blocked && !memoryUnavailable && !memoryServiceBusy && !state.agentSources.memoryServiceRestarting
+    ? describeSkillWarning(state.agentSources.skillIssues, state.agentSources.items, t) : null;
+  const visibleSources = visibleAgentSources(state.agentSources.items);
   const connectedNames = new Set(visibleSources.map((source) => source.displayName.trim().toLocaleLowerCase()));
   const scannableSources = state.agentSources.items.filter((source) => source.available);
   const memoryServiceAddress = formatMemoryServiceAddress(clients?.runtimeConfig.memory?.baseUrl);
@@ -698,7 +700,9 @@ export function MemorySourcesContent(props: MemorySourcesContentProps = {}) {
         runSourceAction(clients.agentSources.uninstallSkill(source.sourceId), source);
         return;
       case "delete_source":
-        runSourceAction(clients.agentSources.removeSource(source.sourceId), source);
+        runSourceAction(clients.agentSources.removeSource(source.sourceId).then(() => {
+          dispatch({ type: "agentSources/sourceRemoved", sourceId: source.sourceId });
+        }), source);
         return;
     }
   }
@@ -947,7 +951,14 @@ export function MemorySourcesContent(props: MemorySourcesContentProps = {}) {
       {!startup.blocked && !memoryUnavailable && state.agentSources.scanUnavailable?.code === "memory_scan_upgrade_required" &&
         <Banner tone="danger">{t("memory.scanUpgradeRequired")}</Banner>}
       {!startup.blocked && !memoryUnavailable && state.agentSources.error && <Banner tone="danger">{state.agentSources.error}</Banner>}
-      {result && !memoryUnavailable && (
+      {skillWarning && (
+        <div className="skill-sync-warning">
+          <Banner tone="warning" onDismiss={() => dispatch({ type: "agentSources/skillIssuesDismissed" })} dismissLabel={t("common.close")}>
+            {skillWarning}
+          </Banner>
+        </div>
+      )}
+      {result && !memoryUnavailable && (!skillWarning || result.tone === "warning") && (
         <Banner tone={result.tone} onDismiss={() => dispatch({ type: "agentSources/scanFeedbackDismissed" })} dismissLabel={t("common.close")}>
           {result.lines.map((line, index) => <div key={index}>{line}</div>)}
         </Banner>
@@ -992,8 +1003,7 @@ export function MemorySourcesContent(props: MemorySourcesContentProps = {}) {
           );
           const connectionAction = resolveAgentSourceConnectionAction(source);
           const connectionActionDisabled = isAgentSourceConnectionActionDisabled(source, connectionAction);
-          const retry = retryable.has(source.sourceId);
-          const sourceScanDisabled = isScanning || scanStopped || scanCancelling || scanControlBusy || sourceScanButtonState === "completed" || (!source.available && !retry);
+          const sourceScanDisabled = isScanning || scanCancelling || scanControlBusy || sourceScanButtonState === "completed" || !source.available;
           const managedSyncReady = !source.builtin && source.syncReady === true;
           const managedSyncButtonState = resolveManagedAgentSourceSyncButtonState(
             source.sourceId,
@@ -1028,12 +1038,12 @@ export function MemorySourcesContent(props: MemorySourcesContentProps = {}) {
                     />
                     <ActionBtn
                       icon={<RefreshCw size={13} />}
-                      label={retry ? t("memory.sync.retry") : t(sourceScanButtonState === "completed" ? "memory.syncCompleted" : source.lastScannedAt ? "memory.syncNew" : "memory.firstScan")}
+                      label={t(sourceScanButtonState === "completed" ? "memory.syncCompleted" : source.lastScannedAt ? "memory.syncNew" : "memory.firstScan")}
                       onClick={() => scanSources(source.sourceId)}
                       disabled={sourceScanDisabled}
                       busy={sourceScanButtonState === "running"}
                       completed={sourceScanButtonState === "completed"}
-                      title={!source.available && !retry ? t("memory.agentNotDetectedScanHint", { agent: source.displayName }) : undefined}
+                      title={!source.available ? t("memory.agentNotDetectedScanHint", { agent: source.displayName }) : undefined}
                     />
                   </>
                 ) : (
@@ -1527,9 +1537,9 @@ function SourceStatusBadge(props: { source: Pick<AgentSourceView, "sourceId" | "
 const NATIVE_PLUGIN_AGENT_SOURCE_IDS = new Set(["antigravity", "opencode", "openclaw", "hermes", "deepseek_harness"]);
 const HOOK_AGENT_SOURCE_IDS = new Set(["codex", "claude_code", "cursor"]);
 
-export function visibleAgentSources<T extends Pick<AgentSourceView, "builtin" | "available" | "dataPath" | "status"> & { sourceId?: string }>(sources: readonly T[], retryable?: ReadonlySet<string>): T[] {
+export function visibleAgentSources<T extends Pick<AgentSourceView, "builtin" | "available" | "dataPath" | "status">>(sources: readonly T[]): T[] {
   return sources.filter((source) => source.builtin
-    ? source.available || retryable?.has(source.sourceId ?? "") || source.status === "skill_installed" || source.status === "plugin_installed"
+    ? source.available || source.status === "skill_installed" || source.status === "plugin_installed"
     : source.dataPath !== MANAGED_AGENT_DISCOVERY_PENDING_DATA_PATH
   );
 }

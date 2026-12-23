@@ -1,0 +1,14 @@
+.skill-sync-warning .banner {
+  align-items: center;
+  color: color-mix(in srgb, var(--color-icon-ember) 54%, var(--color-text-ink));
+}
+
+.skill-sync-warning .banner__body {
+  padding-top: 0;
+  white-space: normal;
+  overflow-wrap: anywhere;
+}
+
+.skill-sync-warning .banner__dismiss {
+  margin-block: 0;
+}

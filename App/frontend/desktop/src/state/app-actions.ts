@@ -132,6 +132,8 @@ export type AppAction =
   | { type: "agentSources/scanCancelFailed"; message: string }
   | { type: "agentSources/scanCompleted"; scan?: AgentSourceScanFinished }
   | { type: "agentSources/scanFeedbackDismissed" }
+  | { type: "agentSources/skillIssuesDismissed" }
+  | { type: "agentSources/sourceRemoved"; sourceId: string }
   | { type: "agentSources/scanCompletionExpired"; jobId: string; attemptId?: string }
   | { type: "scanPreferences/updated"; preferences: Partial<ScanPreferences> }
   | { type: "preferredMode/updated"; preferredMode: PreferredMode }

@@ -1,6 +1,7 @@
-import type { AgentSourceView, ScanResult } from "@memmy/local-api-contracts";
+import type { AgentSourceView } from "@memmy/local-api-contracts";
 import type { AgentSourceScanCompletion, AgentSourceScanProgress } from "../state/app-actions.js";
 import type { AgentSourceScanErrorTranslator } from "./agent-source-scan-error.js";
+import { hasSkillIssue, type SkillSyncIssue } from "../state/skill-sync-issues.js";
 import { agentSourceDisplayName } from "./agent-source-logos.js";
 
 type Translate = AgentSourceScanErrorTranslator;
@@ -61,65 +62,51 @@ export function describeSync(
   return { step, title: t("memory.sync.stage", { step, title }), body: agent + " · " + body, percent };
 }
 
-export function canRetrySource(result: ScanResult) {
-  return Boolean(
-    result.skills?.failed ||
-    (result.conversationErrorCount ?? (result.skills ? 0 : (result.errorCount ?? result.errors.length)))
+function incomplete({ skills }: SkillSyncIssue) {
+  const details = skills.failures;
+  if (details?.busy || details?.write || details?.history || details?.catalog) return true;
+  return !details?.read && skills.failed > 0 && skills.reason !== "read";
+}
+
+/** Keep the actual reasons intact. Only the banner collapses C > A > B. */
+export function describeSkillWarning(issues: readonly SkillSyncIssue[], sources: Sources, t: Translate) {
+  const visible = issues.filter(issue => !issue.dismissed);
+  if (!visible.length) return null;
+  const order = new Map(sources.map((source, index) => [source.sourceId, index]));
+  const rank = (id: string) => order.get(id) ?? sources.length;
+  visible.sort((a, b) => Number(incomplete(b)) - Number(incomplete(a)) ||
+    rank(a.sourceId) - rank(b.sourceId) || a.sourceId.localeCompare(b.sourceId));
+  const retryLater = incomplete(visible[0]!);
+  const files = visible.some(({ skills }) => skills.format > 0 || skills.unknown > 0);
+  const first = name(visible[0]!.sourceId, sources, t);
+  const agent = visible.length === 1 ? first : t(
+    visible.length === 2 ? "memory.sync.pair" : retryLater ? "memory.sync.group" : "memory.sync.fileGroup",
+    { first, second: name(visible[1]!.sourceId, sources, t), count: visible.length }
   );
+  return t(retryLater ? "memory.sync.incomplete" : files ? "memory.sync.fileIssue" : "memory.sync.accessIssue", { agent });
 }
 
 export function describeSyncResult(completion: AgentSourceScanCompletion, sources: Sources, t: Translate) {
   if (completion.status === "cancelled") return { tone: "info" as const, lines: [t("memory.sync.stopped")] };
   const results = completion.results ?? [];
   const lines: string[] = [];
-  let successful = 0;
+  let skillFailure = false;
   let synced = 0;
   let messages = 0;
   for (const result of results) {
     const agent = name(result.sourceId, sources, t);
     const skills = result.skills;
-    const before = lines.length;
     messages += result.emittedMessages;
     synced += skills?.imported ?? 0;
     const conversationErrors =
       result.conversationErrorCount ?? (skills ? 0 : (result.errorCount ?? result.errors.length));
     if (conversationErrors)
       lines.push(t("memory.sync.conversationFailure", { agent, count: count(conversationErrors) }));
-    if (skills?.failed) {
-      const counts = skills.failures ?? { [skills.reason ?? "write"]: skills.failed };
-      for (const reason of ["read","busy","write","history","catalog"] as const) {
-        const failed = counts[reason];
-        if (failed) lines.push(t(`memory.sync.${reason}`, { agent, count: count(failed) }));
-      }
-    }
-    if (skills?.format) {
-      const values = {
-        agent,
-        count: count(skills.format),
-        synced: count(skills.imported),
-        checked: count(skills.checked),
-        messages: count(result.emittedMessages)
-      };
-      if (results.length === 1 && !canRetrySource(result)) {
-        lines.push(t("memory.sync.format", values), t("memory.sync.formatDetail", values));
-      } else lines.push(t("memory.sync.invalid", values));
-    }
-    if (skills?.unknown) lines.push(t("memory.sync.unknown", { agent, count: count(skills.unknown) }));
-    if (skills?.restricted) lines.push(t("memory.sync.restricted", { agent, count: count(skills.restricted) }));
-    if (before === lines.length) {
-      if (result.errorCount || result.errors.length) lines.push(t("memory.scanSourceFailed", { agent }));
-      else successful++;
-    }
+    if (skills && hasSkillIssue(skills)) skillFailure = true;
+    else if (!conversationErrors && (result.errorCount || result.errors.length)) lines.push(t("memory.scanSourceFailed", { agent }));
   }
-  if (lines.length) {
-    if (successful) lines.push(t(successful === 1 ? "memory.sync.other" : "memory.sync.others", { count: successful }));
-    return {
-      tone: results.some((r) => r.errorCount || r.skills?.unknown || r.skills?.format || canRetrySource(r))
-        ? ("warning" as const)
-        : ("info" as const),
-      lines
-    };
-  }
+  if (lines.length) return { tone: "warning" as const, lines };
+  if (skillFailure) return null;
   if (!completion.succeeded || !results.length) return { tone: "warning" as const, lines: [t("memory.scanFailed")] };
   const agent = name(results[0]!.sourceId, sources, t);
   const key =
