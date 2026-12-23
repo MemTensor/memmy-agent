@@ -643,6 +643,11 @@ export interface SubmittedTask {
   sourcePath?: string;
 }
 
+export interface ExplicitSessionLink extends CollabSessionLink {
+  accountId: string;
+  projectId: string;
+}
+
 export interface CollabService {
   listProjects(): Promise<{
     projects: CollabProject[];
@@ -815,7 +820,7 @@ export interface CollabService {
      * adding another.
      */
     submission?: SubmittedTask;
-  }): Promise<{ text: string; ok?: true }>;
+  }): Promise<{ text: string; ok?: true; linkedSession?: ExplicitSessionLink }>;
   /** Who is in the project and how people join it; owners and admins also get the requests waiting for them. */
   listMembers(projectId: string): Promise<CollabMembers>;
   /**
@@ -3105,22 +3110,30 @@ export function createCollabService(options: CollabServiceOptions): CollabServic
 
       const account = requireAccount();
       const stored = await readLinks(matched.project.id, account.accountId);
+      const identity = { sourceId: session.sourceId, conversationId: session.conversationId };
+      const linkedSession = { accountId: account.accountId, projectId: matched.project.id, ...identity };
       const inProject = sessionInProject(stored, {
-        sourceId: session.sourceId,
-        conversationId: session.conversationId,
+        ...identity,
         groupId: session.group?.id ?? null
       });
       if (inProject) {
         const groupId = session.group?.id ?? "";
         const viaGroup = stored.groups.some((group) =>
           group.sourceId === session.sourceId && group.groupId === groupId && !group.excluded.includes(session.conversationId));
-        return { text: formatAlready(session, matched.project.name, viaGroup) };
+        const explicitlyLinked = stored.sessions.some(link => sessionKey(link) === sessionKey(identity));
+        return {
+          text: formatAlready(session, matched.project.name, viaGroup),
+          ...(explicitlyLinked ? { linkedSession } : {})
+        };
       }
       const saved = await this.saveLinks(matched.project.id, {
         groups: stored.groups,
-        sessions: [...stored.sessions, { sourceId: session.sourceId, conversationId: session.conversationId }]
+        sessions: [...stored.sessions, identity]
       }, { knownSessions: [session] });
-      return { text: formatAdded(session, matched.project.name, (saved.started ?? 0) > 0 || saved.uploaded > 0) };
+      return {
+        text: formatAdded(session, matched.project.name, (saved.started ?? 0) > 0 || saved.uploaded > 0),
+        linkedSession
+      };
     },
 
     async shareCurrentTask(input) {

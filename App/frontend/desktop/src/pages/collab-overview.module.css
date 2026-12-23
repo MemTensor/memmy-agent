@@ -152,17 +152,24 @@
 .small .avatar { width: 20px; height: 20px; font-size: 9.5px; }
 
 /* ---------- 主要事项：每格是一天，深浅只表示当天新增或更新的条目数 ---------- */
-.board { position: relative; margin-top: 4px; }
-.axis, .lane {
+.board {
+  position: relative;
   display: grid;
-  grid-template-columns: minmax(0, 1fr) var(--heat, auto) var(--ppl, 84px);
+  /* Share the participant column across all rows so the widest avatar group reserves its space. */
+  grid-template-columns: minmax(0, 1fr) var(--heat) minmax(84px, max-content);
   column-gap: 20px;
+  margin-top: 4px;
+}
+.axis, .lane {
+  grid-column: 1 / -1;
+  display: grid;
+  grid-template-columns: subgrid;
   align-items: center;
 }
 .axis { height: 26px; padding-left: 10px; }
 .ticks, .cells {
   display: grid;
-  grid-template-columns: repeat(var(--days), 10px);
+  grid-template-columns: repeat(var(--days), minmax(0, 1fr));
   gap: 2px;
 }
 .ticks span {
@@ -206,25 +213,22 @@
   gap: 4px;
   padding-right: 12px;
 }
-.lanePeople small { font-size: 11.5px; }
+.lanePeople small { font-size: 11.5px; white-space: nowrap; }
 
 .cellWrap { position: relative; display: block; }
 .cell {
   display: block;
-  width: 10px;
+  width: 100%;
   height: 22px;
   border-radius: 3px;
   background: color-mix(in srgb, var(--color-border-stone, #cce0db) 22%, white);
-}
-.cell[data-before] {
-  background: repeating-linear-gradient(135deg, color-mix(in srgb, var(--color-border-stone, #cce0db) 40%, white) 0 2px, transparent 2px 5px);
 }
 .cell[data-level="1"] { background: color-mix(in srgb, var(--ov-mint) 30%, white); }
 .cell[data-level="2"] { background: color-mix(in srgb, var(--ov-mint) 50%, white); }
 .cell[data-level="3"] { background: color-mix(in srgb, var(--ov-mint) 78%, white); }
 .cell[data-level="4"] { background: var(--ov-mint-deep); }
 .cell[data-today] { box-shadow: 0 0 0 1.5px var(--ov-paper), 0 0 0 3px color-mix(in srgb, var(--ov-ember) 55%, transparent); }
-.cell:not([data-before]):hover { box-shadow: 0 0 0 1.5px var(--ov-paper), 0 0 0 3px var(--ov-ink-3); }
+.cell:hover { box-shadow: 0 0 0 1.5px var(--ov-paper), 0 0 0 3px var(--ov-ink-3); }
 
 .heatTip {
   position: absolute;
@@ -1012,14 +1016,17 @@
   .hero h2 { font-size: 23px; }
 }
 @container collab-overview (max-width: 670px) {
-  .axis, .lane { column-gap: 10px; grid-template-columns: minmax(0, 1fr) var(--heat, auto) 48px; }
-  .lanePeople .avatar:nth-child(n+3) { display: none; }
+  .board {
+    grid-template-columns: minmax(100px, 1fr) minmax(0, var(--heat)) minmax(84px, max-content);
+    column-gap: 10px;
+  }
   .items { grid-template-columns: minmax(0, 1fr); }
   .heatTip { width: 260px; }
 }
 @container collab-overview (max-width: 475px) {
+  .board { grid-template-columns: minmax(0, 1fr); }
   .axis > span, .lanePeople { display: none; }
-  .axis, .lane { grid-template-columns: minmax(0, 1fr) var(--heat, auto); }
-  .cells { grid-column: 1 / -1; grid-row: 2; }
+  .ticks, .cells { width: min(100%, var(--heat)); }
+  .cells { grid-row: 2; }
   .lane { row-gap: 4px; padding-bottom: 6px; }
 }

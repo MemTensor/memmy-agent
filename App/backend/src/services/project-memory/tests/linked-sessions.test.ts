@@ -4,7 +4,9 @@ import { join } from "node:path";
 import { expect, it, vi } from "vitest";
 import { projectMemoryTestApp } from "../../../tests/project-memory-app.js";
 import { readClaudeSessionFile } from "../../../adapters/outbound/agent-source/session-reference/claude-transcript.js";
+import type { LocalSession, LocalSessionReader } from "../../../adapters/outbound/agent-source/session-reference/local-session-reader.js";
 import { createAppStateStore } from "../../../infrastructure/app-state-store/index.js";
+import type { CollabLinks, CollabService } from "../../collab-service.js";
 import { LinkedProjectMemory } from "../linked-sessions.js";
 import { ProjectMemoryService } from "../service.js";
 
@@ -151,6 +153,86 @@ it("restores the previous memory selection without writing the collaboration lin
     expect(row).toEqual({ project: "project", selection: JSON.stringify(optedIn) });
     expect(readFileSync(join(legacy, "project", "links.json"), "utf8")).toBe(legacyContents);
   } finally {
+    store.close();
+    rmSync(root, { recursive: true, force: true });
+  }
+});
+
+it("registers just the CLI-linked session and submits its history and later turns through the shared scanner", async () => {
+  const root = mkdtempSync(join(tmpdir(), "memmy-cli-linked-memory-"));
+  const store = createAppStateStore({ databasePath: join(root, "app.sqlite") });
+  const sourceId = "claude_code";
+  const accountId = "member";
+  const projectId = "project";
+  function session(conversationId: string, questions: string[]): LocalSession {
+    return {
+      conversationId, sourceId, agentName: "Claude Code", title: conversationId, lastQuestion: questions.at(-1)!,
+      workspacePath: "/repo", group: null, updatedAt: `2026-12-11T02:00:0${questions.length}Z`,
+      turns: questions.map((question, index) => ({
+        question, reply: "Done", steps: [], startedAt: `2026-12-11T02:00:0${index}Z`,
+        projectMemory: { id: String(index), messages: [{ role: "user", content: question }, { role: "assistant", content: "Done" }] }
+      }))
+    };
+  }
+  const picked = { sourceId, conversationId: "picked" };
+  let sessions = [session("saved", ["Saved from the board"]), session("picked", ["Before adding"]),
+    session("other", ["Another linked session"])];
+  const links: CollabLinks = { groups: [], sessions: [{ sourceId, conversationId: "saved" }] };
+  const collab = {
+    getLinks: async () => links,
+    listLocalSessions: async () => ({ sessions: sessions.map(({ turns, ...item }) => ({ ...item, turnCount: turns.length })), refreshing: false }),
+    addCurrentSession: async () => ({ text: "已关联。", linkedSession: { ...picked, projectId, accountId } })
+  } satisfies Pick<CollabService, "getLinks" | "listLocalSessions" | "addCurrentSession">;
+  const readMany = vi.fn<LocalSessionReader["readMany"]>(async ({ conversationIds }) => ({
+    sessions: sessions.filter(item => conversationIds.includes(item.conversationId)), missing: [], unreadable: []
+  }));
+  const writes: unknown[] = [];
+  const memory = new ProjectMemoryService(store.db, () => ({ id: "active", credential: "local" }), {
+    async projectMemory(_credential, _method, path, body) {
+      expect(path).toBe("add");
+      writes.push(body);
+      return { task_id: `task-${writes.length}` };
+    }
+  });
+  const linked = new LinkedProjectMemory({
+    db: store.db, memory, collab, reader: { available: vi.fn(), read: vi.fn(), readMany },
+    getCollabAccount: () => ({ accountId, credential: "local" }),
+    agentAccess: async () => ({ granted: true, disabledAgents: [] })
+  });
+  const app = projectMemoryTestApp(memory, linked, collab as CollabService);
+  const headers = { "x-memmy-local-token": "local" };
+  const add = () => app.inject({ method: "POST", url: "/api/collab/sessions/add", headers, payload: { project: projectId } });
+
+  try {
+    await app.ready();
+    expect((await app.inject({ method: "PUT", url: "/api/project-memory/linked-sessions", headers, payload: { project_id: projectId } })).json())
+      .toEqual({ ok: true });
+    await vi.waitFor(() => expect(writes).toHaveLength(1));
+    readMany.mockClear();
+
+    // The collaboration link must still be present when the CLI requests registration.
+    expect((await add()).json().text).toContain("项目记忆同步未启动");
+    links.sessions.push(picked, { sourceId, conversationId: "other" });
+    expect((await add()).json()).toEqual({ text: "已关联。" });
+    await vi.waitFor(() => expect(writes).toHaveLength(2));
+    expect((await add()).json()).toEqual({ text: "已关联。" });
+    await linked.sync();
+    expect(readMany.mock.calls).toEqual([[{ sourceId, conversationIds: ["picked"], projectMemory: true }]]);
+
+    sessions = sessions.map(item => item.conversationId === "picked" ? session("picked", ["Before adding", "After adding"]) : item);
+    await linked.sync();
+    await memory.retryPending();
+    expect(writes).toEqual([
+      expect.objectContaining({ conversation_id: "claude_code:saved" }),
+      expect.objectContaining({ conversation_id: "claude_code:picked", messages: [
+        expect.objectContaining({ content: "Before adding" }), expect.objectContaining({ content: "Done" })
+      ] }),
+      expect.objectContaining({ conversation_id: "claude_code:picked", messages: [
+        expect.objectContaining({ content: "After adding" }), expect.objectContaining({ content: "Done" })
+      ] })
+    ]);
+  } finally {
+    await app.close();
     store.close();
     rmSync(root, { recursive: true, force: true });
   }

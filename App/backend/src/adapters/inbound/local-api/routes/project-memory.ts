@@ -1,6 +1,7 @@
 import type { FastifyInstance } from "fastify";
 import { z } from "zod";
 import { PROJECT_MEMORY_MAX_REQUEST_BYTES } from "@memmy/agent-source-core/project-image";
+import type { ExplicitSessionLink } from "../../../../services/collab-service.js";
 import { withErrorEnvelope } from "../../../../services/error-envelope.js";
 import * as contract from "../../../../services/project-memory/contracts.js";
 import type { LinkedProjectMemory } from "../../../../services/project-memory/linked-sessions.js";
@@ -127,4 +128,9 @@ export function registerProjectMemoryRoutes(app: FastifyInstance, deps: AgentRun
       kind: z.literal("window").optional() }).strict().parse(req.query);
     return service.item(service.account(), scope.project_id, params.parse(req.params).id, scope.source_conversation_id, scope.kind);
   }));
+
+  return linked && (async ({ projectId, ...session }: ExplicitSessionLink) => {
+    await linked.save(projectId, session);
+    syncLinkedSessions();
+  });
 }

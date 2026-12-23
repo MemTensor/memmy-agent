@@ -2,7 +2,8 @@
 import type { FastifyInstance, FastifyReply, FastifyRequest } from "fastify";
 import { z } from "zod";
 import { MAX_COLLAB_INSTRUCTIONS_CHARS } from "@memmy/local-api-contracts";
-import { CollabError, sinceWindowMs, type CollabService, type DemoEndReason } from "../../../../services/collab-service.js";
+import { CollabError, sinceWindowMs, type CollabService, type DemoEndReason,
+  type ExplicitSessionLink } from "../../../../services/collab-service.js";
 import type { CollabAgentAccessService } from "../../../../services/collab-agent-access-service.js";
 import { connectCollabAgent, removeCollabAgent } from "../../../../services/collab-added-agents.js";
 import { withErrorEnvelope } from "../../../../services/error-envelope.js";
@@ -13,6 +14,7 @@ export interface RegisterCollabRoutesOptions {
    * write it. */
   agentAccess?: CollabAgentAccessService;
   authenticateRuntimeToken: (request: FastifyRequest, reply: FastifyReply) => Promise<unknown>;
+  registerLinkedSession?: (session: ExplicitSessionLink) => Promise<void>;
   recallProjectKnowledge?: (query: string, projectId: string) => Promise<{ enabled: boolean; evidence: unknown[]; projectOnly?: boolean }>;
 }
 
@@ -545,14 +547,23 @@ export function registerCollabRoutes(app: FastifyInstance, options: RegisterColl
 
   app.post("/api/collab/sessions/add", guard, withErrorEnvelope(async (request, reply) => {
     const input = AddSessionSchema.parse(request.body ?? {});
-    return reply.send(await options.collab.addCurrentSession({
+    const { linkedSession, ...result } = await options.collab.addCurrentSession({
       ...(input.project === undefined ? {} : { project: input.project }),
       ...(input.cwd === undefined ? {} : { cwd: input.cwd }),
       ...(input.hint === undefined ? {} : { hint: input.hint }),
       ...(input.sourceId === undefined ? {} : { sourceId: input.sourceId }),
       ...(input.conversationId === undefined ? {} : { conversationId: input.conversationId }),
       ...(input.submission === undefined ? {} : { submission: input.submission })
-    }));
+    });
+    if (linkedSession && options.registerLinkedSession) {
+      try {
+        await options.registerLinkedSession(linkedSession);
+      } catch (error) {
+        request.log.warn(error, "Failed to register linked session for project memory");
+        return reply.send({ ...result, text: `${result.text}\n项目记忆同步未启动，可重试同一条关联命令。` });
+      }
+    }
+    return reply.send(result);
   }));
 
   // One Memmy task shares or stops sharing itself with its own project. The reply is the text `session share` prints.

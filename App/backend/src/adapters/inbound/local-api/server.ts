@@ -189,10 +189,13 @@ export function createLocalApiServer(options: CreateLocalApiServerOptions): Fast
     localData: options.services.localData,
     authenticateRuntimeToken
   });
+  const registerLinkedSession = registerProjectMemoryRoutes(app, { services: options.services, authenticateRuntimeToken },
+    options.linkedProjectMemory);
   if (options.collab) {
     const knowledge = options.knowledge ? new ManagedKnowledgeClient(options.knowledge) : null;
     registerCollabRoutes(app, {
       collab: options.collab, authenticateRuntimeToken,
+      ...(registerLinkedSession ? { registerLinkedSession } : {}),
       ...(options.collabAgentAccess ? { agentAccess: options.collabAgentAccess } : {}),
       ...(knowledge ? { recallProjectKnowledge: (query: string, projectId: string) => recallProjectBases(knowledge, query, projectId) } : {})
     });
@@ -230,7 +233,6 @@ export function createLocalApiServer(options: CreateLocalApiServerOptions): Fast
     authenticateRuntimeToken,
     refreshAgentTools: options.pluginCapabilitiesChanged
   });
-  registerProjectMemoryRoutes(app, { services: options.services, authenticateRuntimeToken }, options.linkedProjectMemory);
   registerAgentRuntimeRoutes(app, {
     services: options.services,
     timeZone: options.timeZone,

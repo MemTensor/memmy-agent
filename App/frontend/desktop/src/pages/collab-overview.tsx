@@ -172,7 +172,7 @@ export function CollabOverview({ config, project, members, cache = boardCache(""
   const reader = useMemo(() => createProjectMemoryReader(config, project.id), [config, project.id]);
   const [view, setView] = useState<View>({ kind: "overview" });
   const { calendar, loaded, preview, result, forgetTopic } = useOverview(cache, reader, project.id, project.createdAt, view.kind === "overview");
-  const { createdDay, windowDays, days: defaultDays } = calendar;
+  const { windowDays, days: defaultDays } = calendar;
   const activity = useMemo(() => preview?.activity ?? overviewActivity(loaded?.topics ?? [], windowDays), [loaded, preview, windowDays]);
   // Imported activity can predate the project; keep its original day without expanding an otherwise short calendar.
   const { firstActiveDay } = activity;
@@ -195,7 +195,7 @@ export function CollabOverview({ config, project, members, cache = boardCache(""
     setView({ kind: from });
   };
   const back = (kind: "overview" | "all") => <button className={styles.back} type="button" onClick={() => setView({ kind })}>
-    <ArrowLeft size={14} />{t(kind === "all" ? "collab.overview.all" : "collab.tab.overview")}</button>;
+    <ArrowLeft size={14} />{t(kind === "all" ? "collab.overview.all" : "collab.overview.back")}</button>;
 
   // The tip sits inside the board so it can be clamped to the board edges, like the prototype.
   useLayoutEffect(() => {
@@ -271,7 +271,6 @@ export function CollabOverview({ config, project, members, cache = boardCache(""
             <div className={styles.cells}>{days.map((day, i) => {
               const data = lane.days.get(day);
               const count = data?.count ?? 0;
-              const before = day < createdDay;
               const shared = {
                 className: styles.cell, "data-cell": `${lane.topic.id}|${day}`, "data-today": i === days.length - 1 || undefined,
                 onMouseEnter: () => setTip({ lane: lane.topic.id, day }), onFocus: () => setTip({ lane: lane.topic.id, day })
@@ -280,7 +279,7 @@ export function CollabOverview({ config, project, members, cache = boardCache(""
                 {count ? <button type="button" {...shared} data-level={activity.level(count)}
                   aria-label={`${lane.topic.topic_name} · ${calendarLabel(dates.day, day)} · ${t("collab.overview.updates", { count })}`}
                   onClick={() => open(lane.topic.id, "overview")} />
-                  : <span {...shared} data-before={before || undefined} aria-hidden="true" />}
+                  : <span {...shared} aria-hidden="true" />}
               </span>;
             })}</div>
             <span className={styles.lanePeople} title={activePeople.map((member) => member.name).join(" · ")}>
@@ -292,7 +291,7 @@ export function CollabOverview({ config, project, members, cache = boardCache(""
         {tip ? <div className={styles.heatTip} ref={tipRef} role="tooltip">
           <div className={styles.tipHead}>{tipDate} · {tipDay
             ? `${t("collab.overview.updates", { count: tipDay.count })} · ${t("collab.members", { count: tipDay.userCount })}`
-            : t(tip.day < createdDay ? "collab.overview.beforeCreation" : "collab.overview.noUpdates")}</div>
+            : t("collab.overview.noUpdates")}</div>
           {tipDay?.top.map(({ kind, entry }, i) => <div className={styles.tipEntry} key={i}>
             <i data-kind={kind} />
             <span><b>{entry.content}</b><em>{t(activityKeys[kind])} · {people(entry.user_ids, roster).map((member) => member.name).join(" · ")}</em></span>
@@ -343,9 +342,12 @@ function AllTopics({ cache, projectId, reader, page, setPage, query, onQueryChan
     return all.filter((topic) => topic.topic_name.toLowerCase().includes(keyword) ||
       people(topic.userIds, roster).some(({ name }) => name.toLowerCase().includes(keyword)));
   }, [data, keyword, roster]);
-  const pages = Math.max(1, Math.ceil(topics.length / MEMORY_TOPIC_PAGE_SIZE));
+  // On the first page the featured topic occupies its own row above the regular cards.
+  const featuredCount = keyword ? 0 : 1;
+  const pages = Math.max(1, Math.ceil((topics.length - featuredCount) / MEMORY_TOPIC_PAGE_SIZE));
   const currentPage = Math.min(page, pages);
-  const visible = topics.slice((currentPage - 1) * MEMORY_TOPIC_PAGE_SIZE, currentPage * MEMORY_TOPIC_PAGE_SIZE);
+  const start = currentPage === 1 ? 0 : (currentPage - 1) * MEMORY_TOPIC_PAGE_SIZE + featuredCount;
+  const visible = topics.slice(start, currentPage * MEMORY_TOPIC_PAGE_SIZE + featuredCount);
   const searchLabel = t("collab.overview.searchPlaceholder");
   return <section>
     <div className={`${styles.cardHead} ${styles.allHead}`}>
@@ -361,7 +363,7 @@ function AllTopics({ cache, projectId, reader, page, setPage, query, onQueryChan
       ? <div className={styles.empty}><strong>{t("collab.overview.unboundTitle")}</strong>{t("collab.overview.unbound")}</div>
       : <>
       <div className={styles.items}>{visible.map((topic, i) => {
-        const featured = !keyword && currentPage === 1 && i === 0;
+        const featured = featuredCount > 0 && currentPage === 1 && i === 0;
         return <button type="button" key={topic.id} className={styles.topicCard} data-featured={featured || undefined} onClick={() => onOpen(topic.id)}>
           {featured ? <span className={styles.eyebrow}>{t("collab.overview.recentlyUpdated")}</span> : null}
           <strong>{topic.topic_name}</strong>

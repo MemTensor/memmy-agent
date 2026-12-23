@@ -1895,6 +1895,7 @@ describe("collab service", () => {
       "已把当前任务「会话 a1」加入协作项目「Memmy 开发」。",
       "关联的是这一整条任务，包含目前已有的全部轮次，没有关联整个工作区。正在同步，之后的新内容也会更新。"
     ].join("\n"));
+    expect(added.linkedSession).toMatchObject({ projectId: "p-1", sourceId: "claude_code", conversationId: "a1" });
     await waitForUploads(svc, "p-1");
     expect(uploadedIds(calls)).toEqual(["a1"]);
     expect(await svc.getLinks("p-1")).toEqual({
@@ -1908,6 +1909,7 @@ describe("collab service", () => {
     calls.length = 0;
     const again = await svc.addCurrentSession({ project: "Memmy 开发", cwd: "/repo" });
     expect(again.text).toBe("当前任务「会话 a1」已经在协作项目「Memmy 开发」中。");
+    expect(again.linkedSession).toEqual(added.linkedSession);
     expect(uploadedIds(calls)).toEqual([]);
   });
 
@@ -2000,6 +2002,7 @@ describe("collab service", () => {
       "当前任务「会话 a1」已经在协作项目「Memmy 开发」中。",
       "这个工作区已经整组关联，新的任务也会同步。这次没有再单独添加。"
     ].join("\n"));
+    expect(covered.linkedSession).toBeUndefined();
     expect(await svc.getLinks("p-1")).toEqual({ groups: [group], sessions: [] });
 
     await svc.saveLinks("p-1", { groups: [{ ...group, excluded: ["a1"] }], sessions: [] });
