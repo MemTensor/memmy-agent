@@ -70,6 +70,7 @@ describe("the project overview", () => {
     act(() => root.unmount());
     host.remove();
     vi.useRealTimers();
+    vi.unstubAllGlobals();
     vi.restoreAllMocks();
     vi.clearAllMocks();
   });
@@ -86,6 +87,37 @@ describe("the project overview", () => {
   async function advance(ms: number) {
     await act(async () => { await vi.advanceTimersByTimeAsync(ms); });
   }
+
+  it("ranks heatmap topics by updates over the last seven days, including after restoring a cached board", async () => {
+    const today = new Date(2026, 11, 23, 12);
+    const firstRankedDay = new Date(2026, 11, 17, 12);
+    const dayBeforeRankingWindow = new Date(2026, 11, 16, 12);
+    vi.setSystemTime(today);
+    const recent = makeTopic(firstRankedDay);
+    const topics = [
+      { ...makeTopic(dayBeforeRankingWindow), id: "older", topic_name: "此前最活跃的事项" },
+      { ...makeTopic(today), id: "today", topic_name: "今天活跃的事项", decisions: [] },
+      { ...recent, id: "recent", topic_name: "近七天多次更新的事项", decisions: [],
+        update_time: timestamp(today, 11), timeline: [...recent.timeline, entry("today-update", "今天完成联调。", timestamp(today, 11))] }
+    ];
+    const fetcher = vi.spyOn(globalThis, "fetch").mockImplementation(async (input) => {
+      const topic = topics.find(({ id }) => new URL(String(input)).pathname.endsWith(`/${id}`));
+      return Response.json(topic ?? { topics, total: topics.length });
+    });
+    const laneOrder = () => [...host.querySelectorAll<HTMLElement>("[data-cell][data-today]")]
+      .map((cell) => cell.dataset.cell?.split("|")[0]);
+
+    await render(project, "one");
+    expect(laneOrder()).toEqual(["recent", "today", "older"]);
+    expect(host.querySelectorAll('[data-cell^="older|"]')).toHaveLength(28);
+
+    await act(async () => root.render(null));
+    clearOverviewCache();
+    vi.setSystemTime(new Date(2026, 11, 24, 12));
+    fetcher.mockRejectedValue(new Error("offline"));
+    await render(project, "one");
+    expect(laneOrder()).toEqual(["today", "recent", "older"]);
+  });
 
   it("refreshes an open board across midnight, reuses unchanged details and stops when unmounted", async () => {
     vi.useFakeTimers();
@@ -283,7 +315,7 @@ describe("the project overview", () => {
     expect(host.textContent).toContain("最近动态");
     expect(host.textContent).toContain("+1 项进展");
     const headings = [...host.querySelectorAll("h3")].map((heading) => heading.textContent);
-    expect(headings).toContain("主要事项");
+    expect(headings).toContain("近期活跃");
     expect(headings).toContain("最近动态");
     await click("全部 2 个事项");
     await click("早期系统方案");
@@ -351,6 +383,15 @@ describe("the project overview", () => {
   });
 
   it("navigates and highlights citations within a source conversation without reloading it", async () => {
+    const observed = new Map<Element, () => void>();
+    vi.stubGlobal("ResizeObserver", class {
+      constructor(private readonly callback: () => void) {}
+      observe(target: Element) {
+        observed.set(target, this.callback);
+      }
+      unobserve() {}
+      disconnect() {}
+    });
     const topic = makeTopic();
     const conversation_key = "scoped-source-key";
     topic.decisions[0]!.sources = [
@@ -378,6 +419,8 @@ describe("the project overview", () => {
     await click("查看来源");
 
     const dialog = document.body.querySelector("[data-collab-reader]")!;
+    const viewport = dialog.querySelector<HTMLDivElement>("div[tabindex='-1']")!;
+    const jump = () => dialog.querySelector<HTMLButtonElement>("[aria-label='跳到底部']");
     const cited = () => dialog.querySelector("[data-source-message]");
     const previous = dialog.querySelector<HTMLButtonElement>("[aria-label='上一条引用']")!;
     const next = dialog.querySelector<HTMLButtonElement>("[aria-label='下一条引用']")!;
@@ -387,6 +430,16 @@ describe("the project overview", () => {
     expect(first?.getAttribute("aria-current")).toBe("true");
     expect(scroll.mock.contexts.at(-1)).toBe(first);
     expect(previous.getAttribute("aria-disabled")).toBe("true");
+
+    let scrollHeight = 1200;
+    Object.defineProperties(viewport, {
+      scrollHeight: { get: () => scrollHeight },
+      clientHeight: { value: 300 }
+    });
+    act(() => observed.get(viewport)!());
+    act(() => jump()!.click());
+    expect(viewport.scrollTop).toBe(900);
+    expect(jump()).toBeNull();
 
     await act(async () => next.click());
     expect(document.body.querySelector("[data-collab-reader]")).toBe(dialog);
@@ -398,6 +451,12 @@ describe("the project overview", () => {
     expect(scroll.mock.contexts.at(-1)).toBe(cited());
     expect(scroll).toHaveBeenLastCalledWith({ block: "start", behavior: "smooth" });
     expect(next.getAttribute("aria-disabled")).toBe("true");
+    // Content can grow during smooth citation navigation, before any scroll event is delivered.
+    scrollHeight = 1600;
+    act(() => observed.get(viewport)!());
+    expect(viewport.scrollTop).toBe(900);
+    expect(jump()).toBeTruthy();
+
     await act(async () => next.click());
     expect(dialog.textContent).toContain("引用 2 / 2");
 
@@ -410,6 +469,7 @@ describe("the project overview", () => {
     const otherDialog = document.body.querySelector("[data-collab-reader]")!;
     expect(otherDialog.querySelector("[data-source-message]")?.textContent).toContain("再回归一次。");
     expect(otherDialog.querySelector("[aria-label='下一条引用']")).toBeNull();
+    expect(otherDialog.querySelector("[aria-label='跳到底部']")).toBeNull();
     expect(messages.mock.calls).toEqual([[conversation_key], ["codex:2"]]);
   });
 
@@ -645,28 +705,29 @@ describe("the project overview", () => {
 
   it("sorts all topics by last update across pages and pages the sorted list locally", async () => {
     const base = makeTopic();
-    // The cloud returns storage order: the newest topic arrives last on the second page.
-    const scrambled = Array.from({ length: 25 }, (_, i) => ({
+    // The cloud returns storage order: the newest topic arrives on the last page.
+    const scrambled = Array.from({ length: 41 }, (_, i) => ({
       ...base, id: `topic_${i}`, topic_name: `事项 ${i}`,
-      update_time: new Date(Date.now() - (25 - i) * 3_600_000).toISOString()
+      update_time: new Date(Date.now() - (41 - i) * 3_600_000).toISOString()
     }));
     vi.spyOn(globalThis, "fetch").mockImplementation(async (input) => {
       const url = new URL(String(input));
       if (url.pathname.includes("/topics/")) return Response.json(base);
       const page = Number(url.searchParams.get("page"));
-      return Response.json({ topics: scrambled.slice((page - 1) * 20, page * 20), total: 25 });
+      return Response.json({ topics: scrambled.slice((page - 1) * 20, page * 20), total: scrambled.length });
     });
     await render();
-    await click("全部 25 个事项");
+    await click("全部 41 个事项");
 
     const names = (host: HTMLElement) => [...host.querySelectorAll("[class*=topicCard]")].map((card) => card.querySelector("strong")?.textContent);
-    expect(names(host)[0]).toBe("事项 24");
-    expect(names(host)[1]).toBe("事项 23");
-    expect(names(host)).toHaveLength(20);
-    expect(host.querySelector("[class*=topicCard] [class*=eyebrow]")?.parentElement?.textContent).toContain("事项 24");
+    const sortedNames = scrambled.map((topic) => topic.topic_name).reverse();
+    expect(names(host)).toEqual(sortedNames.slice(0, 21));
+    expect(host.querySelector("[class*=topicCard][data-featured] strong")?.textContent).toBe("事项 40");
     await click("下一页");
-    expect(names(host)).toEqual(["事项 4", "事项 3", "事项 2", "事项 1", "事项 0"]);
-    expect(host.querySelector("[class*=eyebrow]")).toBeNull();
+    expect(names(host)).toEqual(sortedNames.slice(21));
+    expect(host.querySelector("[data-featured]")).toBeNull();
+    const next = [...host.querySelectorAll("button")].find((button) => button.textContent === "下一页");
+    expect(next?.disabled).toBe(true);
   });
 
   it("shows cached topics while refreshing, keeps them on failure, and replaces them on success", async () => {
@@ -709,7 +770,7 @@ describe("the project overview", () => {
     const base = makeTopic();
     const target = { ...base, topic_name: "API 发布", sources: [{ user_id: "u1", source_title: "来源任务" }] };
     const topics = [
-      ...Array.from({ length: 20 }, (_, i) => ({
+      ...Array.from({ length: 21 }, (_, i) => ({
         ...base, id: `other-${i}`, topic_name: `事项 ${i}`, sources: [],
         update_time: new Date(Date.parse(base.update_time) + (i + 1) * 1000).toISOString()
       })),
@@ -730,7 +791,7 @@ describe("the project overview", () => {
       input.dispatchEvent(new Event("input", { bubbles: true }));
     });
     await render();
-    await click("全部 21 个事项");
+    await click("全部 22 个事项");
     expect(titles()).not.toContain(target.topic_name);
     const requests = fetcher.mock.calls.length;
     await search(" api ");
@@ -752,10 +813,12 @@ describe("the project overview", () => {
     await click("下一页");
     await search("事项");
     expect(titles()).toHaveLength(20);
-    expect(host.textContent).not.toContain("下一页");
+    expect(host.querySelector("[data-featured]")).toBeNull();
+    await click("下一页");
+    expect(titles()).toEqual(["事项 0"]);
     await act(async () => searchInput().dispatchEvent(new KeyboardEvent("keydown", { key: "Escape", bubbles: true })));
     expect(searchInput().value).toBe("");
-    expect(titles()).toHaveLength(20);
+    expect(titles()).toHaveLength(21);
   });
 
   it("renders structured experience cards, keeping steps and inline code together and falling back without a card", async () => {
@@ -897,12 +960,18 @@ describe("the project overview", () => {
     expect(host.textContent).not.toContain("决策 20");
   });
 
-  it("shows pre-creation history on its original date within the four-week window", async () => {
-    const today = new Date();
+  it("shows pre-creation updates on their original dates and renders other dates as empty", async () => {
+    const today = new Date(2026, 11, 23, 16);
+    vi.setSystemTime(today);
     const daysBefore = (days: number) => new Date(today.getFullYear(), today.getMonth(), today.getDate() - days, 12);
     const yesterday = daysBefore(1);
     const oldestVisible = daysBefore(27);
-    const imported = { ...makeTopic(yesterday), update_time: timestamp(today, 10) };
+    const previousTopic = makeTopic(yesterday);
+    const imported = { ...previousTopic, update_time: timestamp(today, 10), timeline: [
+      ...previousTopic.timeline,
+      { ...entry("same-day", "创建当天的会话进展", timestamp(today, 8)),
+        source: { conversation_id: "memmy:same-day", chat_time: timestamp(today, 7) } }
+    ] };
     const older = { ...makeTopic(oldestVisible), id: "older", topic_name: "历史发布流程" };
     const outside = { ...makeTopic(daysBefore(28)), id: "outside", topic_name: "四周以前的事项" };
     const fetcher = vi.spyOn(globalThis, "fetch").mockImplementation(async (input) => {
@@ -916,8 +985,16 @@ describe("the project overview", () => {
 
     const cells = [...host.querySelectorAll<HTMLButtonElement>("button[data-level]")];
     expect(cells.map((cell) => cell.dataset.cell?.split("|")[1]))
-      .toEqual([activityDay(yesterday), activityDay(oldestVisible)]);
-    expect(cells.every((cell) => !cell.hasAttribute("data-before"))).toBe(true);
+      .toEqual([activityDay(yesterday), activityDay(today), activityDay(oldestVisible)]);
+    expect(cells[1]!.hasAttribute("data-today")).toBe(true);
+    const emptyBeforeCreation = host.querySelector(`span[data-cell="${imported.id}|${activityDay(daysBefore(2))}"]`);
+    const emptyToday = host.querySelector(`span[data-cell="${older.id}|${activityDay(today)}"]`);
+    expect(emptyBeforeCreation).not.toBeNull();
+    expect(emptyToday).not.toBeNull();
+    expect(emptyBeforeCreation!.className).toBe(emptyToday!.className);
+    expect(emptyBeforeCreation!.hasAttribute("data-before")).toBe(false);
+    await act(async () => emptyBeforeCreation!.dispatchEvent(new MouseEvent("mouseover", { bubbles: true })));
+    expect(host.querySelector('[role="tooltip"]')?.textContent).toContain("无更新");
     expect(host.textContent).toContain("最近动态");
     expect(host.textContent).not.toContain("近 4 周没有事项更新");
     expect(host.textContent).not.toContain(outside.topic_name);

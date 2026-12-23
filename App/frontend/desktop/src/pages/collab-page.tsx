@@ -90,6 +90,7 @@ import { CollabOverview } from "./collab-overview.js";
 import overviewStyles from "./collab-overview.module.css";
 import { consumeAssistFocus, getAssistFocus, subscribeAssistFocus } from "../app/collab-assist-focus.js";
 import { CollabAssistConversation } from "./collab-assist-conversation.js";
+import { CollabConversationBody } from "./collab-conversation-body.js";
 import { READER_PANEL_WIDTH_STORAGE_KEY, useReaderPanelWidth } from "./collab-reader-resize.js";
 import { CollabAssistProjectSettings } from "./collab-assist-settings.js";
 import { InfoHint } from "./collab-info-hint.js";
@@ -4087,7 +4088,7 @@ function SessionReaderPanel(props: {
             </button>
           </div>
         </header>
-        <div className={styles.readerBody}>
+        <CollabConversationBody key={data.session.id}>
           {data.session.trimmed ? (
             <p className={styles.readerTrimmed}>{t("collab.reader.trimmed")}</p>
           ) : null}
@@ -4132,7 +4133,7 @@ function SessionReaderPanel(props: {
               </article>
             );
           })}
-        </div>
+        </CollabConversationBody>
         <footer className={styles.readerFoot}>{t("collab.reader.hint")}</footer>
       </aside>
     </div>,

@@ -158,7 +158,7 @@ describe("the project board with no tasks", () => {
     mocks.listProjects.mockResolvedValue({ projects: [sharedProject] });
     await render("zh-CN");
     const tabs = [...container.querySelectorAll<HTMLButtonElement>('[role="tablist"] [role="tab"]')];
-    expect(tabs.map((tab) => tab.textContent)).toEqual(["任务", "概览"]);
+    expect(tabs.map((tab) => tab.textContent)).toEqual(["任务", "事项"]);
     const [taskTab, overviewTab] = tabs as [HTMLButtonElement, HTMLButtonElement];
     expect(taskTab.getAttribute("aria-selected")).toBe("true");
     const taskPanel = document.getElementById(taskTab.getAttribute("aria-controls")!)!;
