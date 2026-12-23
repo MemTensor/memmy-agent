@@ -689,14 +689,14 @@ export function createAgentSourceExecutor(options: CreateAgentSourceExecutorOpti
               skipped: 0,
               memoryIdCount: skillResult.memoryIdCount,
               skills: skillResult.skills,
-              conversationErrorCount: 0,
-              errorCount: skillResult.errorCount,
+              conversationErrorCount: store.conversationErrorCount(sourceId),
+              errorCount: summary.errors,
               errors: store.errorDetails(sourceId),
               detailsTruncated: summary.errors > 500
             }
           ]
         });
-        failureCount += skillResult.errorCount;
+        failureCount += summary.errors;
         for (const detail of skillResult.errors) {
           if (failures.length >= 1000) break;
           failures.push(detail);
