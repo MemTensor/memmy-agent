@@ -1,0 +1,313 @@
+<!doctype html>
+<html lang="zh-CN">
+  <head>
+    <meta charset="utf-8" />
+    <meta
+      http-equiv="Content-Security-Policy"
+      content="default-src 'none'; style-src 'unsafe-inline'; base-uri 'none'; form-action 'none'"
+    />
+    <meta name="viewport" content="width=device-width,initial-scale=1" />
+    <title>SideDive</title>
+    <style>
+      :root {
+        color-scheme: light dark;
+        --bg: #f3f8f7;
+        --panel: white;
+        --text: #162f2a;
+        --border: #16352e21;
+        --hover: #5cbfae20;
+        --muted: #56736c;
+        --active: #d9f4ed;
+        --accent: #166f60;
+        --shadow: #183f3317;
+        --selection: #11816f;
+      }
+      @media (prefers-color-scheme: dark) {
+        :root {
+          --bg: #132623;
+          --panel: #213632;
+          --text: #eefbf6;
+          --border: #bce2d630;
+          --hover: #b0efda24;
+          --muted: #badbd3;
+          --active: #28594d;
+          --accent: #98ead7;
+          --shadow: #0004;
+          --selection: #11816f;
+        }
+      }
+      * {
+        box-sizing: border-box;
+      }
+      body {
+        margin: 0;
+        font:
+          13px -apple-system,
+          BlinkMacSystemFont,
+          "PingFang SC",
+          sans-serif;
+        color: var(--text);
+        background: var(--bg);
+        -webkit-user-select: none;
+        user-select: none;
+        overflow: hidden;
+      }
+      header {
+        height: 46px;
+        display: flex;
+        align-items: center;
+        padding: 0 16px 0 86px;
+        -webkit-app-region: drag;
+        gap: 4px;
+      }
+      button,
+      select,
+      input {
+        font: inherit;
+        color: inherit;
+        outline: none;
+        -webkit-app-region: no-drag;
+      }
+      select,
+      button {
+        border: 0;
+        background: transparent;
+        cursor: pointer;
+        border-radius: 8px;
+        transition: background 0.1s;
+      }
+      button {
+        display: grid;
+        place-items: center;
+        width: 31px;
+        height: 31px;
+        padding: 0;
+        flex-shrink: 0;
+      }
+      button svg {
+        width: 18px;
+        height: 18px;
+        stroke: currentColor;
+        stroke-width: 1.85;
+        stroke-linecap: round;
+        stroke-linejoin: round;
+        fill: none;
+      }
+      select {
+        font-weight: 600;
+        height: 29px;
+        padding: 0 9px;
+        max-width: 150px;
+      }
+      select:hover,
+      button:enabled:hover {
+        background: var(--hover);
+      }
+      button[aria-pressed="true"] {
+        background: var(--active);
+        box-shadow: inset 0 0 0 1px color-mix(in srgb, var(--accent) 22%, transparent);
+        color: var(--accent);
+      }
+      button:disabled {
+        opacity: 0.32;
+        cursor: default;
+      }
+      button:focus-visible,
+      select:focus-visible,
+      input:focus-visible {
+        outline: 2px solid var(--accent);
+        outline-offset: 2px;
+      }
+      .spacer {
+        flex: 1;
+      }
+      .rule {
+        width: 1px;
+        height: 18px;
+        margin: 0 5px;
+        background: var(--border);
+        flex-shrink: 0;
+      }
+      main {
+        height: calc(100vh - 112px);
+        padding: 0 20px;
+        display: grid;
+        place-items: center;
+      }
+      #paper {
+        max-width: 100%;
+        width: min(100vw - 40px, (100vh - 112px) * 1.6);
+        aspect-ratio: 8/5;
+        border-radius: 9px;
+        position: relative;
+        overflow: hidden;
+        box-shadow:
+          0 0 0 0.6px var(--border),
+          0 3px 16px var(--shadow);
+        background: white;
+      }
+      #screen {
+        display: block;
+        width: 100%;
+        height: 100%;
+        touch-action: none;
+        cursor: crosshair;
+      }
+      #screen text {
+        font-family: -apple-system, BlinkMacSystemFont, "PingFang SC", sans-serif;
+      }
+      #screen g[data-id] {
+        transition: opacity 0.09s;
+      }
+      #screen[data-tool="select"] g[data-id] {
+        cursor: grab;
+      }
+      #screen[data-tool="select"] g[data-id]:active {
+        cursor: grabbing;
+      }
+      #screen[data-tool="select"] {
+        cursor: default;
+      }
+      #screen[data-tool="text"] {
+        cursor: text;
+      }
+      #screen[data-tool="erase"] g[data-id]:hover {
+        opacity: 0.32;
+      }
+      #label {
+        position: absolute;
+        border-radius: 5px;
+        border: 1px solid #168775;
+        box-shadow: 0 1px 6px #1232;
+        background: white;
+        color: #142e29;
+        transform: translateY(-50%);
+        padding: 3px 6px;
+        font-size: 17px;
+        user-select: text;
+      }
+      footer {
+        height: 66px;
+        display: flex;
+        justify-content: center;
+        align-items: center;
+      }
+      #tools {
+        display: flex;
+        align-items: center;
+        background: var(--panel);
+        padding: 5px;
+        border: 1px solid var(--border);
+        gap: 2px;
+        border-radius: 14px;
+        box-shadow: 0 2px 8px var(--shadow);
+      }
+      input[type="color"] {
+        padding: 0;
+        background: transparent;
+        border: 0;
+        width: 22px;
+        height: 22px;
+        border-radius: 100%;
+        cursor: pointer;
+        margin: 0 6px;
+        overflow: hidden;
+        box-shadow: 0 0 0 1px var(--border);
+      }
+      input::-webkit-color-swatch-wrapper {
+        padding: 0;
+      }
+      input::-webkit-color-swatch {
+        border: 0;
+        border-radius: 100%;
+      }
+      input[type="range"] {
+        width: 60px;
+        height: 16px;
+        accent-color: var(--accent);
+        margin: 0 6px;
+      }
+      #bg {
+        border-radius: 6px;
+      }
+      #bg::-webkit-color-swatch {
+        border-radius: 6px;
+      }
+      #notice {
+        position: fixed;
+        bottom: 74px;
+        left: 50%;
+        max-width: 86vw;
+        transform: translateX(-50%);
+        border-radius: 18px;
+        padding: 7px 14px;
+        background: #143e36f2;
+        color: white;
+        pointer-events: none;
+      }
+      @media (max-width: 505px) {
+        input[type="range"] {
+          display: none;
+        }
+        #tools {
+          gap: 0;
+        }
+        #tools button {
+          width: 28px;
+        }
+        .rule {
+          margin: 0 3px;
+        }
+      }
+      @media (prefers-reduced-motion: no-preference) {
+        g.arrive {
+          animation: appear 0.2s ease-out;
+        }
+        @keyframes appear {
+          from {
+            opacity: 0;
+          }
+          to {
+            opacity: 1;
+          }
+        }
+      }
+    </style>
+  </head>
+  <body>
+    <header>
+      <select id="canvases"></select
+      ><button id="new"></button>
+      <div class="spacer"></div>
+      <button id="undo"></button><button id="redo"></button>
+      <div class="rule"></div>
+      <input id="bg" type="color" value="#ffffff" /><button id="clear"></button>
+    </header>
+    <main>
+      <div id="paper">
+        <svg id="screen" viewBox="0 0 1000 625" xmlns="http://www.w3.org/2000/svg" role="img">
+          <g id="content"></g>
+          <g id="selected" pointer-events="none"></g>
+          <g id="working" pointer-events="none"></g>
+        </svg>
+        <input id="label" type="text" maxlength="300" autocomplete="off" hidden />
+      </div>
+    </main>
+    <footer>
+      <div id="tools" role="toolbar">
+        <button id="select"></button><button id="path"></button><button id="line"></button
+        ><button id="arrow"></button><button id="box"></button><button id="oval"></button
+        ><button id="text"></button><button id="erase"></button>
+        <div class="rule"></div>
+        <input id="color" type="color" value="#245993" /><input
+          id="width"
+          type="range"
+          min="1"
+          max="16"
+          value="3"
+        />
+      </div>
+    </footer>
+    <div id="notice" role="status" hidden></div>
+  </body>
+</html>

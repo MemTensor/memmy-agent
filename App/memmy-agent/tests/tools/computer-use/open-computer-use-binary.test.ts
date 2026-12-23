@@ -33,10 +33,10 @@ describe("bundled Memmy Computer Use command", () => {
     expect(legacyMacAppAgentPids(processes, old)).toEqual([101, 105]);
   });
 
-  it("uses the stable macOS development helper selected by dev-start", () => {
+  it.each(["Memmy Computer Use.app", "Memmy Computer Use (Dev).app"])("uses the macOS development helper in %s", name => {
     const root = fs.mkdtempSync(path.join(os.tmpdir(), "memmy-dev-ocu-"));
     roots.push(root);
-    const binary = path.join(root, "Applications", "Memmy Computer Use.app", "Contents", "MacOS", "MemmyComputerUse");
+    const binary = path.join(root, "Applications", name, "Contents", "MacOS", "MemmyComputerUse");
     fs.mkdirSync(path.dirname(binary), { recursive: true });
     fs.writeFileSync(binary, "fixture", { mode: 0o755 });
     const environment = { MEMMY_DEV_COMPUTER_USE_BINARY: binary };

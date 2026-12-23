@@ -37,7 +37,7 @@ function bridge(platform: 'darwin' | 'win32', probe: typeof probeExternalBrowser
   Function('require', 'module', 'exports', 'process', compiled)((specifier: string) => {
     if (specifier !== 'electron') throw new Error(`Unexpected preload dependency: ${specifier}`);
     return { ipcRenderer, contextBridge: { exposeInMainWorld: (_name: string, value: typeof api) => { api = value; } } };
-  }, module, module.exports, { platform });
+  }, module, module.exports, { platform, argv: ['Memmy'] });
   return { api, invoke, ipcRenderer };
 }
 

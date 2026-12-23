@@ -37,11 +37,17 @@ tar -xzf "$WORK_DIR/downloads/sqlcipher-4.19.0.tar.gz" -C "$WORK_DIR"
 
 (
   cd "$WORK_DIR/openssl-4.0.2"
+  # OpenSSL embeds the configured prefix in its runtime defaults. Install
+  # into a staging root so the developer's home directory never ships.
+  logical_prefix=/Library/Memmy/openssl
   CC=clang CFLAGS="-O2 -arch arm64 -mmacosx-version-min=12.0" \
     LDFLAGS="-arch arm64 -mmacosx-version-min=12.0 -Wl,-headerpad_max_install_names" \
-    perl ./Configure darwin64-arm64-cc shared no-tests --prefix="$OPENSSL_PREFIX" --libdir=lib
+    perl ./Configure darwin64-arm64-cc shared no-tests --prefix="$logical_prefix" --libdir=lib
   make -j "$JOBS"
-  make install_sw
+  staging="$(mktemp -d "$DESTINATION/openssl-stage.XXXXXX")"
+  make install_sw DESTDIR="$staging"
+  mv "$staging$logical_prefix" "$OPENSSL_PREFIX"
+  rmdir "$staging/Library/Memmy" "$staging/Library" "$staging"
   install -m 644 LICENSE.txt "$OPENSSL_PREFIX/LICENSE.txt"
 )
 (

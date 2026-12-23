@@ -155,7 +155,11 @@ describe("desktop packaged runtime boundaries", () => {
     expect(frontendPackage.dependencies).toHaveProperty("zod");
     expect(desktopPackage.dependencies).toHaveProperty("yaml");
     expect(desktopPackage.dependencies ?? {}).not.toHaveProperty("better-sqlite3");
-    expect(desktopPackage.dependencies ?? {}).not.toHaveProperty("zod");
+    // The panel validates native frames, model messages and settings locally.
+    // Neither this validator nor the realtime client may rely on Memory's node_modules.
+    expect(desktopPackage.dependencies).toMatchObject({ zod: expect.any(String), ws: expect.any(String) });
+    expect(desktopPackage.dependencies ?? {}).not.toHaveProperty("@huggingface/transformers");
+    expect(desktopPackage.dependencies ?? {}).not.toHaveProperty("sqlite-vec");
   });
 
   it("pins the in-process Playwright MCP runtime in the agent package", () => {
@@ -1361,7 +1365,7 @@ describe("desktop packaged runtime boundaries", () => {
     expect(mainSource).toContain('join(systemRoot, "System32", "WindowsPowerShell", "v1.0", "powershell.exe")');
     expect(mainSource).toContain("function resolveWindowsUpdatePromptLanguageFromAppSettings");
     expect(mainSource).toContain('language === "zh-CN" || language === "en-US"');
-    expect(mainSource).toContain('resolveCurrentDesktopEdition() === "intl" ? "en-US" : "zh-CN"');
+    expect(mainSource).toContain("resolveDisplayLanguage(undefined, app.getPreferredSystemLanguages()[0])");
     expect(mainSource).toContain("await writeWindowsUpdatePromptLanguage(resolveWindowsUpdatePromptLanguageFromAppSettings())");
     expect(mainSource).toContain("await writeWindowsUpdatePromptMarker()");
     expect(mainSource).toContain("showUpdatePrompt: shouldShowWindowsUpdatePromptForPreparedUpdate(update)");

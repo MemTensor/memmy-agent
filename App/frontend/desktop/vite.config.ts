@@ -66,6 +66,7 @@ export default defineConfig(({ mode }) => {
     envPrefix: ["VITE_"],
     define: publicMemmyEnv,
     plugins: [react(), memmyRuntimeConfigPlugin(), bundledPdfResources()],
+    test: { setupFiles: ["./src/tests/fixtures/test-system-language.ts"] },
     resolve: {
       // Linked workspace packages can otherwise bundle a second React instance,
       // whose hook dispatcher is never initialized by the desktop ReactDOM root.

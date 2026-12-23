@@ -429,7 +429,8 @@ export async function preparePackagedRuntimeConfig(
   options: PreparePackagedRuntimeConfigOptions = {}
 ): Promise<PackagedRuntimeConfig> {
   const env = options.env ?? process.env;
-  const testPortBase = env.MEMMY_TEST_PROFILE_ROOT ? Number(env.MEMMY_TEST_PORT_BASE) : null;
+  const isolatedDev = env.MEMMY_DEV_PROFILE_DIR && env.MEMMY_SKY_DIVE_LOCAL === "1";
+  const testPortBase = env.MEMMY_TEST_PROFILE_ROOT || isolatedDev ? Number(env.MEMMY_TEST_PORT_BASE) : null;
   if (testPortBase !== null && (!Number.isInteger(testPortBase) || testPortBase < 30000 || testPortBase > 59997)) {
     throw new Error('Invalid isolated test profile port base');
   }
@@ -1289,6 +1290,7 @@ async function startManagedMemoryService(
   }
   if (shouldStop?.()) return;
 
+  const localSkyDive = process.env.MEMMY_SKY_DIVE_LOCAL === "1" && Boolean(process.env.MEMMY_DEV_PROFILE_DIR);
   const memoryChild = spawnNodeService("memory", entry, [
     "--config",
     runtimeConfig.configPath,
@@ -1314,7 +1316,7 @@ async function startManagedMemoryService(
     logLevel: options.logLevel,
     ipc: Boolean(onRestartRequested),
     executablePath: runtimeExecutable ?? options.runtimeExecutable,
-    persistOnDesktopExit: !process.env.MEMMY_TEST_PROFILE_ROOT
+    persistOnDesktopExit: !process.env.MEMMY_TEST_PROFILE_ROOT && !localSkyDive
   });
   if (onRestartRequested) {
     memoryChild.process.on("message", (message) => {
@@ -1326,7 +1328,17 @@ async function startManagedMemoryService(
       }
     });
   }
-  const onExit = () => startup.recheck();
+  const recoverOnExit = localSkyDive && Boolean(onRestartRequested);
+  const onExit = () => {
+    startup.recheck();
+    // While waiting, startup handles the exit itself. During shutdown the
+    // observer is closed before its children are stopped.
+    if (recoverOnExit && !startup.closed && startup.state.status === "ready") {
+      removeManagedChild(children, memoryChild);
+      console.warn(`Local SideDive Memory exited (${memoryChild.exitDescription}); restarting`);
+      onRestartRequested?.();
+    }
+  };
   memoryChild.process.once("exit", onExit);
   children.push(memoryChild);
   try {
@@ -1344,7 +1356,7 @@ async function startManagedMemoryService(
     const authentication = await waitForManagedMemory(runtimeConfig, startup, { lock: lockOwner });
     if (authentication !== "authenticated") throw new Error("Existing Memory service authentication could not be verified");
   } finally {
-    memoryChild.process.off("exit", onExit);
+    if (!recoverOnExit) memoryChild.process.off("exit", onExit);
   }
 }
 

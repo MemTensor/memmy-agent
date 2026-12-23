@@ -278,6 +278,11 @@ func loadReferenceCursorWindowImage() -> NSImage? {
         return image
     }
 
+    #if MEMMY_COMPUTER_USE_DISTRIBUTION
+    // The app carries its own cursor. A distributed executable must never
+    // embed the developer's checkout path or load artwork from that path.
+    return nil
+    #else
     let fileURL = URL(fileURLWithPath: #filePath).standardizedFileURL
     let packageRoot = fileURL
         .deletingLastPathComponent()
@@ -292,4 +297,5 @@ func loadReferenceCursorWindowImage() -> NSImage? {
         .appendingPathComponent("assets/\(SoftwareCursorGlyphMetrics.referenceImageResourceName).png")
 
     return NSImage(contentsOf: referenceURL)
+    #endif
 }

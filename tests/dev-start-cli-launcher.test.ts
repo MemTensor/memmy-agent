@@ -1,5 +1,5 @@
 import { spawnSync } from "node:child_process";
-import { mkdtempSync, readFileSync, readlinkSync, rmSync, writeFileSync } from "node:fs";
+import { mkdirSync, mkdtempSync, readFileSync, readlinkSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
 import { afterEach, describe, expect, it } from "vitest";
@@ -20,17 +20,34 @@ function install(name: string, contents: string) {
   const result = spawnSync("bash", ["-c", `
     source "$1"
     MEMMY_BIN_DIR="$2"
-    is_windows_shell() { return 1; }
+    uname() { echo Darwin; }
     install_user_cli_link "$3" "$4"
   `, "test", resolve("scripts/dev-start.sh"), root, name, source], { encoding: "utf8" });
   return { result, target, source };
 }
 
 describe("dev startup CLI replacement", () => {
-  it.each(PACKAGED_MAC_CLI_COMMANDS)("replaces the official %s launcher", (name) => {
-    const { result, target, source } = install(name, renderMemmyCliLauncher(name, ["/Applications/Memmy.app", "/Users/Test User/Applications/Memmy.app"]));
+  it.each(PACKAGED_MAC_CLI_COMMANDS)("replaces an orphaned %s launcher", (name) => {
+    const root = mkdtempSync(join(tmpdir(), "memmy-apps-"));
+    roots.push(root);
+    const { result, target, source } = install(name, renderMemmyCliLauncher(name, [
+      join(root, "Old.app"), join(root, "Sam's copy.app"),
+    ]));
     expect(result.status, result.stderr).toBe(0);
     expect(readlinkSync(target)).toBe(source);
+  });
+
+  it.each(PACKAGED_MAC_CLI_COMMANDS)("keeps a working %s launcher, including its fallback app", (name) => {
+    const root = mkdtempSync(join(tmpdir(), "memmy-apps-"));
+    roots.push(root);
+    const app = join(root, "Sam's copy.app");
+    const bin = join(app, "Contents", "Resources", "cli");
+    mkdirSync(bin, { recursive: true });
+    writeFileSync(join(bin, name), "#!/bin/sh\\n", { mode: 0o755 });
+    const script = renderMemmyCliLauncher(name, [join(root, "missing.app"), app]);
+    const { result, target } = install(name, script);
+    expect(result.status).not.toBe(0);
+    expect(readFileSync(target, "utf8")).toBe(script);
   });
 
   it.each([

@@ -121,17 +121,6 @@ export function CreateProjectModal(props: {
   const ownedLimit = projectsStore.maxOwnedProjects;
   /** Running out of quota only matters when sharing is intended: without sharing this row does not concern her. */
   const overQuota = share && ownedLimit !== null && ownedCount >= ownedLimit;
-  /**
-   * The guide demo appears only at this one moment: her first shared project, meaning she owns no online project yet.
-   * Having joined someone else's project does not count: joining others is not demoed, and the first one she creates
-   * still is.
-   * Carrying this flag does not guarantee a demo: the cloud re-checks the switch, the list and whether it already
-   * happened, and only `demo.active` starts it.
-   * People arriving from the intro card's "new project" skip this line: that path already asks for the demo, and the
-   * cloud decides by list and prior experience.
-   * Once the guide was left on this machine no demo is requested: leaving before creating a project leaves the cloud
-   * with nothing to record, so this local flag is the only signal.
-   */
   const demoRequested = !readDemoGuideDone();
 
   /**
@@ -198,7 +187,6 @@ export function CreateProjectModal(props: {
    */
   const holdSubmit = guideOnDialog
     && !(guideState.status === "active" && guideState.phase === "create-project");
-  const firstSharedProject = share && shareAvailable && ownedCount === 0;
 
   async function chooseDirectory() {
     // Any existing folder is fine here: the project's tasks run in it, it does not have to be empty.
@@ -248,11 +236,7 @@ export function CreateProjectModal(props: {
     try {
       // The cloud record points at the folder the project already runs in, so both keep the same directory.
       const created = await props.collab.createProject(trimmed, workingDirectory, {
-        // The intro card entry already asks for a demo: no longer require "no online project owned", and let the
-        // cloud decide by list.
-        // Once the guide was left on this machine no demo is requested: the cloud will not start one, and the project
-        // is created as an ordinary collaboration project.
-        demo: demoRequested && (firstSharedProject || demo),
+        demo,
         // The new local project is passed along with the request: the cloud records it, and a retry returns the same
         // project instead of a second one with the same name.
         localProjectId: createdLocalProjectId

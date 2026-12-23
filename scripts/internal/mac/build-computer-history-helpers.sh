@@ -42,5 +42,10 @@ if [ "$TARGET_CPU" = arm64 ]; then
   xcrun --sdk macosx clang -arch arm64 -isysroot "$SDK_PATH" -mmacosx-version-min=11.0 \
     -dynamiclib -O2 -Wall -Wextra -Werror "$HELPER_DIR/wechat/key_capture_bridge.c" \
     -o "$WECHAT_NATIVE_DIR/MemmyWeChatKeyCapture.dylib"
-  for library in "$WECHAT_NATIVE_DIR"/*.dylib; do lipo "$library" -verify_arch arm64; done
+  # clang defaults the library identifier to its absolute output path.
+  for library in "$WECHAT_NATIVE_DIR"/*.dylib; do
+    lipo "$library" -verify_arch arm64
+    install_name_tool -id "@loader_path/$(basename "$library")" "$library"
+    codesign --force --sign - "$library"
+  done
 fi

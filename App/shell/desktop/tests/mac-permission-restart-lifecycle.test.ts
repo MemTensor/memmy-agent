@@ -18,9 +18,9 @@ const variableNames = new Set([
   "quitCleanupForceExitTimer", "APP_QUIT_CLEANUP_FORCE_EXIT_DELAY_MS", "MACOS_STALE_REOPEN_QUIT_GRACE_MS",
   "hasSingleInstanceLock", "didWaitForSingleInstanceLock", "hasIgnoredStaleReopenQuit",
   "shouldRelaunchAfterQuitCleanup", "appProcessStartedAt",
-  "macPermissionRestartIntent", "isMacSystemQuitInProgress", "hasCapturedMacPermissionRestart",
+  "skyDive", "macPermissionRestartIntent", "isMacSystemQuitInProgress", "hasCapturedMacPermissionRestart",
   "permissionQuitNotificationSequence", "permissionQuitSameDispatch",
-  "MACOS_PERMISSION_RELAUNCH_ARG", "wasMacPermissionRelaunch",
+  "MACOS_PERMISSION_RELAUNCH_ARG", "wasMacPermissionRelaunch", "sourceSession", "launchSession",
 ]);
 const selected = source.statements.filter((statement) => {
   if (ts.isFunctionDeclaration(statement)) return functionNames.has(statement.name?.text ?? "");

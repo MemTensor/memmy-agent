@@ -1,23 +1,16 @@
 import { BookOpen, LayoutPanelLeft } from "lucide-react";
 import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState, useSyncExternalStore, type CSSProperties, type MouseEvent, type ReactNode } from "react";
 import { createPortal } from "react-dom";
-import {
-  productTourIncludesLogs,
-  productTourStartMemorySubPage,
-  productTourStartRoute
-} from "../app/product-tour.js";
 import { PRODUCT_TOUR_CHAT_CONTENT_ANCHOR, PRODUCT_TOUR_MEMORY_NAV_ANCHOR, PRODUCT_TOUR_TOOLS_NAV_ANCHOR } from "../app/product-tour-layout.js";
 import type { AppRoutePath } from "../app/routes.js";
-import { clearFocusedAgentTarget, clearProductTourStep, readGuidanceCompleted, resolveSettingsExitRoute, routeTable, writeDeferredGuidanceStep } from "../app/routes.js";
-import { useGuidanceProgress } from "../app/use-guidance-progress.js";
-import { isWorkspacePromptSessionReady, isWorkspacePromptSurfaceReady } from "../app/workspace-prompt-readiness.js";
+import { clearFocusedAgentTarget, resolveSettingsExitRoute, routeTable } from "../app/routes.js";
+import { isWorkspacePromptSessionReady } from "../app/workspace-prompt-readiness.js";
 import { isDesktopPromptPreview } from "../app/desktop-prompt-preview.js";
 import { describeCreditPool } from "../app/credits-preview-quota.js";
 import { useCreditAccount } from "../app/use-credit-account.js";
 import { formatCreditAmount } from "../app/credit-display.js";
 import { useCreditDemo } from "../app/use-credit-demo.js";
 import { useAnalytics } from "../analytics/use-analytics.js";
-import { buildOnboardingStepCompletedEvent } from "../analytics/onboarding-analytics.js";
 import {
   useOptionalAgentRuntimeBridge,
   type AgentTaskStateCoordinator,
@@ -43,7 +36,6 @@ import {
   requestCreateProject,
   selectCollabProject,
   sharedProjectFor,
-  shouldDemoOnNewProject,
   showCollabNotice,
   subscribeCollabProjects
 } from "../app/collab-projects-store.js";
@@ -58,7 +50,6 @@ import {
   demoGuideBoundLocalProject,
   dismissDemoGuideBeforeProject,
   getDemoGuideState,
-  isDemoGuideActive,
   readDemoGuideDone,
   startDemoGuide,
   startDemoGuideBeforeProject,
@@ -79,7 +70,6 @@ import type {
   MemmyAgentRequestErrorData,
   WebuiSessionTarget
 } from "../api/memmy-agent-client.js";
-import { getLegalLinkUrl } from "../legal/legal-links.js";
 import { useTaskBus } from "../lib/task-bus.js";
 import { agentActions, appActions, createAgentOperationError } from "../state/app-actions.js";
 import type { AppState } from "../state/app-reducer.js";
@@ -98,10 +88,10 @@ import { CollabJoinProjectDialog } from "./collab-join-project-dialog.js";
 import { CollabAssistHost } from "./collab-assist-host.js";
 import { CollabJoinRequestHost } from "./collab-join-request-host.js";
 import { CollabDemoGuideHost } from "../components/collab-demo-guide/collab-demo-guide-host.js";
-import { ImprovementProgramModal } from "./improvement-program-modal.js";
-import { writeMemorySubPage } from "./memory-sub-page-storage.js";
 import { SearchPalette } from "../components/search-palette.js";
 import { SidebarMobileConnect } from "./remote/sidebar-mobile-connect.js";
+import { SideDiveNav } from "./side-dive-mark.js";
+import { hasSkyDive, hasVisitedSkyDive, subscribeSkyDiveVisits } from "../app/sky-dive-entry.js";
 import { SidebarResizeHandle, useCodexResizableSidebar } from "./sidebar-resize.js";
 import {
   Archive,
@@ -281,6 +271,7 @@ interface SidebarUpdateActionView {
 
 const navItems: NavItem[] = [
   { path: "/main", icon: <MessageSquarePlus size={16} /> },
+  { path: "/sky-dive", icon: <SideDiveNav /> },
   { path: "/tools", icon: <Link2 size={16} /> },
   { path: "/knowledge", icon: <BookOpen size={16} /> },
   { action: "record", icon: <Mic size={16} />, labelKey: "recording.page.title" }
@@ -394,6 +385,11 @@ function resolveProductTourNavAnchor(path: AppRoutePath): string | undefined {
 
 /* Kept in state: the board's "continue task" needs it too, but not by importing across page modules */
 export { shouldCreateNewAgentDraft };
+
+function SkyDiveNewBadge({ userId }: { userId: string | null }) {
+  const visited = useSyncExternalStore(subscribeSkyDiveVisits, () => hasVisitedSkyDive(userId), () => false);
+  return visited ? null : <span className="sd-new">New</span>;
+}
 
 /** Sidebar workspace highlight: only when a blank new-task draft targets a project. */
 export function resolveSelectedSidebarProjectId(
@@ -876,11 +872,7 @@ export function AppFrame(props: AppFrameProps) {
   const [projectMutationId, setProjectMutationId] = useState<string | null>(null);
   const [archiveConfirmSessionKey, setArchiveConfirmSessionKey] = useState<string | null>(null);
   const [deleteConfirmTask, setDeleteConfirmTask] = useState<AgentTaskView | null>(null);
-  const { deferredGuidanceStep } = useGuidanceProgress();
-  const guidanceWorkspaceReady = state.navigation.windowVisible !== false && isWorkspacePromptSurfaceReady({
-    startupStatus: state.startup.status,
-    currentPath: state.navigation.currentPath,
-  }) && isWorkspacePromptSessionReady({
+  const workspaceSessionReady = isWorkspacePromptSessionReady({
     userMode: state.bootstrap?.app.userMode,
     accountUserId: state.account.userId,
     byokConfigured: Boolean(state.modelConfig?.catalog?.modelAssignments.byok.agent.candidates.length),
@@ -1149,7 +1141,6 @@ export function AppFrame(props: AppFrameProps) {
     }
 
     dispatch(appActions.navigate("/settings"));
-    handleFirstSidebarInteraction();
   }
 
   function toggleCreditAccountMenu(trigger: HTMLElement) {
@@ -1210,72 +1201,7 @@ export function AppFrame(props: AppFrameProps) {
     }
   }
 
-  function handleFirstSidebarInteraction() {
-    if (!guidanceWorkspaceReady || readGuidanceCompleted(typeof window === "undefined" ? undefined : window.localStorage)) {
-      return;
-    }
-    if (deferredGuidanceStep !== "armed") {
-      return;
-    }
-    const storage = typeof window === "undefined" ? undefined : window.sessionStorage;
-    const firstStep = state.bootstrap?.app.userMode !== "byok" && state.bootstrap?.onboarding.improvementProgram === "unset" ? "improvement" : "product_tour";
-    if (firstStep === "product_tour") {
-      const includeLogs = productTourIncludesLogs(state.bootstrap?.onboarding.scanPermission);
-      clearProductTourStep(storage);
-      writeMemorySubPage(storage, productTourStartMemorySubPage(includeLogs));
-      dispatch(appActions.navigate(productTourStartRoute(includeLogs)));
-    }
-    writeDeferredGuidanceStep(storage, firstStep);
-  }
-
-  function chooseDeferredImprovementProgram(accepted: boolean) {
-    const onboardingPatch = { improvementProgram: accepted ? "accepted" : "declined" } as const;
-    const privacyPatch = { allowMemoryImprovementUpload: accepted };
-    const storage = typeof window === "undefined" ? undefined : window.sessionStorage;
-    const includeLogs = productTourIncludesLogs(state.bootstrap?.onboarding.scanPermission);
-
-    clearProductTourStep(storage);
-    writeMemorySubPage(storage, productTourStartMemorySubPage(includeLogs));
-    writeDeferredGuidanceStep(storage, "product_tour");
-    dispatch(appActions.navigate(productTourStartRoute(includeLogs)));
-    dispatch(appActions.onboardingUpdated(onboardingPatch));
-    dispatch(appActions.privacyUpdated(privacyPatch));
-    track(buildOnboardingStepCompletedEvent({
-      step: "improvement_program",
-      choice: accepted ? "accepted" : "declined",
-      scanPermission: state.bootstrap?.onboarding.scanPermission
-    }));
-
-    void clients?.config
-      .setImprovementProgram(accepted)
-      .then((response) => {
-        dispatch(appActions.onboardingUpdated(response.onboarding));
-        dispatch(appActions.privacyUpdated(response.privacy));
-        dispatch(appActions.tokenUsageUpdated(response.tokenUsage));
-        if (!accepted) {
-          return;
-        }
-
-        const { planName, totalTokens, usedTokens, remainingTokens } = response.tokenUsage;
-        track({
-          name: "token_usage_snapshot",
-          params: {
-            plan_name: planName,
-            total_tokens: totalTokens,
-            used_tokens: usedTokens,
-            remaining_tokens: remainingTokens,
-            usage_pct: totalTokens > 0 ? Math.round((usedTokens / totalTokens) * 100) : 0
-          },
-          consentTier: "basic"
-        });
-      })
-      .catch((error) => {
-        console.warn("set deferred improvement program failed", error);
-      });
-  }
-
   async function openAgentTask(task: AgentTaskView) {
-    handleFirstSidebarInteraction();
     track({ name: "task_opened", params: { page_path: state.navigation.currentPath }, consentTier: "basic" });
     await openAgentTaskInChat({ memmyAgent: clients?.memmyAgent, dispatch, task });
   }
@@ -1362,7 +1288,6 @@ export function AppFrame(props: AppFrameProps) {
   /** Opens a project's board. The board is the project, so this is one click on the row's name. */
   function openProjectBoard(projectId: string) {
     setProjectContextMenu(null);
-    handleFirstSidebarInteraction();
     selectCollabProject(projectId);
     dispatch(appActions.navigate("/collab"));
   }
@@ -1431,29 +1356,14 @@ export function AppFrame(props: AppFrameProps) {
   }
 
   function joinProject() {
-    handleFirstSidebarInteraction();
     setJoinProjectOpen(true);
   }
 
   /**
    * Opens the new-project dialog over the current page. Creating must not first switch the window to a board:
    * the background the person sees would change before they have decided anything.
-   *
-   * The sidebar's first create also goes through the guide: all four rules are checked in the store (collaboration
-   * available, no online project owned, `demoEligible` from the cloud, no other demo running). Sharing defaults on
-   * only for the demo; an ordinary create keeps it off.
    */
   function newProject() {
-    handleFirstSidebarInteraction();
-    // When the first create goes through the guide, the dialog defaults to sharing on (same as path A); an ordinary
-    // create keeps it off.
-    // Existing guides with pending steps (data improvement plan, product tour, nickname) skip the demo:
-    // the demo member cannot share the screen with those dialogs, so it waits until they are done and starts from the
-    // card.
-    if (deferredGuidanceStep == null && shouldDemoOnNewProject({ collabEnabled, demoGuideActive: isDemoGuideActive() })) {
-      requestCreateProject({ share: true, demo: true });
-      return;
-    }
     requestCreateProject();
   }
 
@@ -1946,6 +1856,7 @@ export function AppFrame(props: AppFrameProps) {
         ) : (
         <nav className="space-y-0.5">
           {navItems.map((item) => {
+            if (item.path === "/sky-dive" && (!workspaceSessionReady || !hasSkyDive())) return null;
             const key = item.path ?? item.action ?? "unknown";
             const active = item.action === "record" ? props.recordingActive === true : item.path
               ? state.navigation.currentPath === item.path && (item.path !== "/main"
@@ -1957,7 +1868,6 @@ export function AppFrame(props: AppFrameProps) {
               : t(item.labelKey as Parameters<typeof t>[0]);
 
             function handleClick() {
-              handleFirstSidebarInteraction();
               if (item.action === "search") {
                 setSearchPaletteOpen(true);
               } else if (item.action === "record") {
@@ -1980,6 +1890,7 @@ export function AppFrame(props: AppFrameProps) {
               >
                 <span className="shrink-0">{item.icon}</span>
                 <span className="flex-1 text-left">{label}</span>
+                {item.path === "/sky-dive" && <SkyDiveNewBadge userId={state.account.userId} />}
               </button>
             );
 
@@ -1994,7 +1905,6 @@ export function AppFrame(props: AppFrameProps) {
                 {showRecordingView ? <button type="button"
                   className="app-frame-recording-nav__post-status app-frame-recording-nav__post-status--view"
                   onClick={() => {
-                    handleFirstSidebarInteraction();
                     dispatch(appActions.requestRecordingOpen());
                   }}>{t("recording.page.view")}</button> : null}
                 {status !== "transcribing" && !showRecordingView ? <span className="app-frame-recording-nav__controls">
@@ -2005,7 +1915,6 @@ export function AppFrame(props: AppFrameProps) {
                       aria-label={t("plugin.ui.audio.start")}
                       disabled={status === "starting"}
                       onClick={() => {
-                        handleFirstSidebarInteraction();
                         dispatch(appActions.requestRecordingControl());
                       }}><SidebarRecordingWave />
                       <span>{t("recording.page.startShort")}</span>
@@ -2013,14 +1922,12 @@ export function AppFrame(props: AppFrameProps) {
                   {status === "recording" || status === "paused" ? <button type="button" className="app-frame-recording-nav__control"
                     aria-label={t(status === "paused" ? "plugin.ui.audio.resume" : "plugin.ui.audio.pause")}
                     onClick={() => {
-                      handleFirstSidebarInteraction();
                       dispatch(appActions.requestRecordingControl());
                     }}>{status === "paused" ? <Play size={16} fill="currentColor" strokeWidth={0} aria-hidden="true" />
                       : <span className="app-frame-recording-pause-glyph" aria-hidden="true"><span /><span /></span>}</button> : null}
                   {status === "recording" || status === "paused" ? <button type="button"
                     className="app-frame-recording-nav__control app-frame-recording-nav__control--stop" aria-label={t("plugin.ui.audio.stop")}
                     onClick={() => {
-                      handleFirstSidebarInteraction();
                       dispatch(appActions.requestRecordingFinish());
                     }}>
                     <span className="app-frame-recording-stop-glyph" aria-hidden="true" />
@@ -2733,7 +2640,7 @@ export function AppFrame(props: AppFrameProps) {
               addCollabProject(project);
               // The guide trusts the cloud only: it starts when `demo.active` is true in the project view, and
               // everything else is an ordinary project.
-              if (project.demo?.active && collabClient) {
+              if (collabSnapshot.createDemo && project.demo?.active && collabClient) {
                 startDemoGuide({
                   client: collabClient,
                   projectId: project.id,
@@ -2795,17 +2702,6 @@ export function AppFrame(props: AppFrameProps) {
             }}
           />
         </>
-      )}
-      {deferredGuidanceStep === "improvement" && state.bootstrap?.app.userMode !== "byok" && state.bootstrap?.onboarding.improvementProgram === "unset" && guidanceWorkspaceReady && (
-        <ImprovementProgramModal
-          onChoice={chooseDeferredImprovementProgram}
-          onLearnMore={() => void openExternalUrl(getLegalLinkUrl("data", language, state.bootstrap?.legal))}
-          showGift={
-            state.bootstrap?.promotions?.improvementGift === true
-            && Number(state.bootstrap?.promotions?.improvementGiftRewardCredits ?? 0) > 0
-          }
-          giftCredits={state.bootstrap?.promotions?.improvementGiftRewardCredits ?? "0.00"}
-        />
       )}
       <SearchPalette
         open={searchPaletteOpen}

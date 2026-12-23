@@ -521,6 +521,7 @@ export type SourceTurnCompleteOutput = z.infer<typeof SourceTurnCompleteOutputSc
 /** Definition for search input. */
 export const SearchInputSchema = RuntimeRequestFieldsSchema.extend({
   query: NonEmptyStringSchema,
+  purpose: z.literal("preferences").optional(),
   sessionId: z.string().optional(),
   episodeId: z.string().optional(),
   turnId: z.string().optional(),

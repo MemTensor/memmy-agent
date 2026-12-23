@@ -7,7 +7,6 @@ import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import {
   formatRendererFailure,
   registerRendererFailureDiagnostics,
-  resolveStartupErrorLanguage,
   StartupErrorBoundary,
   StartupErrorScreen
 } from "../startup-error-boundary.js";
@@ -67,8 +66,6 @@ describe("startup failure recovery", () => {
     const html = renderToString(<StartupErrorScreen language="en-US" onRetry={() => undefined} />);
     expect(html).toContain("Memmy could not start");
     expect(html).toContain("Retry");
-    expect(resolveStartupErrorLanguage("en-GB")).toBe("en-US");
-    expect(resolveStartupErrorLanguage("zh-TW")).toBe("zh-CN");
   });
 
   it("keeps actionable stack context while removing credentials and URL query data", () => {

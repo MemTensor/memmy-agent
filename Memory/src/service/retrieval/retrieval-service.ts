@@ -466,13 +466,13 @@ function isOnboardingFirstReportContinuationQuery(query: string): boolean {
     /(?:接着|继续|接续|刚才|continue|resume|pick\s+up)/i.test(query);
 }
 
-function directRetrievalResult(hit: RecallHit): RetrievalResult {
+function directRetrievalResult(hits: RecallHit[]): RetrievalResult {
   return {
-    hits: [hit],
+    hits,
     debug: {
-      tierSizes: { tier1: 0, tier2: 1, tier3: 0 },
-      kept: { tier1: 0, tier2: 1, tier3: 0 },
-      topRelevance: hit.score,
+      tierSizes: { tier1: 0, tier2: hits.length, tier3: 0 },
+      kept: { tier1: 0, tier2: hits.length, tier3: 0 },
+      topRelevance: hits[0]?.score ?? 0,
       droppedByThreshold: 0
     }
   };
@@ -2008,6 +2008,21 @@ export class RetrievalService {
     return Math.max(1, retrieval.tier1TopK + retrieval.tier2TopK + retrieval.tier3TopK);
   }
 
+  // Only a task-independent SideDive lookup may use the explicit preference
+  // tag. The original user part of add is available before summary/embedding.
+  private skyDivePreferences(request: InternalMemorySearchRequest, userId: string) {
+    const memories = this.deps.repos.memories.listForRecall({
+      userId, agentId: "sky-dive", memoryLayer: "L1", status: "activated",
+      tags: ["sky-dive", "sky-dive-preference"]
+    }, Math.min(2, request.limit ?? 2));
+    const hits = memories.flatMap(memory => {
+      const trace = traceMetaFromMemory(memory);
+      if (!trace?.userText.trim() || trace.agentText || trace.toolCalls.length) return [];
+      return [{ ...timeFilteredTraceHit(memory, trace), snippet: trace.userText.trim(), score: 1 }];
+    });
+    return hits.length ? { hits, memories, status: "preferences:explicit" } : undefined;
+  }
+
   async search(request: InternalMemorySearchRequest): Promise<{
     searchEventId: string;
     hits: RecallHit[];
@@ -2083,9 +2098,15 @@ export class RetrievalService {
       : requestedSemanticLayers;
     const searchAt = Date.now();
     const userMemoryRecallEnabled = this.deps.config.algorithm.enableUserMemoryRecall === true;
+    const direct = onboardingFirstReportHit && onboardingFirstReportMemory
+      ? { hits: [onboardingFirstReportHit], memories: [onboardingFirstReportMemory], status: "first_report_handoff:latest_only" }
+      : request.purpose === "preferences" && request.adapterId === "sky-dive" &&
+        retrievalMode === "search" && semanticLayers.includes("L1") && !request.tags?.length &&
+        !request.sessionId && !request.episodeId && !context.namespace.projectId
+      ? this.skyDivePreferences(request, context.userId) : undefined;
     // Capture uses these candidates to confirm or correct existing User Memory,
     // even when it must not be returned to an agent.
-    const includeUserMemory = !onboardingFirstReportHit && semanticLayers.includes("L1");
+    const includeUserMemory = !direct && semanticLayers.includes("L1");
     const retrievalQuery = focusResearchRetrievalQuery(request.query, tuning.domain).text;
     const identifierSource = request.injectedContextQuery ?? request.query;
     const queryExtractHistory = retrievalMode === "turn_start"
@@ -2096,7 +2117,7 @@ export class RetrievalService {
         })
       : [];
     interactiveModelSignal()?.throwIfAborted();
-    const canSearch = !onboardingFirstReportHit && semanticLayers.length > 0;
+    const canSearch = !direct && semanticLayers.length > 0;
     const hasSkills = canSearch && semanticLayers.includes("Skill") && this.deps.repos.memories.hasRetrievalRows(["Skill"]);
     if (hasSkills) {
       skills.pin();
@@ -2155,17 +2176,17 @@ export class RetrievalService {
     }
     const queryVectorText = queryExtract?.queryVecText?.trim() || retrievalQuery;
     const timeFilter = semanticLayers.includes("L1") ? queryExtract?.timeFilter : undefined;
-    const layers: MemoryLayer[] = onboardingFirstReportHit || timeFilter ? ["L1"] : semanticLayers;
+    const layers: MemoryLayer[] = direct || timeFilter ? ["L1"] : semanticLayers;
     const retrievalLimit = timeFilter
       ? TIME_FILTERED_TRACE_LIMIT
       : request.limit ?? this.defaultRetrievalLimit(retrievalMode);
     const agentLaneLimit = includeUserMemory
       ? parallelMemoryLaneLimit(retrievalLimit)
       : retrievalLimit;
-    let retrievalOutput: SearchMemoryOutput = onboardingFirstReportHit && onboardingFirstReportMemory
+    let retrievalOutput: SearchMemoryOutput = direct
       ? {
-          retrieval: directRetrievalResult(onboardingFirstReportHit),
-          memories: [onboardingFirstReportMemory]
+          retrieval: directRetrievalResult(direct.hits),
+          memories: direct.memories
         }
       : timeFilter
       ? this.retrieveTimeFilteredTraceMemories({
@@ -2225,7 +2246,7 @@ export class RetrievalService {
     const merge = () => {
       const currentRetrievalHits = skills.filter(retrieval.hits);
       memories = memories.filter(row => skills.allowed(row.id));
-      const agentHits = onboardingFirstReportHit || timeFilter
+      const agentHits = direct || timeFilter
         ? currentRetrievalHits : filterL1TraceSpanRecallHits(currentRetrievalHits, memories);
       const users = userMemoryRecallEnabled ? userMemoryOutput.hits : [];
       const result = mergeSameTurnRecallHits(agentHits, memories, users);
@@ -2261,8 +2282,8 @@ export class RetrievalService {
     // Only a filter-disabled search can still need another candidate page.
     if (this.deps.config.algorithm.retrieval.llmFilterEnabled || !retrievalOutput.refill) skills.closeReader();
     const rerankAt = Date.now();
-    const filteredHits = onboardingFirstReportHit
-      ? { hits: retrieval.hits, status: ["first_report_handoff:latest_only"] }
+    const filteredHits = direct
+      ? { hits: retrieval.hits, status: [direct.status] }
       : timeFilter
       ? { hits: retrieval.hits, status: ["time_filter:l1"] }
       : await this.filterRecallHits({
@@ -2276,8 +2297,8 @@ export class RetrievalService {
     // Only set when the filter step actually ran; the two shortcuts above never
     // reach it. Pair it with the recorded status to tell a filter that returned
     // early on too few candidates from one that ranked them.
-    const llmFilterMs = onboardingFirstReportHit || timeFilter ? undefined : Date.now() - rerankAt;
-    let hits = onboardingFirstReportHit || timeFilter
+    const llmFilterMs = direct || timeFilter ? undefined : Date.now() - rerankAt;
+    let hits = direct || timeFilter
       ? filteredHits.hits
       : mmrRecallHits(filteredHits.hits, retrievalLimit, tuning.mmrLambda);
     // Preserve the existing concurrent-edit checks outside the Skill snapshot.
@@ -2297,13 +2318,13 @@ export class RetrievalService {
     const beforeRevalidation = hits.length;
     const validHit = (hit: RecallHit) => [hit.id, ...(hit.memberMemoryIds ?? [])].every(unchanged);
     const concurrentChangeDropped = beforePublicationCheck - merged.hits.length + hits.filter(hit => !validHit(hit)).length;
-    let verifiedHits = concurrentChangeDropped > 0 && !onboardingFirstReportHit && !timeFilter
+    let verifiedHits = concurrentChangeDropped > 0 && !direct && !timeFilter
       ? mmrRecallHits(filteredHits.hits.filter(validHit), retrievalLimit, tuning.mmrLambda)
       : hits.filter(validHit);
     if (concurrentChangeDropped > 0) refillStatuses.push("recall_refill:concurrent_change");
     // With model filtering disabled, fresh query results can replenish invalidated rows.
     // With it enabled, only the already approved reserve above may supply replacements.
-    if (concurrentChangeDropped > 0 && !this.deps.config.algorithm.retrieval.llmFilterEnabled && !onboardingFirstReportHit && !timeFilter) {
+    if (concurrentChangeDropped > 0 && !this.deps.config.algorithm.retrieval.llmFilterEnabled && !direct && !timeFilter) {
       for (let round = 0; round < 8 && verifiedHits.length < retrievalLimit; round++) {
         const prior = verifiedHits.map(hit => hit.id).join("\0");
         const priorCandidates = memories.map(memory => `${memory.id}:${memory.version}`).join("\0");

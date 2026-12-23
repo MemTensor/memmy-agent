@@ -6,9 +6,7 @@ import { createRoot, type Root } from "react-dom/client";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import type { NicknameModalProps } from "../../components/nickname-modal.js";
 import { I18nProvider } from "../../i18n/i18n-provider.js";
-import { appActions } from "../../state/app-actions.js";
 import { createInitialAppState, type AppState } from "../../state/app-reducer.js";
-import type { ProductTourGuideProps } from "../product-tour.js";
 import { AppRouter } from "../router.js";
 import {
   GUIDANCE_PROGRESS_STORAGE_KEY,
@@ -62,14 +60,7 @@ vi.mock("../product-tour.js", async (importOriginal) => {
   const actual = await importOriginal<typeof import("../product-tour.js")>();
   return {
     ...actual,
-    ProductTourGuide: ({ onDismiss }: ProductTourGuideProps) => <div data-test-tour>
-      <button data-test-tour-finish onClick={() => onDismiss("completed", {
-        tourStep: 3, tourStepCount: 4, tourTab: "tools",
-      })}>完成导览</button>
-      <button data-test-tour-skip onClick={() => onDismiss("skipped", {
-        tourStep: 0, tourStepCount: 4, tourTab: "agents",
-      })}>跳过导览</button>
-    </div>,
+    ProductTourGuide: () => <div data-test-tour />,
   };
 });
 vi.mock("../../components/nickname-modal.js", () => ({
@@ -174,35 +165,30 @@ describe.each([
     await act(async () => button!.click());
   }
 
-  it.each(["finish", "skip"])("finishes guidance after tour %s and nickname submission", async (choice) => {
-    writeDeferredGuidanceStep(window.sessionStorage, "product_tour");
-    await renderRouter();
-    expect(container.querySelector("[data-test-tour]")).not.toBeNull();
-    expect(document.querySelector('[role="dialog"]')).toBeNull();
+  it.each(["armed", "improvement", "product_tour", "nickname"] as const)(
+    "opens nickname directly for pending %s guidance",
+    async (step) => {
+      writeDeferredGuidanceStep(window.sessionStorage, step);
+      await renderRouter();
 
-    await click(`[data-test-tour-${choice}]`);
-    expect(container.querySelector("[data-test-tour]")).toBeNull();
-    expect(container.querySelector("[data-test-nickname-submit]")).not.toBeNull();
-    expect(readDeferredGuidanceStep(window.sessionStorage)).toBe("nickname");
-    expect(document.querySelector('[role="dialog"]')).toBeNull();
-    context.dispatch.mockClear();
+      expect(container.querySelector("[data-test-tour]")).toBeNull();
+      expect(container.querySelector("[data-test-nickname-submit]")).not.toBeNull();
+      expect(context.dispatch).not.toHaveBeenCalled();
+      expect(context.state.bootstrap!.privacy.allowMemoryImprovementUpload).toBe(false);
 
-    // Submit invokes real Router completion; do not rerender or resolve updateProfile.
-    await click("[data-test-nickname-submit]");
+      await click("[data-test-nickname-submit]");
 
-    expect(context.updateProfile).toHaveBeenCalledOnce();
-    expect(context.dispatch).not.toHaveBeenCalled();
-    expect(readGuidanceCompleted(window.localStorage)).toBe(true);
-    expect(readDeferredGuidanceStep(window.sessionStorage)).toBeNull();
-    expect(container.querySelector("[data-test-nickname-submit]")).toBeNull();
-    expect(document.querySelector('[role="dialog"]')).toBeNull();
-  });
+      expect(context.updateProfile).toHaveBeenCalledOnce();
+      expect(readGuidanceCompleted(window.localStorage)).toBe(true);
+      expect(readDeferredGuidanceStep(window.sessionStorage)).toBeNull();
+      expect(container.querySelector("[data-test-nickname-submit]")).toBeNull();
+    },
+  );
 
   it("keeps a returning user's existing nickname instead of randomizing it", async () => {
     context.state.account.nickname = "email测试账号";
     writeDeferredGuidanceStep(window.sessionStorage, "product_tour");
     await renderRouter();
-    await click("[data-test-tour-finish]");
 
     const submit = container.querySelector("[data-test-nickname-submit]");
     expect(submit?.getAttribute("data-nickname")).toBe("email测试账号");
@@ -210,21 +196,19 @@ describe.each([
     expect(context.updateProfile).toHaveBeenCalledWith({ nickname: "email测试账号" });
   });
 
-  it("restores the product tour after restarting with empty session storage", async () => {
-    writeDeferredGuidanceStep(window.sessionStorage, "product_tour");
+  it("restores nickname after restarting with empty session storage", async () => {
+    writeDeferredGuidanceStep(window.sessionStorage, "nickname");
     await renderRouter();
-    expect(container.querySelector("[data-test-tour]")).not.toBeNull();
 
     await act(async () => root.unmount());
     window.sessionStorage.clear();
     root = createRoot(container);
     await renderRouter();
 
-    expect(container.querySelector("[data-test-tour]")).not.toBeNull();
-    expect(document.querySelector('[role="dialog"]')).toBeNull();
-    await click("[data-test-tour-skip]");
+    expect(container.querySelector("[data-test-nickname-submit]")).not.toBeNull();
+    expect(container.querySelector("[data-test-tour]")).toBeNull();
     await click("[data-test-nickname-submit]");
-    expect(document.querySelector('[role="dialog"]')).toBeNull();
+    expect(container.querySelector("[data-test-nickname-submit]")).toBeNull();
   });
 
   describe.each([
@@ -253,10 +237,10 @@ describe.each([
     );
   });
 
-  it("removes the old tour when another window completes guidance", async () => {
+  it("closes nickname when another window completes guidance", async () => {
     writeDeferredGuidanceStep(window.sessionStorage, "product_tour");
     await renderRouter();
-    expect(container.querySelector("[data-test-tour]")).not.toBeNull();
+    expect(container.querySelector("[data-test-nickname-submit]")).not.toBeNull();
 
     await act(async () => {
       window.localStorage.setItem(GUIDANCE_PROGRESS_STORAGE_KEY, "completed");
@@ -267,46 +251,24 @@ describe.each([
     });
 
     expect(window.sessionStorage.getItem("memmy.deferredGuidanceStep")).toBe("product_tour");
-    expect(container.querySelector("[data-test-tour]")).toBeNull();
+    expect(container.querySelector("[data-test-nickname-submit]")).toBeNull();
     expect(document.querySelector('[role="dialog"]')).toBeNull();
     expect(context.dispatch).not.toHaveBeenCalled();
   });
 
-  it("resumes beyond an already-decided improvement step without changing upload consent", async () => {
-    writeDeferredGuidanceStep(window.sessionStorage, "improvement");
-    await renderRouter();
-
-    expect(readDeferredGuidanceStep(window.sessionStorage)).toBe("product_tour");
-    expect(context.dispatch).toHaveBeenCalledWith(appActions.navigate("/memory-sources"));
-    expect(container.querySelector("[data-test-tour]")).not.toBeNull();
-    expect(document.querySelector('[role="dialog"]')).toBeNull();
-    expect(context.state.bootstrap!.onboarding.improvementProgram).toBe("declined");
-    expect(context.state.bootstrap!.privacy.allowMemoryImprovementUpload).toBe(false);
-    expect(context.updateProfile).not.toHaveBeenCalled();
-  });
-
-  it("returns unfinished improvement consent from Memory to the main workspace", async () => {
+  it("keeps unset improvement consent untouched when resuming on the Memory page", async () => {
     context.state.navigation.currentPath = "/memory";
     context.state.bootstrap!.onboarding.improvementProgram = "unset";
     writeDeferredGuidanceStep(window.sessionStorage, "improvement");
     await renderRouter();
 
-    expect(context.dispatch).toHaveBeenCalledWith(appActions.navigate("/main"));
-    expect(readDeferredGuidanceStep(window.sessionStorage)).toBe("improvement");
-    expect(container.querySelector("[data-test-tour]")).toBeNull();
-    expect(document.querySelector('[role="dialog"]')).toBeNull();
-
-    // Follow the requested route as the real app reducer would. The Home mock
-    // omits its consent dialog, so the unfinished choice must stay pending here.
-    context.state.navigation.currentPath = "/main";
-    context.dispatch.mockClear();
-    await renderRouter();
     expect(context.dispatch).not.toHaveBeenCalled();
-    expect(readDeferredGuidanceStep(window.sessionStorage)).toBe("improvement");
+    expect(container.querySelector("[data-test-nickname-submit]")).not.toBeNull();
+    expect(context.state.bootstrap!.onboarding.improvementProgram).toBe("unset");
     expect(context.state.bootstrap!.privacy.allowMemoryImprovementUpload).toBe(false);
   });
 
-  it("skips inapplicable improvement consent for configured BYOK without opting into upload", async () => {
+  it("finishes nickname locally for a configured BYOK user", async () => {
     context.state.bootstrap!.app.userMode = "byok";
     context.state.bootstrap!.onboarding.improvementProgram = "unset";
     context.state.account.userId = null;
@@ -319,16 +281,11 @@ describe.each([
     writeDeferredGuidanceStep(window.sessionStorage, "improvement");
     await renderRouter();
 
-    expect(readDeferredGuidanceStep(window.sessionStorage)).toBe("product_tour");
-    expect(context.dispatch).toHaveBeenCalledWith(appActions.navigate("/memory-sources"));
-    expect(container.querySelector("[data-test-tour]")).not.toBeNull();
-    expect(context.state.bootstrap!.onboarding.improvementProgram).toBe("unset");
-    expect(context.state.bootstrap!.privacy.allowMemoryImprovementUpload).toBe(false);
-
-    await click("[data-test-tour-skip]");
+    expect(container.querySelector("[data-test-nickname-submit]")).not.toBeNull();
+    expect(context.dispatch).not.toHaveBeenCalled();
     await click("[data-test-nickname-submit]");
     expect(context.updateProfile).not.toHaveBeenCalled();
-    expect(document.querySelector('[role="dialog"]')).toBeNull();
+    expect(readGuidanceCompleted(window.localStorage)).toBe(true);
     expect(context.state.bootstrap!.privacy.allowMemoryImprovementUpload).toBe(false);
   });
 

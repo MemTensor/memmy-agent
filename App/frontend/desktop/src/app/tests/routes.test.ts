@@ -105,6 +105,7 @@ describe("desktop route table", () => {
       "/scheduled-tasks",
       "/pet",
       "/plugins",
+      "/sky-dive",
       "/tools",
       "/memory",
       "/knowledge",
@@ -922,6 +923,18 @@ describe("desktop route table", () => {
       })
     ).toBe("/settings");
   });
+
+  it.each(["/welcome", "/login", "/api-key", "/onboarding", "/main"] as const)(
+    "guards a SideDive permission restart when the normal startup route is %s",
+    (defaultPath) => {
+      expect(resolveLaunchInitialView({
+        defaultPath,
+        currentRoute: "/sky-dive",
+        launchRouteOverride: "/sky-dive",
+        launchModeOverride: null
+      })).toBe(defaultPath === "/main" ? "/sky-dive" : defaultPath);
+    }
+  );
 
   it("persists only valid current routes in session storage", () => {
     const storage = new MapStorage();

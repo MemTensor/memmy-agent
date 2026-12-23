@@ -29,11 +29,6 @@ import {
   ValidationMessage
 } from "./api-key-form-fields.js";
 import {
-  OptionalModelMissingWarningModal,
-  resolveOptionalModelMissingWarning,
-  type OptionalModelMissingWarningKind
-} from "./optional-model-missing-warning-modal.js";
-import {
   canSaveModelConfig,
   createModelConfigValidationKey
 } from "./model-config-validation.js";
@@ -74,7 +69,6 @@ export function ApiKeyOptionalPage() {
   const [asrEndpoint, setAsrEndpoint] = useState(initialAsrEndpoint);
   const [asrApiKey, setAsrApiKey] = useState(initialModelForm.asrApiKey);
   const [showAsrApiKey, setShowAsrApiKey] = useState(false);
-  const [asrWarningAcknowledged, setAsrWarningAcknowledged] = useState(false);
   const [asrApiKeyMasked] = useState(initialModelForm.asrApiKeyMasked);
   const asrFormValues = resolveModelCredentials({
     ...createAsrModelFormValues(asrModel, asrEndpoint, asrApiKey, asrApiKeyMasked),
@@ -95,7 +89,6 @@ export function ApiKeyOptionalPage() {
   const [imageGenEndpoint, setImageGenEndpoint] = useState(initialModelForm.imageGenEndpoint);
   const [imageGenApiKey, setImageGenApiKey] = useState(initialModelForm.imageGenApiKey);
   const [showImageGenApiKey, setShowImageGenApiKey] = useState(false);
-  const [imageGenWarningAcknowledged, setImageGenWarningAcknowledged] = useState(false);
   const [imageGenApiKeyMasked] = useState(initialModelForm.imageGenApiKeyMasked);
   const imageGenFormValues = resolveModelCredentials({
     ...createImageGenModelFormValues(imageGenProtocol, imageGenModel, imageGenEndpoint, imageGenApiKey, imageGenApiKeyMasked),
@@ -134,7 +127,6 @@ export function ApiKeyOptionalPage() {
   });
   const savedCatalogSignatureRef = useRef<string | null>(null);
 
-  const [optionalModelMissingWarning, setOptionalModelMissingWarning] = useState<OptionalModelMissingWarningKind | null>(null);
   const [modePersistencePending, setModePersistencePending] = useState(false);
   const [nextValidationError, setNextValidationError] = useState<"noInput" | "testRequired" | null>(null);
   const [saveError, setSaveError] = useState<string | null>(null);
@@ -145,23 +137,9 @@ export function ApiKeyOptionalPage() {
     setImageGenEndpoint(IMAGE_DEFAULT_ENDPOINTS[next]);
     setImageGenModel("");
     setImageGenApiKey("");
-    setImageGenWarningAcknowledged(false);
   }
 
-  function closeOptionalModelMissingWarning() {
-    if (optionalModelMissingWarning === "asr" || optionalModelMissingWarning === "both") {
-      setAsrWarningAcknowledged(true);
-    }
-
-    if (optionalModelMissingWarning === "imageGen" || optionalModelMissingWarning === "both") {
-      setImageGenWarningAcknowledged(true);
-    }
-
-    setOptionalModelMissingWarning(null);
-    void continueAfterWarning();
-  }
-
-  async function continueAfterWarning() {
+  async function saveAndContinue() {
     if (modePersistencePending || !clients?.config) {
       return;
     }
@@ -244,16 +222,7 @@ export function ApiKeyOptionalPage() {
     setSaveError(null);
     setNextValidationError(null);
 
-    const nextWarning = resolveOptionalModelMissingWarning({
-      asrMissing: !isAsrUsable && !asrWarningAcknowledged,
-      imageGenMissing: !isImageGenUsable && !imageGenWarningAcknowledged
-    });
-    if (nextWarning) {
-      setOptionalModelMissingWarning(nextWarning);
-      return;
-    }
-
-    void continueAfterWarning();
+    void saveAndContinue();
   }
 
   function continueToNextStep() {
@@ -277,7 +246,7 @@ export function ApiKeyOptionalPage() {
       return;
     }
 
-    void continueAfterWarning();
+    void saveAndContinue();
   }
 
   return (
@@ -327,10 +296,7 @@ export function ApiKeyOptionalPage() {
               label={t("apiKey.asrKey")}
               placeholder="sk-..."
               value={asrApiKey}
-              onChange={(value) => {
-                setAsrApiKey(value);
-                setAsrWarningAcknowledged(false);
-              }}
+              onChange={setAsrApiKey}
               showPassword={showAsrApiKey}
               maskedValue={asrFormValues.apiKeyMasked}
               onTogglePassword={() => setShowAsrApiKey((value) => !value)}
@@ -378,10 +344,7 @@ export function ApiKeyOptionalPage() {
               label={t("apiKey.imageGenKey")}
               placeholder="sk-..."
               value={imageGenApiKey}
-              onChange={(value) => {
-                setImageGenApiKey(value);
-                setImageGenWarningAcknowledged(false);
-              }}
+              onChange={setImageGenApiKey}
               showPassword={showImageGenApiKey}
               maskedValue={imageGenFormValues.apiKeyMasked}
               onTogglePassword={() => setShowImageGenApiKey((value) => !value)}
@@ -432,8 +395,6 @@ export function ApiKeyOptionalPage() {
           </button>
         </div>
       </div>
-
-      {optionalModelMissingWarning && <OptionalModelMissingWarningModal kind={optionalModelMissingWarning} onClose={closeOptionalModelMissingWarning} />}
     </div>
   );
 }

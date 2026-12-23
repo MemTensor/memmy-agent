@@ -508,6 +508,8 @@ export interface SubagentCompleteRequest extends RequestEnvelope {
 
 export interface MemorySearchRequest extends RequestEnvelope {
   query: string;
+  /** Optional preference lookup before a user task is available. */
+  purpose?: "preferences";
   sessionId?: string;
   episodeId?: string;
   turnId?: string;

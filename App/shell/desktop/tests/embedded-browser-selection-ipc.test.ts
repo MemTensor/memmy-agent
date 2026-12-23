@@ -14,7 +14,7 @@ function preload() {
   Function('require', 'module', 'exports', 'process', compiled)((specifier: string) => {
     if (specifier !== 'electron') throw new Error(`Unexpected preload dependency: ${specifier}`);
     return { ipcRenderer, contextBridge: { exposeInMainWorld: (_name: string, value: typeof api) => { api = value; } } };
-  }, module, module.exports, { platform: 'darwin' });
+  }, module, module.exports, { platform: 'darwin', argv: ['Memmy'] });
   return { api, send: ipcRenderer.send, on: ipcRenderer.on };
 }
 

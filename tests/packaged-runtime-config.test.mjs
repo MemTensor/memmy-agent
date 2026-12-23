@@ -1,3 +1,4 @@
+import { localSideDiveEdition } from "../scripts/internal/mac/sky-dive-edition.mjs";
 import { finished } from "node:stream/promises";
 import {
   existsSync,
@@ -13,6 +14,7 @@ import { dirname, join } from "node:path";
 import { spawnSync } from "node:child_process";
 import { fileURLToPath } from "node:url";
 import { createPackageWithOptions, listPackage } from "@electron/asar";
+import stripSkyDive from "../App/shell/desktop/sky-dive-distribution.cjs";
 import { afterEach, describe, expect, it } from "vitest";
 import { transpileModule, ModuleKind, ScriptTarget } from "typescript";
 import {
@@ -585,6 +587,32 @@ describe("packaged desktop runtime configuration", { timeout: 20_000 }, () => {
     expect(missing.stderr).toContain("dist/main/computer-use-surface.html");
   });
 
+  it("rejects a missing SideDive dependency, recordings, personal data or an unstripped development build", async () => {
+    const root = fixtureRoot();
+    const verifier = join(dirname(fileURLToPath(import.meta.url)), "..", "scripts/internal/shared/verify-packaged-asar.mjs");
+    const run = path => spawnSync(process.execPath, [verifier, ...verifierArgs(path, "2.0.0", "darwin", "arm64")], { encoding: "utf8" });
+    const fixture = (name, ...files) => createAsarFixture(root, name, "2.0.0", false, true, files, "darwin");
+    const good = await fixture("sky-regular");
+    expect(run(good).status).toBe(0);
+    rmSync(join(`${good}.unpacked`, "dist/desktop-tools/sky-dive-worker.mjs"));
+    expect(run(good).stderr).toContain("Missing unpacked SideDive runtime");
+    const helper = "dist/runtime/memmy-agent/dist/native-computer-use/Memmy Computer Use.app/Contents/MacOS/MemmyComputerUse";
+    const dev = await fixture("sky-recording", [helper, "sky-dive-watch sky-dive-permissions MEMMATE_SKY_DIVE_VIDEO MEMMATE_DEV_SKY_DIVE_RECORDINGS"]);
+    expect(run(dev).stderr).toContain("development recording is enabled");
+    const original = await fixture("sky-original", [helper, "ordinary helper"]);
+    expect(run(original).stderr).toContain("SideDive is missing");
+    const stale = await fixture("sky-stale", [helper, "sky-dive-watch MEMMATE_SKY_DIVE_VIDEO"]);
+    expect(run(stale).stderr).toContain("SideDive is missing");
+    const paths = await fixture("sky-local-path", [helper, "sky-dive-watch sky-dive-permissions MEMMATE_SKY_DIVE_VIDEO /Users/" + "example/build"]);
+    expect(run(paths).stderr).toContain("Local build path");
+    const local = await fixture("sky-profile", ["dist/main/sky-dive/connection.json", "{}"]);
+    expect(run(local).stderr).toContain("SideDive local data");
+    const debug = await fixture("sky-dev", ["dist/main/sky-dive/diagnostics.js", "export const dev = true;"]);
+    expect(run(debug).stderr).toContain("Unstripped SideDive");
+    const missing = await fixture("sky-missing", ["dist/main/sky-dive-memmy/codex.js", null]);
+    expect(run(missing).stderr).toContain("Missing SideDive runtime");
+  }, 15000);
+
   it("rejects missing Windows preview assets and a packed-only or foreign helper", async () => {
     const root = fixtureRoot();
     const verifier = join(dirname(fileURLToPath(import.meta.url)), "..", "scripts/internal/shared/verify-packaged-asar.mjs");
@@ -765,6 +793,26 @@ async function createAsarFixture(
     writeFileSync(join(source, file), "preview-asset\n");
   }
   const renderer = join(source, "dist/renderer");
+  if (platform === "darwin") {
+    for (const file of [
+      "desktop-tools/sky-dive-worker.mjs", "native/sky-dive-focus-guard", "native/sky-dive-glass.node",
+      "main/sky-dive/permission-policy.js", "main/permission-guide/index.html", "main/permission-guide/card.js",
+      "main/permission-guide/card.css", "main/permission-guide/marker.js", "main/permission-guide/memmy.png",
+      "main/sky-dive/host.js", "main/sky-dive/desktop-check.js", "main/sky-dive/native-session.js", "main/sky-dive-memmy/codex.js",
+      "main/sky-dive-memmy/models.js", "main/sky-dive-memmy/speech.js", "main/sky-dive-memmy/service.js",
+      "main/sky-dive/diagnostics.js", "main/sky-dive/dev-recording.js", "main/sky-dive/dev-microphone.js",
+      "main/sky-dive.html", "main/sky-dive-canvas.html", "main/sky-dive-pcm.js",
+      "preload/sky-dive-preload.cjs", "preload/sky-dive-canvas.cjs",
+    ]) {
+      const path = join(source, "dist", file);
+      mkdirSync(dirname(path), { recursive: true });
+      writeFileSync(path, "fixture");
+    }
+    const helper = join(source, "dist/runtime/memmy-agent/dist/native-computer-use/Memmy Computer Use.app/Contents/MacOS/MemmyComputerUse");
+    mkdirSync(dirname(helper), { recursive: true });
+    writeFileSync(helper, "sky-dive-watch sky-dive-permissions MEMMATE_SKY_DIVE_VIDEO");
+    await stripSkyDive({ packager: { projectDir: source } });
+  }
   mkdirSync(join(renderer, "assets"), { recursive: true });
   writeFileSync(join(renderer, "index.html"), '<script type="module" src="./assets/main.js"></script>\n');
   writeFileSync(join(renderer, "assets/main.js"), "export {};\n");
@@ -868,7 +916,8 @@ async function createAsarFixture(
     writeFileSync(targetPath, contents);
   }
   if (includeEnv) writeFileSync(join(source, ".env.production"), "TOKEN=decoy\n");
-  const output = await createPackageWithOptions(source, asar, { unpackDir: "dist/renderer", unpack: "**/*.{node,exe}" });
+  const output = await createPackageWithOptions(source, asar, { unpackDir: "dist/renderer",
+    unpack: platform === "darwin" ? "**/{*.node,MemmyComputerUse,sky-dive-worker.mjs,sky-dive-focus-guard}" : "**/*.{node,exe}" });
   // The ASAR API returns its stream before buffered writes have finished.
   await finished(output);
   return asar;
@@ -907,3 +956,21 @@ function seedMemoryBuildInputs(root) {
   mkdirSync(dirname(join(root, relative)), { recursive: true });
   writeFileSync(join(root, relative), readFileSync(join(dirname(fileURLToPath(import.meta.url)), "..", relative)));
 }
+
+describe("SideDive source edition", () => {
+  it("uses the edition from .env for both stages and never forwards unrelated entries", () => {
+    const dir = mkdtempSync(join(tmpdir(), "memmy-local-edition-"));
+    try {
+      const file = join(dir, ".env");
+      expect(localSideDiveEdition(file, {})).toEqual({ MEMMY_APP_EDITION: "cn", MEMMY_ACCOUNT_CHANNEL: "phone" });
+      writeFileSync(file, 'MEMMY_APP_EDITION="intl" # for this checkout\nMEMMY_ACCOUNT_CHANNEL=phone\nOTHER=ignore\n');
+      expect(localSideDiveEdition(file, {})).toEqual({ MEMMY_APP_EDITION: "intl", MEMMY_ACCOUNT_CHANNEL: "email" });
+      expect(localSideDiveEdition(file, { MEMMY_APP_EDITION: "cn" })).toEqual({
+        MEMMY_APP_EDITION: "cn", MEMMY_ACCOUNT_CHANNEL: "phone",
+      });
+      expect(() => localSideDiveEdition(file, { MEMMY_APP_EDITION: "other" })).toThrow("cn or intl");
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
+});

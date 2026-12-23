@@ -197,6 +197,7 @@ func performAccessibilityActionSequence(
     let attempts = max(repeatCount, 1)
     var accepted = false
     for index in 0..<attempts {
+        try SkyDiveGesture.checkLiveRequest()
         let result = perform()
         guard result == .success else {
             // A later failure cannot undo an earlier accepted action. AX
@@ -652,6 +653,9 @@ func shouldPreferContainingWebRowAXClickCandidate(
 }
 
 public final class ComputerUseService {
+    private var liveEditor = SkyDiveEditor()
+    private var liveSelection: SkyDiveFileSelection?
+    func discardFileSelection() { liveSelection = nil }
     // Aliases identify the last observed window without retaining evicted AX
     // objects or PNGs outside the bounded per-window snapshot store.
     private var snapshotsByApp: [String: (app: RunningAppDescriptor, targetWindowID: CGWindowID?)] = [:]
@@ -660,19 +664,27 @@ public final class ComputerUseService {
     typealias SnapshotLoader = (RunningAppDescriptor, CGWindowID?, SnapshotTextLimit, AccessibilityTreeLimits, SnapshotRecoveryPolicy, Bool) throws -> AppSnapshot
     private let lockScreenState: () -> LockScreenState
     private let appResolver: (String) throws -> RunningAppDescriptor
-    private let snapshotLoader: SnapshotLoader
+    private let snapshotLoader: (RunningAppDescriptor, CGWindowID?, SnapshotTextLimit,
+                                 AccessibilityTreeLimits, SnapshotRecoveryPolicy, Bool, SkyDiveReveal.Preview?) throws -> AppSnapshot
     private let fixtureCommandPoster: (FixtureCommand) throws -> Void
     private let appIsRunning: (RunningAppDescriptor) -> Bool
+    private let sameRunningInstance: (RunningAppDescriptor) -> Bool
 
     public init(lockScreenState: @escaping () -> LockScreenState = LockScreenState.current) {
         self.lockScreenState = lockScreenState
         self.appResolver = AppDiscovery.resolve
-        self.snapshotLoader = { app, windowID, textLimit, treeLimits, recoveryPolicy, requireScreenshot in
+        self.snapshotLoader = { app, windowID, textLimit, treeLimits, recoveryPolicy, requireScreenshot, preview in
             try SnapshotBuilder.build(for: app, windowID: windowID, textLimit: textLimit, treeLimits: treeLimits,
-                                      recoveryPolicy: recoveryPolicy, requireScreenshot: requireScreenshot)
+                                      recoveryPolicy: recoveryPolicy, requireScreenshot: requireScreenshot, preview: preview)
         }
         self.fixtureCommandPoster = FixtureBridge.post
         self.appIsRunning = { !$0.runningApplication.isTerminated }
+        self.sameRunningInstance = { app in
+            guard let live = NSRunningApplication(processIdentifier: app.pid) else { return false }
+            return !live.isTerminated && live.isEqual(app.runningApplication)
+                && live.bundleIdentifier == app.bundleIdentifier
+                && live.executableURL == app.runningApplication.executableURL
+        }
     }
 
     // Exercise the actual service dispatch boundary without opening apps or
@@ -684,9 +696,12 @@ public final class ComputerUseService {
          fixtureCommandPoster: @escaping (FixtureCommand) throws -> Void) {
         self.lockScreenState = lockScreenState
         self.appResolver = appResolver
-        self.snapshotLoader = snapshotLoader
+        self.snapshotLoader = { app, windowID, textLimit, treeLimits, recoveryPolicy, requireScreenshot, _ in
+            try snapshotLoader(app, windowID, textLimit, treeLimits, recoveryPolicy, requireScreenshot)
+        }
         self.fixtureCommandPoster = fixtureCommandPoster
         self.appIsRunning = appIsRunning
+        self.sameRunningInstance = appIsRunning
     }
 
     public func listApps() -> ToolCallResult {
@@ -712,6 +727,91 @@ public final class ComputerUseService {
         return snapshotResult(for: snapshot, style: .fullState)
     }
 
+    // A ready sequence uses the continuously captured window. A press can
+    // acknowledge delivery immediately without manufacturing a post-action
+    // observation. Every next button still has to pass native hit testing.
+    private var liveButtonObservation: (id: String, source: String, pid: pid_t, window: CGWindowID, presence: SkyDiveGesture.UserPresence)?
+
+    private func pressVisibleButton(
+        in query: String, windowID: CGWindowID, observationID: String, index: String
+    ) throws -> ToolCallResult? {
+        let prior = liveButtonObservation
+        liveButtonObservation = nil
+        let continuing = observationID.hasPrefix("button-")
+        if continuing && (prior?.id != observationID || prior?.window != windowID) {
+            throw SkyDiveInputWithheld("The window observation expired. Observe it again.")
+        }
+        let original = continuing ? prior?.source : observationID
+        func unavailable() throws -> ToolCallResult? {
+            if continuing {
+                throw SkyDiveInputWithheld("The next button could not be verified in the current window. Observe it again.")
+            }
+            return nil
+        }
+        guard let binding = snapshotsByApp[query.lowercased()], binding.targetWindowID == windowID,
+              let snapshot = snapshotsByWindow.snapshot(pid: binding.app.pid, windowID: windowID),
+              snapshot.mode == .accessibility, snapshot.liveSheet == nil,
+              let original, snapshot.observationID == original,
+              !continuing || prior?.pid == binding.app.pid,
+              let bounds = snapshot.windowBounds, let number = Int(index),
+              let record = snapshot.elements[number], let element = record.element,
+              let role = record.role, role == "AXButton" || role == "AXRadioButton",
+              let label = record.controlLabel, !label.isEmpty, !record.controlDisabled,
+              record.webAreaDepth == nil, !record.isSyntheticText, record.rawActions.contains(kAXPressAction as String),
+              let rect = record.localFrame, !rect.isEmpty, !rect.isInfinite,
+              CGRect(origin: .zero, size: bounds.size).contains(rect) else { return try unavailable() }
+        let local = CGPoint(x: rect.midX, y: rect.midY)
+        let point = try windowPointToGlobalPoint(snapshot: snapshot, point: local)
+        let pid = snapshot.app.pid
+        func matches() throws -> Bool {
+            var enabled: CFTypeRef?
+            guard AXUIElementCopyAttributeValue(element, kAXEnabledAttribute as CFString, &enabled) == .success,
+                  enabled as? Bool == true,
+                  stringValue(of: element, attribute: kAXRoleAttribute) == role,
+                  localFrame(of: element, windowBounds: bounds) == rect,
+                  [kAXTitleAttribute, kAXDescriptionAttribute].contains(where: {
+                      stringValue(of: element, attribute: $0) == label
+                  }),
+                  let hit = try hitTestElement(at: local, in: snapshot), let touched = hit.element,
+                  CFEqual(touched, element) || AXWindowIdentity.contains(touched, in: element),
+                  copyActions(for: element)?.contains(kAXPressAction as String) == true else { return false }
+            return true
+        }
+        try SkyDiveGesture.checkLiveRequest()
+        guard try matches() else { return try unavailable() }
+        // PID posts reset the idle timer. Continue monitoring the same physical
+        // event counters across button pairs, including the gap between them.
+        var presence = (continuing ? prior?.presence : nil) ?? SkyDiveGesture.UserPresence()
+        _ = try SkyDiveReveal.reveal(snapshot, presence: &presence)
+        var checked = false
+        try SkyDiveGesture.click(at: point, windowLocation: local, button: .left,
+            windowID: windowID, flags: [], durationMS: 30, check: {
+                try self.checkPointerMotion(snapshot, id: windowID, bounds: bounds, presence: &presence, from: point)
+                if !checked {
+                    guard try matches() else { throw SkyDiveInputWithheld("The button changed before dispatch.") }
+                    checked = true
+                }
+            }, post: { $0.postToPid(pid) })
+        // Observe only the current window identity and bounds after release.
+        // A one-use window token is never entered in the full AX snapshot
+        // store, so it cannot authorize an edit, keyboard event or pixel input.
+        let now = onScreenWindowCaptureCandidates(pid: pid)
+        guard SkyDiveGesture.matchesWindow(id: windowID, bounds: bounds,
+            focused: SnapshotBuilder.focusedWindowID(for: snapshot.app), windows: now, live: true) else {
+            return ToolCallResult(content: [.text("Button press dispatched; the window changed.")])
+                .skyDiveDispatch("app_post_pointer")
+        }
+        let token = "button-" + UUID().uuidString
+        liveButtonObservation = (token, original, pid, windowID, presence)
+        let frame = [bounds.minX, bounds.minY, bounds.width, bounds.height]
+        return ToolCallResult(
+            content: [.text("Window ID=\(windowID) frame=\(frame). Recheck the next button before pressing it.")],
+            metadata: ["memmyComputerUse": ["pid": Int(pid), "targetWindowID": Int(windowID),
+                "windowFrame": frame, "observationID": token,
+                "liveButtonObservation": observationID] as [String: Any]]
+        ).skyDiveDispatch("app_post_pointer")
+    }
+
     public func click(
         app query: String,
         windowID: CGWindowID? = nil,
@@ -721,9 +821,22 @@ public final class ComputerUseService {
         y: Double?,
         clickCount: Int,
         mouseButton: String,
-        clickMethod: ClickMethod = .auto,
-        foreground: Bool = false
+        clickMethod requestedMethod: ClickMethod = .auto,
+        foreground: Bool = false,
+        modifierFlags: CGEventFlags = [],
+        durationMS: Int = 0,
+        probeSelection: Bool = false
     ) throws -> ToolCallResult {
+        liveSelection = nil
+        let durationMS = try SkyDiveGesture.duration(durationMS)
+        // A live screenshot point already refers to one observed window. A
+        // semantic hit test or a temporary focus change can select something else.
+        let livePoint = ProcessInfo.processInfo.environment["OPEN_COMPUTER_USE_SKY_DIVE"] == "1"
+            && elementIndex == nil && x != nil && y != nil && !foreground
+        var probe: SkyDiveFileSelection?
+        let pointerMethod = livePoint && requestedMethod == .auto ? ClickMethod.appPost : requestedMethod
+        var clickMethod = try SkyDiveGesture.pointerMethod(pointerMethod, count: clickCount, foreground: foreground,
+                                                           flags: modifierFlags, durationMS: durationMS)
         try validateClickMethod(
             clickMethod,
             hasElementIndex: elementIndex != nil,
@@ -736,6 +849,13 @@ public final class ComputerUseService {
         )
         try validateForegroundClick(foreground: foreground, method: clickMethod)
 
+        if ProcessInfo.processInfo.environment["OPEN_COMPUTER_USE_SKY_DIVE"] == "1",
+           !foreground, requestedMethod == .auto, mouseButton == "left", clickCount == 1,
+           modifierFlags.isEmpty, durationMS == 0, x == nil, y == nil,
+           let elementIndex, let windowID, let observationID,
+           let result = try pressVisibleButton(in: query, windowID: windowID, observationID: observationID, index: elementIndex) {
+            return result
+        }
         let coordinateIntent: CoordinateObservationIntent? = elementIndex == nil ? x.flatMap { x in y.map { .click(CGPoint(x: x, y: $0)) } } : nil
         let snapshot = try currentSnapshot(for: query, windowID: windowID, observationID: observationID,
             actionIntent: elementIndex.map(ActionObservationIntent.element)
@@ -775,14 +895,89 @@ public final class ComputerUseService {
 
             Thread.sleep(forTimeInterval: 0.15)
             pulseVisualCursor(at: cursorTarget, clickCount: clickCount, mouseButton: button)
-            return snapshotResult(for: try refreshAfterAction(for: query, snapshot: snapshot), style: .actionResult)
+            return try resultAfterDelivery(for: query, snapshot: snapshot, method: "fixture")
         }
 
         try InputSimulation.stopIfUserIsOperatingTarget(pid: snapshot.app.pid)
+        if let sheet = snapshot.liveSheet {
+            // A sheet can be hosted by a different CG window from its document.
+            // Never fall through to a pointer post addressed to the document.
+            guard !foreground, requestedMethod == .auto, mouseButton == "left", clickCount == 1,
+                  modifierFlags.isEmpty, durationMS == 0 else {
+                throw SkyDiveInputWithheld("Use a single press on an active sheet control.")
+            }
+            let record: ElementRecord
+            if let elementIndex {
+                record = try lookupElement(snapshot: snapshot, index: elementIndex)
+            } else if let x, let y, let hit = try hitTestElement(at: screenshotPixelToWindowPoint(
+                        CGPoint(x: x, y: y), screenshotPixelSize: screenshotPixelSize(snapshot: snapshot),
+                        windowBounds: snapshot.windowBounds), in: snapshot) {
+                record = hit
+            } else { throw SkyDiveInputWithheld("No control was found on the current sheet.") }
+            guard let element = record.element, !record.controlDisabled,
+                  record.rawActions.contains(kAXPressAction as String),
+                  copyActions(for: element)?.contains(kAXPressAction as String) == true else {
+                throw SkyDiveInputWithheld("Choose a pressable control on the active sheet.")
+            }
+            try sheet.require(element, in: snapshot)
+            try InputSimulation.stopIfUserIsOperatingTarget(pid: snapshot.app.pid)
+            try SkyDiveGesture.checkLiveRequest()
+            let result = SkyDiveDispatchClock.accessibility {
+                AXUIElementPerformAction(element, kAXPressAction as CFString)
+            }
+            guard result == .success else {
+                throw AccessibilityActionUncertain(action: kAXPressAction, result: result)
+            }
+            Thread.sleep(forTimeInterval: clickSettleDelay)
+            return try resultAfterDelivery(for: query, snapshot: snapshot, method: "accessibility_action", pressedSheet: sheet)
+        }
         if let elementIndex {
-            let record = try lookupElement(snapshot: snapshot, index: elementIndex)
+            let record = try lookupElement(snapshot: snapshot, index: elementIndex, allowMenu: true)
+            let barPress = ProcessInfo.processInfo.environment["OPEN_COMPUTER_USE_SKY_DIVE"] == "1"
+                && SkyDiveMenu.unframedBar(record) != nil
+            if record.visibleMenuCommand != nil || barPress {
+                guard !foreground, requestedMethod == .auto, mouseButton == "left", clickCount == 1,
+                      modifierFlags.isEmpty, durationMS == 0, x == nil, y == nil,
+                      windowID != nil, observationID != nil, let window = snapshot.targetWindowElement else {
+                    throw SkyDiveInputWithheld("A visible menu command requires a single observed press.")
+                }
+                let pid = snapshot.app.pid
+                let app = AXUIElementCreateApplication(pid)
+                let element: AXUIElement
+                if let command = record.visibleMenuCommand {
+                    let current = SkyDiveMenu.commands(app: app, window: window, pid: pid, target: command)
+                    try SkyDiveMenu.validate(command, current: current)
+                    element = command.element
+                } else {
+                    element = try SkyDiveMenu.barTarget(record, app: app, window: window, pid: pid)
+                }
+                try requirePIDInputTarget(snapshot)
+                try InputSimulation.stopIfUserIsOperatingTarget(pid: pid)
+                try SkyDiveGesture.checkLiveRequest()
+                // A menu is not part of the client screenshot. Never substitute
+                // a coordinate click or a key if this command disappears.
+                let result = SkyDiveDispatchClock.accessibility {
+                    AXUIElementPerformAction(element, kAXPressAction as CFString)
+                }
+                guard result == .success else {
+                    throw AccessibilityActionUncertain(action: kAXPressAction, result: result)
+                }
+                Thread.sleep(forTimeInterval: clickSettleDelay)
+                return try resultAfterDelivery(for: query, snapshot: snapshot, method: "accessibility_action")
+            }
             guard let windowPoint = clickPoint(for: record, snapshot: snapshot) else {
                 throw ComputerUseError.stateUnavailable("element \(elementIndex) has no clickable frame")
+            }
+            clickMethod = SkyDiveGesture.indexedMethod(clickMethod, actions: record.rawActions,
+                button: button, live: ProcessInfo.processInfo.environment["OPEN_COMPUTER_USE_SKY_DIVE"] == "1",
+                foreground: foreground)
+            if probeSelection, ProcessInfo.processInfo.environment["OPEN_COMPUTER_USE_SKY_DIVE"] == "1",
+               requestedMethod == .auto, clickMethod == .appPost, !foreground, mouseButton == "left",
+               clickCount == 1, x == nil, y == nil, modifierFlags.isEmpty, durationMS == 0,
+               let windowID, let observationID, sameRunningInstance(snapshot.app) {
+                let prior = snapshotsByWindow.snapshot(pid: snapshot.app.pid, windowID: windowID)
+                probe = SkyDiveFileSelection.begin(prior, checked: snapshot, record: record,
+                                                   source: observationID, from: elementIndex)
             }
             let targetPoint = try windowPointToGlobalPoint(snapshot: snapshot, point: windowPoint)
             let cursorTarget = makeVisualCursorTarget(
@@ -846,7 +1041,8 @@ public final class ComputerUseService {
                         button: button,
                         clickCount: clickCount,
                         targetDescription: "element_index=\(elementIndex)",
-                        snapshot: snapshot
+                        snapshot: snapshot,
+                        modifierFlags: modifierFlags, durationMS: durationMS
                     )
                 }
             } catch let error as InputSimulation.UserInputYield {
@@ -924,7 +1120,8 @@ public final class ComputerUseService {
                         button: button,
                         clickCount: clickCount,
                         targetDescription: "x=\(Int(screenshotPoint.x)) y=\(Int(screenshotPoint.y))",
-                        snapshot: snapshot
+                        snapshot: snapshot,
+                        modifierFlags: modifierFlags, durationMS: durationMS
                     )
                 }
             } catch let error as InputSimulation.UserInputYield {
@@ -940,11 +1137,42 @@ public final class ComputerUseService {
             throw ComputerUseError.invalidArguments("click requires either element_index or x/y")
         }
 
+        if !skyDiveSession {
+            let before = clickSurfaceFingerprint(snapshot)
+            var observed = try observeClickTransition(
+                observe: { try captureSettledClickSnapshot(for: query, snapshot: snapshot, clickMethod: clickMethod) },
+                hasChanged: { clickSurfaceChanged(before, clickSurfaceFingerprint($0)) }
+            )
+            let after = clickSurfaceFingerprint(observed)
+            let surfaceChanged = clickSurfaceChanged(before, after)
+            let onlyScreenshotChanged = surfaceChanged && before.windowID == after.windowID
+                && before.windowTitle == after.windowTitle && before.tree == after.tree
+            let knownWindowIDs = Set(snapshot.availableWindows.map(\.windowID))
+            if let note = clickObservationNote(
+                surfaceChanged: surfaceChanged,
+                onlyScreenshotChanged: onlyScreenshotChanged,
+                foreground: foregroundHandBack,
+                openedWindowIDs: knownWindowIDs.isEmpty ? [] : observed.availableWindows.map(\.windowID)
+                    .filter { !knownWindowIDs.contains($0) && $0 != observed.targetWindowID }
+            ) {
+                observed = observed.withObservationNote(note)
+            }
+            return snapshotResult(for: observed, style: .actionResult)
+        }
+        let deliveryMethod: String? = switch clickMethod {
+        case _ where foreground: "foreground_pointer"
+        case .auto: nil
+        case .appPost: "app_post_pointer"
+        case .skyClick: "sky_click"
+        case .accessibility: "accessibility_action"
+        case .global: "global_pointer"
+        }
         let before = clickSurfaceFingerprint(snapshot)
-        var observed = try observeClickTransition(
-            observe: { try captureSettledClickSnapshot(for: query, snapshot: snapshot, clickMethod: clickMethod) },
-            hasChanged: { clickSurfaceChanged(before, clickSurfaceFingerprint($0)) }
-        )
+        var observed = try SkyDiveGesture.observeAfterDispatch(deliveryMethod) {
+            // The live stream continues through dispatch and readback.
+                return try refreshAfterAction(for: query, snapshot: snapshot,
+                                              recoveryPolicy: clickActionSnapshotRecoveryPolicy(for: clickMethod))
+        }
         let after = clickSurfaceFingerprint(observed)
         let surfaceChanged = clickSurfaceChanged(before, after)
         let onlyScreenshotChanged = surfaceChanged && before.windowID == after.windowID
@@ -959,7 +1187,14 @@ public final class ComputerUseService {
         ) {
             observed = observed.withObservationNote(note)
         }
-        return snapshotResult(for: observed, style: .actionResult)
+        let result = snapshotResult(for: observed, style: .actionResult).skyDiveDispatch(deliveryMethod)
+        guard var probe, deliveryMethod == "app_post_pointer", sameRunningInstance(snapshot.app),
+              let proof = probe.observe(observed), var metadata = result.metadata,
+              var native = metadata["memmyComputerUse"] as? [String: Any] else { return result }
+        liveSelection = probe
+        native["liveSelection"] = proof
+        metadata["memmyComputerUse"] = native
+        return ToolCallResult(content: result.content, isError: result.isError, metadata: metadata)
     }
 
     private func captureSettledClickSnapshot(for query: String, snapshot: AppSnapshot, clickMethod: ClickMethod) throws -> AppSnapshot {
@@ -977,6 +1212,28 @@ public final class ComputerUseService {
             error.closedAfterAction = true
             throw error
         }
+    }
+
+    private func resultAfterDelivery(for query: String, snapshot: AppSnapshot, method: String,
+                                     pressedSheet: SkyDiveSheet? = nil) throws -> ToolCallResult {
+        if !skyDiveSession {
+            return snapshotResult(for: try refreshAfterAction(for: query, snapshot: snapshot), style: .actionResult)
+        }
+        let observed = try SkyDiveGesture.observeAfterDispatch(method) {
+            try refreshAfterAction(for: query, snapshot: snapshot)
+        }
+        let result = snapshotResult(for: observed, style: .actionResult).skyDiveDispatch(method)
+        guard let pressedSheet, method == "accessibility_action", !result.isError,
+              ProcessInfo.processInfo.environment["OPEN_COMPUTER_USE_SKY_DIVE"] == "1",
+              sameRunningInstance(snapshot.app),
+              let closed = pressedSheet.dismissedAfterPress(in: snapshot, observed: observed),
+              sameRunningInstance(snapshot.app),
+              var metadata = result.metadata, var native = metadata["memmyComputerUse"] as? [String: Any]
+        else { return result }
+        // This success hint is consumed only by the live worker's focus guard.
+        native["liveDismissedSheet"] = Int(closed)
+        metadata["memmyComputerUse"] = native
+        return ToolCallResult(content: result.content, isError: result.isError, metadata: metadata)
     }
 
     public func performSecondaryAction(app query: String, windowID: CGWindowID? = nil, observationID: String? = nil, elementIndex: String, action: String) throws -> ToolCallResult {
@@ -1001,13 +1258,14 @@ public final class ComputerUseService {
         }
 
         try InputSimulation.stopIfUserIsOperatingTarget(pid: snapshot.app.pid)
-        let result = AXUIElementPerformAction(element, rawAction as CFString)
+        let result = SkyDiveDispatchClock.accessibility { AXUIElementPerformAction(element, rawAction as CFString) }
         guard result == .success else {
-            throw ComputerUseError.message("AXUIElementPerformAction failed with \(result.rawValue)")
+            if !skyDiveSession { throw ComputerUseError.message("AXUIElementPerformAction failed with \(result.rawValue)") }
+            throw AccessibilityActionUncertain(action: rawAction, result: result)
         }
 
         Thread.sleep(forTimeInterval: 0.15)
-        return snapshotResult(for: try refreshAfterAction(for: query, snapshot: snapshot), style: .actionResult)
+        return try resultAfterDelivery(for: query, snapshot: snapshot, method: "accessibility_action")
     }
 
     public func scroll(app query: String, windowID: CGWindowID? = nil, observationID: String? = nil, direction: String, elementIndex: String?, x: Double?, y: Double?, pages: Double) throws -> ToolCallResult {
@@ -1220,8 +1478,471 @@ public final class ComputerUseService {
         return snapshotResult(for: try refreshAfterAction(for: query, snapshot: snapshot), style: .actionResult)
     }
 
+    func skyDiveScroll(app query: String, windowID: CGWindowID? = nil, observationID: String? = nil, direction: String, elementIndex: String?, x: Double?, y: Double?, pages: Double, pixels: (dy: Int32, dx: Int32, flags: CGEventFlags)? = nil) throws -> ToolCallResult {
+        let normalized = direction.lowercased()
+        if let pixels {
+            guard normalized == "pixels", elementIndex == nil, windowID != nil, observationID != nil,
+                  pixels.dy != 0 || pixels.dx != 0,
+                  ProcessInfo.processInfo.environment["OPEN_COMPUTER_USE_SKY_DIVE"] == "1" else {
+                throw ComputerUseError.invalidArguments("A live scroll must be pinned to the observed window.")
+            }
+        } else if !["up", "down", "left", "right"].contains(normalized) {
+            throw ComputerUseError.message("Invalid scroll direction: \(direction)")
+        }
+        guard pages.isFinite, pages > 0 else {
+            throw ComputerUseError.message("pages must be > 0")
+        }
+
+        guard x == nil && y == nil || (x != nil && y != nil) else {
+            throw ComputerUseError.invalidArguments("scroll requires both x and y")
+        }
+        guard elementIndex != nil || x != nil else {
+            throw ComputerUseError.invalidArguments("scroll requires either element_index or x/y")
+        }
+        guard elementIndex == nil || (x == nil && y == nil) else {
+            throw ComputerUseError.invalidArguments("scroll accepts either element_index or x/y, not both")
+        }
+        let coordinateIntent: CoordinateObservationIntent? = elementIndex == nil ? x.flatMap { x in y.map { .click(CGPoint(x: x, y: $0)) } } : nil
+        let snapshot = try currentSnapshot(for: query, windowID: windowID, observationID: observationID,
+            actionIntent: elementIndex.map(ActionObservationIntent.element)
+                ?? coordinateIntent.map(ActionObservationIntent.coordinate) ?? .window)
+        let frontmost = FrontmostAppLease.capture()
+        defer { frontmost.restoreIfStolen(by: snapshot.app.pid) }
+
+        if snapshot.mode != .fixture {
+            try InputSimulation.stopIfUserIsOperatingTarget(pid: snapshot.app.pid)
+        }
+
+        if pixels == nil, snapshot.mode != .fixture,
+           ProcessInfo.processInfo.environment["OPEN_COMPUTER_USE_SKY_DIVE"] == "1" {
+            guard let bounds = snapshot.windowBounds, windowID != nil, observationID != nil else {
+                throw ComputerUseError.invalidArguments("Live pages require the observed window.")
+            }
+            let window = CGRect(origin: .zero, size: bounds.size)
+            let point: CGPoint
+            if let elementIndex {
+                let record = try lookupElement(snapshot: snapshot, index: elementIndex)
+                guard let frame = record.localFrame, frame.intersects(window), !frame.isInfinite else {
+                    throw ComputerUseError.stateUnavailable("No visible scrolling area.")
+                }
+                let visible = frame.intersection(window)
+                point = CGPoint(x: visible.midX, y: visible.midY)
+            } else if let x, let y, let size = screenshotPixelSize(snapshot: snapshot),
+                      x.isFinite, y.isFinite, x >= 0, y >= 0, x < size.width, y < size.height {
+                point = screenshotPixelToWindowPointInSnapshot(snapshot: snapshot, point: CGPoint(x: x, y: y))
+            } else {
+                throw ComputerUseError.invalidArguments("A page needs an observed element or window point.")
+            }
+            let areas = snapshot.elements.values.compactMap { $0.role == kAXScrollAreaRole as String ? $0.localFrame : nil }
+            let wheel = try SkyDiveGesture.pageWheel(direction: normalized, pages: pages, point: point,
+                                                       window: window, areas: areas)
+            let global = try windowPointToGlobalPoint(snapshot: snapshot, point: point)
+            try postBoundScroll(at: inputEventPoint(fromScreenStatePoint: global), direction: normalized,
+                                pages: pages, snapshot: snapshot, pixels: wheel)
+            return try resultAfterDelivery(for: query, snapshot: snapshot, method: "app_post_pointer")
+        }
+
+        if elementIndex == nil, let x, let y {
+            guard x.isFinite, y.isFinite, x >= 0, y >= 0,
+                  let screenshotSize = screenshotPixelSize(snapshot: snapshot),
+                  x < screenshotSize.width, y < screenshotSize.height else {
+                throw ComputerUseError.stateUnavailable("scroll coordinates are outside the current app screenshot")
+            }
+            guard snapshot.mode != .fixture else {
+                throw ComputerUseError.invalidArguments("fixture scroll requires element_index")
+            }
+            let point = try screenshotToGlobalPoint(snapshot: snapshot, x: x, y: y)
+            // PiP coordinate scrolling must remain targeted even if a diagnostic global fallback is enabled.
+            try postBoundScroll(at: inputEventPoint(fromScreenStatePoint: point), direction: normalized, pages: pages,
+                               snapshot: snapshot, pixels: pixels)
+            return try resultAfterDelivery(for: query, snapshot: snapshot, method: "app_post_pointer")
+        }
+
+        let index = elementIndex!
+        let record = try lookupElement(snapshot: snapshot, index: index)
+
+        if snapshot.mode == .fixture {
+            guard let identifier = record.identifier else {
+                throw ComputerUseError.invalidArguments("fixture scroll requires an identifier-backed element")
+            }
+            try fixtureCommandPoster(FixtureCommand(kind: "scroll", identifier: identifier, direction: normalized, pages: pages))
+            Thread.sleep(forTimeInterval: 0.15)
+            return try resultAfterDelivery(for: query, snapshot: snapshot, method: "fixture")
+        }
+
+        let method: String
+        if let repeatCount = integralScrollPageCount(pages),
+           let rawAction = record.rawActions.first(where: { $0.caseInsensitiveCompare("AXScroll\(normalized.capitalized)ByPage") == .orderedSame }),
+           let element = record.element {
+            method = "accessibility_action"
+            for page in 0..<repeatCount {
+                try SkyDiveGesture.checkLiveRequest()
+                let result = SkyDiveDispatchClock.accessibility { AXUIElementPerformAction(element, rawAction as CFString) }
+                guard result == .success else {
+                    throw SkyDiveUnconfirmed(message: "Accessibility scrolling did not confirm page \(page + 1) (AX error \(result.rawValue)). Observe the window before another scroll.",
+                                               attemptedMethod: method, dispatched: page > 0)
+                }
+                Thread.sleep(forTimeInterval: 0.05)
+            }
+        } else if let point = try globalPoint(for: record, snapshot: snapshot) {
+            method = try performSkyDiveScrollEvent(
+                at: point,
+                direction: normalized,
+                pages: pages,
+                targetDescription: "element_index=\(index)",
+                snapshot: snapshot
+            )
+        } else {
+            throw ComputerUseError.stateUnavailable("element \(index) has no scrollable frame")
+        }
+
+        return try resultAfterDelivery(for: query, snapshot: snapshot, method: method)
+    }
+
+    func drag(app query: String, windowID: CGWindowID?, observationID: String?, fromX: Double, fromY: Double,
+              toX: Double, toY: Double, options: SkyDiveGesture.DragOptions) throws -> ToolCallResult {
+        let snapshot = try currentSnapshot(for: query, windowID: windowID, observationID: observationID,
+            actionIntent: .coordinate(.drag(CGPoint(x: fromX, y: fromY), CGPoint(x: toX, y: toY))))
+        let frontmost = FrontmostAppLease.capture()
+        defer { frontmost.restoreIfStolen(by: snapshot.app.pid) }
+        if snapshot.mode == .fixture {
+            guard !options.isExtended else {
+                throw ComputerUseError.invalidArguments("Extended drags require a live window.")
+            }
+            try fixtureCommandPoster(FixtureCommand(kind: "drag", identifier: "fixture-drag-pad", x: fromX, y: fromY, toX: toX, toY: toY))
+            Thread.sleep(forTimeInterval: 0.15)
+            return try resultAfterDelivery(for: query, snapshot: snapshot, method: "fixture")
+        }
+
+        if let error = coordinateActionScreenshotError(
+            hasScreenshot: snapshot.screenshotPNGData != nil,
+            screenRecordingGranted: PermissionDiagnostics.current().screenCaptureGranted
+        ) {
+            throw error
+        }
+
+        let start = try screenshotToGlobalPoint(snapshot: snapshot, x: fromX, y: fromY)
+        let end = try screenshotToGlobalPoint(snapshot: snapshot, x: toX, y: toY)
+        var converted = options
+        converted.via = try options.via.map { try screenshotToGlobalPoint(snapshot: snapshot, x: $0.x, y: $0.y) }
+        let path = try performDragEvent(
+            options: converted,
+            from: start,
+            to: end,
+            targetDescription: "from=(\(Int(fromX)), \(Int(fromY))) to=(\(Int(toX)), \(Int(toY)))",
+            snapshot: snapshot
+        )
+        let method = path == .global ? "global_pointer" : "app_post_pointer"
+        return appendingDragDeliveryNote(to: try resultAfterDelivery(for: query, snapshot: snapshot, method: method),
+                                         path: path)
+    }
+
+
+    // An experiment may address a focused field, but it never rewrites
+    // selection ranges. Use the standard plain keyboard/paste primitives.
+    func skyDiveType(app query: String, windowID: CGWindowID?, observationID: String?,
+                     elementIndex: String?, text: String, paste: Bool) throws -> ToolCallResult {
+        let intent = elementIndex.map(ActionObservationIntent.element) ?? .focusedInput
+        let snapshot = try SkyDiveTextFailure.capture(.validation) {
+            try currentSnapshot(for: query, windowID: windowID, observationID: observationID,
+                                actionIntent: intent, verifyKeyTarget: true)
+        }
+        let frontmost = FrontmostAppLease.capture()
+        defer { frontmost.restoreIfStolen(by: snapshot.app.pid) }
+        let focus = snapshot.focusedElement
+        if let elementIndex {
+            let record = try SkyDiveTextFailure.capture(.validation) {
+                try lookupElement(snapshot: snapshot, index: elementIndex)
+            }
+            guard let field = record.element, let focus, CFEqual(focus, field),
+                  !record.controlDisabled, !record.isSyntheticText, !AXTextPrivacy.protected(field) else {
+                throw SkyDiveTextFailure(phase: .validation, code: .targetNotFocused, delivery: .notSent,
+                    underlying: SkyDiveInputWithheld("The requested editor is not focused."))
+            }
+        }
+        guard let id = snapshot.targetWindowID, windowID == id, observationID?.isEmpty == false else {
+            throw SkyDiveTextFailure(phase: .validation, code: .observationChanged, delivery: .notSent,
+                underlying: SkyDiveInputWithheld("SideDive input needs a current window observation."))
+        }
+        let pid = snapshot.app.pid
+        let expected: SkyDiveExpectedValue?
+        if let field = focus, let value = SkyDiveFocus.text(in: field), let range = snapshot.focusedTextRange,
+           range.location >= 0, range.length >= 0, range.location <= value.utf16.count,
+           range.length <= value.utf16.count - range.location {
+            expected = SkyDiveExpectedValue(previous: value, range: range, replacement: text)
+        } else {
+            expected = nil
+        }
+        let sheet = try SkyDiveTextFailure.capture(.validation) {
+            try SkyDiveSheet.Keyboard.Binding(snapshot, running: sameRunningInstance)
+        }
+        func validate(firstChunk: Bool = true) throws {
+            try SkyDiveGesture.checkLiveRequest()
+            if let sheet {
+                try sheet.requireCurrent(pid: pid, windowID: id)
+            } else {
+                try self.requirePIDInputTarget(snapshot, liveText: true)
+                try self.checkLiveKeyFocus(snapshot, id: id, initialFrontmost: frontmost.previousPID,
+                                           beforeDown: firstChunk, held: !firstChunk)
+            }
+        }
+        try SkyDiveTextFailure.capture(.validation) { try validate() }
+        try SkyDiveTextFailure.capture(.dispatch) {
+            if paste {
+                try InputSimulation.pasteText(text, pid: pid, windowID: id, liveSheet: sheet, validateLive: { try validate() })
+            } else {
+                try InputSimulation.typeText(text, pid: pid, windowID: id, liveSheet: sheet, validateLive: validate)
+            }
+        }
+        return try SkyDiveTextFailure.capture(.readback) {
+            try liveTextResult(for: query, snapshot: snapshot, method: paste ? "clipboard_paste" : "keyboard",
+                               element: focus, expectation: expected, sourceID: observationID, sourceIndex: elementIndex)
+        }
+    }
+
+    private func liveTextResult(for query: String, snapshot: AppSnapshot, method: String, element: AXUIElement?,
+                                expectation: SkyDiveExpectedValue?, sourceID: String?, sourceIndex: String?) throws -> ToolCallResult {
+        try SkyDiveGesture.observeAfterDispatch(method) {
+            let observed = try refreshAfterAction(for: query, snapshot: snapshot)
+            let result = snapshotResult(for: observed, style: .actionResult).skyDiveDispatch(method)
+            guard skyDiveSession,
+                  let sourceID, let window = snapshot.targetWindowID,
+                  let source = snapshotsByWindow.snapshot(pid: snapshot.app.pid, windowID: window, observationID: sourceID),
+                  SkyDiveTextMatch.verified(source: source, current: snapshot, after: observed,
+                                           sourceIndex: sourceIndex, element: element, expected: expectation),
+                  var metadata = result.metadata,
+                  var native = metadata["memmyComputerUse"] as? [String: Any] else { return result }
+            native["textEffect"] = "matched"
+            native["liveWrittenObservation"] = sourceID
+            metadata["memmyComputerUse"] = native
+            return ToolCallResult(content: result.content, isError: result.isError, metadata: metadata)
+        }
+    }
+
+    func systemShortcut(app query: String, windowID: CGWindowID?, observationID: String?,
+                        name: String) throws -> ToolCallResult {
+        let snapshot = try currentSnapshot(for: query, windowID: windowID, observationID: observationID,
+                                           actionIntent: .focusedInput)
+        guard snapshot.mode != .fixture, let id = snapshot.targetWindowID,
+              let observationID, !observationID.isEmpty, id == windowID else {
+            throw SkyDiveInputWithheld("A system shortcut needs a current window.")
+        }
+        var presence = SkyDiveGesture.UserPresence()
+        let binding = try SkyDiveGesture.SystemShortcut.current(name)
+        try binding.send(check: {
+            try self.checkGestureTarget(snapshot, presence: &presence)
+            guard NSWorkspace.shared.frontmostApplication?.processIdentifier == snapshot.app.pid, SnapshotBuilder.focusedWindowID(for: snapshot.app) == id else {
+                throw SkyDiveInputWithheld("The window is no longer in front.")
+            }
+        }, post: { $0.post(tap: .cghidEventTap) })
+        return try resultAfterDelivery(for: query, snapshot: snapshot, method: "system_shortcut")
+    }
+
+    func skyDiveKey(app query: String, windowID: CGWindowID? = nil, observationID: String? = nil, key: String,
+                         durationMS: Int = 0, transfer: [String: Any]? = nil) throws -> ToolCallResult {
+        let durationMS = try SkyDiveGesture.duration(durationMS)
+        let live = ProcessInfo.processInfo.environment["OPEN_COMPUTER_USE_SKY_DIVE"] == "1"
+        let prior = liveSelection
+        liveSelection = nil
+        var clipboard = try SkyDiveClipboard(transfer, key: key, durationMS: durationMS, live: live)
+        var selected: SkyDiveFileSelection?
+        if clipboard?.selected == true {
+            guard let prior, let app = snapshotsByApp[query.lowercased()]?.app, app.pid == prior.pid,
+                  sameRunningInstance(app), prior.retained(by: snapshotsByWindow.snapshot(pid: app.pid, windowID: prior.id),
+                    observation: observationID, windowID: windowID)
+            else { throw SkyDiveInputWithheld("The observed file selection expired.") }
+            selected = prior
+        }
+        // Never activate or raise an old source to finish a queued copy.
+        let snapshot = try currentSnapshot(for: query, windowID: windowID, observationID: observationID,
+            actionIntent: .focusedInput, verifyKeyTarget: live, mayReveal: selected == nil)
+        let frontmost = FrontmostAppLease.capture()
+        defer { frontmost.restoreIfStolen(by: snapshot.app.pid) }
+        if snapshot.mode == .fixture {
+            guard durationMS == 0 else { throw ComputerUseError.invalidArguments("fixture does not support held keys") }
+            guard clipboard == nil else { throw SkyDiveInputWithheld("A transfer needs a live window.") }
+            try fixtureCommandPoster(FixtureCommand(kind: "press_key", identifier: "fixture-key-capture", value: key))
+            Thread.sleep(forTimeInterval: 0.15)
+            return try resultAfterDelivery(for: query, snapshot: snapshot, method: "fixture")
+        }
+
+        try requirePIDInputTarget(snapshot)
+        var presence = SkyDiveGesture.UserPresence(live: live)
+        if live {
+            guard let id = snapshot.targetWindowID, id == windowID,
+                  let observationID, !observationID.isEmpty else {
+                throw SkyDiveInputWithheld("A live key needs an observed window.")
+            }
+            let pid = snapshot.app.pid
+            let binding = try SkyDiveSheet.Keyboard.Binding(snapshot, running: sameRunningInstance)
+            let destination = try binding?.destination(pid: pid, windowID: id) ?? pid
+            let tapReleaseTarget: (() -> Bool)?
+            if binding != nil, destination != pid, durationMS == 0,
+               snapshot.sheetKeyboard.receiver == destination {
+                let keyboard = snapshot.sheetKeyboard, owner = snapshot.app
+                tapReleaseTarget = {
+                    self.sameRunningInstance(owner) && keyboard.canRelease(to: destination, owner: pid) &&
+                        self.sameRunningInstance(owner) && keyboard.stillRunning
+                }
+            } else {
+                tapReleaseTarget = nil
+            }
+            try SkyDiveGesture.liveKey(key, durationMS: durationMS, pid: pid, windowID: id,
+                frontmostPID: frontmost.previousPID,
+                sameProcess: { binding?.trusted() ?? self.sameRunningInstance(snapshot.app) },
+                sameServiceAfterTap: {
+                    binding != nil && self.sameRunningInstance(snapshot.app) &&
+                        snapshot.sheetKeyboard.permitsSheetRelease(snapshot) && self.sameRunningInstance(snapshot.app)
+                }, tapReleaseTarget: tapReleaseTarget,
+                checkReleaseBoundary: {
+                    try self.lockScreenState().requireUnlocked()
+                    try presence.check(pid: pid)
+                },
+                check: { beforeDown in
+                    try self.checkGestureTarget(snapshot, presence: &presence, checkKey: beforeDown || durationMS > 0)
+                    try self.checkLiveKeyFocus(snapshot, id: id, initialFrontmost: frontmost.previousPID,
+                                               beforeDown: beforeDown, held: durationMS > 0)
+                    if beforeDown { try selected?.check(snapshot) }
+                    // AX can take time. Recheck the physical boundary and the
+                    // live connection after querying the destination.
+                    try self.lockScreenState().requireUnlocked()
+                    if !beforeDown { try presence.check(pid: pid) }
+                }, beforePost: {
+                    try presence.check(pid: pid)
+                    try clipboard?.check(count: { NSPasteboard.general.changeCount },
+                                         types: { NSPasteboard.general.types ?? [] })
+                }, post: { $0.postToPid(destination) })
+        } else {
+            throw SkyDiveInputWithheld("This shortcut requires the SideDive worker.")
+        }
+        let result = try resultAfterDelivery(for: query, snapshot: snapshot, method: "app_post_keyboard")
+        guard let clipboard,
+              let generation = clipboard.confirmed(count: { NSPasteboard.general.changeCount },
+                                                   types: { NSPasteboard.general.types ?? [] }),
+              var metadata = result.metadata,
+              var native = metadata["memmyComputerUse"] as? [String: Any] else { return result }
+        if clipboard.selected {
+            // A sent key is never retried. A changed selection or ambiguous
+            // pasteboard owner withholds the generation needed for paste.
+            guard var selected, !result.isError, native["actionDispatched"] as? Bool == true,
+                  native["deliveryMethod"] as? String == "app_post_keyboard",
+                  native["pid"] as? Int == Int(selected.pid), native["targetWindowID"] as? Int == Int(selected.id),
+                  clipboard.fileGeneration(generation, count: { NSPasteboard.general.changeCount }, formats: {
+                      NSPasteboard.general.pasteboardItems?.map(\.types) ?? []
+                  }, authorized: {
+                      do {
+                          try self.checkGestureTarget(snapshot, presence: &presence)
+                          try self.checkLiveKeyFocus(snapshot, id: selected.id, initialFrontmost: frontmost.previousPID,
+                                                     beforeDown: true, held: false)
+                          try selected.check(snapshot)
+                          return self.sameRunningInstance(snapshot.app)
+                      } catch { return false }
+                  }) else { return result }
+            native["liveClipboardGeneration"] = generation
+            native["liveFileCopy"] = true
+        } else if clipboard.imageRegion {
+            // The key was already delivered. If a fresh owner, target or
+            // user input invalidates the copy, withhold its paste receipt.
+            // Never report the key as unsent and never replay it.
+            let pid = snapshot.app.pid
+            guard !result.isError, let id = snapshot.targetWindowID, id == windowID,
+                  native["pid"] as? Int == Int(pid), native["targetWindowID"] as? Int == Int(id),
+                  native["actionDispatched"] as? Bool == true,
+                  native["deliveryMethod"] as? String == "app_post_keyboard",
+                  let bound = clipboard.selectionGeneration(generation, board: .general, authorized: {
+                      func current() -> Bool {
+                          !Task.isCancelled && self.sameRunningInstance(snapshot.app)
+                              && NSWorkspace.shared.frontmostApplication?.processIdentifier == frontmost.previousPID
+                      }
+                      guard current() else { return false }
+                      do {
+                          try self.checkGestureTarget(snapshot, presence: &presence)
+                          try self.checkLiveKeyFocus(snapshot, id: id, initialFrontmost: frontmost.previousPID,
+                                                     beforeDown: true, held: false)
+                          try self.lockScreenState().requireUnlocked()
+                          try presence.check(pid: pid)
+                          return current()
+                      } catch { return false }
+                  }) else { return result }
+            native["liveClipboardGeneration"] = bound
+        } else {
+            native["liveClipboardGeneration"] = generation
+        }
+        metadata["memmyComputerUse"] = native
+        return ToolCallResult(content: result.content, isError: result.isError, metadata: metadata)
+    }
+
+    func skyDiveSetValue(app query: String, windowID: CGWindowID?, observationID: String?, elementIndex: String,
+                         value: String) throws -> ToolCallResult {
+        let snapshot = try currentSnapshot(for: query, windowID: windowID, observationID: observationID,
+                                           actionIntent: .element(elementIndex), verifyEditorValue: true)
+        let record = try lookupElement(snapshot: snapshot, index: elementIndex)
+
+        if snapshot.mode == .fixture {
+            guard let identifier = record.identifier else {
+                throw SkyDiveInputWithheld("fixture set_value requires an element identifier and a value")
+            }
+
+            let cursorTarget = visualCursorTarget(for: record, snapshot: snapshot)
+            moveVisualCursor(to: cursorTarget)
+            defer { settleVisualCursor(at: cursorTarget) }
+            try fixtureCommandPoster(FixtureCommand(kind: "set_value", identifier: identifier, value: value))
+            Thread.sleep(forTimeInterval: 0.15)
+            return try resultAfterDelivery(for: query, snapshot: snapshot, method: "fixture")
+        }
+
+        guard let element = record.element else {
+            throw SkyDiveInputWithheld("element \(elementIndex) has no backing accessibility object")
+        }
+        let cursorTarget = visualCursorTarget(for: record, snapshot: snapshot)
+        moveVisualCursor(to: cursorTarget)
+        defer { settleVisualCursor(at: cursorTarget) }
+
+        if SkyDiveNumericValue.handles(record.role,
+            live: ProcessInfo.processInfo.environment["OPEN_COMPUTER_USE_SKY_DIVE"] == "1") {
+            guard let windowID, windowID > 0, snapshot.targetWindowID == windowID,
+                  observationID?.isEmpty == false, snapshot.mode == .accessibility,
+                  let owner = snapshot.targetWindowElement, AXWindowIdentity.contains(element, in: owner),
+                  let number = record.numericValue?.number(value),
+                  try isSettableForSetValue(element: element, attribute: kAXValueAttribute) else {
+                throw SkyDiveInputWithheld("Choose a writable numeric control and a value within its observed range.")
+            }
+            try InputSimulation.stopIfUserIsOperatingTarget(pid: snapshot.app.pid)
+            try SkyDiveGesture.checkLiveRequest()
+            try SkyDiveNumericValue.write(number) {
+                AXUIElementSetAttributeValue(element, kAXValueAttribute as CFString, $0)
+            }
+            Thread.sleep(forTimeInterval: 0.1)
+            let method = SkyDiveNumericValue.method
+            let after = try SkyDiveGesture.observeAfterDispatch(method) {
+                try refreshAfterAction(for: query, snapshot: snapshot)
+            }
+            try SkyDiveNumericValue.verify(snapshot, index: record.index, after: after, requested: number)
+            return snapshotResult(for: after, style: .actionResult).skyDiveDispatch(method)
+        }
+
+        guard try isSettableForSetValue(element: element, attribute: kAXValueAttribute) else {
+            throw ComputerUseError.message(nonSettableSetValueErrorMessage)
+        }
+        let expected = SkyDiveFocus.text(in: element).map { SkyDiveExpectedValue(previous: $0, wholeValue: value) }
+        try requireAXInputTarget(record, in: snapshot)
+        try InputSimulation.stopIfUserIsOperatingTarget(pid: snapshot.app.pid)
+        try SkyDiveGesture.checkLiveRequest()
+        let result = SkyDiveDispatchClock.accessibility {
+            AXUIElementSetAttributeValue(element, kAXValueAttribute as CFString, value as CFString)
+        }
+        guard result == .success else {
+            throw SkyDiveUnconfirmed(message: "The control did not confirm the value.", attemptedMethod: "accessibility_value")
+        }
+        Thread.sleep(forTimeInterval: 0.1)
+        return try liveTextResult(for: query, snapshot: snapshot, method: "accessibility_value", element: element,
+                                  expectation: expected, sourceID: observationID, sourceIndex: elementIndex)
+    }
+
     private func currentSnapshot(for query: String, windowID: CGWindowID? = nil, observationID: String? = nil,
-                                 actionIntent: ActionObservationIntent = .window) throws -> AppSnapshot {
+                                 actionIntent: ActionObservationIntent = .window,
+                                 verifyEditorValue: Bool = false, verifyKeyTarget: Bool = false,
+                                 mayReveal: Bool = true) throws -> AppSnapshot {
         try lockScreenState().requireUnlocked()
         let last = snapshotsByApp[query.lowercased()]
         let targetID = windowID ?? last?.targetWindowID
@@ -1232,7 +1953,9 @@ public final class ComputerUseService {
         let latest = snapshotsByWindow.snapshot(pid: app.pid, windowID: storeID)
         let confirmedRetry = confirmedCoordinateRetry
         confirmedCoordinateRetry = nil
-        func observationChanged(_ fresh: AppSnapshot, _ note: String) -> ObservationChanged {
+        var preview: SkyDiveReveal.Preview?
+        func observationChanged(_ checked: AppSnapshot, _ note: String) -> ObservationChanged {
+            let fresh = preview?.complete(checked) ?? checked
             retain(fresh, query: query)
             return ObservationChanged(toolResult: snapshotResult(for: fresh.withObservationNote(note),
                 style: .fullState, stateChanged: true))
@@ -1252,8 +1975,37 @@ public final class ComputerUseService {
         // the observed rendering limits so truncation alone cannot change IDs.
         // The model never sees this read unless the action is withheld, so it
         // must not displace observations that queued actions still refer to.
+        if mayReveal, !verifyEditorValue, confirmedRetry == nil {
+            preview = SkyDiveReveal.Preview(live: ProcessInfo.processInfo.environment["OPEN_COMPUTER_USE_SKY_DIVE"] == "1",
+                source: cached, windowID: windowID, observationID: observationID, intent: actionIntent, verifyKey: verifyKeyTarget)
+        }
         var fresh = try refreshSnapshot(for: query, windowID: targetID, expectedApp: app,
-            textLimit: cached.renderTextLimit, treeLimits: cached.renderTreeLimits, retain: false)
+            textLimit: cached.renderTextLimit, treeLimits: cached.renderTreeLimits, retain: false, preview: preview)
+        guard SkyDiveSheet.same(cached.liveSheet, fresh.liveSheet),
+              cached.sheetKeyboard == fresh.sheetKeyboard else {
+            throw observationChanged(fresh, "The attached sheet changed. Observe the active form before continuing.")
+        }
+        if let sheet = fresh.liveSheet {
+            guard let windowID, windowID > 0, windowID == fresh.targetWindowID,
+                  let observationID, !observationID.isEmpty, observationID == cached.observationID,
+                  fresh.windowBounds == cached.windowBounds,
+                  let prior = cached.targetWindowElement, let document = fresh.targetWindowElement,
+                  CFEqual(prior, document) else {
+                throw SkyDiveInputWithheld("A sheet needs its observed document and window.")
+            }
+            switch actionIntent {
+            case .focusedInput:
+                try sheet.require(fresh.focusedElement, in: fresh)
+            case .element: break // requireAXInputTarget checks the resolved element.
+            case .coordinate(.click): break // Direct, hit-tested AX press only.
+            default: throw SkyDiveInputWithheld("Choose a control on the active sheet.")
+            }
+        }
+        if verifyKeyTarget, fresh.mode != .fixture,
+           !SkyDiveGesture.sameKeyTarget(cached, fresh) {
+            throw observationChanged(fresh,
+                "The key window, focused element, selection or text changed. No key was sent. Check the current target.")
+        }
         let validation = validateActionObservation(observed: cached, fresh: fresh, intent: actionIntent)
         if validation == .changed {
             throw observationChanged(fresh,
@@ -1279,7 +2031,52 @@ public final class ComputerUseService {
         }
         if case .element(let requested) = actionIntent, let index = Int(requested),
            case .unchanged(let remapped) = validation, let remapped {
+            if ProcessInfo.processInfo.environment["OPEN_COMPUTER_USE_SKY_DIVE"] == "1",
+               let before = cached.elements[index], let after = fresh.elements[remapped],
+               SkyDiveMenu.unframedBar(before) != nil || SkyDiveMenu.unframedBar(after) != nil,
+               !SkyDiveMenu.unchangedBar(before, after) {
+                throw observationChanged(fresh, "The menu bar changed. Nothing was pressed.")
+            }
+            if cached.elements[index]?.visibleMenuCommand != nil || fresh.elements[remapped]?.visibleMenuCommand != nil {
+                guard let before = cached.elements[index]?.visibleMenuCommand,
+                      let after = fresh.elements[remapped]?.visibleMenuCommand, before.matches(after) else {
+                    throw observationChanged(fresh, "The visible menu changed. Nothing was pressed. Check the latest commands.")
+                }
+            }
+            // A toggling control can keep its AX identity and position while its
+            // value changes. Never reverse a state change from another source.
+            if ProcessInfo.processInfo.environment["OPEN_COMPUTER_USE_SKY_DIVE"] == "1",
+               let before = cached.elements[index], before.toggleState != nil,
+               let after = fresh.elements[remapped],
+               cached.windowBounds != fresh.windowBounds || !SkyDiveGesture.sameToggle(before, after) {
+                throw observationChanged(fresh, "The toggle moved or changed state. Nothing was pressed. Inspect the updated control.")
+            }
+            if verifyEditorValue, let before = cached.elements[index], let after = fresh.elements[remapped],
+               before.numericValue != nil || after.numericValue != nil,
+               !SkyDiveNumericValue.unchanged(before, after) {
+                throw observationChanged(fresh, "The numeric control or its range changed. Nothing was sent. Check the latest value.")
+            }
             fresh.actionElementIndexRemapping[index] = remapped
+        }
+        if mayReveal, fresh.liveSheet == nil, let windowID, let observationID,
+           ProcessInfo.processInfo.environment["OPEN_COMPUTER_USE_SKY_DIVE"] == "1",
+           fresh.targetWindowID == windowID, cached.windowBounds == fresh.windowBounds {
+            var presence = SkyDiveGesture.UserPresence(live: true)
+            let raised = try SkyDiveReveal.reveal(fresh, presence: &presence)
+            if raised || preview?.renderDocument != nil {
+                // A preview can only authorize a reveal. Even if the cover
+                // disappeared or raise was unsupported, repeat the original
+                // full validation before giving an action its dispatch state.
+                preview = nil
+                let next = try currentSnapshot(for: query, windowID: windowID, observationID: observationID,
+                    actionIntent: actionIntent, verifyEditorValue: verifyEditorValue,
+                    verifyKeyTarget: verifyKeyTarget, mayReveal: false)
+                try presence.check(pid: fresh.app.pid)
+                return next
+            }
+        }
+        guard preview?.renderDocument == nil else {
+            throw SkyDiveInputWithheld("The window changed during reveal. Observe again before acting.")
         }
         return fresh
     }
@@ -1293,14 +2090,16 @@ public final class ComputerUseService {
         treeLimits: AccessibilityTreeLimits = .defaults,
         recoveryPolicy: SnapshotRecoveryPolicy = .readOnly,
         requireScreenshot: Bool = false,
-        retain shouldRetain: Bool = true
+        retain shouldRetain: Bool = true,
+        preview: SkyDiveReveal.Preview? = nil
     ) throws -> AppSnapshot {
         try lockScreenState().requireUnlocked()
         let app = try expectedApp ?? appResolver(query)
         if let windowID, !appIsRunning(app) {
             throw TargetWindowUnavailable(windowID: windowID, pid: app.pid, availableWindows: [])
         }
-        var snapshot = try snapshotLoader(app, windowID, textLimit, treeLimits, recoveryPolicy, requireScreenshot)
+        var snapshot = try snapshotLoader(app, windowID, textLimit, treeLimits, recoveryPolicy,
+                                          requireScreenshot, shouldRetain ? nil : preview)
         snapshot.observationID = UUID().uuidString
         snapshot.renderTextLimit = textLimit
         snapshot.renderTreeLimits = treeLimits
@@ -1309,6 +2108,8 @@ public final class ComputerUseService {
     }
 
     private func retain(_ snapshot: AppSnapshot, query: String) {
+        liveSelection = nil
+        liveButtonObservation = nil
         let app = snapshot.app
         let keys = Set([query.lowercased(), app.name.lowercased(), (app.bundleIdentifier ?? "").lowercased()]
             .filter { !$0.isEmpty })
@@ -1322,26 +2123,133 @@ public final class ComputerUseService {
 
     // These event channels target a PID, not an individual window. Reading a
     // pinned tree does not make those channels safe after another window is key.
-    private func requirePIDInputTarget(_ snapshot: AppSnapshot) throws {
+    private func requirePIDInputTarget(_ snapshot: AppSnapshot, liveText: Bool = false) throws {
         guard snapshot.mode != .fixture else { return }
+        if let sheet = snapshot.liveSheet {
+            try sheet.require(snapshot.focusedElement, in: snapshot)
+            try snapshot.sheetKeyboard.requireCurrent(snapshot)
+            return
+        }
         let focusedID = SnapshotBuilder.focusedWindowID(for: snapshot.app)
         guard pidInputMatchesBoundWindow(boundWindowID: snapshot.targetWindowID, focusedWindowID: focusedID) else {
-            throw ComputerUseError.stateUnavailable("The app's key window differs from the observed target. No PID-only input was sent. Observe the desired window with get_app_state(window_id), or use an accessibility/window-targeted action.")
+            let error = ComputerUseError.stateUnavailable("The app's key window differs from the observed target. No PID-only input was sent. Observe the desired window with get_app_state(window_id), or use an accessibility/window-targeted action.")
+            if liveText {
+                throw SkyDiveTextFailure(phase: .validation, code: .keyWindowMismatch, delivery: .notSent, underlying: error)
+            }
+            throw error
         }
     }
 
-    private func lookupElement(snapshot: AppSnapshot, index: String) throws -> ElementRecord {
+    // A short key can open or dismiss a sheet. Only release edges remain.
+    // A further key-down always requires a new, fully bound observation.
+    private static func ownsOpenedSheet(pid: pid_t, id: CGWindowID, root: AXUIElement, key: AXUIElement) -> Bool {
+        guard NSWorkspace.shared.frontmostApplication?.processIdentifier == pid,
+              case .attached = SkyDiveSheet.capture(application: AXUIElementCreateApplication(pid),
+                root: root, owner: pid, id: id, key: key) else { return false }
+        return true
+    }
+
+    // A keyboard event is addressed to a process. Recheck the observed
+    // responder after temporary window focus and before each press. The
+    // application may change the selection as a result of the press itself.
+    private func checkLiveKeyFocus(_ snapshot: AppSnapshot, id: CGWindowID, initialFrontmost: pid_t?,
+                                   beforeDown: Bool, held: Bool) throws {
+        let pid = snapshot.app.pid
+        guard let root = snapshot.targetWindowElement, let bounds = snapshot.windowBounds,
+              onScreenWindowCaptureCandidates(pid: pid).contains(where: { $0.windowID == id && $0.bounds == bounds }),
+              let current = AXWindowIdentity.copyElement(AXUIElementCreateApplication(pid), attribute: kAXFocusedWindowAttribute),
+              CFEqual(root, current) || snapshot.liveSheet?.current(in: snapshot, key: current) == true ||
+                (!beforeDown && !held && Self.ownsOpenedSheet(pid: pid, id: id, root: root, key: current)) else {
+            throw SkyDiveInputWithheld("The observed key window changed.")
+        }
+        // A short press can legitimately replace the responder (for
+        // example, a view switch). Once the main key has gone down there
+        // is only cleanup left. Keep checking the same window, application,
+        // physical takeover and cancellation. A hold may still auto-repeat.
+        guard beforeDown || held else { return }
+        if let sheet = snapshot.liveSheet {
+            guard !CFEqual(root, current), let focus = snapshot.focusedElement,
+                  sheet.contains(focus, owner: pid) else {
+                throw SkyDiveInputWithheld("The sheet lost its keyboard destination.")
+            }
+        }
+        // Keep the report origins separate. A nonactivating composer can
+        // remain the system responder while the app still owns its key window.
+        let appFocus = SkyDiveFocus.focusedElement(pid: pid)
+        let windowFocus = AXWindowIdentity.copyElement(current, attribute: kAXFocusedUIElementAttribute)
+        let systemFocus = NSWorkspace.shared.frontmostApplication?.processIdentifier == pid
+            ? AXWindowIdentity.copyElement(AXUIElementCreateSystemWide(), attribute: kAXFocusedUIElementAttribute)
+            : nil
+        let reported = SkyDiveGesture.liveKeyReports(destination: snapshot.focusedElement, app: appFocus,
+            window: windowFocus, system: systemFocus, equal: { CFEqual($0, $1) }) { system, responder in
+                func ownerPID(_ element: AXUIElement) -> pid_t? {
+                    var owner: pid_t = 0
+                    guard AXUIElementGetPid(element, &owner) == .success, owner > 0 else { return nil }
+                    return owner
+                }
+                guard initialFrontmost == pid, ownerPID(root) == pid, ownerPID(responder) == pid,
+                      AXWindowIdentity.windowID(of: root) == id,
+                      let panel = AXWindowIdentity.copyElement(system, attribute: kAXWindowAttribute) else {
+                    return false
+                }
+                return SkyDiveGesture.livePanelMatches(environment: ProcessInfo.processInfo.environment,
+                    targetPID: pid, targetID: id, elementPID: ownerPID(system), windowPID: ownerPID(panel),
+                    windowID: AXWindowIdentity.windowID(of: panel),
+                    frontmostPID: NSWorkspace.shared.frontmostApplication?.processIdentifier)
+            }
+        guard let focused = snapshot.focusedElement else {
+            // AX-opaque windows may have no reported control. The window
+            // identity was checked independently before accepting this case.
+            guard reported.isEmpty else {
+                throw SkyDiveInputWithheld("A control received focus after observation.")
+            }
+            return
+        }
+        let selfProof = snapshot.usesSelfReportedTextFocus ? SkyDiveFocus.hasSelfReportedFocus(focused) : nil
+        guard AXWindowIdentity.contains(focused, in: root),
+              SkyDiveFocus.focusProofMatches(focused, reported: reported, selfProof: selfProof) else {
+            throw SkyDiveInputWithheld("The keyboard destination changed.")
+        }
+        guard beforeDown else { return }
+        let range = SkyDiveFocus.selectedRange(in: focused)
+        guard range?.location == snapshot.focusedTextRange?.location,
+              range?.length == snapshot.focusedTextRange?.length else {
+            throw SkyDiveInputWithheld("The selection changed before the key press.")
+        }
+        if let revision = snapshot.focusedTextRevision {
+            try revision.requireUnchanged(SkyDiveFocus.text(in: focused))
+        } else if let selected = snapshot.selectedText {
+            guard let value = stringValue(of: focused, attribute: kAXSelectedTextAttribute),
+                  selected.utf16.elementsEqual(sanitizeText(value, textLimit: snapshot.renderTextLimit).utf16) else {
+                throw SkyDiveInputWithheld("The selected text changed before the key press.")
+            }
+        }
+    }
+
+    private func checkGestureTarget(_ snapshot: AppSnapshot, presence: inout SkyDiveGesture.UserPresence,
+                                    checkKey: Bool = true) throws {
+        try lockScreenState().requireUnlocked()
+        try presence.check(pid: snapshot.app.pid)
+        try requireOnScreenTargetWindow(windowID: snapshot.targetWindowID, pid: snapshot.app.pid)
+        if checkKey { try requirePIDInputTarget(snapshot) }
+    }
+
+    private func lookupElement(snapshot: AppSnapshot, index: String, allowMenu: Bool = false) throws -> ElementRecord {
         guard let parsedIndex = Int(index),
               let record = snapshot.elements[snapshot.actionElementIndexRemapping[parsedIndex] ?? parsedIndex] else {
             throw ComputerUseError.invalidArguments("unknown element_index '\(index)'")
         }
 
+        guard allowMenu || record.visibleMenuCommand == nil else {
+            throw SkyDiveInputWithheld("Use a single click on a visible menu command.")
+        }
         try requireAXInputTarget(record, in: snapshot)
         return record
     }
 
     private func requireAXInputTarget(_ record: ElementRecord, in snapshot: AppSnapshot) throws {
         guard let element = record.element, let root = snapshot.targetWindowElement else { return }
+        try snapshot.liveSheet?.require(element, in: snapshot)
         // The app menu bar remains useful in the tree, but its commands act on
         // the app's key window rather than the pinned document's AX root.
         if !AXWindowIdentity.contains(element, in: root) { try requirePIDInputTarget(snapshot) }
@@ -1377,7 +2285,10 @@ public final class ComputerUseService {
                 return true
             }
 
-            if try performAction(named: "AXOpen", on: element, availableActions: record.rawActions, repeatCount: clickCount) {
+            // Nearby and descendant fallback must not turn a single live
+            // pointer gesture into a different command on another element.
+            if ProcessInfo.processInfo.environment["OPEN_COMPUTER_USE_SKY_DIVE"] != "1",
+               try performAction(named: "AXOpen", on: element, availableActions: record.rawActions, repeatCount: clickCount) {
                 return true
             }
 
@@ -1431,11 +2342,10 @@ public final class ComputerUseService {
             return false
         }
 
-        let result = AXUIElementSetAttributeValue(
-            target.list,
-            kAXSelectedChildrenAttribute as CFString,
-            [target.item] as CFArray
-        )
+        try SkyDiveGesture.checkLiveRequest()
+        let result = SkyDiveDispatchClock.accessibility {
+            AXUIElementSetAttributeValue(target.list, kAXSelectedChildrenAttribute as CFString, [target.item] as CFArray)
+        }
 
         switch result {
         case .success:
@@ -1581,7 +2491,7 @@ public final class ComputerUseService {
         }
 
         return try performAccessibilityActionSequence(action: action, repeatCount: repeatCount,
-            perform: { AXUIElementPerformAction(element, action as CFString) })
+            perform: { SkyDiveDispatchClock.accessibility { AXUIElementPerformAction(element, action as CFString) } })
     }
 
     private func activateClickTarget(element: AXUIElement, availableActions: [String]) throws -> Bool {
@@ -1603,6 +2513,7 @@ public final class ComputerUseService {
     }
 
     private func setBoolAttribute(named attribute: String, on element: AXUIElement) throws -> Bool {
+        try SkyDiveGesture.checkLiveRequest()
         let result = AXUIElementSetAttributeValue(element, attribute as CFString, kCFBooleanTrue)
         switch result {
         case .success:
@@ -2073,6 +2984,7 @@ public final class ComputerUseService {
     }
 
     private func stringValue(of element: AXUIElement, attribute: String) -> String? {
+        guard AXTextPrivacy.permits(attribute, protected: AXTextPrivacy.protected(element)) else { return nil }
         var value: CFTypeRef?
         let result = AXUIElementCopyAttributeValue(element, attribute as CFString, &value)
         guard result == .success, let value else {
@@ -2236,18 +3148,18 @@ public final class ComputerUseService {
         )
     }
 
-    private func debugClickDecision(_ message: String) {
+    private func debugClickDecision(_ message: @autoclosure () -> String) {
         guard inputFallbackDebugEnabled(environment: ProcessInfo.processInfo.environment) else {
             return
         }
 
-        fputs("[memmy-computer-use] click decision \(message)\n", stderr)
+        fputs("[memmy-computer-use] click decision \(message())\n", stderr)
     }
 
     private func clickDebugDescription(_ record: ElementRecord) -> String {
         let role = record.element.flatMap { stringValue(of: $0, attribute: kAXRoleAttribute) } ?? "nil"
         let actions = record.rawActions.joined(separator: ",")
-        let frame = record.localFrame.map { "x=\(Int($0.minX)) y=\(Int($0.minY)) w=\(Int($0.width)) h=\(Int($0.height))" } ?? "nil"
+        let frame = record.localFrame?.standardized.renderedLocalFrame?.replacingOccurrences(of: ",", with: "") ?? "nil"
         return "index=\(record.index) role=\(role) synthetic=\(record.isSyntheticText) actions=[\(actions)] frame=\(frame)"
     }
 
@@ -2311,6 +3223,126 @@ public final class ComputerUseService {
         case .appPost:
             try requirePIDInputTarget(snapshot)
             try InputSimulation.dragTargeted(from: eventStart, to: eventEnd, pid: snapshot.app.pid)
+        }
+
+        return path
+    }
+
+    private func performSkyDiveScrollEvent(
+        at point: CGPoint,
+        direction: String,
+        pages: Double,
+        targetDescription: String,
+        snapshot: AppSnapshot
+    ) throws -> String {
+        if snapshot.mode != .fixture {
+            try requireOnScreenTargetWindow(windowID: snapshot.targetWindowID, pid: snapshot.app.pid)
+        }
+        let eventPoint = inputEventPoint(fromScreenStatePoint: point)
+
+        if globalPointerFallbacksEnabled(environment: ProcessInfo.processInfo.environment) {
+            debugInputFallback(
+                tool: "scroll",
+                targetDescription: targetDescription,
+                snapshot: snapshot
+            )
+            InputSimulation.prepareAppForGlobalPointerInput(snapshot.app)
+            try InputSimulation.scrollGlobally(at: eventPoint, direction: direction, pages: pages)
+            return "global_pointer"
+        }
+
+        try postBoundScroll(at: eventPoint, direction: direction, pages: pages, snapshot: snapshot)
+        return "app_post_pointer"
+    }
+
+    private func checkPointerMotion(_ snapshot: AppSnapshot, id: CGWindowID, bounds: CGRect,
+                                    presence: inout SkyDiveGesture.UserPresence,
+                                    from: CGPoint, to: CGPoint? = nil) throws {
+        try lockScreenState().requireUnlocked()
+        let live = presence.live
+        let focusedID = SnapshotBuilder.focusedWindowID(for: snapshot.app)
+        let windows = onScreenWindowCaptureCandidates(pid: snapshot.app.pid)
+        let destination = to ?? from
+        let path = CGRect(x: min(from.x, destination.x), y: min(from.y, destination.y),
+                          width: abs(destination.x - from.x) + 1, height: abs(destination.y - from.y) + 1)
+        let accessories: [CGRect] = live && focusedID == nil && windows.count > 1
+            ? snapshot.elements.values.compactMap { record in
+                guard record.role == kAXMenuButtonRole as String, let local = record.localFrame,
+                      local.minY >= 0, local.maxY <= 48 else { return nil }
+                return local.offsetBy(dx: bounds.minX, dy: bounds.minY)
+            } : []
+        guard SkyDiveGesture.matchesWindow(id: id, bounds: bounds, focused: focusedID,
+                                            windows: windows, live: live, accessories: accessories, path: path)
+        else { throw SkyDiveInputWithheld("The target window closed, moved, resized or lost focus.") }
+        try presence.check(pid: snapshot.app.pid)
+    }
+
+    private func postBoundScroll(at point: CGPoint, direction: String, pages: Double, snapshot: AppSnapshot,
+                                 pixels: (dy: Int32, dx: Int32, flags: CGEventFlags)? = nil) throws {
+        guard let id = snapshot.targetWindowID, let bounds = snapshot.windowBounds,
+              SkyLightSPI.shared.capability.isAvailable else {
+            guard pixels == nil else {
+                throw ComputerUseError.stateUnavailable("Pixel scrolling requires a window-targeted gesture.")
+            }
+            try requirePIDInputTarget(snapshot)
+            try InputSimulation.scrollTargeted(at: point, direction: direction, pages: pages, pid: snapshot.app.pid)
+            return
+        }
+        let event = try InputSimulation.windowWheel(at: point, direction: direction, pages: pages, id: id, bounds: bounds, pixels: pixels)
+        try Task.checkCancellation()
+        var presence = SkyDiveGesture.UserPresence()
+        try checkPointerMotion(snapshot, id: id, bounds: bounds, presence: &presence, from: point)
+        event.timestamp = DispatchTime.now().uptimeNanoseconds
+        SkyDiveDispatchClock.post { event.postToPid(snapshot.app.pid) }
+        Thread.sleep(forTimeInterval: presence.live ? 1.0 / 60 : 0.1)
+    }
+
+    private func performDragEvent(
+        options: SkyDiveGesture.DragOptions,
+        from start: CGPoint,
+        to end: CGPoint,
+        targetDescription: String,
+        snapshot: AppSnapshot
+    ) throws -> DragDeliveryPath {
+        if snapshot.mode != .fixture {
+            try requireOnScreenTargetWindow(windowID: snapshot.targetWindowID, pid: snapshot.app.pid)
+        }
+        let eventStart = inputEventPoint(fromScreenStatePoint: start)
+        let eventEnd = inputEventPoint(fromScreenStatePoint: end)
+        let path = dragDeliveryPath(environment: ProcessInfo.processInfo.environment)
+        if options.isExtended {
+            guard path == .appPost, snapshot.targetWindowID != nil, snapshot.windowBounds != nil,
+                  SkyLightSPI.shared.capability.isAvailable else {
+                throw ComputerUseError.stateUnavailable("Extended drags require a window-targeted gesture.")
+            }
+        }
+
+        switch path {
+        case .global:
+            debugInputFallback(
+                tool: "drag",
+                targetDescription: targetDescription,
+                snapshot: snapshot
+            )
+            InputSimulation.prepareAppForGlobalPointerInput(snapshot.app)
+            try InputSimulation.dragGlobally(from: eventStart, to: eventEnd)
+        case .appPost:
+            if let id = snapshot.targetWindowID, let bounds = snapshot.windowBounds,
+               SkyLightSPI.shared.capability.isAvailable {
+                var presence = SkyDiveGesture.UserPresence()
+                var gesture = options
+                gesture.via = options.via.map { inputEventPoint(fromScreenStatePoint: $0) }
+                let area = (gesture.via + [eventEnd]).reduce(CGRect(origin: eventStart, size: .zero)) {
+                    $0.union(CGRect(origin: $1, size: .zero))
+                }
+                try InputSimulation.windowDrag(from: eventStart, to: eventEnd, id: id, bounds: bounds, options: gesture,
+                    check: { try self.checkPointerMotion(snapshot, id: id, bounds: bounds, presence: &presence,
+                        from: area.origin, to: CGPoint(x: area.maxX, y: area.maxY)) },
+                    post: { $0.postToPid(snapshot.app.pid) })
+            } else {
+                try requirePIDInputTarget(snapshot)
+                try InputSimulation.dragTargeted(from: eventStart, to: eventEnd, pid: snapshot.app.pid)
+            }
         }
 
         return path
@@ -2446,12 +3478,34 @@ public final class ComputerUseService {
         button: MouseButtonKind,
         clickCount: Int,
         targetDescription: String,
-        snapshot: AppSnapshot
+        snapshot: AppSnapshot,
+        modifierFlags: CGEventFlags = [],
+        durationMS: Int = 0
     ) throws {
         if snapshot.mode != .fixture {
             try requireOnScreenTargetWindow(windowID: snapshot.targetWindowID, pid: snapshot.app.pid)
         }
         let eventPoint = inputEventPoint(fromScreenStatePoint: point)
+
+        // A bare PID event can disappear in a background window. Stamp
+        // both the native window number and its local point, without a
+        // focus change, an accessibility press or a second delivery path.
+        let live = ProcessInfo.processInfo.environment["OPEN_COMPUTER_USE_SKY_DIVE"] == "1"
+        if live && method == .appPost {
+            guard method == .appPost, let id = snapshot.targetWindowID, let bounds = snapshot.windowBounds,
+                  CGRect(origin: .zero, size: bounds.size).contains(windowPoint) else {
+                throw ComputerUseError.invalidArguments("A window-targeted click requires a live app_post point inside the observed window")
+            }
+            var presence = SkyDiveGesture.UserPresence()
+            try SkyDiveGesture.click(at: eventPoint,
+                                      windowLocation: windowPoint, button: button, windowID: id, flags: modifierFlags,
+                                      durationMS: durationMS == 0 ? 30 : durationMS,
+                                      clickCount: clickCount, check: {
+                                          try self.checkPointerMotion(snapshot, id: id, bounds: bounds, presence: &presence, from: eventPoint)
+                                      },
+                                      post: { $0.postToPid(snapshot.app.pid) })
+            return
+        }
 
         switch method {
         case .appPost:
@@ -2508,6 +3562,73 @@ public final class ComputerUseService {
         stateMetadata["relatedWindowIDs"] = Set(snapshot.relatedWindowIDs)
             .filter { $0 != snapshot.targetWindowID && $0 > 0 }.sorted().prefix(64).map { Int($0) }
         if let observationID = snapshot.observationID { stateMetadata["observationID"] = observationID }
+        if ProcessInfo.processInfo.environment["OPEN_COMPUTER_USE_SKY_DIVE"] == "1", let bounds = snapshot.windowBounds, !bounds.isEmpty, !bounds.isInfinite {
+            stateMetadata["windowFrame"] = [bounds.minX, bounds.minY, bounds.width, bounds.height]
+            if let editor = liveEditor.observe(snapshot) {
+                stateMetadata["liveEditor"] = editor
+                // Read only the edited bit of this document's own close button.
+                // Do not infer a clean document when the attribute is absent.
+                if let window = snapshot.targetWindowElement,
+                   let close = AXWindowIdentity.copyElement(window, attribute: kAXCloseButtonAttribute),
+                   AXWindowIdentity.contains(close, in: window) {
+                    var flag: CFTypeRef?
+                    if AXUIElementCopyAttributeValue(close, kAXEditedAttribute as CFString, &flag) == .success,
+                       let flag, CFGetTypeID(flag) == CFBooleanGetTypeID(), let edited = flag as? Bool {
+                        stateMetadata["liveDocumentEdited"] = edited
+                    }
+                }
+            }
+            var scrollBars: [String: [String: Any]] = [:]
+            var frames: [String: [CGFloat]] = [:]
+            var controls: [String: [String: Any]] = [:]
+            for (index, element) in snapshot.elements where index < 2500 {
+                if let command = element.visibleMenuCommand {
+                    controls[String(index)] = command.control
+                    continue
+                }
+                if let title = SkyDiveMenu.unframedBar(element) {
+                    controls[String(index)] = ["role": kAXMenuBarItemRole as String, "title": title,
+                                               "disabled": false, "press": true]
+                    continue
+                }
+                guard let frame = element.localFrame, !frame.isEmpty, !frame.isInfinite,
+                      frame.minX.isFinite, frame.minY.isFinite, frame.width.isFinite, frame.height.isFinite else { continue }
+                frames[String(index)] = [frame.minX, frame.minY, frame.width, frame.height]
+                if let value = element.scrollValue, scrollBars.count < 32 {
+                    var bar: [String: Any] = ["value": value, "vertical": frame.height > frame.width]
+                    if let knob = element.scrollThumb {
+                        bar["thumb"] = [knob.minX, knob.minY, knob.width, knob.height]
+                    }
+                    scrollBars[String(index)] = bar
+                }
+                if let visible = element.visibleText {
+                    stateMetadata["visibleText"] = ["index": String(index), "start": visible.start, "end": visible.end,
+                                                    "excerpt": visible.excerpt]
+                }
+                if let role = element.role, let label = element.controlLabel, !label.isEmpty, label.utf8.count <= 256 {
+                    controls[String(index)] = ["role": role, "title": label, "disabled": element.controlDisabled,
+                                               "press": element.rawActions.contains(kAXPressAction as String)]
+                    if let state = element.toggleState { controls[String(index)]?["toggleState"] = state }
+                }
+            }
+            if !scrollBars.isEmpty { stateMetadata["scrollBars"] = scrollBars }
+            stateMetadata["elementFrames"] = frames
+            stateMetadata["controls"] = controls
+            // The host can surrender its own launcher key before planning
+            // against a sheet. This hint does not authorize an input.
+            if !stateChanged, case .attached(let path) = snapshot.liveSheet,
+               let window = snapshot.targetWindowID, path.first?.id == window,
+               let observation = snapshot.observationID, !observation.isEmpty,
+               snapshot.liveSheet?.current(in: snapshot) == true {
+                var attached: [String: Any] = ["pid": Int(snapshot.app.pid), "observationID": observation,
+                                               "windows": path.map { Int($0.id) }]
+                if let name = snapshot.liveSaveName(controls: controls) { attached["saveNameIndex"] = name }
+                stateMetadata["liveSheet"] = attached
+            }
+            if !stateChanged, let focus = snapshot.liveFocusMetadata(controls: controls) {
+                stateMetadata["liveFocus"] = focus
+            }
+        }
         if stateChanged {
             stateMetadata["stateChanged"] = true
             stateMetadata["noActionDispatched"] = true

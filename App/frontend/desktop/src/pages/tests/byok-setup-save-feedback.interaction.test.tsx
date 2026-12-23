@@ -351,6 +351,18 @@ describe("BYOK setup save feedback", () => {
     expect(mocks.dispatch).toHaveBeenCalledWith(appActions.navigate("/onboarding"));
   });
 
+  it("opens the next onboarding step on Skip with neither optional model configured", async () => {
+    const config = { ...savedModelConfig(configuredCatalog(false)), asr: undefined, imageGen: undefined };
+    mocks.state = { ...createInitialAppState(), modelConfig: config };
+    mocks.clients = createClients(vi.fn(async () => config));
+    await render(<ApiKeyOptionalPage />);
+
+    await click(button("apiKey.optionalPage.skip"));
+
+    expect(container.querySelector('[role="dialog"]')).toBeNull();
+    expect(mocks.dispatch).toHaveBeenCalledWith(appActions.navigate("/onboarding"));
+  });
+
   it("shows a raw save error after Next, stays put, and allows a successful retry", async () => {
     const firstSave = deferred<ModelProviderConfig>();
     const saveModelCatalog = vi.fn()

@@ -6,7 +6,30 @@
     "declaration": true,
     "declarationMap": true,
     "sourceMap": true,
-    "types": ["node"]
+    "types": [
+      "node"
+    ]
   },
-  "include": ["src/**/*.ts", "src/**/*.cts"]
+  "include": [
+    "src/**/*.ts",
+    "src/**/*.cts"
+  ],
+  "references": [
+    {
+      "path": "./tsconfig.skydive.json"
+    }
+  ],
+  "exclude": [
+    "src/main/sky-dive/**/*.ts",
+    "src/main/model-platform/**/*.ts",
+    "src/main/native-controls/**/*.ts",
+    "src/main/desktop-tools-service.ts",
+    "src/main/native-controls-service.ts",
+    "src/main/employee-local-owner.ts",
+    "src/main/speech-session.ts",
+    "src/main/native-copy.ts",
+    "src/main/menu-bar-tray.ts",
+    "src/preload/sky-dive*.ts",
+    "src/preload/sky-dive*.cts"
+  ]
 }

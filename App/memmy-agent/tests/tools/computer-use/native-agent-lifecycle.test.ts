@@ -8,10 +8,10 @@ import { nativeAgentSocketPath, stopOwnedNativeAgent } from '../../../src/tools/
 
 const cleanups: Array<() => Promise<void> | void> = [];
 afterEach(async () => { for (const cleanup of cleanups.splice(0).reverse()) await cleanup(); });
-function fixture() {
+function fixture(name = 'Memmy Computer Use.app') {
   const root = realpathSync(mkdtempSync(path.join(os.tmpdir(), 'ocu-life-')));
   cleanups.push(() => rmSync(root, { recursive: true, force: true }));
-  const bundle = path.join(root, 'Memmy Computer Use.app');
+  const bundle = path.join(root, name);
   const binary = path.join(bundle, 'Contents/MacOS/MemmyComputerUse');
   mkdirSync(path.dirname(binary), { recursive: true }); writeFileSync(binary, 'fixture');
   // Keep the Unix socket path short on macOS.
@@ -40,8 +40,8 @@ const info = (f: ReturnType<typeof fixture>) => ({ bundleIdentifier: 'cn.memtens
 it('matches the native namespace hash and never falls back to the shared socket', () => {
   expect(nativeAgentSocketPath('memmy:/Users/yicheng/Applications/Memmy Development/Memmy Computer Use.app', '/tmp')).toBe('/tmp/memmy-computer-use-agent-ec45c38a29e04f38.sock');
 });
-it('verifies both paths, requests native termination, and waits for closure rather than just an ack', async () => {
-  const f = fixture(); const requests: string[] = []; let close!: () => void;
+it.each(['Memmy Computer Use.app', 'Memmy Computer Use (Dev).app'])('verifies both paths in %s and waits for the agent to close', async name => {
+  const f = fixture(name); const requests: string[] = []; let close!: () => void;
   await agent(f, (request, socket) => {
     requests.push(request.kind);
     if (request.kind === 'agentInfo') socket.write(JSON.stringify(info(f)) + '\n');

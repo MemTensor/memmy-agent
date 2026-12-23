@@ -1,8 +1,19 @@
+export * from "./sky-dive.js";
 export {
   RuntimeConfigSchema as DesktopRuntimeConfigSchema,
   type RuntimeConfig as DesktopRuntimeConfig
 } from "@memmy/local-api-contracts";
 export type { BrowserAllowAllState } from "@memmy/local-api-contracts";
+
+export type DesktopDisplayLanguage = "zh-CN" | "en-US";
+
+export function resolveDisplayLanguage(
+  configuredLanguage: string | undefined,
+  preferredSystemLanguage: string | undefined
+): DesktopDisplayLanguage {
+  if (configuredLanguage === "zh-CN" || configuredLanguage === "en-US") return configuredLanguage;
+  return /^(?:zh|cmn|yue)(?:[-_]|$)/i.test(preferredSystemLanguage?.trim() ?? "") ? "zh-CN" : "en-US";
+}
 
 export interface DesktopBrowserAllowAllApi {
   getBrowserAllowAll(): Promise<import("@memmy/local-api-contracts").BrowserAllowAllState>;

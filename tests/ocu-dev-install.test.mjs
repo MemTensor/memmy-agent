@@ -5,6 +5,7 @@ import path from 'node:path';
 import { createHash } from 'node:crypto';
 import { execFileSync, spawnSync } from 'node:child_process';
 import { installDevComputerUse } from '../scripts/internal/mac/install-dev-computer-use.mjs';
+import { desktop, developmentId, prepareMemmyApp } from '../scripts/internal/mac/memmy-dev-app.mjs';
 
 const macOnly = { skip: process.platform !== 'darwin' };
 const run = (command, args) => execFileSync(command, args, { encoding: 'utf8', stdio: ['ignore', 'pipe', 'pipe'] });
@@ -52,7 +53,31 @@ function fixture(t) {
   return { root, source, destination, install, registrations, messages };
 }
 
-test('dev installation brands the system permission identity without changing the native executable', macOnly, (t) => {
+test('source launches reuse the same Memmy app and signature without embedding rebuildable code', macOnly, (t) => {
+  const root = fs.mkdtempSync('/private/tmp/memmy-dev-owner-');
+  t.after(() => fs.rmSync(root, { recursive: true, force: true }));
+  const app = prepareMemmyApp(root);
+  assert.equal(path.basename(app), 'Memmy.app');
+  assert.equal(plist(app, 'CFBundleIdentifier'), developmentId);
+  assert.equal(plist(app, 'CFBundleDisplayName'), 'Memmy');
+  assert.equal(plist(app, 'CFBundleName'), 'Memmy');
+  assert.ok(plist(app, 'NSMicrophoneUsageDescription'));
+  const main = path.join(app, 'Contents/Resources/app/main.mjs');
+  assert.ok(fs.readFileSync(main, 'utf8').includes(JSON.stringify(desktop)));
+  const exe = path.join(app, 'Contents/MacOS/Electron');
+  const original = [fs.statSync(exe).ino, hash(exe), hash(main)];
+  assert.equal(prepareMemmyApp(root), app);
+  assert.deepEqual([fs.statSync(exe).ino, hash(exe), hash(main)], original);
+  run('/usr/libexec/PlistBuddy', ['-c', 'Set :CFBundleDisplayName Other', path.join(app, 'Contents/Info.plist')]);
+  sign(app);
+  prepareMemmyApp(root);
+  assert.equal(plist(app, 'CFBundleDisplayName'), 'Memmy');
+  run('/usr/libexec/PlistBuddy', ['-c', 'Set :CFBundleIdentifier com.example.other', path.join(app, 'Contents/Info.plist')]);
+  assert.throws(() => prepareMemmyApp(root), /已存在其他应用/);
+  assert.equal(plist(app, 'CFBundleIdentifier'), 'com.example.other');
+});
+
+test('dev installation preserves the internal helper and its native executable', macOnly, (t) => {
   const { source, destination, install, registrations } = fixture(t);
   const sourceHash = hash(path.join(source, 'Contents/MacOS/MemmyComputerUse'));
   assert.equal(install(), path.join(destination, 'Contents/MacOS/MemmyComputerUse'));

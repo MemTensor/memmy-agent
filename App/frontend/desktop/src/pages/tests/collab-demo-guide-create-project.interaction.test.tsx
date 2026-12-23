@@ -249,9 +249,9 @@ describe("new project dialog and the demo flag", () => {
     expect(anchors()).toContain("create-project-submit");
   });
 
-  it("asks the cloud for the demo on the first shared project", async () => {
+  it("creates the first shared project without requesting a demo", async () => {
     await createNamed("项目协作体验");
-    expect(mocks.createProject).toHaveBeenCalledWith("项目协作体验", "/Users/me/.memmy/local-projects/demo", { demo: true, localProjectId: "local-1" });
+    expect(mocks.createProject).toHaveBeenCalledWith("项目协作体验", "/Users/me/.memmy/local-projects/demo", { demo: false, localProjectId: "local-1" });
   });
 
   it("leaves an ordinary new project empty and without the anchor", async () => {
@@ -414,7 +414,7 @@ describe("new project dialog and the demo flag", () => {
     expect(mocks.createProject).toHaveBeenLastCalledWith("项目协作体验", "/Users/me/.memmy/local-projects/demo", { demo: false, localProjectId: "local-1" });
   });
 
-  it("still asks for the demo when the person has only joined others' projects", async () => {
+  it("creates an ordinary project after joining other projects", async () => {
     await act(async () => {
       addCollabProject({
         id: "p-joined",
@@ -427,6 +427,6 @@ describe("new project dialog and the demo flag", () => {
       });
     });
     await createNamed("我的第一个项目");
-    expect(mocks.createProject).toHaveBeenCalledWith("我的第一个项目", "/Users/me/.memmy/local-projects/demo", { demo: true, localProjectId: "local-1" });
+    expect(mocks.createProject).toHaveBeenCalledWith("我的第一个项目", "/Users/me/.memmy/local-projects/demo", { demo: false, localProjectId: "local-1" });
   });
 });

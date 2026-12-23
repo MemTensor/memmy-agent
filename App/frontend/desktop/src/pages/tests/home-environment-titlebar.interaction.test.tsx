@@ -2,7 +2,6 @@
 
 import { readFileSync } from "node:fs";
 import { resolve } from "node:path";
-import { parse } from "postcss";
 import { act, useEffect } from "react";
 import { createRoot, type Root } from "react-dom/client";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
@@ -19,28 +18,11 @@ import { MemoryPageView } from "../memory-page.js";
 import { ComputerHistorySubPage } from "../memory/computer-history-sub-page.js";
 import { SettingsPage } from "../settings-page.js";
 import { ToolsPage } from "../tools-page.js";
+import { desktopStyles as styles, mountDesktopStyles } from "./fixtures/desktop-styles.js";
 
 (globalThis as typeof globalThis & { IS_REACT_ACT_ENVIRONMENT: boolean }).IS_REACT_ACT_ENVIRONMENT = true;
 
-const tokens = readFileSync(resolve(process.cwd(), "src/theme/tokens.css"), "utf8");
-const styles = readFileSync(resolve(process.cwd(), "src/styles.css"), "utf8")
-  .replace(/^@import[^;]*;\s*/gm, "");
 const toolsPageSource = readFileSync(resolve(process.cwd(), "src/pages/tools-page.tsx"), "utf8");
-// happy-dom does not apply cascade layers. Preserve the actual generated
-// utilities and their import order while exposing their rules to its CSS engine.
-const utilities = parse(readFileSync(resolve(process.cwd(), "src/prototype-utilities.css"), "utf8"));
-utilities.walkAtRules("import", (rule) => rule.remove());
-utilities.walkAtRules("layer", (rule) => {
-  if (rule.nodes) rule.replaceWith(rule.nodes);
-  else rule.remove();
-});
-// The fixture uses the app's default horizontal writing mode. happy-dom also
-// omits the logical-to-physical padding mapping performed by the browser.
-utilities.walkDecls("padding-block", (declaration) => {
-  declaration.cloneBefore({ prop: "padding-top" });
-  declaration.cloneBefore({ prop: "padding-bottom" });
-  declaration.remove();
-});
 const initialWindowSize = { width: window.innerWidth, height: window.innerHeight };
 
 describe("Windows chrome spacing and the HomePage thread side panel", () => {
@@ -54,9 +36,7 @@ describe("Windows chrome spacing and the HomePage thread side panel", () => {
     Reflect.deleteProperty(window, "memmy");
     Object.defineProperty(window, "localStorage", { configurable: true, value: createMemoryStorage() });
     Object.defineProperty(window, "sessionStorage", { configurable: true, value: createMemoryStorage() });
-    stylesheet = document.createElement("style");
-    stylesheet.textContent = `${utilities.toString()}\n${tokens}\n${styles}`;
-    document.head.append(stylesheet);
+    stylesheet = mountDesktopStyles();
     container = document.createElement("div");
     document.body.append(container);
     root = createRoot(container);

@@ -22,15 +22,15 @@ import { usePluginUi } from "./app/plugin-ui-context.js";
 import { AgentSourceScanReconciler } from "./app/agent-source-scan-reconciler.js";
 import { AppRouter } from "./app/router.js";
 import { UpdateCoordinatorProvider } from "./app/update-coordinator.js";
-import { GithubStarPromptHost } from "./components/github-star-prompt-host.js";
 import { CollabLaunchPromptHost } from "./components/collab-launch-prompt-host.js";
-import { HistoryLaunchPromptHost } from "./components/history-launch-prompt-host.js";
+import { isDesktopPromptPreview } from "./app/desktop-prompt-preview.js";
 import { InviteResultToast } from "./components/invite-result-toast.js";
 import { NotificationCenterProvider } from "./components/notification-center.js";
 import { TaskTokenGiftPromptHost } from "./components/task-token-gift-prompt-host.js";
 import {
   FOCUSED_AGENT_CHAT_STORAGE_KEY,
   GUIDANCE_PROGRESS_STORAGE_KEY,
+  readDeferredGuidanceStep,
   readGuidanceCompleted,
   readLaunchModeOverride,
   readPetIntentOverride,
@@ -44,6 +44,7 @@ import {
   shouldExitPetLaunchForRoute,
   type MainWindowRouteTarget
 } from "./app/routes.js";
+import { hasSkyDive, skyDiveRestart } from "./app/sky-dive-entry.js";
 import { createAppClients } from "./api/client-types.js";
 import { createEventsConnection } from "./api/events.js";
 import { MemmyAgentRequestError, type MemmyAgentClient } from "./api/memmy-agent-client.js";
@@ -213,13 +214,11 @@ function RuntimeApp() {
         ]);
         const effectiveBootstrap = reconcileInitialOnboarding({ bootstrap, accountSession });
         // The guidance completion mark is machine-level and lives only in localStorage, while the account's
-        // hasFinishedGuide lives in the cloud. Reinstalling or clearing app data wipes localStorage but keeps
-        // the cloud flag, so an existing user would replay the product tour, the nickname step and the one-shot
-        // prompts. Stamp the same keys readGuidanceCompleted()/readDeferredGuidanceStep() read and carry the
-        // value into this boot, so resolveInitialView() below acts on it in the same pass. BYOK has no cloud
-        // account and therefore nothing to adopt.
+        // hasFinishedGuide lives in the cloud. Restore completion after a reinstall, while keeping any
+        // nickname step already queued on this installation when the report flow marked the cloud guide done.
         const guidanceStorage = typeof window === "undefined" ? undefined : window.localStorage;
-        if (guidanceStorage && !guidanceCompleted && accountSession.authenticated && accountSession.profile.hasFinishedGuide === true) {
+        const pendingGuidance = guidanceStorage ? readDeferredGuidanceStep(window.sessionStorage) : null;
+        if (guidanceStorage && !guidanceCompleted && !pendingGuidance && accountSession.authenticated && accountSession.profile.hasFinishedGuide === true) {
           try {
             guidanceStorage.setItem(GUIDANCE_COMPLETED_STORAGE_KEY, "1");
             guidanceStorage.setItem(GUIDANCE_PROGRESS_STORAGE_KEY, "completed");
@@ -240,10 +239,13 @@ function RuntimeApp() {
           modelConfig
         });
         const returnToWeChatSettings = isComputerHistorySupported() && await shouldReturnToWeChatSettings();
+        const permissionResumeRoute = hasSkyDive() && skyDiveRestart() ? "/sky-dive"
+          : isComputerHistorySupported() && (readHistoryPermissionSetup() || returnToWeChatSettings) ? "/memory"
+          : null;
         const initialPath = resolveLaunchInitialView({
           defaultPath: defaultInitialPath,
           currentRoute,
-          launchRouteOverride: launchRouteOverride ?? (isComputerHistorySupported() && (readHistoryPermissionSetup() || returnToWeChatSettings) && launchModeOverride !== "pet" ? "/memory" : null),
+          launchRouteOverride: launchRouteOverride ?? permissionResumeRoute,
           launchModeOverride,
           petIntent
         });
@@ -347,10 +349,8 @@ function RuntimeApp() {
         <NotificationCenterProvider>
         <AgentSourceScanReconciler />
           <AppRouter onRetry={retry} />
-          <CollabLaunchPromptHost />
-          <TaskTokenGiftPromptHost />
-          <HistoryLaunchPromptHost />
-          <GithubStarPromptHost />
+          {isDesktopPromptPreview("collabLaunch") && <CollabLaunchPromptHost />}
+          <TaskTokenGiftPromptHost showNotice={false} />
           {state.invitationToast ? (
           <InviteResultToast
             key={state.invitationToast.id}

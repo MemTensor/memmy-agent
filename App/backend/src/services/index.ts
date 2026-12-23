@@ -139,6 +139,7 @@ export interface BackendServices {
 }
 
 export interface CreateBackendServicesOptions {
+  onAccountChanged?(): void;
   appStateStore: AppStateStore;
   agentAdapterRegistry: AgentAdapterRegistry;
   memoryClient: MemoryClient;
@@ -435,6 +436,7 @@ export function createBackendServices(options: CreateBackendServicesOptions): Ba
       memmyConfigWriter: options.memmyConfigWriter,
       memoryClient: options.memoryClient,
       accountChannel: options.accountChannel,
+      onAccountChanged: options.onAccountChanged,
       onAccountGrantsRefreshed: async () => {
         const owner = activeOwner();
         if (owner !== toolOwner) {

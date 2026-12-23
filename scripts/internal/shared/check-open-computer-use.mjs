@@ -1,5 +1,6 @@
 #!/usr/bin/env node
 import { spawn, spawnSync } from "node:child_process";
+import { randomUUID } from "node:crypto";
 import { resolve, dirname } from "node:path";
 import { realpathSync } from 'node:fs';
 import { bundleManifest, verifyMemmyComputerUse } from '../mac/verify-memmy-computer-use.mjs';
@@ -25,6 +26,8 @@ env.PATH = process.platform === "win32"
   ? `${process.env.SystemRoot || "C:\\Windows"}\\System32;${process.env.SystemRoot || "C:\\Windows"};${process.env.SystemRoot || "C:\\Windows"}\\System32\\WindowsPowerShell\\v1.0`
   : "/usr/bin:/bin:/usr/sbin:/sbin";
 env.OPEN_COMPUTER_USE_AGENT_SOCKET_NAMESPACE = `memmy:${dirname(dirname(dirname(realpathSync(binary))))}`;
+// Never borrow, leave behind or shut down the user's active desktop agent.
+if (process.platform === "darwin") env.OPEN_COMPUTER_USE_AGENT_SOCKET_NAMESPACE += ":build:" + randomUUID();
 const version = spawnSync(binary, ["--version"], { env, encoding: "utf8", timeout: 10_000 });
 if (version.status !== 0) throw new Error(`OCU version check failed: ${version.error?.message ?? version.stderr}`);
 
@@ -75,5 +78,11 @@ try {
   child.stdin.end();
   const kill = setTimeout(() => child.kill(), 2000);
   kill.unref();
-  child.once("exit", () => clearTimeout(kill));
+  if (child.exitCode === null && child.signalCode === null)
+    await new Promise(resolveExit => child.once("close", resolveExit));
+  clearTimeout(kill);
+  if (process.platform === "darwin") {
+    const stopped = spawnSync(binary, ["__memmy-history", "--stop-agent"], { env, encoding: "utf8", timeout: 5_000 });
+    if (stopped.status !== 0) throw new Error("Failed to close the private package verification agent");
+  }
 }

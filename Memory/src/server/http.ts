@@ -955,6 +955,7 @@ async function routeRequest(
       namespace: request.namespace,
       timeZone: request.timeZone,
       query: request.query,
+      ...(request.purpose === "preferences" && { purpose: request.purpose }),
       sessionId: request.sessionId,
       episodeId: request.episodeId,
       turnId: request.turnId,

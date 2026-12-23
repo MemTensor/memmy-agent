@@ -31,6 +31,11 @@ function setup() {
   vi.stubEnv("MEMMY_AGENT_DATA_DIR", root);
   store = createAppStateStore({ databasePath: join(root, "app.sqlite") });
   const reloadMcpConfig = vi.fn(async () => ({ ok: true, message: "reloaded", requires_restart: false }));
+  const install = vi.fn(async () => ({ artifactHash: null, rootPath: null }));
+  const waitForPublication = (count: number) => vi.waitFor(() => {
+    expect(reloadMcpConfig.mock.settledResults).toHaveLength(count);
+    expect(reloadMcpConfig.mock.settledResults[count - 1]?.type).not.toBe("incomplete");
+  });
   const manifest = PluginManifestSchema.parse({
     apiVersion: "memmy/v1", id: "literature-review", name: "Review", version: "0.5.26",
     runtime: { adapter: "http", config: { baseUrl: "https://plugin.example" } },
@@ -43,13 +48,13 @@ function setup() {
     appStateStore: store,
     agentAdapterRegistry: createDefaultAgentAdapterRegistry(),
     permissionManager: createPermissionManager({ appStateStore: store }),
-    cloudClient: createMockCloudClient(), memoryClient: createMockMemoryClient(), accountChannel: "email",
-    memmyConfigWriter: createMemmyConfigWriter({ configPath: join(root, "config.yaml"), accountChannel: "email" }),
+    cloudClient: createMockCloudClient(), memoryClient: createMockMemoryClient(), accountChannel: "phone",
+    memmyConfigWriter: createMemmyConfigWriter({ configPath: join(root, "config.yaml"), accountChannel: "phone" }),
     memmyConfigPath: join(root, "config.yaml"),
     memmyAgentAdminClient: { reloadMcpConfig } as unknown as MemmyAgentAdminClient,
     pluginRegistry: createInMemoryPluginRegistry([{ manifest }]),
     pluginArtifactManager: {
-      install: async () => ({ artifactHash: null, rootPath: null }),
+      install,
       readTextFile: async () => "", remove: async () => undefined
     },
     pluginRuntimeHost: {
@@ -58,14 +63,31 @@ function setup() {
       cancel: async () => undefined, respond: async () => undefined
     }
   });
-  const login = () => services!.account.verifyCode({ channel: "email", email: "test@example.com", verificationCode: "123456", loginSource: "Memmy" });
-  return { reloadMcpConfig, login };
+  const login = () => services!.account.verifyCode({
+    channel: "phone", phoneNumber: "13800138000", verificationCode: "123456", loginSource: "Memmy"
+  });
+  return { install, reloadMcpConfig, login, waitForPublication };
 }
 
 describe("account plugin tool synchronization", () => {
-  it("publishes auto-install, logout and restored eligibility without reloading on unchanged profile polls", async () => {
-    const { reloadMcpConfig, login } = setup();
-    await login();
+  it("returns the authenticated phone session during auto-install and publishes tools when installation finishes", async () => {
+    const { install, reloadMcpConfig, login, waitForPublication } = setup();
+    const finishInstall = Promise.withResolvers<{ artifactHash: null; rootPath: null }>();
+    install.mockReturnValueOnce(finishInstall.promise);
+    const loginCompleted = vi.fn();
+    const pendingLogin = login();
+    void pendingLogin.then(loginCompleted, () => undefined);
+    try {
+      await vi.waitFor(() => expect(install).toHaveBeenCalledOnce());
+      await vi.waitFor(() => expect(loginCompleted).toHaveBeenCalledWith(expect.objectContaining({
+        session: expect.objectContaining({ authenticated: true }),
+      })));
+      expect(reloadMcpConfig).not.toHaveBeenCalled();
+    } finally {
+      finishInstall.resolve({ artifactHash: null, rootPath: null });
+      await pendingLogin;
+      await waitForPublication(1);
+    }
     expect(services!.plugins.get("literature-review").state).toBe("active");
     expect(reloadMcpConfig).toHaveBeenCalledTimes(1);
     await services!.account.getSession();
@@ -74,14 +96,16 @@ describe("account plugin tool synchronization", () => {
     expect(services!.plugins.get("literature-review").state).toBe("disabled");
     expect(reloadMcpConfig).toHaveBeenCalledTimes(2);
     await login();
+    await waitForPublication(3);
     expect(services!.plugins.get("literature-review").state).toBe("active");
     expect(reloadMcpConfig).toHaveBeenCalledTimes(3);
   });
 
   it("retries a failed tool publication on the next account refresh", async () => {
-    const { reloadMcpConfig, login } = setup();
+    const { reloadMcpConfig, login, waitForPublication } = setup();
     reloadMcpConfig.mockResolvedValueOnce({ ok: false, message: "agent busy", requires_restart: false });
     await login();
+    await waitForPublication(1);
     expect(services!.plugins.get("literature-review").state).toBe("active");
     await services!.account.getSession();
     expect(reloadMcpConfig).toHaveBeenCalledTimes(2);
@@ -90,9 +114,10 @@ describe("account plugin tool synchronization", () => {
   });
 
   it("preserves login and retries when the agent reload transport throws", async () => {
-    const { reloadMcpConfig, login } = setup();
+    const { reloadMcpConfig, login, waitForPublication } = setup();
     reloadMcpConfig.mockRejectedValueOnce(new Error("agent unavailable"));
     await login();
+    await waitForPublication(1);
     expect(services!.plugins.get("literature-review").state).toBe("active");
     await services!.account.getSession();
     expect(reloadMcpConfig).toHaveBeenCalledTimes(2);

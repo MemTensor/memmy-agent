@@ -150,7 +150,8 @@ describe("ApiKeyOptionalPage source", () => {
     expect(source).toContain('<Mic size={18} className="text-action-sky" />');
     expect(source).toContain("testAsrConnection");
     expect(source).toContain("testImageGenConnection");
-    expect(source).toContain("<OptionalModelMissingWarningModal");
+    expect(source).not.toContain("<OptionalModelMissingWarningModal");
+    expect(source).toMatch(/function skipOptionalModels\(\)[\s\S]*?void saveAndContinue\(\);/u);
     expect(source).toContain('t("apiKey.optionalPage.skip")');
     expect(source).toContain('protocol: "dashscope-input-audio-chat"');
     expect(source).toContain('capabilities: ["asr"]');

@@ -673,7 +673,11 @@ verify_desktop_surface_artifacts() {
   require_packaged_runtime_file "$desktop_dist/main/computer-use-surface.html"
   require_packaged_runtime_file "$desktop_dist/main/computer-use-surface-window.js"
   require_packaged_runtime_file "$desktop_dist/preload/computer-use-surface-preload.cjs"
-  for addon in memmy-pip menu-bar-appearance; do
+  require_packaged_runtime_file "$desktop_dist/desktop-tools/sky-dive-worker.mjs"
+  require_packaged_runtime_file "$desktop_dist/native/sky-dive-focus-guard"
+  lipo "$desktop_dist/native/sky-dive-focus-guard" -verify_arch "$cpu"
+  verify_desktop_native_deployment_target "$desktop_dist/native/sky-dive-focus-guard"
+  for addon in memmy-pip menu-bar-appearance sky-dive-glass; do
     require_packaged_runtime_file "$desktop_dist/native/$addon.node"
     lipo "$desktop_dist/native/$addon.node" -verify_arch "$cpu"
     verify_desktop_native_deployment_target "$desktop_dist/native/$addon.node"
@@ -714,6 +718,8 @@ verify_mac_agent_native_artifacts() {
 
   require_packaged_runtime_file "$RUNTIME_DIR/memmy-agent/node_modules/@memmy/local-api-contracts/dist/index.js"
   require_packaged_runtime_file "$RUNTIME_DIR/memmy-agent/dist/native-computer-use/Memmy Computer Use.app/Contents/MacOS/MemmyComputerUse"
+  node -e 'require(process.argv[1]).verifyNative(process.argv[2])' "$DESKTOP_DIR/sky-dive-distribution.cjs" \
+    "$RUNTIME_DIR/memmy-agent/dist/native-computer-use/Memmy Computer Use.app/Contents/MacOS/MemmyComputerUse"
   node "$ROOT_DIR/scripts/internal/shared/check-open-computer-use.mjs" \
     "$RUNTIME_DIR/memmy-agent/dist/native-computer-use/Memmy Computer Use.app/Contents/MacOS/MemmyComputerUse"
   if [ -L "$RUNTIME_DIR/memmy-agent/node_modules/@memmy/local-api-contracts" ]; then
@@ -794,7 +800,12 @@ verify_packaged_mac_unpacked_artifacts() {
     "$DESKTOP_DIR/extensions/memmy-browser" "$app_path/Contents/Resources/browser-extension"
   local cpu="$target_cpu"
   if [ "$cpu" = "x64" ]; then cpu=x86_64; fi
-  for addon in memmy-pip menu-bar-appearance; do
+  local sky_focus="$app_path/Contents/Resources/app.asar.unpacked/dist/native/sky-dive-focus-guard"
+  require_packaged_runtime_file "$sky_focus"
+  lipo "$sky_focus" -verify_arch "$cpu"
+  verify_desktop_native_deployment_target "$sky_focus"
+  if [ "${MEMMY_SKIP_CODESIGN:-}" != 1 ]; then codesign --verify --strict "$sky_focus"; fi
+  for addon in memmy-pip menu-bar-appearance sky-dive-glass; do
     local native_addon="$app_path/Contents/Resources/app.asar.unpacked/dist/native/$addon.node"
     require_packaged_runtime_file "$native_addon"
     lipo "$native_addon" -verify_arch "$cpu"
@@ -860,6 +871,11 @@ PY
   node "$ROOT_DIR/scripts/internal/shared/check-open-computer-use.mjs" \
     "$unpacked_runtime/memmy-agent/dist/native-computer-use/Memmy Computer Use.app/Contents/MacOS/MemmyComputerUse" \
     --expected-app "$RUNTIME_DIR/memmy-agent/dist/native-computer-use/Memmy Computer Use.app"
+  node --input-type=module - "$ROOT_DIR" "$app_path" <<'NODE'
+import { pathToFileURL } from 'node:url';
+const { verifyMemmyPermissionOwner } = await import(pathToFileURL(process.argv[2] + '/scripts/internal/mac/verify-memmy-computer-use.mjs'));
+verifyMemmyPermissionOwner(process.argv[3], { signed: process.env.MEMMY_SKIP_CODESIGN !== '1' });
+NODE
   require_packaged_runtime_file "$packaged_embedding_model/config.json"
   require_packaged_runtime_file "$packaged_embedding_model/tokenizer.json"
   require_packaged_runtime_file "$packaged_embedding_model/onnx/model_quantized.onnx"
@@ -967,6 +983,7 @@ fi
 
 echo "Preparing macOS $TARGET_CPU package."
 package_log "macOS package context: version=$DESKTOP_VERSION arch=$TARGET_CPU builderConfig=$BUILDER_CONFIG signing=${MEMMY_PACKAGE_SIGNING:-${MEMMY_SKIP_CODESIGN:+unsigned}}"
+package_log "SideDive 发布提醒：请在各服务商后台撤销或轮换联调期间使用的个人测试密钥，并确认旧密钥已失效。删除本地文件不会撤销密钥。"
 
 package_step_start "Install root workspace dependencies if needed"
 if [ ! -x "$ROOT_DIR/node_modules/.bin/tsc" ] || [ ! -x "$ROOT_DIR/node_modules/.bin/electron-builder" ]; then

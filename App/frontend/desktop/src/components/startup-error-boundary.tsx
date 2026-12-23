@@ -4,10 +4,6 @@ import { messageCatalogs } from "../i18n/messages.js";
 type StartupErrorLanguage = "zh-CN" | "en-US";
 type ErrorReporter = (error: unknown, source: string, componentStack?: string | null) => void;
 
-export function resolveStartupErrorLanguage(language: string | undefined): StartupErrorLanguage {
-  return language?.toLowerCase().startsWith("en") ? "en-US" : "zh-CN";
-}
-
 /** Keep the recovery page independent of the providers that may have failed. */
 export function StartupErrorScreen(props: { language: StartupErrorLanguage; onRetry: () => void }) {
   const copy = messageCatalogs[props.language];

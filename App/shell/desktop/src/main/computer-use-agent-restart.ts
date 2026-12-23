@@ -31,13 +31,25 @@ function resolveAgentBinary(packaged: boolean, resourcesPath: string, developmen
   } catch { return null; }
 }
 
-/** LaunchServices owns these processes, so killing the gateway's process tree cannot collect them. */
+// FileManager.default.temporaryDirectory uses the macOS per-user directory,
+// even if the desktop's isolated profile has replaced Node's TMPDIR.
+function agentSocketDirectory(): string {
+  try {
+    const directory = execFileSync('/usr/bin/getconf', ['DARWIN_USER_TEMP_DIR'], {
+      encoding: 'utf8', timeout: PROCESS_QUERY_TIMEOUT_MS, stdio: ['ignore', 'pipe', 'pipe'],
+    }).trim();
+    if (isAbsolute(directory)) return realpathSync(directory);
+  } catch { /* Use the inherited temporary directory on older systems. */ }
+  return realpathSync(tmpdir());
+}
+
+/** An agent can outlive the gateway that started it. */
 function listAgentProcesses(binary: string): AgentProcess[] {
   const output = execFileSync('/bin/ps', ['-ww', '-axo', 'pid=,command='], {
     encoding: 'utf8', timeout: PROCESS_QUERY_TIMEOUT_MS, maxBuffer: 4 * 1024 * 1024,
   });
   const marker = ` ${AGENT_MARKER} `;
-  const temporaryDirectory = realpathSync(tmpdir());
+  const temporaryDirectory = agentSocketDirectory();
   const agents: AgentProcess[] = [];
   for (const line of output.split('\n')) {
     const match = /^\s*(\d+)\s+(.+)$/.exec(line);

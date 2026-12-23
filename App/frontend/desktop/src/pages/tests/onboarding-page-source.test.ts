@@ -16,7 +16,7 @@ describe("OnboardingPage source", () => {
     expect(source).not.toContain("markGuideStarted");
     expect(source).not.toContain("const hasMarkedGuideStarted = useRef(false);");
 
-    const completeHandlerIndex = source.indexOf("async function completeOnboarding(mode: PreferredMode)");
+    const completeHandlerIndex = source.indexOf("async function completeOnboarding(");
     const persistIndex = source.indexOf("await clients.config.updateOnboarding(completionPatch)", completeHandlerIndex);
     const accountGuardIndex = source.indexOf("if (isAccountMode) {", persistIndex);
     const cloudMarkIndex = source.indexOf("await clients.account.markGuideFinished();", accountGuardIndex);
@@ -26,20 +26,6 @@ describe("OnboardingPage source", () => {
     expect(accountGuardIndex).toBeGreaterThan(persistIndex);
     expect(cloudMarkIndex).toBeGreaterThan(accountGuardIndex);
   });
-
-  it("产品导览挂在 AppRouter（覆盖无 AppFrame 的记忆/工具页），不再挂在 /onboarding", () => {
-    const source = readFileSync(onboardingPageSourcePath, "utf8");
-    const appFrameSource = readFileSync(fileURLToPath(new URL("../app-frame.tsx", import.meta.url)), "utf8");
-    const routerSource = readFileSync(fileURLToPath(new URL("../../app/router.tsx", import.meta.url)), "utf8");
-
-    expect(source).not.toContain("ProductTourGuide");
-    expect(appFrameSource).not.toContain("<ProductTourGuide");
-    expect(routerSource).toContain("<ProductTourGuide");
-    expect(routerSource).toContain("productTourIncludesLogs(state.bootstrap?.onboarding.scanPermission)");
-    expect(routerSource).not.toContain("hasDismissedProductTour");
-    expect(routerSource).not.toContain("FORCE_FIRST_SCAN_PREVIEW");
-  });
-
 
   it("拒绝授权后进原下一步，允许授权先进入扫描和初见报告", () => {
     const source = readFileSync(onboardingPageSourcePath, "utf8");
@@ -90,7 +76,7 @@ describe("OnboardingPage source", () => {
     expect(source).not.toContain("composerDraftUpdated(agentChatScopeKey");
     expect(source).toContain("dispatch(appActions.onboardingUpdated(completionPatch));");
     expect(source).toContain("dispatch(appActions.navigate(nextRoute));");
-    expect(source).toContain("productTourStartRoute(includeLogs)");
+    expect(source).toContain('writeDeferredGuidanceStep(storage, "nickname")');
     expect(source).toContain("async function persistReportConversationCompletion");
     expect(normalizedSource).toContain("const hasRenderableOnboardingStep = Boolean( activeFirstScanStep || scanOpen || productTourOpen || shouldAdvancePastFirstReport );");
     expect(source).toContain('dispatch(appActions.navigate("/main"));');
@@ -241,7 +227,7 @@ describe("OnboardingPage source", () => {
     const onboardingSource = readFileSync(onboardingPageSourcePath, "utf8");
     const reportSource = readFileSync(firstEncounterReportSourcePath, "utf8");
     const completeReportIndex = onboardingSource.indexOf("async function completeReportFlow(createConversation: boolean)");
-    const completeOnboardingIndex = onboardingSource.indexOf("async function completeOnboarding(mode: PreferredMode)");
+    const completeOnboardingIndex = onboardingSource.indexOf("async function completeOnboarding(");
 
     expect(reportSource).toContain("onContinue: () => void;");
     expect(reportSource).toContain("onClick={props.onContinue}");
@@ -262,22 +248,19 @@ describe("OnboardingPage source", () => {
     expect(source).not.toContain("submitNickname");
     expect(source).toContain('onboarding.currentStep !== "product_tour_required"');
     expect(source).toContain('void completeOnboarding("full");');
-    expect(source).toContain("writeDeferredGuidanceStep(storage, guidanceStep)");
-    const completeHandlerIndex = source.indexOf("async function completeOnboarding(mode: PreferredMode)");
+    expect(source).toContain('writeDeferredGuidanceStep(storage, "nickname")');
+    const completeHandlerIndex = source.indexOf("async function completeOnboarding(");
     const persistIndex = source.indexOf("await clients.config.updateOnboarding(completionPatch)", completeHandlerIndex);
     expect(completeHandlerIndex).toBeGreaterThanOrEqual(0);
     expect(persistIndex).toBeGreaterThan(completeHandlerIndex);
   });
 
-  it("拒绝扫描授权完成引导时走 4 步导览入口（跨 Agent），不进日志步", () => {
+  it("拒绝扫描授权后进入主界面并显示昵称", () => {
     const source = readFileSync(onboardingPageSourcePath, "utf8");
-    const completeHandlerIndex = source.indexOf("async function completeOnboarding(mode: PreferredMode)");
-    const completeBody = source.slice(completeHandlerIndex);
-
-    expect(completeBody).toContain("productTourIncludesLogs");
-    expect(completeBody).toContain("productTourStartRoute(includeLogs)");
-    expect(completeBody).toContain("productTourStartMemorySubPage(includeLogs)");
-    expect(completeBody).not.toContain('writeMemorySubPage(storage, "logs");');
+    const completeBody = source.slice(source.indexOf("async function completeOnboarding("));
+    expect(completeBody).toContain("const nextRoute = resolvePostOnboardingRoute(mode)");
+    expect(completeBody).toContain('writeDeferredGuidanceStep(storage, "nickname")');
+    expect(completeBody).toContain("dispatch(appActions.navigate(nextRoute))");
   });
 
   it("onboarding 埋点复用历史事件并补 flow；初见报告走 first_report step", () => {
@@ -302,17 +285,6 @@ describe("OnboardingPage source", () => {
 
 describe("OnboardingPage 赠送活动开关", () => {
   const improvementModalSourcePath = fileURLToPath(new URL("../improvement-program-modal.tsx", import.meta.url));
-
-  it("改进计划弹窗严格按 promotions.improvementGift 开关展示，取不到时隐藏", () => {
-    const appFrameSourcePath = fileURLToPath(new URL("../app-frame.tsx", import.meta.url));
-    const source = readFileSync(appFrameSourcePath, "utf8");
-
-    expect(source).toContain("state.bootstrap?.promotions?.improvementGift === true");
-    expect(source).toContain("&& Number(state.bootstrap?.promotions?.improvementGiftRewardCredits ?? 0) > 0");
-    expect(source).toContain(
-      'giftCredits={state.bootstrap?.promotions?.improvementGiftRewardCredits ?? "0.00"}'
-    );
-  });
 
   it("改进计划赠送卡片在弹窗组件内部由 showGift 开关包裹", () => {
     const modalSource = readFileSync(improvementModalSourcePath, "utf8");

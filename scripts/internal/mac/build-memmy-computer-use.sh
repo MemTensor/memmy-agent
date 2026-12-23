@@ -11,8 +11,10 @@ SIGNING_IDENTITY="${3:--}"
 BUNDLE_ID="${4:-cn.memtensor.memmy.computeruse}"
 if [ "$BUNDLE_ID" = "cn.memtensor.memmy" ]; then
   BUNDLE_NAME="Memmy"
+  BUNDLE_VARIANT="release"
 else
   BUNDLE_NAME="Memmy Computer Use"
+  BUNDLE_VARIANT="dev"
 fi
 
 case "$TARGET_CPU" in arm64) SWIFT_CPU=arm64 ;; x64|x86_64) SWIFT_CPU=x86_64 ;; *) echo "Unsupported Computer Use CPU: $TARGET_CPU" >&2; exit 1 ;; esac
@@ -23,7 +25,10 @@ TRIPLE="$SWIFT_CPU-apple-macosx14.0"
 SCRATCH="$SOURCE_DIR/.build/$SWIFT_CPU-release"
 VERSION="$(node -p "require('$ROOT_DIR/App/shell/desktop/package.json').version")"
 
-swift build --package-path "$SOURCE_DIR" -c release --triple "$TRIPLE" --scratch-path "$SCRATCH" --product MemmyComputerUse
+# The installed helper loads the staged cursor image from its bundle. Exclude
+# build machine paths from both Swift source references and debug information.
+swift build --package-path "$SOURCE_DIR" -c release --triple "$TRIPLE" --scratch-path "$SCRATCH" \
+  -debug-info-format none -Xswiftc -DMEMMY_COMPUTER_USE_DISTRIBUTION --product MemmyComputerUse
 BIN_DIR="$(swift build --package-path "$SOURCE_DIR" -c release --triple "$TRIPLE" --scratch-path "$SCRATCH" --show-bin-path)"
 mkdir -p "$APP_PATH/Contents/MacOS" "$APP_PATH/Contents/Resources"
 rm -f "$APP_PATH/Contents/MacOS/OpenComputerUse"
@@ -49,7 +54,7 @@ cat > "$APP_PATH/Contents/Info.plist" <<PLIST
 <key>CFBundleInfoDictionaryVersion</key><string>6.0</string>
 <key>CFBundleName</key><string>$BUNDLE_NAME</string>
 <key>CFBundleDisplayName</key><string>$BUNDLE_NAME</string>
-<key>MemmyComputerUseAppVariant</key><string>release</string>
+<key>MemmyComputerUseAppVariant</key><string>$BUNDLE_VARIANT</string>
 <key>CFBundlePackageType</key><string>APPL</string>
 <key>CFBundleShortVersionString</key><string>$VERSION</string>
 <key>CFBundleVersion</key><string>1</string>
@@ -61,7 +66,11 @@ cat > "$APP_PATH/Contents/Info.plist" <<PLIST
 PLIST
 plutil -lint "$APP_PATH/Contents/Info.plist" >/dev/null
 SIGN_ARGS=(--force --options runtime --sign "$SIGNING_IDENTITY")
-if [ "$SIGNING_IDENTITY" != '-' ]; then SIGN_ARGS+=(--timestamp); fi
+if [ "$SIGNING_IDENTITY" != '-' ]; then
+  SIGN_ARGS+=(--timestamp)
+  # Use the same certificate chain as the outer app on isolated build hosts.
+  if [ -n "${CSC_KEYCHAIN:-}" ]; then SIGN_ARGS+=(--keychain "$CSC_KEYCHAIN"); fi
+fi
 /usr/bin/codesign "${SIGN_ARGS[@]}" "$APP_PATH"
 /usr/bin/codesign --verify --deep --strict "$APP_PATH"
 "$APP_PATH/Contents/MacOS/MemmyComputerUse" --version

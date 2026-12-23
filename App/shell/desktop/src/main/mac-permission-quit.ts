@@ -74,6 +74,7 @@ export class MacPermissionRestartIntent {
 export const MACOS_PERMISSION_SETTINGS_DEEPLINKS = new Set([
   "x-apple.systempreferences:com.apple.preference.security?Privacy_AllFiles",
   "x-apple.systempreferences:com.apple.preference.security?Privacy_Automation",
+  "x-apple.systempreferences:com.apple.preference.security?Privacy_Microphone",
 ]);
 
 /** Register before opening Settings, so a fast Quit & Reopen cannot race the IPC reply. */

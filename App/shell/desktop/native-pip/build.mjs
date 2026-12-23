@@ -15,14 +15,16 @@ if (!existsSync(join(include, 'node_api.h'))) {
 }
 const outputDirectory = join(root, 'dist', 'native');
 mkdirSync(outputDirectory, { recursive: true });
-execFileSync('xcrun', [
-  '--sdk', 'macosx', 'clang++', '-std=c++17', '-fobjc-arc',
-  '-mmacosx-version-min=12.0',
-  '-arch', clangArch,
-  '-x', 'objective-c++', '-bundle', '-undefined', 'dynamic_lookup',
-  `-I${include}`, '-framework', 'AppKit', '-framework', 'CoreServices',
-  join(root, 'native', 'menu-bar-appearance.mm'), '-o', join(outputDirectory, 'menu-bar-appearance.node'),
-], { stdio: 'inherit' });
+for (const target of ['menu-bar-appearance', 'sky-dive-glass']) {
+  execFileSync('xcrun', [
+    '--sdk', 'macosx', 'clang++', '-std=c++17', '-fobjc-arc',
+    '-mmacosx-version-min=12.0',
+    '-arch', clangArch,
+    '-x', 'objective-c++', '-bundle', '-undefined', 'dynamic_lookup',
+    `-I${include}`, '-framework', 'AppKit', '-framework', 'CoreServices',
+    join(root, 'native', target + '.mm'), '-o', join(outputDirectory, target + '.node'),
+  ], { stdio: 'inherit' });
+}
 execFileSync('xcrun', [
   '--sdk', 'macosx', 'clang++', '-std=c++17', '-fobjc-arc', '-fobjc-weak',
   '-mmacosx-version-min=14.0',

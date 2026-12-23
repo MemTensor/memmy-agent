@@ -1,17 +1,27 @@
+import { usesSkyDiveFullControl } from './sky-dive/permission-policy.js';
 import type { ChildProcess } from 'node:child_process';
 import { randomUUID } from 'node:crypto';
+import type { SkyDivePermissions } from '@memmy/desktop-interface';
 import { COMPUTER_USE_ONBOARDING_PREFIX as PREFIX, isComputerUseOnboardingRequest, isComputerUsePermissions,
   type ComputerUseGuideReason, type ComputerUseProbeTarget, type ComputerUsePermissions } from '@memmy/local-api-contracts';
 
 export type MemmySystemPermission = 'accessibility' | 'screenRecording' | 'inputMonitoring';
 export type PermissionPanelAction = MemmySystemPermission | 'recheck' | 'continue' | 'later' | 'copyPath' | 'returned';
-export type MemmyPermissionStatus = ComputerUsePermissions & { inputMonitoring?: ComputerUsePermissions['accessibility'] };
+export type MemmyPermissionStatus = ComputerUsePermissions & {
+  inputMonitoring?: ComputerUsePermissions['accessibility'];
+  controlStatus?: SkyDivePermissions['controlStatus'];
+};
 export type PermissionPanelState = {
   permissions: MemmyPermissionStatus; requiredPermission: MemmySystemPermission;
   helperApp: string; busy: boolean; canContinue: boolean; message: string;
+  skyDiveControl?: boolean;
+  followSettings?: boolean;
+  openFailed?: boolean;
 };
 export type PermissionPanel = { update(state: PermissionPanelState): void; close(): void };
 export type GuideControls = {
+  skyDiveControl?: boolean;
+  skyDiveScreen?: boolean;
   check(): Promise<ComputerUsePermissions>;
   /** Reads TCC state only; must not capture a screen or restart the helper. */
   observe?(): Promise<ComputerUsePermissions>;
@@ -64,11 +74,13 @@ export function createComputerUseOnboarding(deps: {
           let panel: PermissionPanel | undefined;
           let observationTimer: ReturnType<typeof setTimeout> | undefined;
           let autoVerified = false;
-          let lastObservedReady: boolean | undefined;
+          // SideDive has already checked this permission before opening the guide.
+          const followSettings = !!(controls.skyDiveControl || controls.skyDiveScreen) && usesSkyDiveFullControl();
+          let lastObservedReady: boolean | undefined = controls.skyDiveControl || followSettings ? false : undefined;
           const requiredPermission = permissionFor(reason);
           let permissionGuideFinished: ((approved: boolean) => void) | undefined;
           const state: PermissionPanelState = {
-            helperApp, requiredPermission,
+            helperApp, requiredPermission, skyDiveControl: controls.skyDiveControl, followSettings,
             busy: false, canContinue: controls.canContinue, message: '',
             permissions: {
               accessibility: requiredPermission === 'screenRecording' ? 'granted' : requiredPermission === 'accessibility' ? 'required' : 'unknown',
@@ -102,11 +114,11 @@ export function createComputerUseOnboarding(deps: {
                   const previouslyObservedReady = lastObservedReady;
                   lastObservedReady = nowReady;
                   if (nowReady) {
-                    state.message = controls.canContinue
-                      ? '权限已就绪，点击“继续任务”完成验证。'
-                      : '权限已就绪，点击“完成”验证。';
+                    state.message = followSettings ? '正在确认权限是否生效…' : controls.canContinue
+                      ? '权限已就绪，点击「继续任务」完成验证'
+                      : '权限已就绪，点击「完成」验证';
                   } else if (wasReady) {
-                    state.message = '权限已关闭，请在系统设置中重新开启。';
+                    state.message = '权限已关闭，请在系统设置中重新开启';
                   }
                   update();
                   // The initial display is an instruction, not a native
@@ -130,12 +142,17 @@ export function createComputerUseOnboarding(deps: {
             if (closed) return;
             state.busy = false;
             state.message = state.permissions.failure === 'helperPauseFailed'
-              ? '辅助程序未能暂停，请稍后重试。'
-              : state.permissions.failure ? '暂时无法检测，请返回此窗口后重试。'
-              : ready(state.permissions, state.requiredPermission) ? (controls.canContinue ? '权限已就绪，可以继续任务。' : '权限已就绪。')
-              : '开启权限后，点击“重新检测”。';
+              ? '辅助程序未能暂停，请稍后重试'
+              : state.permissions.failure || permissionState(state.permissions, state.requiredPermission) === 'unknown'
+                ? '暂时无法检测权限，请稍后重试'
+              : ready(state.permissions, state.requiredPermission) ? (controls.canContinue ? '权限已就绪，可以继续任务' : '权限已就绪')
+              : '尚未检测到所需权限，请检查系统设置';
             update();
             if (continueAfter && ready(state.permissions, state.requiredPermission)) finish(true);
+            else if (followSettings && continueAfter) {
+              autoVerified = false;
+              lastObservedReady = false;
+            }
           };
           const act = (action: PermissionPanelAction) => {
             if (closed) return;
@@ -143,32 +160,36 @@ export function createComputerUseOnboarding(deps: {
             if (state.busy) return;
             if (action === 'copyPath') {
               deps.copyPath(helperApp);
-              state.message = '程序路径已复制，可在系统设置中点击“+”添加。';
+              state.message = '程序路径已复制。在选择窗口按 ⇧⌘G，粘贴路径后按回车';
               update();
               return;
             }
             // A screen-specific check may take a screenshot. Returning from
             // Settings must never trigger a check or another system prompt.
             if (action === 'returned') return;
-            if (action === 'recheck') { void check(); return; }
+            if (action === 'recheck') { void check(controls.skyDiveControl || followSettings); return; }
             if (action === 'continue') { if (ready(state.permissions, state.requiredPermission)) void check(true); return; }
             if (action !== state.requiredPermission || state.permissions.failure === 'helperPauseFailed') return;
             const pane = SETTINGS_PANE[action];
+            if (state.openFailed) {
+              state.openFailed = false;
+              state.message = '';
+              update();
+            }
             const finishRequest = deps.permissionGuideStarted?.(action);
             permissionGuideFinished = finishRequest;
             // No helper is running here. Opening one link does not close the panel.
             void deps.openSettings(`x-apple.systempreferences:com.apple.preference.security?${pane}`).catch(error => {
               finishRequest?.(false);
-              deps.reportError(error); state.message = '系统设置未能打开，请重试。'; update();
+              deps.reportError(error); state.openFailed = true; state.message = '系统设置未能打开，请重试'; update();
             });
           };
           controls.signal.addEventListener('abort', cancel, { once: true });
           try {
             panel = deps.showPanel(state, act);
-            // The native reference places the drag card over the relevant
-            // System Settings list. Open that pane for this explicit request.
+            // Open the relevant pane only for this explicit request.
             act(state.requiredPermission);
-            if (controls.observe) observationTimer = setTimeout(() => void observe(), 1800);
+            if (controls.observe) observationTimer = setTimeout(() => void observe(), followSettings ? 0 : 1800);
           }
           catch (error) { deps.reportError(error); finish(); }
           if (controls.signal.aborted) finish();

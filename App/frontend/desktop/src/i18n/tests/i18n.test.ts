@@ -1,6 +1,43 @@
 /** I18n tests. */
-import { describe, expect, it } from "vitest";
+import { afterEach, describe, expect, it, vi } from "vitest";
+import { resolveDesktopDisplayLanguage } from "../display-language.js";
 import { formatMessage, messageCatalogs, resolveLanguage } from "../messages.js";
+
+describe("desktop display language", () => {
+  afterEach(() => vi.unstubAllGlobals());
+
+  it.each([
+    ["zh-CN", "zh-CN"],
+    ["zh-Hant-TW", "zh-CN"],
+    ["yue-Hant-HK", "zh-CN"],
+    ["en-GB", "en-US"],
+    ["fr-FR", "en-US"],
+    ["ja-JP", "en-US"],
+  ])("maps the first locale %s to %s", (systemLanguage, expected) => {
+    vi.stubGlobal("navigator", { languages: [systemLanguage, "zh-CN"], language: systemLanguage });
+
+    expect(resolveDesktopDisplayLanguage()).toBe(expected);
+    expect(resolveDesktopDisplayLanguage("system")).toBe(expected);
+    expect(resolveDesktopDisplayLanguage("de-DE")).toBe(expected);
+  });
+
+  it("prefers Electron's system language to Chromium's language", () => {
+    vi.stubGlobal("navigator", { language: "en-US" });
+    vi.stubGlobal("window", { memmy: { systemDisplayLanguage: "zh-CN", initialDisplayLanguage: "zh-CN" } });
+
+    expect(resolveDesktopDisplayLanguage()).toBe("zh-CN");
+    expect(resolveDesktopDisplayLanguage("system")).toBe("zh-CN");
+  });
+
+  it("keeps an explicit preference throughout startup and honors a change after bootstrap", () => {
+    vi.stubGlobal("window", { memmy: { systemDisplayLanguage: "zh-CN", initialDisplayLanguage: "en-US" } });
+
+    expect(resolveDesktopDisplayLanguage()).toBe("en-US");
+    expect(resolveDesktopDisplayLanguage("en-US")).toBe("en-US");
+    expect(resolveDesktopDisplayLanguage("zh-CN")).toBe("zh-CN");
+    expect(resolveDesktopDisplayLanguage("system")).toBe("zh-CN");
+  });
+});
 
 describe("desktop i18n helpers", () => {
   it("falls back to zh-CN when language follows system or is unsupported", () => {

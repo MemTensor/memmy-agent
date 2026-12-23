@@ -2,6 +2,7 @@ export type DesktopWindowMode = "full" | "pet";
 
 export const PACKAGED_RENDERER_HOST = "127.0.0.1";
 export const PACKAGED_RENDERER_DEFAULT_PORT = 19100;
+export const DEV_RENDERER_URL = "http://127.0.0.1:19000";
 
 export interface BootWindowModeInput {
   defaultLaunchMode: "full" | "pet" | "last";
@@ -265,7 +266,7 @@ export function resolveRendererUrl(input: ResolveRendererUrlInput): string {
     input.explicitUrl ??
     (input.isPackaged
       ? `${input.packagedRendererBaseUrl ?? resolvePackagedRendererBaseUrl()}/index.html`
-      : "http://127.0.0.1:19000");
+      : DEV_RENDERER_URL);
 
   return appendRendererMode(baseUrl, input.mode, input.target ?? null);
 }

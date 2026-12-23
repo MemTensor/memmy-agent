@@ -1,6 +1,6 @@
 {
   "name": "@memmy/desktop",
-  "version": "1.3.1",
+  "version": "2.0.0",
   "private": true,
   "type": "module",
   "description": "Memmy desktop client.",
@@ -12,14 +12,14 @@
     "pretypecheck": "npm run version:sync",
     "pretest": "npm run version:sync",
     "build": "npm run build -w @memmy/frontend-desktop && npm run build:main && node -e \"require('node:fs').cpSync('../../frontend/desktop/dist', 'dist/renderer', { recursive: true })\"",
-    "build:main": "npm run build -w @memmy/desktop-interface && npm run build -w @memmy/backend && node -e \"require('node:fs').rmSync('dist', { recursive: true, force: true })\" && tsc -p tsconfig.json && node stage-main-assets.mjs && node native-pip/build.mjs",
+    "build:main": "npm run build -w @memmy/desktop-interface && npm run build -w @memmy/backend && node -e \"require('node:fs').rmSync('dist', { recursive: true, force: true })\" && tsc -p tsconfig.skydive.json && tsc -p tsconfig.json && node stage-main-assets.mjs && node native-pip/build.mjs && node build-sky-dive.mjs",
     "build:runtime": "npm --prefix ../../.. run memory:build && npm --prefix ../../memmy-agent run build",
     "prepare:plugin-migration-state": "node ../../../scripts/internal/shared/prepare-plugin-migration-state.mjs dist/bundled-plugins",
-    "dev": "npm run build:runtime && npm run build:main && npm run prepare:plugin-migration-state && electron dist/main/main.js",
+    "dev": "npm run build:runtime && npm run build:main && npm run prepare:plugin-migration-state && node ../../../scripts/internal/shared/start-dev-desktop.mjs",
     "dist:mac": "bash ../../../scripts/internal/mac/build-dmg.sh --arm64",
     "dist:mac:unsigned": "MEMMY_SKIP_CODESIGN=1 bash ../../../scripts/internal/mac/build-dmg.sh --arm64",
     "test": "vitest run --reporter=dot --silent=true tests",
-    "typecheck": "npm run build -w @memmy/desktop-interface && npm run build -w @memmy/backend && tsc -p tsconfig.json --noEmit"
+    "typecheck": "npm run build -w @memmy/desktop-interface && npm run build -w @memmy/backend && tsc -p tsconfig.skydive.json && tsc -p tsconfig.json --noEmit"
   },
   "dependencies": {
     "@memmy/backend": "0.0.0",
@@ -29,10 +29,14 @@
     "dotenv": "^16.6.1",
     "electron-log": "^5.4.4",
     "koffi": "3.3.1",
-    "yaml": "^2.9.0"
+    "yaml": "^2.9.0",
+    "ws": "^8.21.0",
+    "zod": "^4.4.3"
   },
   "devDependencies": {
+    "@types/ws": "^8.18.1",
     "electron": "43.8.1",
-    "electron-builder": "^26.0.12"
+    "electron-builder": "^26.0.12",
+    "esbuild": "^0.28.2"
   }
 }

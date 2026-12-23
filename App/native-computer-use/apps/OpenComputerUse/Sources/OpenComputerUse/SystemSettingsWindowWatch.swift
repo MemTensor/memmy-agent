@@ -2,9 +2,8 @@ import AppKit
 import CoreGraphics
 import Foundation
 
-/** Read-only window geometry for Memmy's permission accessory. No AX tree or
- * screen pixels are requested while the user is granting those permissions.
- */
+/// Legacy watchers emit only bounds. SideDive can opt in to sanitized
+/// control hints for Settings. Neither reader requests new permissions.
 enum SystemSettingsWindowWatch {
     private struct Frame: Equatable {
         let x: Int
@@ -22,7 +21,14 @@ enum SystemSettingsWindowWatch {
         }
     }
 
-    static func run(watch: Bool) {
+    @MainActor static func run(watch: Bool) {
+        let version = ProcessInfo.processInfo.operatingSystemVersion
+        if watch, version.majorVersion == 27, version.minorVersion == 3,
+           let kind = ProcessInfo.processInfo.environment["MEMMY_SKY_DIVE_GUIDE"],
+           ["control","screen"].contains(kind) {
+            observeControls(kind)
+            return
+        }
         var previous: Frame?
         var emitted = false
         repeat {
@@ -35,6 +41,56 @@ enum SystemSettingsWindowWatch {
             }
             if watch { Thread.sleep(forTimeInterval: 0.12) }
         } while watch
+    }
+
+    @MainActor private static func observeControls(_ kind: String) {
+        let vision = kind == "control" ? SkyDiveGuideVision() : nil
+        if vision != nil { _ = NSApplication.shared.setActivationPolicy(.prohibited) }
+        var previous = ""
+        let encoder = JSONEncoder()
+        encoder.outputFormatting = .sortedKeys
+        var lastRead = 0.0
+        var axHint: SkyDiveSettingsGuide.Hint?
+        var lastBounds: Frame?
+        while true {
+            autoreleasepool {
+                let frame = visibleWindow()
+                var line = "null"
+                if frame != lastBounds || frame == nil {
+                    lastBounds = frame
+                    lastRead = 0
+                    axHint = nil
+                    vision?.clear()
+                }
+                if let frame {
+                    var hint: SkyDiveSettingsGuide.Hint?
+                    if let app = NSWorkspace.shared.frontmostApplication, app.bundleIdentifier == "com.apple.systempreferences" {
+                        let time = ProcessInfo.processInfo.systemUptime
+                        let bounds = CGRect(x: frame.x, y: frame.y, width: frame.width, height: frame.height)
+                        if time - lastRead >= 0.30 {
+                            lastRead = time
+                            axHint = SkyDiveSettingsGuide.read(pid: app.processIdentifier, bounds: bounds, kind: kind)
+                        }
+                        hint = axHint
+                        if axHint == nil || (axHint?.step == "review" && axHint?.checked == nil) {
+                            let visual = vision?.read(pid: app.processIdentifier, bounds: bounds)
+                            if axHint == nil || visual?.step == "review" { hint = visual ?? axHint }
+                        } else { vision?.clear() }
+                    } else {
+                        axHint = nil
+                        lastRead = 0
+                        vision?.clear()
+                    }
+                    let json = (try? encoder.encode(hint)).flatMap { String(data: $0, encoding: .utf8) } ?? "null"
+                    line = "{\"window\":\(frame.json),\"hint\":\(json)}"
+                }
+                if line != previous {
+                    FileHandle.standardOutput.write(Data((line + "\n").utf8))
+                    previous = line
+                }
+            }
+            RunLoop.current.run(until: Date(timeIntervalSinceNow: 0.12))
+        }
     }
 
     private static func visibleWindow() -> Frame? {

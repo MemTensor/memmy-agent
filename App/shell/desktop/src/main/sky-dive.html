@@ -1,0 +1,700 @@
+<!doctype html>
+<html lang="en">
+  <head>
+    <meta charset="utf-8" />
+    <meta
+      http-equiv="Content-Security-Policy"
+      content="default-src 'none'; script-src 'self'; worker-src 'self'; style-src 'unsafe-inline'; img-src data:; base-uri 'none'; form-action 'none'"
+    />
+    <title>SideDive</title>
+    <style>
+      :root {
+        color-scheme: light dark;
+        font:
+          14px -apple-system,
+          BlinkMacSystemFont,
+          system-ui,
+          sans-serif;
+        color: #fff;
+        cursor: default;
+        user-select: none;
+        --level: 0;
+      }
+      * {
+        box-sizing: border-box;
+      }
+      [hidden] {
+        display: none !important;
+      }
+      html,
+      body {
+        margin: 0;
+        background: transparent;
+        overflow: hidden;
+        width: 100%;
+        height: 100%;
+      }
+      button,
+      textarea {
+        font: inherit;
+        color: inherit;
+        appearance: none;
+        background: none;
+        border: 0;
+        outline: 0;
+        padding: 0;
+        margin: 0;
+      }
+      button {
+        display: grid;
+        place-items: center;
+        cursor: pointer;
+        font-weight: 400;
+        border-radius: 50%;
+        flex-shrink: 0;
+        width: 30px;
+        height: 30px;
+        transition:
+          background 0.12s,
+          transform 0.14s;
+      }
+      button:hover {
+        background: #fff2;
+      }
+      button:active {
+        transform: scale(0.92);
+      }
+      button:focus-visible {
+        outline: 2px solid #77edff;
+        outline-offset: 1px;
+      }
+      svg {
+        display: block;
+        overflow: visible;
+        flex-shrink: 0;
+      }
+      #launcher {
+        --text: CanvasText;
+        --muted: #252526;
+        --surface: rgb(245 245 247 / 92%);
+        --ink: #000;
+        --paper: white;
+        --hover: #00000012;
+        --rim: #ffffffba;
+        --accent: AccentColor;
+        --secondary-background: rgb(255 255 255 / 64%);
+        --secondary-border: rgb(0 0 0 / 11%);
+        --sd-cut: #fff;
+        --sd-voice-bg: rgb(246 246 248 / 93%);
+        --sd-voice-rim: rgb(255 255 255 / 74%);
+        --sd-voice-fg: #29292d;
+        --sd-progress: #68686d;
+        --focus-ring: color-mix(in srgb, var(--accent) 50%, transparent);
+        position: relative;
+        transform: translateX(var(--surface-offset, 0px));
+        display: flex;
+        flex-direction: column;
+        align-items: center;
+        gap: 6px;
+        padding: 9px 20px 19px;
+        width: 100%;
+        color: var(--text);
+        pointer-events: none;
+      }
+      @media(prefers-color-scheme:dark) {
+        #launcher {
+          --muted: #ececee;
+          --surface: rgb(42 42 45 / 91%);
+          --hover: #ffffff21;
+          --rim: #ffffff58;
+          --secondary-background: rgb(255 255 255 / 7%);
+          --secondary-border: rgb(255 255 255 / 16%);
+          --ink: #f7f7f8;
+          --paper: #161617;
+          --sd-cut: #17171a;
+          --sd-voice-bg: rgb(46 46 49 / 94%);
+          --sd-voice-rim: rgb(255 255 255 / 22%);
+          --sd-voice-fg: #f3f3f5;
+          --sd-progress: #dedee1;
+        }
+      }
+      #controls {
+        position: relative;
+        display: flex;
+        align-items: center;
+        width: max-content;
+        max-width: calc(100% - var(--action-space, 0px));
+      }
+      #bar, #answer, #orb, #clear {pointer-events:auto;}
+      #bar, #answer {position: relative;}
+      #bar, #answer, #launcher #clear {
+        display:flex;
+        align-items:center;
+        background:var(--surface);
+        box-shadow:inset 0 0 0 .6px var(--rim),0 1px 1px #10131a19,0 4px 14px -2px #10131a36;
+      }
+      #launcher.native #bar, #launcher.native #answer:not(.progress), #launcher.native #clear {
+        background:transparent;
+        box-shadow:none;
+      }
+      #launcher button {
+        color:inherit;
+        width:24px;
+        height:24px;
+        transition:background-color .14s,opacity .16s,transform .14s;
+      }
+      #launcher button:hover {background:var(--hover);}
+      #bar {
+        width:240px;
+        min-width:0;
+        padding:6px 6px 6px 14px;
+        min-height:36px;
+        border-radius:18px;
+        gap:6px;
+      }
+      #launcher.editing #bar{width:429px;}
+      /* In compact voice mode the transcript is the input. Keep the orb
+         above it and the action outside the centred column in both modes. */
+      #bar, #launcher.voice #answer {anchor-name: --input;}
+      #launcher #clear {
+        position: absolute;
+        position-anchor: --input;
+        left: calc(anchor(right) + var(--action-gap));
+        top: anchor(center);
+        translate: 0 -50%;
+        gap: 6px;
+        width: max-content;
+        min-height: 36px;
+        height: auto;
+        padding: 0 14px 0 12px;
+        border-radius: 18px;
+        color: var(--text);
+        font-size: 13px;
+        font-weight: 500;
+        line-height: 20px;
+        white-space: nowrap;
+      }
+      #launcher:has(#bar.multiline:not([hidden])) #clear {
+        top: calc(anchor(bottom) - 18px);
+      }
+      #clear:hover::before {
+        content: "";
+        position: absolute;
+        inset: 0;
+        border-radius: inherit;
+        background: var(--hover);
+        pointer-events: none;
+      }
+      #launcher #clear:active {transform: none;}
+      #clear:active::before {background: color-mix(in srgb, var(--text) 15%, transparent);}
+      @media (max-width: 400px) {
+        #launcher #clear {padding-inline: 10px;gap: 5px;}
+      }
+      @media (max-width: 365px) {
+        #launcher:lang(en) #clear {font-size: 12px;padding-inline: 8px;}
+        #launcher:lang(en) #clear svg {display: none;}
+        #launcher:lang(en):has(#clear:not([hidden])) #bar {gap: 3px;padding-inline: 10px 4px;}
+      }
+      #bar:has(> #draft:focus) {outline:2px solid var(--focus-ring);}
+      #inputHint {
+        pointer-events: none;
+        animation: inputHintLife 5s ease-out both;
+      }
+      #inputHint svg {
+        filter: drop-shadow(0 2px 2px #7e350b45);
+        transform-origin: 50% 20%;
+        animation: pointAtInput 1s ease-in-out infinite;
+      }
+      @keyframes inputHintLife {
+        0% { opacity: 0; transform: translateY(6px) scale(.8); }
+        5%, 95% { opacity: 1; transform: none; }
+        100% { opacity: 0; transform: translateY(4px) scale(.9); }
+      }
+      @keyframes pointAtInput {
+        0%, 100% { transform: translateY(9px); }
+        36% { transform: translateY(-1px) scale(1.05, .95); }
+        56% { transform: translateY(4px); }
+        70% { transform: translateY(2px); }
+      }
+      #draft:not(:focus) {overflow-y:hidden;}
+      #launcher button:focus-visible {outline-color:var(--focus-ring);}
+      #grip {
+        position:absolute;
+        left:12px;
+        right:12px;
+        top:-7px;
+        height:14px;
+        cursor:grab;
+      }
+      #draft {
+        resize:none;
+        min-width:30px;
+        width:100%;
+        height:20px;
+        max-height:160px;
+        line-height:20px;
+        flex:1;
+        user-select:text;
+        caret-color:var(--accent);
+        font-size:13px;
+        font-weight:400;
+        overflow-y:auto;
+        scrollbar-width:none;
+      }
+      #draft::placeholder {color:var(--text);font-weight:500;}
+      #launcher #mic {color:var(--text);}
+      #mic svg{width:16px;height:18px;stroke-width:1.95;}
+      @property --mic-phase {
+        syntax:"<angle>";
+        initial-value:0rad;
+        inherits:true;
+      }
+      @keyframes meter {to {--mic-phase:1turn;}}
+      #mic .waveform,#mic.live.meter .microphone {display:none;}
+      #mic.live.meter .waveform {
+        display:block;
+        width:16px;
+        height:16px;
+        animation:meter 1.256637s linear infinite;
+      }
+      #mic .waveform rect {
+        --amplitude:calc(.75 + .25 * sin(var(--mic-phase) + var(--offset)));
+        --height:calc(3px + var(--peak) * var(--level) * var(--amplitude));
+        height:var(--height);
+        y:calc(8px - var(--height) / 2);
+      }
+      #mic:disabled {opacity:.45;}
+      #bar.multiline {flex-wrap:wrap;justify-content:flex-end;row-gap:2px;padding-top:10px;}
+      #bar.multiline #draft {flex-basis:100%;margin-right:8px;}
+      #launcher .solid {color:#000;background:none;}
+      #launcher .solid:hover {color:#333;background:none;}
+      #launcher .solid:active {color:#595959;}
+      @media(prefers-color-scheme:dark) {
+        #launcher .solid {color:#fff;}
+        #launcher .solid:hover {color:#e6e6e6;}
+        #launcher .solid:active {color:#ccc;}
+      }
+      #launcher #close,.remove {
+        width:18px;
+        height:18px;
+        color:#fff;
+        background:rgba(30,30,32,.88);
+        border:1px solid #ffffff70;
+        box-shadow:0 1px 5px #05062230;
+      }
+      #launcher #close {
+        z-index:4;
+        position:absolute;
+        top:-6px;
+        left:-5px;
+        opacity:0;
+        pointer-events:none;
+      }
+      #launcher:hover #close,#launcher #close:focus-visible,#launcher #close.hint {
+        opacity:1;
+        pointer-events:auto;
+      }
+      #launcher #close.hint {animation:closeHint .6s linear;}
+      @keyframes closeHint {
+        0%,100% {transform:scale(1);}
+        30% {transform:scale(1.25);}
+        55% {transform:scale(.95);}
+        80% {transform:scale(1.08);}
+      }
+      #launcher #close:hover,.remove:hover {background:#3a3a3c;}
+      #answer {
+        translate: var(--caption-offset, 0px) 0;
+        gap:6px;
+        padding:6px 12px;
+        max-width:min(448px,100%);
+        min-height:28px;
+        border-radius:14px;
+        font-size:11px;
+        font-weight:500;
+        line-height:16px;
+        color:var(--text);
+      }
+      #caption {
+        overflow:auto;
+        min-width:0;
+        max-height:var(--caption-limit,98px);
+        white-space:pre-wrap;
+        overflow-wrap:anywhere;
+        user-select:text;
+        scrollbar-width:none;
+      }
+      #answer:has(button:not([hidden])) {padding:4px 6px 4px 11px;}
+      #launcher #answer button {width:20px;height:20px;}
+      #launcher #answer .pill {
+        padding-inline:8px;
+        width:max-content;
+        border:1px solid var(--secondary-border);
+        border-radius:8px;
+        font-size:11px;
+        background:var(--secondary-background);
+      }
+      #launcher #answer #approve{background:var(--ink);color:var(--paper);border-color:transparent;}
+      #launcher #answer .pill:hover{filter:brightness(.86);}
+      #launcher #answer.progress {
+        min-height:28px;
+        padding:0;
+        margin-top:0;
+        background:none;
+        box-shadow:none;
+      }
+      #answer.progress #caption {
+        position:absolute;
+        width:1px;
+        height:1px;
+        clip-path:inset(100%);
+      }
+      #dots {display:grid;place-items:center;width:28px;height:28px;}
+      #launcher.running[data-phase=waiting] #dots {display:none;}
+      #dots svg {color:var(--sd-progress);}
+      #dots .sd-beat {animation:sd-quiet-beat 1.65s ease-in-out infinite;}
+      @keyframes sd-quiet-beat {
+        0%,65%,100% {opacity:.5;}
+        32% {opacity:.96;}
+      }
+      #launcher #orb {
+        width:55px;
+        height:55px;
+        background:none;
+        position:relative;
+        cursor:pointer;
+      }
+      #orb svg {filter:drop-shadow(0 1.5px 3px rgb(0 0 0 / 15%));position:absolute;inset:0;}
+      #orb .glow {
+        transform-origin:27.5px 27.5px;
+        transform:scale(calc(.985 + var(--level, 0) * .04));
+        transition:transform .12s ease-out;
+      }
+      #launcher.voice {gap:0;padding-top:6px;}
+      #launcher.voice #answer {margin-top:-6px;font-size:11px;font-weight:550;min-width:min(110px,100%);justify-content:space-between;}
+      #launcher.voice:has(#clear:not([hidden])) #answer {
+        max-width: min(448px, 100% - var(--action-space));
+        min-width: min(110px, 100% - var(--action-space));
+        min-height: 36px;
+      }
+      #launcher.voice #smallStop {width:16px;height:16px;}
+      #launcher.voice #close {left:-10.5px;top:0;}
+      @media(prefers-reduced-motion:reduce) {
+        #orb .glow {transform:none;}
+        #dots .sd-beat {opacity:.76;}
+        #launcher *,#launcher *::before,#launcher *::after {animation:none!important;transition:none!important;}
+      }
+      #annotations {
+        position: absolute;
+        inset: 0;
+        overflow: hidden;
+        pointer-events: none;
+      }
+      .hint:not([data-desktop-text]) {
+        position: absolute;
+        width: max-content;
+        max-width: min(520px, 90%);
+        padding: 9px 14px 7px;
+        line-height: 26px;
+        color: light-dark(#000, #fff);
+        background: light-dark(#fff, #191919);
+        border-radius: 21px;
+        font-size: 19px;
+        font-weight: 430;
+        text-autospace: normal;
+        box-shadow: 0 2px 6px rgb(0 0 0 / 13%);
+        white-space: pre-wrap;
+        overflow-wrap: anywhere;
+      }
+      .hint[data-style] {font-weight:400;line-height:1.28;}
+      .hint[data-style=largetitle] {font-size:26px;}
+      .hint[data-style=title1] {font-size:22px;}
+      .hint[data-style=title2] {font-size:17px;}
+      .hint[data-style=title3] {font-size:15px;}
+      .hint[data-style=headline] {font-size:13px;font-weight:700;}
+      .hint[data-style=body] {font-size:13px;}
+      .hint[data-style=callout] {font-size:12px;}
+      .hint[data-style=subheadline] {font-size:11px;}
+      .hint[data-style=footnote],.hint[data-style=caption1] {font-size:10px;}
+      .hint[data-style=caption2] {font-size:10px;font-weight:500;}
+      .memmy-reply {
+        position: absolute;
+        isolation: isolate;
+        display: flex;
+        flex-direction: column;
+        width: max-content;
+        max-width: min(520px, 90%);
+        max-height: min(312px, calc(100vh - 24px));
+        padding: 33px 112px 20px 22px;
+        color: #372e28;
+        font: 500 20px/30px -apple-system, BlinkMacSystemFont, "PingFang SC", system-ui, sans-serif;
+        letter-spacing: .008em;
+        filter: drop-shadow(0 1px 1px #31251926) drop-shadow(0 5px 9px #18152126);
+      }
+      .memmy-reply::before, .memmy-reply::after {
+        content: "";
+        position: absolute;
+        z-index: -1;
+        pointer-events: none;
+      }
+      .memmy-reply::before {
+        inset: 11px 4px 3px 0;
+        border-radius: 18px 10px 10px 18px;
+        border: 1px solid #eddbbd;
+        background:
+          radial-gradient(ellipse at 96% 100%, #ffe4b871, transparent 37%),
+          linear-gradient(100deg, #fffaf0, #fffdf7 45%, #fff6e4);
+        box-shadow: inset 0 0 0 2px #fffcf4, 0 3px #e7cba3, 0 4px #89653947;
+      }
+      .memmy-reply::after {
+        inset: 11px 0 3px auto;
+        width: 12px;
+        border-radius: 45% 50% 45% 50% / 7px;
+        border: 1px solid #dcbc88;
+        background:
+          radial-gradient(ellipse 6px 2px at 50% calc(100% - 1.5px), #be935b 12%, #eccc96 48%, #fff0cd 65%, #ca9c5d 85%, transparent 100%),
+          linear-gradient(to right, #f8e5bd, #fffcf1 45%, #fcf1d6 70%, #f6d596);
+        box-shadow: -3px 1px 5px #c7964d33;
+      }
+      .reply-name::before {
+        content: "Memmy";
+        position: absolute;
+        top: 0;
+        left: 18px;
+        padding: 0 13px;
+        color: white;
+        font: 700 13.5px/23px -apple-system, BlinkMacSystemFont, system-ui, sans-serif;
+        letter-spacing: .015em;
+        background: linear-gradient(#e47b35, #d56120);
+        border-radius: 12px 9px 12px 8px;
+        transform: rotate(-2deg);
+        box-shadow: 0 1px 1px #79300524, inset 0 1px #ffbe79;
+        text-shadow: 0 1px #83390330;
+        pointer-events: none;
+      }
+      .reply-portrait {
+        position: absolute;
+        top: calc(50% + 4px);
+        right: 16px;
+        width: 84px;
+        height: auto;
+        transform: translateY(-50%);
+        filter: drop-shadow(0 2px 2.5px #80461640);
+        pointer-events: none;
+      }
+      .reply-message {
+        min-height: 0;
+        max-height: 8lh;
+        white-space: pre-wrap;
+        overflow-wrap: anywhere;
+        text-wrap: balance;
+        overflow: auto;
+        overscroll-behavior: contain;
+        scrollbar-width: thin;
+        scrollbar-color: #c9b292 transparent;
+        user-select: text;
+      }
+      @media (max-width: 410px) {
+        .memmy-reply { padding-inline: 16px 92px; font-size: 17px; line-height: 26px; }
+        .reply-portrait { width: 68px; }
+      }
+      .reply-close svg {
+        color: #673713;
+        background: linear-gradient(#fffdf5, #ffe9bf);
+        border: 1px solid #d69852;
+        box-shadow: inset 0 0 0 2px #fff9ea, 0 2px 0 #ae6a2c, 0 3px 6px #5a341c38;
+      }
+      .reply-close:hover svg {
+        background: linear-gradient(#fff4d8, #ffd493);
+        border-color: #b36826;
+      }
+      .reply-close:active svg {
+        box-shadow: inset 0 1px 3px #b36f3352;
+      }
+      .reply-close {
+        position: absolute;
+        top: -6px;
+        right: -12px;
+        width: 36px;
+        height: 36px;
+        display: grid;
+        place-items: center;
+        padding: 0;
+        border: 0;
+        border-radius: 0;
+        background: transparent;
+        opacity: 0;
+        pointer-events: none;
+        transition: opacity .1s;
+      }
+      .reply-close.visible, .reply-close:focus-visible {
+        opacity: 1;
+        pointer-events: auto;
+      }
+      .reply-close svg {
+        width: 28px;
+        height: 28px;
+        padding: 5px;
+        border-radius: 50%;
+        pointer-events: none;
+      }
+      .reply-close:hover, .reply-close:active { background: transparent; }
+      .reply-close:focus-visible { outline: 2px solid #c46920; outline-offset: -2px; }
+      @media (prefers-reduced-motion: reduce) {
+        .reply-close { transition: none; }
+      }
+      .remove {
+        pointer-events: auto;
+        position: absolute;
+        opacity: 0;
+        transition: opacity 0.1s;
+      }
+      .remove.visible {
+        opacity: 1;
+      }
+      .trace {
+        position: absolute;
+        inset: 0;
+        overflow: visible;
+      }
+      .hand {
+        position: absolute;
+        width: 28px;
+        height: 28px;
+        filter: drop-shadow(0 1.3125px 1.15px rgba(0,0,0,.34));
+        transform-origin: 8px 8px;
+      }
+      @media (prefers-reduced-motion: reduce) {
+        *,
+        *:after {
+          animation: none !important;
+          transition: none !important;
+        }
+      }
+    </style>
+  </head>
+  <body>
+    <main id="launcher" hidden>
+      <div id="controls">
+        <button id="close">
+          <svg viewBox="0 0 24 24" width="12" height="12" aria-hidden="true" fill="none" stroke="currentColor" stroke-width="3" stroke-linejoin="round" stroke-linecap="round">
+            <path d="M5 5L19 19M19 5L5 19" />
+          </svg>
+        </button>
+        <div id="bar">
+          <div id="grip"></div>
+          <textarea
+            id="draft"
+            rows="1"
+            placeholder="Control computer"
+            aria-label="SideDive"
+            aria-keyshortcuts="Enter"
+            enterkeyhint="send"
+            spellcheck="false"
+          ></textarea>
+          <button id="mic">
+            <svg class="microphone" viewBox="0 0 24 24" width="18" height="18" aria-hidden="true" fill="none" stroke="currentColor" stroke-width="2.1" stroke-linejoin="round" stroke-linecap="round">
+              <path d="M8.5 6a3.5 3.5 0 0 1 7 0V11a3.5 3.5 0 0 1-7 0ZM5 10.4V11a7 7 0 0 0 14 0V10.4M12 18V21.5M9.3 21.5H14.7" />
+            </svg>
+            <svg viewBox="0 0 16 16" width="16" height="16" aria-hidden="true" class="waveform" fill="currentColor">
+              <rect width="2" x="1" rx="1" y="5.5" height="5" style="--peak:2px;--offset:0rad" />
+              <rect width="2" x="4" rx="1" y="3" height="10" style="--peak:7px;--offset:1.2rad" />
+              <rect width="2" x="7" rx="1" y="1" height="14" style="--peak:11px;--offset:2.4rad" />
+              <rect width="2" x="10" rx="1" y="4" height="8" style="--peak:5px;--offset:3.6rad" />
+              <rect width="2" x="13" rx="1" y="5.5" height="5" style="--peak:2px;--offset:4.8rad" />
+            </svg>
+          </button>
+          <button id="stop" class="solid" hidden>
+            <svg width="24" height="24" viewBox="0 0 24 24" aria-hidden="true">
+              <circle cx="12" cy="12" r="12" fill="currentColor" />
+              <rect x="7.5" y="7.5" width="9" height="9" rx="2" fill="var(--sd-cut,#fff)" />
+            </svg>
+          </button>
+        </div>
+        <button id="orb" hidden>
+          <svg width="55" height="55" viewBox="0 0 55 55" aria-hidden="true">
+            <g class="glow">
+              <circle cx="27.5" cy="27.5" r="24.8" fill="var(--sd-voice-bg,#f5f5f7)" stroke="var(--sd-voice-rim,#fff)" stroke-width=".75" />
+              <g color="var(--sd-voice-fg,#29292d)" transform="translate(11.5 10.2) scale(.32)">
+                <g transform="rotate(21 50 50)">
+                  <path d="M11 46V59M30 27V79M50 12V87M70 28V69M89 39V55" fill="none" stroke="currentColor" stroke-width="11" stroke-linecap="round" stroke-linejoin="round" />
+                </g>
+              </g>
+            </g>
+          </svg>
+        </button>
+      </div>
+      <div id="inputHint" aria-hidden="true" hidden>
+        <svg width="40" height="42" viewBox="0 0 40 42">
+          <defs>
+            <linearGradient id="hintOrange" x2="0" y2="1">
+              <stop stop-color="#ffca68" />
+              <stop offset=".55" stop-color="#ff913e" />
+              <stop offset="1" stop-color="#f36b29" />
+            </linearGradient>
+          </defs>
+          <path d="M17.4 3.8Q20 1 22.6 3.8L37 19.4Q39.6 23 35 23H28V35Q28 39 24 39H16Q12 39 12 35V23H5Q.4 23 3 19.4Z"
+            fill="url(#hintOrange)" stroke="white" stroke-width="2.6" stroke-linejoin="round" />
+          <path d="M10 18L20 7.2L25 12.6" fill="none" stroke="#fff4c9" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round" />
+        </svg>
+      </div>
+      <div id="answer" role="status" hidden>
+        <span id="dots" hidden aria-hidden="true">
+          <svg width="28" height="28" viewBox="0 0 28 28" aria-hidden="true">
+            <g transform="translate(2 2) scale(.24) rotate(21 50 50)" fill="none" stroke="currentColor" stroke-linecap="round" stroke-width="11">
+              <path class="sd-beat" d="M11 46V59" style="animation-delay:-0.540s" />
+              <path class="sd-beat" d="M30 27V79" style="animation-delay:-0.405s" />
+              <path class="sd-beat" d="M50 12V87" style="animation-delay:-0.270s" />
+              <path class="sd-beat" d="M70 28V69" style="animation-delay:-0.135s" />
+              <path class="sd-beat" d="M89 39V55" style="animation-delay:0.000s" />
+            </g>
+          </svg>
+        </span>
+        <span id="caption"></span>
+        <button id="decline" class="pill" hidden></button>
+        <button id="approve" class="pill" hidden></button>
+        <button id="edit" class="pill" hidden></button>
+        <button id="retry" class="pill" hidden></button>
+        <button id="controlSettings" class="pill" hidden></button>
+        <button id="resume" class="pill" hidden></button>
+        <button id="smallStop" class="solid" hidden>
+          <svg width="16" height="16" viewBox="0 0 16 16" aria-hidden="true">
+            <circle cx="8" cy="8" r="8" fill="currentColor" />
+            <rect x="5" y="5" width="6" height="6" rx="1.4" fill="var(--sd-cut,#fff)" />
+          </svg>
+        </button>
+      </div>
+      <button id="clear" hidden>
+        <svg width="18" height="18" viewBox="0 0 24 24" aria-hidden="true" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round">
+          <path d="M4.1 12.4 12.6 3.9Q14.1 2.4 15.6 3.9L20 8.3Q21.5 9.8 20 11.3L11.7 19.6H8.2L4.1 15.5Q2.6 14 4.1 12.4ZM8.1 8.5 15.4 15.8M10 19.6H21" />
+        </svg>
+        <span id="clearLabel"></span>
+      </button>
+    </main>
+    <!-- Keep the shared reading pose intact. Its PNG has a light matte beyond
+         the spoon. Clip in the original image coordinates before shadowing. -->
+    <svg width="0" height="0" style="position:absolute" aria-hidden="true">
+      <defs>
+        <clipPath id="reader-outline">
+          <path d="M56 173
+            C68 142 79 110 101 83
+            C128 51 164 36 201 36
+            C240 36 278 49 305 83
+            C324 107 336 131 346 158
+            C369 149 390 130 413 130
+            C433 130 449 143 449 163
+            C449 180 436 193 421 202
+            C398 218 388 245 376 268
+            C365 290 350 310 330 326
+            C288 361 234 376 177 376
+            C126 376 79 362 42 329
+            C18 307 5.5 281 5.5 250
+            C5.5 218 25 189 56 173Z" />
+        </clipPath>
+        <image id="memmy-reader" width="511" height="413" clip-path="url(#reader-outline)"
+          href="data:image/png;base64,__MEMMY_READER_PNG__" />
+      </defs>
+    </svg>
+    <div id="annotations" hidden></div>
+    <div id="desktop-reply" role="status" hidden></div>
+  </body>
+</html>

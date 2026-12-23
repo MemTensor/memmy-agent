@@ -155,6 +155,24 @@ it('verifies and closes the guide once a passive reading shows the permission is
     expect(vi.getTimerCount()).toBe(0);
   } finally { vi.useRealTimers(); }
 });
+it('finishes the SideDive guide as soon as the helper verifies access to selected apps', async () => {
+  vi.useFakeTimers();
+  try {
+    const f = fixture();
+    const partial = { ...granted, controlStatus: 'limited' } as const;
+    const observe = vi.fn().mockResolvedValue(partial);
+    f.controls.check.mockResolvedValue(partial);
+    const pending = f.guide.guide('accessibility', helper, {
+      ...f.controls, skyDiveControl: true, canContinue: false, observe,
+    });
+    await vi.advanceTimersByTimeAsync(1800);
+    expect(observe).toHaveBeenCalledOnce();
+    expect(f.state().permissions).toEqual(partial);
+    expect(await pending).toBe(true);
+    expect(f.controls.check).toHaveBeenCalledOnce();
+    expect(f.panel.close).toHaveBeenCalledOnce();
+  } finally { vi.useRealTimers(); }
+});
 it('does not let a switch reading hide a failed helper shutdown', async () => {
   vi.useFakeTimers();
   try {
@@ -206,7 +224,7 @@ it.each(['inputMonitoring', 'screenCaptureUnavailable'] as const)('keeps %s open
     const pending = f.guide.guide(reason, helper, { ...f.controls, canContinue: false, observe });
     await vi.advanceTimersByTimeAsync(3600);
     expect(observe).toHaveBeenCalledTimes(2);
-    expect(f.state().message).toContain('点击“完成”');
+    expect(f.state().message).toContain('点击「完成」');
     expect(f.controls.check).not.toHaveBeenCalled();
     expect(f.panel.close).not.toHaveBeenCalled();
     f.action('returned');

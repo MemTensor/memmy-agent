@@ -82,6 +82,19 @@ describe("TaskTokenGiftPromptHost", () => {
     expect(window.localStorage.length).toBe(0);
   });
 
+  it("credits and refreshes an existing user's grant without opening or acknowledging the notice", async () => {
+    await act(async () => { root.render(<TaskTokenGiftPromptHost showNotice={false} />); });
+    await act(async () => { vi.advanceTimersByTime(450); });
+
+    expect(mocks.ensureTaskTokenGift).toHaveBeenCalledOnce();
+    expect(mocks.dispatch).toHaveBeenCalledWith(expect.objectContaining({
+      type: "tokenUsage/updated",
+      tokenUsage: { totalTokens: 22_000_000 },
+    }));
+    expect(container.querySelector("button")).toBeNull();
+    expect(mocks.ackTaskTokenGift).not.toHaveBeenCalled();
+  });
+
   it("does not request or offer a gift while signed out", async () => {
     mocks.state.account.userId = null;
     await act(async () => { root.render(<TaskTokenGiftPromptHost />); vi.advanceTimersByTime(1000); });

@@ -95,6 +95,7 @@ describe.skipIf(hostPlatform === 'win32')('Computer Use cleanup for a complete d
     textFiles = new Map();
     mocks.execFileSync.mockReset();
     mocks.execFileSync.mockImplementation((file: string, args: string[]) => {
+      if (file === '/usr/bin/getconf') return mocks.temporaryDirectory + '/\n';
       if (file === '/bin/ps') return `${processRows.join('\n')}\n`;
       if (file === '/usr/sbin/lsof') {
         return args[args.indexOf('-p') + 1]!.split(',').map(value => {
@@ -129,6 +130,25 @@ describe.skipIf(hostPlatform === 'win32')('Computer Use cleanup for a complete d
     expect(kill).not.toHaveBeenCalled();
     expect(mocks.execFileSync).toHaveBeenCalledWith('/bin/ps', ['-ww', '-axo', 'pid=,command='],
       expect.objectContaining({ encoding: 'utf8', timeout: 1000 }));
+  });
+
+  it('finds the native socket across a desktop TMPDIR override without accepting a foreign socket', async () => {
+    const f = fixture();
+    const isolated = path.join(f.root, 'temp');
+    mkdirSync(isolated);
+    const socket = f.socket('f'.repeat(16));
+    const native = await agent(socket, (request, connection) => shutdownReply(f, request, connection));
+    const other = await agent(path.join(isolated, path.basename(socket)), (request, connection) => shutdownReply(f, request, connection));
+    mocks.temporaryDirectory = isolated;
+    processRows = [row(f, 900_001, socket), row(f, 900_002, path.join(isolated, path.basename(socket)))];
+    mocks.execFileSync.mockImplementation((file: string) => {
+      if (file === '/usr/bin/getconf') return f.root + '/\n';
+      if (file === '/bin/ps') return processRows.join('\n');
+      throw Error(file);
+    });
+    await stopComputerUseAgentForPermissionRestart(true, f.resources);
+    expect(native.requests).toEqual(['agentInfo', 'terminate']);
+    expect(other.requests).toEqual([]);
   });
 
   it('waits for the verified helper to close after acknowledging terminate', async () => {

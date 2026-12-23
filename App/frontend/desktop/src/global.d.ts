@@ -42,8 +42,11 @@ declare global {
 
   interface Window {
     memmy?: {
+      skyDive?: import("@memmy/desktop-interface").MemmySkyDiveBridge;
       platform: string;
       osRelease: string;
+      initialDisplayLanguage?: import("@memmy/desktop-interface").DesktopDisplayLanguage;
+      systemDisplayLanguage?: import("@memmy/desktop-interface").DesktopDisplayLanguage;
       notifyRendererReady(): void;
       getRuntimeConfig(): Promise<unknown>;
       onAgentGatewayStartupIssue?(callback: (issue: AgentGatewayStartupIssue) => void): () => void;
@@ -93,7 +96,7 @@ declare global {
       selectEmbeddedBrowserTab?(tabId: number | null): void;
       sendBrowserSidebarAction?(sessionKey: string, action: Pick<ComputerUseSurfaceAction, "action" | "x" | "y" | "deltaY" | "key" | "url">): Promise<boolean>;
       getComputerHistoryPermissionSessionId?(): Promise<string>;
-      guideMemmyPermission?(permission: "accessibility" | "inputMonitoring" | "screenRecording"): Promise<boolean>;
+      guideMemmyPermission?(permission: "accessibility" | "inputMonitoring" | "screenRecording" | "skyDiveControl" | "skyDiveScreen" | "manageDeviceControl"): Promise<boolean>;
       restartForComputerHistoryPermissions?(): Promise<void>;
       openComputerHistoryMarkdown(filePath: string): Promise<void>;
       openAgentTool(sourceId: string, prompt: string): Promise<{ opened: boolean }>;

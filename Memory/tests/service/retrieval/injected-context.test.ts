@@ -23,6 +23,54 @@ const {
 afterEach(cleanup);
 
 describe("MemoryService / retrieval / injected context", () => {
+  it("recalls only recent, explicitly tagged SideDive preferences, even before indexing", async () => {
+    const { service } = createTestService();
+    const request = {
+      adapterId: "sky-dive", purpose: "preferences" as const, recordEvent: false,
+      query: "How do I usually work?", verbose: true
+    };
+    const preference = ["sky-dive-preference", "spoken_summary"];
+    let index = 0;
+    const add = (text: string, tags = preference, source = "sky-dive") => service.addMemory({
+      source, adapterId: source, tags, layer: "L1", turnId: "voice-" + (++index),
+      createdAt: new Date(Date.UTC(2026, 10, 1, 10, index)).toISOString(),
+      content: "## user\n" + text
+    });
+    expect((await service.search(request)).hits).toHaveLength(0);
+    add("Old preference");
+    const previous = add("Remember that I prefer prose.");
+    const latest = add("Remember to use my initials by default.");
+    add("This time only", ["spoken_summary"]);
+    add("Not from this adapter", [...preference, "sky-dive"], "different-source");
+    const recalled = await service.search(request);
+    expect(recalled.status).toContain("preferences:explicit");
+    expect(recalled.hits.map(row => row.id)).toEqual([latest.id, previous.id]);
+    expect(recalled.hits[0]?.snippet).toBe("Remember to use my initials by default.");
+    expect(recalled.sourceMemoryIds).toContain(latest.id);
+    expect(service.apiLogs({ tools: ["memory_search"], limit: 1 }).logs).toHaveLength(0);
+    for (const different of [
+      { ...request, purpose: undefined }, { ...request, adapterId: "other" },
+      { ...request, tags: ["other"] }, { ...request, layers: ["L2" as const] }
+    ]) expect((await service.search(different)).status).not.toContain("preferences:explicit");
+    expect((await service.search({ ...request, limit: 1 })).hits.map(h => h.id)).toEqual([latest.id]);
+    expect((await service.search({ ...request, contextBudget: 0 })).sourceMemoryIds).toHaveLength(0);
+    service.deleteMemory(latest.id);
+    expect((await service.search(request)).hits.map(h => h.id)).not.toContain(latest.id);
+  });
+
+  it("keeps the disable-search gate in force for tagged preferences", async () => {
+    const { service } = createTestService({ config: configWithMemoryGates({ enableMemorySearch: false }) });
+    service.addMemory({
+      adapterId: "sky-dive", source: "sky-dive", layer: "L1", tags: ["sky-dive-preference"],
+      content: "## user\nRemember my default writing style."
+    });
+    const result = await service.search({
+      adapterId: "sky-dive", purpose: "preferences", query: "My preferences", recordEvent: false
+    });
+    expect(result.status).toContain("memory_search:disabled");
+    expect(result.hits).toEqual([]);
+  });
+
   it("injects only the latest complete Memmy first report for bilingual handoff queries", async () => {
     const { db, service } = createTestService();
     const namespace = {

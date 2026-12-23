@@ -1,5 +1,6 @@
 #!/usr/bin/env node
 
+import skyDiveDistribution from "../../../App/shell/desktop/sky-dive-distribution.cjs";
 import { extractFile, listPackage } from "@electron/asar";
 import { existsSync, readFileSync } from "node:fs";
 import { join } from "node:path";
@@ -43,7 +44,14 @@ const requiredFiles = [
   "node_modules/@memmy/backend/dist/src/adapters/outbound/skill-writer/workspace-bridge/memmy-workspace-bridge.mjs",
   "node_modules/@memmy/backend/dist/src/adapters/outbound/skill-writer/project-hook/memmy-project-runtime.mjs",
 ];
-if (platform === "darwin") requiredFiles.push("dist/native/memmy-pip.node", "dist/native/menu-bar-appearance.node");
+if (platform === "darwin") {
+  requiredFiles.push("dist/native/memmy-pip.node", "dist/native/menu-bar-appearance.node", "dist/native/sky-dive-glass.node");
+  if (entries.some(file => /(?:^|\/)(?:sky-dive-diagnostics\.jsonl[^/]*|developer-recordings|local-keys)(?:\/|$)/.test(file)
+    || /(?:^|\/)sky-dive(?:-memmy)?\/(?:.*\/)?(?:connection|conversation|preferences|auth)\.json$/.test(file))) {
+    throw new Error("SideDive local data found in distribution");
+  }
+  skyDiveDistribution.verify(file => entrySet.has(file), file => extractFile(asarPath, file).toString("utf8"));
+}
 if (platform === "win32") {
   requiredFiles.push(
     "dist/main/lock-screen-remote.js",
@@ -103,10 +111,18 @@ for (const file of ["dist/main/computer-use-surface.html", "dist/preload/compute
   if (!readAsarFile(asarPath, file).length) throw new Error(`Packaged Computer Use preview asset is empty: ${file}`);
 }
 if (platform === "darwin") {
-  for (const addon of ["memmy-pip", "menu-bar-appearance"]) {
+  skyDiveDistribution.verifyNative(join(`${asarPath}.unpacked`,
+    "dist/runtime/memmy-agent/dist/native-computer-use/Memmy Computer Use.app/Contents/MacOS/MemmyComputerUse"));
+  for (const path of ["dist/native/sky-dive-focus-guard", "dist/desktop-tools/sky-dive-worker.mjs"]) {
+    if (!existsSync(join(`${asarPath}.unpacked`, path))) {
+      throw new Error(`Missing unpacked SideDive runtime: ${path}`);
+    }
+  }
+  for (const addon of ["memmy-pip", "menu-bar-appearance", "sky-dive-glass"]) {
     const file = `dist/native/${addon}.node`;
     if (!existsSync(join(`${asarPath}.unpacked`, file))) {
-      throw new Error(`Packaged native PiP addon is missing from unpacked resources: ${file}`);
+      if (addon === "memmy-pip") throw new Error(`Packaged native PiP addon is missing from unpacked resources: ${file}`);
+      throw new Error(`Packaged native macOS addon is missing from unpacked resources: ${file}`);
     }
   }
 }
@@ -121,7 +137,7 @@ if (platform === "win32") {
   const unpackedHistory = join(`${asarPath}.unpacked`, history);
   if (!existsSync(unpackedHistory)) throw new Error(`Packaged Windows History recorder is missing from unpacked resources: ${history}`);
   verifyWindowsComputerHistoryRuntime(readFileSync(unpackedHistory), arch);
-  if (entries.some(entry => /^dist\/native\/(?:memmy-pip|menu-bar-appearance)\.node$/u.test(entry))) {
+  if (entries.some(entry => /^dist\/native\/(?:memmy-pip|menu-bar-appearance|sky-dive-glass)\.node$/u.test(entry))) {
     throw new Error("Windows ASAR contains a macOS-only native Computer Use addon");
   }
 }

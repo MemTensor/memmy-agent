@@ -40,3 +40,13 @@ App/memmy-agent/extra-dependencies/office-rendering/*/native/
 
 # Build-only shared native recorder cache.
 /.cache/plugin-native-recorder/
+
+# SideDive development profiles and captures must stay local.
+Memmy Sky Dive Local/
+Memmy SideDive Local/
+sky-dive-diagnostics.jsonl*
+developer-recordings/
+local-keys/sky-dive
+sky-dive/connection.json*
+sky-dive/*/preferences.json*
+sky-dive/*/conversation.json*

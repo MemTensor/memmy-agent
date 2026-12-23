@@ -1,0 +1,621 @@
+/* The floating editor keeps the original native styling. The configuration
+   page and first-run dialogs use the host's type, color and spacing tokens. */
+.sd-new,
+.sd-beta {
+  display: inline-flex;
+  align-items: center;
+  white-space: nowrap;
+  border-radius: 6px;
+  padding: 2px 6px;
+  font: 600 11px/15px var(--font-sans);
+}
+.sd-new {
+  color: #b42318;
+  background: var(--color-status-error-soft);
+}
+.sd-beta {
+  color: #197865;
+  background: #dcf5ed;
+}
+.sd-text-action {
+  flex-shrink: 0;
+  padding: 0;
+  border: 0;
+  background: transparent;
+  color: var(--color-action-sky-hover);
+  font: 400 12px/20px var(--font-sans);
+  white-space: nowrap;
+  cursor: pointer;
+  -webkit-app-region: no-drag;
+}
+.sd-text-action:hover:not(:disabled),
+.sd-text-action:focus-visible {
+  text-decoration: underline;
+  text-underline-offset: 3px;
+}
+.sd-text-action:disabled {
+  opacity: 0.55;
+  cursor: not-allowed;
+}
+.sd-dialog button,
+.sd-content button,
+.button.sd-login-back,
+.app-frame-nav-button:has(> .sd-new) {
+  font-weight: 400;
+}
+.sd-dialog .button,
+.sd-content .button {
+  gap: 6px;
+}
+.sd-backdrop,
+.sd-dialog,
+.sd-content {
+  color: var(--color-text-ink);
+  font: 14px/1.55 var(--font-sans);
+}
+.sd-backdrop {
+  -webkit-app-region: no-drag;
+  z-index: 1200;
+}
+.sd-dialog.modal {
+  width: min(530px, calc(100vw - 54px));
+  display: flex;
+  flex-direction: column;
+  max-height: calc(100vh - 68px);
+  border-radius: 20px;
+}
+.sd-dialog .modal-header {
+  padding: 23px 26px 16px;
+}
+.sd-dialog .modal-header h2 {
+  font-size: 20px;
+  font-weight: 650;
+  letter-spacing: -0.35px;
+}
+.sd-dialog .modal-body {
+  display: flex;
+  flex-direction: column;
+  gap: 14px;
+  overflow-y: auto;
+  padding: 2px 26px 12px;
+  line-height: 1.7;
+}
+.sd-dialog .modal-body > * {
+  flex-shrink: 0;
+}
+.sd-dialog .modal-footer {
+  padding: 14px 26px 24px;
+  gap: 9px;
+  justify-content: flex-end;
+  flex-wrap: wrap;
+}
+.sd-dialog .modal-footer .button {
+  padding-inline: 14px;
+  font-size: 13px;
+  white-space: nowrap;
+}
+.sd-dialog .modal-body p,
+.sd-settings p,
+.sd-settings h1,
+.sd-settings h2 {
+  margin: 0;
+}
+.sd-dialog .modal-title-row {
+  gap: 12px;
+}
+.sd-dialog .modal-header-icon {
+  color: #258878;
+}
+.sd-spacer {
+  flex: 1;
+}
+.sd-mark {
+  display: block;
+  width: 39px;
+  height: 39px;
+  flex: none;
+}
+.sd-muted,
+.sd-settings small,
+.sd-protocol small,
+.sd-description p,
+.sd-instruction-footer small {
+  font-size: 13px;
+  font-weight: 400;
+  line-height: 1.6;
+  color: color-mix(in srgb, var(--color-text-ink) 66%, transparent);
+}
+.sd-error {
+  background: #fff2ef;
+  color: #a03629;
+  border-radius: 9px;
+  padding: 10px 13px;
+  font-size: 13px;
+}
+.sd-center,
+.sd-empty {
+  display: grid;
+  place-items: center;
+  min-height: 95px;
+}
+.sd-empty {
+  height: 100%;
+  opacity: 0.34;
+}
+.sd-spin {
+  animation: sd-spin 1.15s linear infinite;
+}
+@keyframes sd-spin {
+  to {
+    transform: rotate(360deg);
+  }
+}
+.sd-protocol {
+  text-align: left;
+  display: flex;
+  align-items: center;
+  gap: 15px;
+  cursor: pointer;
+  background: white;
+  border: 1px solid var(--color-border-stone);
+  border-radius: 13px;
+  padding: 15px 16px;
+  color: inherit;
+}
+.sd-protocol:hover,
+.sd-protocol:focus-visible {
+  background: var(--color-canvas-oat);
+  border-color: var(--color-action-sky);
+}
+.sd-protocol svg {
+  color: #288877;
+  flex: none;
+}
+.sd-protocol svg:last-child {
+  width: 18px;
+  margin-left: auto;
+}
+.sd-protocol small {
+  display: block;
+  margin-top: 3px;
+}
+.sd-dialog form {
+  display: grid;
+  gap: 14px;
+}
+.sd-dialog fieldset {
+  min-width: 0;
+  border: 0;
+  padding: 0;
+  display: grid;
+  gap: 9px;
+  margin: 6px 0 0;
+}
+.sd-dialog legend {
+  font-weight: 600;
+  margin-bottom: 7px;
+}
+.sd-fields {
+  display: grid;
+  gap: 11px;
+  min-width: 0;
+}
+.sd-fields label {
+  display: grid;
+  grid-template-columns: 119px 1fr;
+  align-items: center;
+  gap: 9px;
+  font-size: 13px;
+}
+.sd-fields input,
+.sd-settings textarea {
+  width: 100%;
+  padding: 9px 11px;
+  border: 1px solid var(--color-border-stone);
+  background: var(--color-background-paper);
+  border-radius: 9px;
+  color: var(--color-text-ink);
+  font: 400 13px/20px var(--font-sans);
+  outline: none;
+  user-select: text;
+}
+.sd-fields input:focus,
+.sd-settings textarea:focus {
+  border-color: var(--color-action-sky);
+  box-shadow: 0 0 0 3px #5cbfae21;
+}
+.sd-check {
+  display: flex;
+  gap: 9px;
+  align-items: center;
+  cursor: pointer;
+  font-size: 13px;
+}
+.sd-check input {
+  accent-color: var(--color-action-sky-hover);
+  width: 15px;
+  height: 15px;
+}
+.sd-content {
+  height: 100%;
+  min-height: 0;
+  width: 100%;
+  overflow-y: auto;
+}
+.sd-settings {
+  padding-block: 10px 32px;
+}
+.sd-settings > .sd-error {
+  margin-bottom: 14px;
+}
+.sd-heading {
+  display: flex;
+  gap: 15px;
+  align-items: center;
+}
+.sd-heading .sd-mark {
+  width: 55px;
+  height: 55px;
+}
+.sd-heading h1 {
+  font-size: 24px;
+  font-weight: 650;
+  letter-spacing: -0.5px;
+  display: flex;
+  gap: 10px;
+  align-items: center;
+  line-height: 1.45;
+}
+.sd-settings .button-primary {
+  flex-shrink: 0;
+  padding-inline: 12px;
+  box-shadow: none;
+}
+.sd-settings .button-primary:hover:not(:disabled) {
+  transform: none;
+}
+.sd-row {
+  display: flex;
+  align-items: center;
+  gap: 16px;
+  padding: 12px 0;
+  color: color-mix(in srgb, var(--color-text-ink) 70%, transparent);
+  font: 400 14px/20px var(--font-sans);
+}
+.sd-row + .sd-row {
+  border-top: 1px solid color-mix(in srgb, var(--color-border-stone) 30%, transparent);
+}
+.sd-settings .sd-row:not(:first-child) {
+  padding-top: 16px;
+}
+.sd-settings .sd-row:not(:last-child) {
+  padding-bottom: 16px;
+}
+.sd-description {
+  display: block;
+  min-width: 0;
+  flex: 1;
+  overflow-wrap: anywhere;
+}
+.sd-description small,
+.sd-speech-model {
+  display: block;
+  color: color-mix(in srgb, var(--color-text-ink) 50%, transparent);
+  font: 400 12px/1.625 var(--font-sans);
+}
+.sd-speech-model {
+  max-width: 60%;
+  overflow-wrap: anywhere;
+  text-align: right;
+}
+.sd-thinking-switch {
+  display: flex;
+  align-items: center;
+  min-height: 32px;
+  padding: 0;
+  background: transparent;
+  border: 0;
+  border-radius: 6px;
+  cursor: pointer;
+}
+.sd-thinking-switch:disabled {
+  cursor: default;
+  opacity: 0.5;
+}
+.sd-permission-title {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 0 8px;
+}
+.sd-control-status,
+.sd-granted {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  white-space: nowrap;
+  font-size: 12px;
+  color: #197865;
+}
+.sd-control-status {
+  color: #925b15;
+}
+.sd-shortcut .sd-key-active {
+  border-color: var(--color-action-sky);
+}
+.sd-clear-shortcut {
+  position: absolute;
+  inset: 0 4px 0 auto;
+  width: 32px;
+  display: grid;
+  place-items: center;
+  cursor: pointer;
+  color: color-mix(in srgb, var(--color-text-ink) 48%, transparent);
+}
+.sd-clear-shortcut:hover:not(:disabled) {
+  color: var(--color-text-ink);
+}
+.sd-settings textarea {
+  resize: vertical;
+  min-height: 75px;
+  font-size: 14px;
+  border-radius: var(--radius-input);
+  border-color: color-mix(in srgb, var(--color-border-stone) 44%, transparent);
+}
+.sd-group .sd-muted {
+  margin-top: 8px;
+}
+.sd-instruction-footer {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  margin-top: 5px;
+}
+.sd-instruction-footer small {
+  flex: 1;
+}
+@media (max-width: 690px) {
+  .sd-heading {
+    flex-wrap: wrap;
+  }
+  .sd-fields label {
+    grid-template-columns: 1fr;
+    gap: 4px;
+  }
+}
+@media (max-height: 680px) {
+  .sd-dialog .modal-header {
+    padding: 14px 21px 10px;
+  }
+  .sd-dialog .modal-body {
+    gap: 10px;
+    padding-inline: 21px;
+  }
+  .sd-dialog .modal-footer {
+    padding: 10px 21px 16px;
+  }
+}
+
+/* Model picker */
+.sd-dialog-wide.modal {
+  --sd-inset: 25px;
+  width: min(980px, calc(100vw - 44px));
+  max-height: calc(100vh - 32px);
+  border-radius: 21px;
+  box-shadow: 0 26px 72px -18px #122d2c3b, 0 2px 8px #15231e09;
+  color: #122621;
+  line-height: 1.6;
+}
+.sd-dialog-wide .modal-header {
+  padding: 22px var(--sd-inset) 11px;
+}
+.sd-dialog-wide .modal-title-row {
+  gap: 10px;
+}
+.sd-dialog-wide .sd-mark {
+  width: 35px;
+  height: 35px;
+}
+.sd-dialog-wide .modal-header h2 {
+  color: #10211e;
+  font-size: 21px;
+  line-height: 1.32;
+}
+.sd-dialog-wide .modal-body {
+  gap: 0;
+  padding: 0 var(--sd-inset);
+}
+.sd-dialog-wide .sd-error {
+  margin-bottom: 12px;
+}
+.sd-model-intro {
+  color: #425753;
+  line-height: 1.65;
+  text-wrap: pretty;
+}
+.sd-model-list {
+  display: grid;
+  grid-template-columns: repeat(3, minmax(0, 1fr));
+  column-gap: 18px;
+  list-style: none;
+  padding: 0;
+  margin: 19px 0 17px;
+}
+/* Share row heights across cards without stretching text or fixing line counts. */
+.sd-model-card {
+  --sd-card-inset: 22px;
+  display: grid;
+  grid-row: span 4;
+  grid-template-rows: subgrid;
+  overflow: hidden;
+  padding: 0 var(--sd-card-inset) 20px;
+  border: 1px solid #dee6e5;
+  border-radius: 15px;
+  text-align: start;
+  letter-spacing: normal;
+  line-break: strict;
+}
+.sd-model-codex {
+  border-color: #98d7c4;
+  box-shadow: 0 2px 5px #0f916a0a;
+}
+.sd-model-art {
+  position: relative;
+  height: 103px;
+  margin: 0 calc(-1 * var(--sd-card-inset));
+  overflow: hidden;
+  background: linear-gradient(135deg, #e4faf5, #ccefe4);
+  color: #21715d;
+}
+.sd-model-omni .sd-model-art {
+  background: linear-gradient(135deg, #f5f3ff, #e9e4fd);
+  color: #7252bc;
+}
+.sd-model-compatible .sd-model-art {
+  background: linear-gradient(135deg, #eff8ff, #dcecfd);
+  color: #286495;
+}
+.sd-model-art img {
+  width: 100%;
+  height: 100%;
+  display: block;
+  object-fit: contain;
+  transform: scale(1.025);
+  mask-image: linear-gradient(90deg, transparent 3%, black 21%, black 80%, transparent 97%);
+}
+.sd-model-art span {
+  position: absolute;
+  top: 10px;
+  left: 14px;
+  opacity: 0.65;
+  font-size: 12px;
+  font-weight: 600;
+  font-variant-numeric: tabular-nums;
+}
+.sd-model-card h3 {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 4px 9px;
+  margin: 19px 0 10px;
+  font-size: 15px;
+  font-weight: 600;
+  line-height: 22px;
+}
+.sd-model-card h3 span {
+  color: #07705f;
+  background: #d7f3ea;
+  padding: 0 6px;
+  font-size: 11px;
+  font-weight: 550;
+  line-height: 18px;
+  border-radius: 5px;
+}
+.sd-model-card p {
+  color: #314641;
+  font-size: 12.5px;
+  line-height: 23px;
+}
+.sd-model-card p.sd-model-setup {
+  margin-top: 16px;
+  border-top: 1px solid #e5eae9;
+  padding-top: 14px;
+  color: #526560;
+  font-size: 12px;
+  line-height: 21.5px;
+}
+.sd-model-consent {
+  display: flex;
+  gap: 7px;
+  font-size: 12.5px;
+  line-height: 20px;
+  color: #566965;
+}
+.sd-model-consent svg {
+  flex: none;
+  margin-top: 2px;
+  color: #738b85;
+}
+.sd-dialog-wide .modal-footer {
+  padding: 18px var(--sd-inset) 22px;
+  gap: 10px;
+}
+.sd-dialog-wide .modal-footer .button {
+  border-radius: 9px;
+  min-height: 36px;
+}
+.sd-dialog-wide .modal-footer .button-secondary {
+  color: #29403b;
+  border-color: #d9e3e0;
+  box-shadow: 0 1px 2px #193b2d06;
+}
+.sd-dialog-wide .modal-footer .button-primary {
+  background: #108873;
+  box-shadow: 0 2px 4px #13776718;
+}
+.sd-dialog-wide .modal-footer .button-primary:hover {
+  background: #067261;
+}
+@media (max-height: 746px) {
+  .sd-dialog-wide .modal-header {
+    padding-block: 16px 8px;
+  }
+  .sd-dialog-wide .modal-footer {
+    padding-block: 13px 17px;
+  }
+  .sd-model-art {
+    height: 90px;
+  }
+  .sd-model-list {
+    margin-block: 14px 13px;
+  }
+}
+@media (max-height: 690px) {
+  .sd-dialog-wide .modal-header {
+    padding-block: 13px 6px;
+  }
+  .sd-dialog-wide .modal-footer {
+    padding-block: 12px 14px;
+  }
+  .sd-model-art {
+    height: 82px;
+  }
+  .sd-model-list {
+    margin-bottom: 11px;
+  }
+  .sd-model-card h3 {
+    margin-top: 16px;
+  }
+  .sd-model-card {
+    padding-bottom: 17px;
+  }
+}
+@media (max-width: 880px) {
+  .sd-model-list {
+    grid-template-columns: minmax(0, 1fr);
+    row-gap: 14px;
+  }
+  .sd-model-card {
+    grid-row: auto;
+    grid-template-rows: auto;
+  }
+  .sd-model-art {
+    height: 82px;
+  }
+}
+@media (max-width: 720px) {
+  .sd-dialog-wide.modal {
+    --sd-inset: 16px;
+  }
+  .sd-dialog-wide .modal-footer {
+    display: grid;
+    grid-template-columns: repeat(2, minmax(0, 1fr));
+  }
+  .sd-dialog-wide .modal-footer .button {
+    white-space: normal;
+    padding-inline: 6px;
+  }
+  .sd-dialog-wide .modal-footer .sd-spacer {
+    display: none;
+  }
+}

@@ -13,6 +13,27 @@ final class ElementRecord {
     let rawActions: [String]
     let prettyActions: [String]
     let isSyntheticText: Bool
+    let webAreaDepth: Int?
+    let textRevision: EditorRevision?
+    var controlLabel: String?
+    // AX ranges are UTF-16. Only expose a bounded fragment of visible
+    // text from the focused editor, even if AXValue holds the whole file.
+    static func visibleExcerpt(_ text: String, range: CFRange) -> (start: Int, end: Int, excerpt: String)? {
+        let s = text as NSString
+        guard range.location >= 0, range.length > 0, range.location < s.length,
+              range.length <= s.length - range.location else { return nil }
+        let slice = s.substring(with: NSRange(location: range.location, length: min(1536, range.length)))
+        return (range.location, range.location + range.length, slice)
+    }
+
+    var controlDisabled = false
+    var mayReportFocus = false
+    var numericValue: SkyDiveNumericValue?
+    var visibleMenuCommand: SkyDiveMenu.Command?
+    var scrollThumb: CGRect?
+    var scrollValue: Double?
+    var visibleText: (start: Int, end: Int, excerpt: String)?
+    var toggleState: Int?
 
     init(
         index: Int,
@@ -22,7 +43,9 @@ final class ElementRecord {
         role: String? = nil,
         rawActions: [String],
         prettyActions: [String],
-        isSyntheticText: Bool = false
+        isSyntheticText: Bool = false,
+        webAreaDepth: Int? = nil,
+        textRevision: EditorRevision? = nil
     ) {
         self.index = index
         self.identifier = identifier
@@ -32,6 +55,8 @@ final class ElementRecord {
         self.rawActions = rawActions
         self.prettyActions = prettyActions
         self.isSyntheticText = isSyntheticText
+        self.webAreaDepth = webAreaDepth
+        self.textRevision = textRevision
     }
 }
 
@@ -165,7 +190,44 @@ public struct AppSnapshot {
     var availableWindows: [ObservedAppWindow] = []
     // Only windows proved to belong to this AX root may accompany its live frame.
     var relatedWindowIDs: [CGWindowID] = []
+    var liveSheet: SkyDiveSheet? = nil
+    var sheetKeyboard: SkyDiveSheet.Keyboard = .document
     var observationID: String? = nil
+    var focusedTextRange: CFRange? = nil
+    var usesSelfReportedTextFocus = false
+    var focusedElementIndex: Int? = nil
+    var focusedTextRevision: EditorRevision? { focusedElementIndex.flatMap { elements[$0]?.textRevision } }
+    // The builder already restricts reportedFocus to this AX window. Use
+    // the rendered element itself, never an inferred selection or an alias
+    // retained for dispatch. No new AX query, text or selection is needed.
+    func liveFocusMetadata(controls: [String: [String: Any]]) -> [String: Any]? {
+        guard mode == .accessibility, app.pid > 0, let window = targetWindowID, window > 0,
+              let root = targetWindowElement, let observationID, !observationID.isEmpty,
+              !usesSelfReportedTextFocus, let focusedElement, let index = focusedElementIndex,
+              (0..<2500).contains(index), let record = elements[index], record.index == index,
+              record.mayReportFocus, !record.isSyntheticText, let element = record.element,
+              CFEqual(element, focusedElement), let role = record.role,
+              role != "AXSecureTextField", record.visibleMenuCommand == nil,
+              (role == "AXWindow") == CFEqual(root, element),
+              controls[String(index)]?["role"] as? String == role else { return nil }
+        return ["pid": Int(app.pid), "targetWindowID": Int(window), "observationID": observationID,
+                "index": String(index), "role": role]
+    }
+
+    // Describe the native Save panel's filename editor. Keep the service
+    // identity, AX identifiers, path and text out of this observation hint.
+    func liveSaveName(controls: [String: [String: Any]]) -> String? {
+        guard case .attached(let links) = liveSheet, links.count == 2,
+              case .hosted = sheetKeyboard, sheetKeyboard.stillRunning,
+              let field = focusedElement, sheetKeyboard.trusts(field, owner: app.pid),
+              let index = liveFocusMetadata(controls: controls)?["index"] as? String,
+              let role = controls[index]?["role"] as? String, role == kAXTextFieldRole as String,
+              !AXTextPrivacy.protected(field) else { return nil }
+        return SkyDiveSheet.saveName(index: index, depth: links.count, role: role,
+            enabled: (controls[index]?["disabled"] as? Bool) == false,
+            identifier: stringValue(of: field, attribute: kAXIdentifierAttribute))
+    }
+
     var renderTextLimit: SnapshotTextLimit = .defaults
     var renderTreeLimits: AccessibilityTreeLimits = .defaults
     // Dispatch-only aliases from the requested observation to the refreshed
@@ -194,7 +256,12 @@ public struct AppSnapshot {
             targetWindowElement: targetWindowElement,
             availableWindows: availableWindows,
             relatedWindowIDs: relatedWindowIDs,
+            liveSheet: liveSheet,
+            sheetKeyboard: sheetKeyboard,
             observationID: observationID,
+            focusedTextRange: focusedTextRange,
+            usesSelfReportedTextFocus: usesSelfReportedTextFocus,
+            focusedElementIndex: focusedElementIndex,
             renderTextLimit: renderTextLimit,
             renderTreeLimits: renderTreeLimits,
             actionElementIndexRemapping: actionElementIndexRemapping
@@ -218,10 +285,16 @@ public struct AppSnapshot {
         if !availableWindows.isEmpty {
             lines.append(renderedAvailableWindows(availableWindows, targetWindowID: targetWindowID))
         }
+        switch liveSheet {
+        case .attached: lines.append("Active sheet. Use only its controls until dismissed.")
+        case .ambiguous: lines.append("The active sheet could not be associated with this document.")
+        case nil: break
+        }
         lines.append(contentsOf: treeLines)
 
         if let selectedText, !selectedText.isEmpty {
             lines.append("")
+            if let focusedElementIndex { lines.append("Focused element_index=\(focusedElementIndex)") }
             lines.append("Selected text: [\(selectedText)]")
         } else if let focusedSummary {
             lines.append("")
@@ -237,6 +310,96 @@ public enum SnapshotTextStyle {
     case actionResult
 }
 
+extension SkyDiveReveal {
+    // Only the read immediately before a possible raise can omit the document.
+    // The dispatch read after a raise and all published states stay complete.
+    final class Preview {
+        enum Scope { case pixels, menu, key }
+        private let scope: Scope
+        private let source: AppSnapshot
+        private let originalSize: CGSize
+        fileprivate(set) var renderDocument: (() -> AppSnapshot)?
+
+        init?(live: Bool, source: AppSnapshot, windowID: CGWindowID?, observationID: String?,
+              intent: ActionObservationIntent, verifyKey: Bool) {
+            guard live, source.mode == .accessibility, source.app.pid > 0, let windowID, windowID > 0,
+                  let title = source.windowTitle, !title.isEmpty, source.targetWindowLayer != nil,
+                  source.targetWindowID == windowID, source.targetWindowElement != nil,
+                  let observationID, !observationID.isEmpty, source.observationID == observationID,
+                  let bounds = source.windowBounds, !bounds.isEmpty, !bounds.isInfinite,
+                  let image = source.screenshotPNGData, source.relatedWindowIDs.isEmpty, source.liveSheet == nil,
+                  !source.usesSelfReportedTextFocus else { return nil }
+            self.source = source
+            switch intent {
+            case .coordinate where !verifyKey:
+                scope = .pixels
+            case .element(let id) where !verifyKey:
+                guard let index = Int(id), let record = source.elements[index],
+                      record.element != nil, !record.isSyntheticText, !record.controlDisabled,
+                      record.visibleMenuCommand?.enabled == true || SkyDiveMenu.barTitle(record) != nil
+                else { return nil }
+                scope = .menu
+            case .focusedInput where verifyKey:
+                guard let index = source.focusedElementIndex, let old = source.elements[index],
+                      let element = old.element, let focus = source.focusedElement, CFEqual(element, focus),
+                      !old.isSyntheticText, !old.controlDisabled, old.textRevision == nil,
+                      source.focusedTextRange == nil, source.selectedText == nil else { return nil }
+                scope = .key
+            default: return nil
+            }
+            guard let size = pngPixelSize(image) else { return nil }
+            originalSize = size
+        }
+
+        func sameWindow(_ window: AXUIElement, owner: pid_t, id: CGWindowID, layer: Int, title: String?,
+                        bounds: CGRect, pixels: CGSize?) -> Bool {
+            guard let prior = source.targetWindowElement, CFEqual(window, prior),
+                  let title, let original = source.windowTitle, title.utf8.elementsEqual(original.utf8),
+                  owner == source.app.pid, id == source.targetWindowID, layer == source.targetWindowLayer,
+                  bounds == source.windowBounds, pixels == originalSize else { return false }
+            return true
+        }
+
+        fileprivate func canDefer(window: AXUIElement, capture: WindowCapture, app: RunningAppDescriptor,
+                                  title: String?, context: RenderContext) -> Bool {
+            let id = capture.windowID, bounds = capture.bounds
+            let focus = context.focusedElement, range = context.focusedTextRange
+            guard app.pid == source.app.pid, scope == .menu || focus != nil,
+                  sameWindow(window, owner: pid(of: window), id: id, layer: capture.layer,
+                             title: title, bounds: bounds, pixels: context.screenshotPixelSize),
+                  AXWindowIdentity.windowID(of: window) == id else { return false }
+            if scope == .key {
+                // Prove that the same directly reported responder cannot
+                // carry an editor revision. Never read an unverified AXValue.
+                guard let focus, let previous = source.focusedElement, CFEqual(previous, focus),
+                      let index = source.focusedElementIndex, let previousRole = source.elements[index]?.role,
+                      let role = stringValue(of: focus, attribute: kAXRoleAttribute), role == previousRole,
+                      range == nil, !AXTextPrivacy.protected(focus),
+                      !SkyDiveFocus.describes(role: role, subrole: nil, traits: [], focusedRange: range)
+                else { return false }
+                var writable = DarwinBoolean(false)
+                let status = AXUIElementIsAttributeSettable(focus, kAXValueAttribute as CFString, &writable)
+                guard status == .attributeUnsupported || (status == .success && !writable.boolValue)
+                else { return false }
+            }
+            guard let above = CGWindowListCopyWindowInfo([.optionOnScreenAboveWindow, .excludeDesktopElements], id)
+                    as? [[String: Any]] else { return false }
+            return SkyDiveReveal.obscured(bounds, by: above)
+        }
+
+        // Errors expose the original capture and observation ID with its full
+        // rendering. A later image must not become a coordinate confirmation.
+        func complete(_ checked: AppSnapshot) -> AppSnapshot {
+            guard let renderDocument else { return checked }
+            var result = renderDocument()
+            result.observationID = checked.observationID
+            result.renderTextLimit = checked.renderTextLimit
+            result.renderTreeLimits = checked.renderTreeLimits
+            return result
+        }
+    }
+}
+
 enum SnapshotBuilder {
     static func build(
         for app: RunningAppDescriptor,
@@ -244,7 +407,8 @@ enum SnapshotBuilder {
         textLimit: SnapshotTextLimit = .defaults,
         treeLimits: AccessibilityTreeLimits = .defaults,
         recoveryPolicy: SnapshotRecoveryPolicy = .allowActivation,
-        requireScreenshot: Bool = false
+        requireScreenshot: Bool = false,
+        preview: SkyDiveReveal.Preview? = nil
     ) throws -> AppSnapshot {
         if app.name == FixtureBridge.appName, let fixtureState = try FixtureBridge.readState() {
             if let requestedWindowID {
@@ -314,7 +478,8 @@ enum SnapshotBuilder {
             textLimit: textLimit,
             treeLimits: treeLimits,
             availableWindows: availableWindows,
-            relatedWindowIDs: Array(relatedWindowIDs.filter { $0 != windowCapture.windowID }).sorted()
+            relatedWindowIDs: Array(relatedWindowIDs.filter { $0 != windowCapture.windowID }).sorted(),
+            preview: relatedWindows.isEmpty ? preview : nil
         )
     }
 
@@ -329,31 +494,64 @@ enum SnapshotBuilder {
         textLimit: SnapshotTextLimit,
         treeLimits: AccessibilityTreeLimits,
         availableWindows: [ObservedAppWindow],
-        relatedWindowIDs: [CGWindowID]
+        relatedWindowIDs: [CGWindowID],
+        preview: SkyDiveReveal.Preview? = nil,
+        encodedCapture: Data? = nil
     ) -> AppSnapshot {
         let windowBounds = windowCapture.bounds
-        let screenshotPNGData = windowCapture.pngDataIfAvailable()
-        let appFocusedElement = preferredFocusedElement(appElement: appElement, appPID: app.pid, focusedApplication: focusedApplication, systemWide: systemWide)
-        let focusedElement = appFocusedElement.flatMap { AXWindowIdentity.contains($0, in: rootElement) ? $0 : nil }
-        let selectedText = focusedElement.flatMap { copySelectedText($0, textLimit: textLimit) }
+        let screenshotPNGData = encodedCapture ?? windowCapture.pngDataIfAvailable()
+        let applicationFocus = preferredFocusedElement(appElement: appElement, appPID: app.pid,
+            focusedApplication: focusedApplication, systemWide: systemWide)
+        let reportedFocus = applicationFocus ?? (skyDiveSession ? AXWindowIdentity.copyElement(rootElement, attribute: kAXFocusedUIElementAttribute) : nil)
+        var focusedElement = reportedFocus.flatMap { AXWindowIdentity.contains($0, in: rootElement) ? $0 : nil }
+        var focusedTextRange = skyDiveSession ? focusedElement.flatMap(SkyDiveFocus.selectedRange(in:)) : nil
         let context = RenderContext(
             windowBounds: windowBounds,
             focusedElement: focusedElement,
+            focusedTextRange: focusedTextRange,
             textLimit: textLimit,
             treeLimits: treeLimits,
             screenshotPixelSize: screenshotPNGData.flatMap(pngPixelSize)
         )
 
+        let liveSheet = context.skyDiveMode ? SkyDiveSheet.capture(application: appElement, root: rootElement,
+            owner: app.pid, id: windowCapture.windowID) : nil
         var renderer = TreeRenderer(context: context)
-        renderer.render(rootElement)
-        for window in supplementalWindows(appElement: appElement, root: rootElement, mainBounds: windowBounds).prefix(2) {
-            renderer.render(window)
+        if let preview, context.skyDiveMode, liveSheet == nil, let screenshotPNGData, reportedFocus != nil,
+           preview.canDefer(window: rootElement, capture: windowCapture, app: app, title: windowTitle, context: context) {
+            preview.renderDocument = {
+                buildAccessibilitySnapshot(app: app, appElement: appElement, rootElement: rootElement,
+                    windowTitle: windowTitle, windowCapture: windowCapture, focusedApplication: focusedApplication,
+                    systemWide: systemWide, textLimit: textLimit, treeLimits: treeLimits,
+                    availableWindows: availableWindows, relatedWindowIDs: relatedWindowIDs,
+                    encodedCapture: screenshotPNGData)
+            }
+        } else if case .attached(let links) = liveSheet, let leaf = links.last {
+            // Keep document coordinates for both the screenshot and AX frames.
+            // Underlying buttons and commands are not active while modal.
+            renderer.render(leaf.node)
+        } else if liveSheet == nil {
+            renderer.render(rootElement)
+            for window in supplementalWindows(appElement: appElement, root: rootElement, mainBounds: windowBounds).prefix(2) {
+                renderer.render(window)
+            }
         }
-        if let menuBar = copyElement(appElement, attribute: kAXMenuBarAttribute),
+        if liveSheet == nil, let menuBar = copyElement(appElement, attribute: kAXMenuBarAttribute),
            !CFEqual(menuBar, rootElement)
         {
             renderer.render(menuBar)
+            // Reuse the selection bit read while rendering the bar. Closed
+            // menus add no more AX traversals to an ordinary observation.
+            if renderer.hasSelectedBarItem, ProcessInfo.processInfo.environment["OPEN_COMPUTER_USE_SKY_DIVE"] == "1" {
+                renderer.appendMenu(SkyDiveMenu.commands(app: appElement, window: rootElement, pid: app.pid))
+            }
         }
+
+        if let liveSheet, let focus = focusedElement, !liveSheet.contains(focus, owner: app.pid) {
+            focusedElement = nil
+            focusedTextRange = nil
+        }
+        let selectedText = focusedElement.flatMap { copySelectedText($0, textLimit: textLimit) }
 
         return AppSnapshot(
             app: app,
@@ -371,7 +569,11 @@ enum SnapshotBuilder {
             observationNote: nil,
             targetWindowElement: rootElement,
             availableWindows: availableWindows,
-            relatedWindowIDs: relatedWindowIDs
+            relatedWindowIDs: relatedWindowIDs,
+            liveSheet: liveSheet,
+            sheetKeyboard: .resolve(liveSheet, pid: app.pid, focus: focusedElement),
+            focusedTextRange: focusedTextRange,
+            focusedElementIndex: renderer.focusedElementIndex
         )
     }
 
@@ -494,6 +696,15 @@ enum SnapshotBuilder {
     }
 
     private static func preferredFocusedWindow(appElement: AXUIElement, appPID: pid_t, focusedApplication: AXUIElement?, systemWide: AXUIElement) -> AXUIElement? {
+        // The first window in AXWindows need not be the sheet's document.
+        if ProcessInfo.processInfo.environment["OPEN_COMPUTER_USE_SKY_DIVE"] == "1",
+           let key = AXWindowIdentity.copyElement(appElement, attribute: kAXFocusedWindowAttribute),
+           stringValue(of: key, attribute: kAXRoleAttribute) == kAXSheetRole as String,
+           let main = usableWindowElement(from: AXWindowIdentity.copyElement(appElement, attribute: kAXMainWindowAttribute)),
+           case .attached = SkyDiveSheet.capture(application: appElement, root: main,
+                owner: appPID, id: AXWindowIdentity.windowID(of: main), key: key) {
+            return main
+        }
         if let focusedApplication, pid(of: focusedApplication) == appPID {
             return usableWindowElement(from: copyElement(systemWide, attribute: kAXFocusedWindowAttribute))
                 ?? usableWindowElement(from: copyElement(focusedApplication, attribute: kAXFocusedWindowAttribute))
@@ -540,7 +751,7 @@ enum SnapshotBuilder {
             let valueSegment = element.value.map { " Value: \($0)" } ?? ""
             let actionsSegment = element.actions.isEmpty ? "" : " Secondary Actions: \(element.actions.joined(separator: ", "))"
             let focusSegment = focusedIdentifier == element.identifier ? " (focused)" : ""
-            lines.append("\(String(repeating: "    ", count: element.index == 0 ? 0 : 1))\(element.index) \(element.role)\(titleSegment)\(focusSegment) ID: \(element.identifier)\(valueSegment)\(actionsSegment) Frame: \(element.frame.cgRect.renderedLocalFrame)")
+            lines.append("\(String(repeating: "    ", count: element.index == 0 ? 0 : 1))\(element.index) \(element.role)\(titleSegment)\(focusSegment) ID: \(element.identifier)\(valueSegment)\(actionsSegment) Frame: \(element.frame.cgRect.renderedLocalFrame ?? "unavailable")")
 
             let record = ElementRecord(
                 index: element.index,
@@ -622,7 +833,8 @@ private struct WindowCapture {
             return nil
         }
 
-        return boundedScreenshotPNGData(for: image)
+        return boundedScreenshotPNGData(for: image,
+            liveWindow: ProcessInfo.processInfo.environment["OPEN_COMPUTER_USE_SKY_DIVE"] == "1")
     }
 }
 
@@ -749,15 +961,20 @@ func boundedScreenshotPNGData(
     for image: CGImage,
     maxBytes: Int = screenshotResultMaxPNGBytes,
     maxDimension: CGFloat = screenshotResultMaxDimension,
-    minScale: CGFloat = screenshotResultMinScale
+    minScale: CGFloat = screenshotResultMinScale,
+    liveWindow: Bool = false,
+    encode: (CGImage) -> Data? = pngData(for:)
 ) -> Data? {
     guard image.width > 0, image.height > 0, maxBytes > 0 else {
         return nil
     }
 
-    let original = pngData(for: image)
     let largestDimension = CGFloat(max(image.width, image.height))
     var scale = min(1, maxDimension / largestDimension)
+    // A live window larger than the delivery size must be resized anyway.
+    // Keep this exact capture as fallback without encoding it on the hot path.
+    let deferred = liveWindow && scale < 1 && scale >= minScale
+    let original = deferred ? nil : encode(image)
 
     if scale >= 1, let original, original.count <= maxBytes {
         return original
@@ -766,7 +983,7 @@ func boundedScreenshotPNGData(
     var best = original
     while scale >= minScale {
         guard let resized = resizedCGImage(image, scale: scale),
-              let data = pngData(for: resized)
+              let data = encode(resized)
         else {
             break
         }
@@ -779,7 +996,7 @@ func boundedScreenshotPNGData(
         scale *= 0.85
     }
 
-    return best
+    return best ?? (deferred ? encode(image) : nil)
 }
 
 private func pngData(for image: CGImage) -> Data? {
@@ -863,26 +1080,120 @@ enum BlockingAsyncBridge {
 }
 
 private struct RenderContext {
+    let skyDiveMode = ProcessInfo.processInfo.environment["OPEN_COMPUTER_USE_SKY_DIVE"] == "1"
     let windowBounds: CGRect?
     let focusedElement: AXUIElement?
+    let focusedTextRange: CFRange?
     let textLimit: SnapshotTextLimit
     let treeLimits: AccessibilityTreeLimits
     let screenshotPixelSize: CGSize?
 }
 
+// The batch lives for one rendered element only. These fields are already
+// read unconditionally. Never batch roles, protected state, text, selection
+// ranges, actions, children, window identity or dispatch-time checks.
+struct LiveRenderAttributes {
+    static let names = [
+        kAXDescriptionAttribute, kAXHelpAttribute, kAXIdentifierAttribute,
+        kAXSelectedAttribute, kAXExpandedAttribute, kAXEnabledAttribute,
+        "AXPlaceholderValue", kAXPositionAttribute, kAXSizeAttribute, kAXTitleAttribute,
+    ]
+    private let fields: [String: AnyObject]
+    subscript(_ key: String) -> AnyObject? { fields[key] }
+
+    static func read(enabled: inout Bool, batch: ([String]) -> [AnyObject]?) -> Self? {
+        guard enabled else { return nil }
+        // A provider may implement scalar reads only. Avoid paying for the
+        // same failed operation on every remaining node in this observation.
+        guard let values = batch(names), values.count == names.count else {
+            enabled = false
+            return nil
+        }
+        var valid: [String: AnyObject] = [:]
+        for (name, value) in zip(names, values) {
+            // AX can return CFNull or an AXError value for just one field.
+            // Missing, malformed and unsupported values use the scalar read.
+            let type = CFGetTypeID(value)
+            switch name {
+            case kAXSelectedAttribute, kAXExpandedAttribute, kAXEnabledAttribute:
+                guard type == CFBooleanGetTypeID() else { continue }
+            case kAXPositionAttribute, kAXSizeAttribute:
+                let shape: AXValueType = name == kAXPositionAttribute ? .cgPoint : .cgSize
+                guard type == AXValueGetTypeID(), AXValueGetType(value as! AXValue) == shape else { continue }
+            default:
+                guard type == CFStringGetTypeID() else { continue }
+            }
+            valid[name] = value
+        }
+        if valid.isEmpty { enabled = false }
+        return Self(fields: valid)
+    }
+}
+
+// Valid only on the current renderer's call stack. A nested web area starts at
+// zero itself; its descendants still count from the first web area encountered.
+enum LiveWebPath: Equatable {
+    case outside
+    case inside(Int)
+    case unresolved
+
+    func child(of role: String?, live: Bool) -> Self {
+        guard live else { return .unresolved }
+        switch self {
+        case .unresolved: return .unresolved
+        case .inside(let depth): return .inside(depth + 1)
+        case .outside:
+            guard let role, role != kAXUnknownRole else { return .unresolved }
+            return role == "AXWebArea" ? .inside(1) : .outside
+        }
+    }
+
+    func depth(for role: String, passive: Bool, read: () -> Int?) -> Int? {
+        guard passive && (role == kAXStaticTextRole || role == kAXImageRole) else { return read() }
+        switch self {
+        case .unresolved: return read()
+        case .outside: return nil
+        case .inside(let depth): return depth
+        }
+    }
+}
+
 private struct TreeRenderer {
     let context: RenderContext
+    var hasSelectedBarItem = false
+    private var liveBatch: Bool
+
+    mutating func appendMenu(_ commands: [SkyDiveMenu.Command]) {
+        for command in commands {
+            guard shouldContinueRendering(nextIndex: nextIndex, depth: 2, limits: context.treeLimits) else { break }
+            let index = nextIndex
+            nextIndex += 1
+            let record = ElementRecord(index: index, identifier: nil, element: command.element,
+                localFrame: nil, role: kAXMenuItemRole, rawActions: command.enabled ? [kAXPressAction] : [],
+                prettyActions: [])
+            record.visibleMenuCommand = command
+            record.controlLabel = command.title
+            record.controlDisabled = !command.enabled
+            records[index] = record
+            let shortcut = command.shortcut.map { " [\($0)]" } ?? ""
+            let state = (command.enabled ? "" : " (disabled)") + (command.marked ? " (checked)" : "")
+            lines.append("\t\t\(index) menu item \(command.path) › \(command.title)\(shortcut)\(state)")
+        }
+    }
+
     var nextIndex = 0
     var lines: [String] = []
     var records: [Int: ElementRecord] = [:]
-    var identifierIndex: [String: String] = [:]
     var focusedSummary: String?
+    var focusedElementIndex: Int?
 
     init(context: RenderContext) {
         self.context = context
+        liveBatch = context.skyDiveMode
     }
 
-    mutating func render(_ root: AXUIElement, depth: Int = 0, ancestors: [AXUIElement] = []) {
+    mutating func render(_ root: AXUIElement, depth: Int = 0, ancestors: [AXUIElement] = [],
+                         path: LiveWebPath = .outside) {
         guard shouldContinueRendering(nextIndex: nextIndex, depth: depth, limits: context.treeLimits) else {
             return
         }
@@ -894,22 +1205,40 @@ private struct TreeRenderer {
 
         let index = nextIndex
 
-        let role = stringValue(of: root, attribute: kAXRoleAttribute) ?? "AXUnknown"
+        let readRole = stringValue(of: root, attribute: kAXRoleAttribute)
+        let role = readRole ?? "AXUnknown"
+        let childPath = path.child(of: readRole, live: context.skyDiveMode)
         let subrole = stringValue(of: root, attribute: kAXSubroleAttribute)
         let baseRoleText = roleDescription(of: root, role: role, subrole: subrole)
-        let label = stringValue(of: root, attribute: kAXDescriptionAttribute)
+        let fields = LiveRenderAttributes.read(enabled: &liveBatch) { names in
+            var result: CFArray?
+            guard AXUIElementCopyMultipleAttributeValues(root, names as CFArray, [], &result) == .success else { return nil }
+            return result as? [AnyObject]
+        }
+        let label = stringValue(of: root, attribute: kAXDescriptionAttribute, fields: fields)
             .map { sanitizeText($0, textLimit: context.textLimit) }
-        let help = stringValue(of: root, attribute: kAXHelpAttribute)
+        let help = stringValue(of: root, attribute: kAXHelpAttribute, fields: fields)
             .map { sanitizeText($0, textLimit: context.textLimit) }
-        let value = sanitizedValue(of: root, textLimit: context.textLimit)
-        let axIdentifier = displayIdentifier(stringValue(of: root, attribute: kAXIdentifierAttribute))
-        let traits = summarizeTraits(of: root)
+        // Read AXValue once. Keep a revision of the exact text for validation even
+        // when the rendered description has been shortened or whitespace-normalized.
+        let protectedText = AXTextPrivacy.protected(role: role, subrole: subrole,
+            containsProtectedContent: boolValue(of: root, attribute: NSAccessibility.Attribute.containsProtectedContent.rawValue) == true)
+        let rawValue = attributeValue(of: root, attribute: kAXValueAttribute, protectedText: protectedText)
+        let value = sanitizedValue(rawValue, of: root, textLimit: context.textLimit)
+        let axIdentifier = displayIdentifier(stringValue(of: root, attribute: kAXIdentifierAttribute, fields: fields))
+        let traits = summarizeTraits(of: root, rawValue: rawValue, fields: fields)
+        if role == kAXMenuBarItemRole as String && traits.contains("selected") { hasSelectedBarItem = true }
         let actions = copyActions(root) ?? []
         let exposesPrimaryClickAction = hasPrimaryClickAction(actions)
         let prettyActions = meaningfulActions(actions, role: role)
-        let placeholder = placeholderValue(of: root, textLimit: context.textLimit)
-        let webAreaDepth = webAreaDepth(role: role, ancestors: ancestors)
-        let localFrame = resolveLocalFrame(of: root, windowBounds: context.windowBounds)
+        let placeholder = placeholderValue(of: root, textLimit: context.textLimit, fields: fields)
+        let isFocused = context.focusedElement.map { CFEqual($0, root) } ?? false
+        let passive = context.skyDiveMode && !protectedText && !isFocused && actions.isEmpty &&
+            !traits.contains("settable") && !traits.contains("selected")
+        let webAreaDepth = path.depth(for: role, passive: passive) {
+            self.webAreaDepth(role: role, ancestors: ancestors)
+        }
+        let localFrame = resolveLocalFrame(of: root, windowBounds: context.windowBounds, fields: fields)
         let rowTexts = role == kAXRowRole as String ? flattenedRowTexts(of: root, textLimit: context.textLimit) : []
         let childElements = children(of: root)
         let hasActionableLinkDescendant =
@@ -944,7 +1273,7 @@ private struct TreeRenderer {
                 summaryImageCount: summaryImageChildren.count
             )
         let title = preferredDisplayTitle(
-            for: root,
+            for: root, fields: fields,
             role: role,
             label: label,
             identifier: axIdentifier,
@@ -989,7 +1318,7 @@ private struct TreeRenderer {
             preservesCompactGenericActionTarget: rendersCompactGenericActionTarget
         ) {
             for child in childElements {
-                render(child, depth: depth, ancestors: nextAncestors)
+                render(child, depth: depth, ancestors: nextAncestors, path: childPath)
             }
             return
         }
@@ -1041,7 +1370,19 @@ private struct TreeRenderer {
         let renderedRoleText = rendersCompactGenericActionTarget ? "button" : roleText
         let linePrefix = renderedRoleText.isEmpty ? "\(index)" : "\(index) \(renderedRoleText)"
 
-        let lineBody = "\(linePrefix)\(traitsSegment)\(titleSegment)\(rowSummarySegment)\(labelSegment)\(helpSegment)\(urlSegment)\(identifierSegment)\(valueSegment)\(placeholderSegment)\(frameSegment)"
+        let focusedRange = isFocused ? context.focusedTextRange : nil
+        let liveEditor = context.skyDiveMode && !protectedText && SkyDiveFocus.describes(role: role,
+            subrole: subrole, traits: traits, focusedRange: focusedRange)
+        let numericValue: SkyDiveNumericValue?
+        if !protectedText, SkyDiveNumericValue.handles(role, live: context.skyDiveMode) {
+            numericValue = SkyDiveNumericValue(raw: rawValue,
+                minimum: attributeValue(of: root, attribute: kAXMinValueAttribute, protectedText: false),
+                maximum: attributeValue(of: root, attribute: kAXMaxValueAttribute, protectedText: false),
+                writable: traits.contains("settable") && !traits.contains("disabled"))
+        } else {
+            numericValue = nil
+        }
+        let lineBody = "\(linePrefix)\(traitsSegment)\(titleSegment)\(rowSummarySegment)\(labelSegment)\(helpSegment)\(urlSegment)\(identifierSegment)\(valueSegment)\(placeholderSegment)\(frameSegment)\(numericValue?.rangeText ?? "")"
         lines.append("\(String(repeating: "\t", count: depth))\(lineBody)\(actionsSegment)")
 
         let record = ElementRecord(
@@ -1051,16 +1392,70 @@ private struct TreeRenderer {
             localFrame: localFrame,
             role: role,
             rawActions: actions,
-            prettyActions: prettyActions
+            prettyActions: prettyActions,
+            webAreaDepth: webAreaDepth,
+            textRevision: liveEditor ? (rawValue as? String).map(EditorRevision.init) : nil
         )
+        record.controlLabel = role == "AXSecureTextField" ? nil : (displayTitle ?? label ?? placeholder)
+        // Only advertise the currently focused field. A title element can
+        // point outside the active document, even inside the same process.
+        if context.skyDiveMode, isFocused, !protectedText, role == kAXTextFieldRole as String,
+           record.controlLabel?.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty != false,
+           let tree = nextAncestors.first {
+            let owner = pid(of: tree)
+            if let caption = AXWindowIdentity.copyElement(root, attribute: kAXTitleUIElementAttribute) {
+                record.controlLabel = SkyDiveSheet.caption(field: root, label: caption, tree: tree, owner: owner,
+                    equal: { CFEqual($0, $1) }, process: { pid(of: $0) },
+                    role: { stringValue(of: $0, attribute: kAXRoleAttribute) },
+                    parent: { AXWindowIdentity.copyElement($0, attribute: kAXParentAttribute) },
+                    isPrivate: { AXTextPrivacy.protected($0) },
+                    text: { stringValue(of: $0, attribute: $1 ? kAXValueAttribute : kAXTitleAttribute) },
+                    limit: context.textLimit)
+            }
+            // Some sheets expose a role description and no title. Do not
+            // copy the user's text or the current path into the label.
+            if record.controlLabel?.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty != false,
+               owner > 1, pid(of: root) == owner,
+               stringValue(of: tree, attribute: kAXRoleAttribute) == kAXSheetRole as String,
+               SkyDiveSheet.descends(root, from: tree, equal: { CFEqual($0, $1) },
+                    owner: { pid(of: $0) == owner },
+                    parent: { AXWindowIdentity.copyElement($0, attribute: kAXParentAttribute) }),
+               let summary = stringValue(of: root, attribute: kAXRoleDescriptionAttribute) {
+                record.controlLabel = SkyDiveSheet.shortLabel(summary, context.textLimit)
+            }
+        }
+        if !protectedText, (role == kAXScrollBarRole as String || (isFocused && role == kAXTextAreaRole as String)),
+           ProcessInfo.processInfo.environment["OPEN_COMPUTER_USE_SKY_DIVE"] == "1" {
+            if role == kAXScrollBarRole as String, !traits.contains("disabled"),
+               let number = (rawValue as? NSNumber)?.doubleValue, (0...1).contains(number) {
+                record.scrollValue = number
+                let indicators = childElements.filter { stringValue(of: $0, attribute: kAXRoleAttribute) == "AXValueIndicator" }
+                if indicators.count == 1, let indicator = indicators.first, let localFrame,
+                   let knob = resolveLocalFrame(of: indicator, windowBounds: context.windowBounds),
+                   !knob.isEmpty, !knob.isInfinite, localFrame.insetBy(dx: -1, dy: -1).contains(knob) {
+                    record.scrollThumb = knob
+                }
+            } else if role == kAXTextAreaRole as String, let text = rawValue as? String,
+                      let value = attributeValue(of: root, attribute: "AXVisibleCharacterRange", protectedText: false),
+                      CFGetTypeID(value) == AXValueGetTypeID() {
+                var range = CFRange()
+                if AXValueGetValue(value as! AXValue, .cfRange, &range) {
+                    record.visibleText = ElementRecord.visibleExcerpt(text, range: range)
+                }
+            }
+        }
+        record.controlDisabled = traits.contains("disabled")
+        record.numericValue = numericValue
+        if role == kAXCheckBoxRole as String, let state = rawValue as? NSNumber,
+           (0...2).contains(state.intValue), state.doubleValue == Double(state.intValue) {
+            record.toggleState = state.intValue
+        }
         records[index] = record
 
-        if let axIdentifier, let localFrame {
-            identifierIndex[axIdentifier] = "\(axIdentifier) -> \(index) @ \(localFrame.renderedLocalFrame)"
-        }
-
-        if let focusedElement = context.focusedElement, CFEqual(focusedElement, root) {
+        if isFocused {
+            record.mayReportFocus = context.skyDiveMode && !protectedText
             focusedSummary = lineBody
+            focusedElementIndex = index
         }
 
         if role == kAXRowRole as String, boolValue(of: root, attribute: kAXSelectedAttribute) != true {
@@ -1073,7 +1468,7 @@ private struct TreeRenderer {
         if rendersSummaryAsChildren, let genericTextSummary {
             renderSyntheticText(genericTextSummary, representedBy: root, depth: depth + 1)
             for image in summaryImageChildren {
-                render(image, depth: depth + 1, ancestors: nextAncestors)
+                render(image, depth: depth + 1, ancestors: nextAncestors, path: childPath)
             }
             return
         }
@@ -1083,7 +1478,7 @@ private struct TreeRenderer {
         }
 
         for child in childElements {
-            render(child, depth: depth + 1, ancestors: nextAncestors)
+            render(child, depth: depth + 1, ancestors: nextAncestors, path: childPath)
         }
     }
 
@@ -1146,10 +1541,11 @@ private struct TreeRenderer {
                 sourceValues = copyArray(element, attribute: attribute) ?? []
             }
 
+            if context.skyDiveMode && sourceValues.isEmpty { continue }
             let values = attribute == kAXRowsAttribute ? visibleRows(in: sourceValues, parent: element) : sourceValues
 
             for child in values {
-                if shouldSkipChild(child, of: element) {
+                if shouldSkipChild(child, of: element, role: context.skyDiveMode ? role : nil) {
                     continue
                 }
 
@@ -1223,8 +1619,8 @@ private func usesVisibleChildrenAsPrimaryRole(_ role: String?) -> Bool {
     role == kAXListRole as String
 }
 
-private func shouldSkipChild(_ child: AXUIElement, of parent: AXUIElement) -> Bool {
-    let parentRole = stringValue(of: parent, attribute: kAXRoleAttribute)
+private func shouldSkipChild(_ child: AXUIElement, of parent: AXUIElement, role: String?) -> Bool {
+    let parentRole = role ?? stringValue(of: parent, attribute: kAXRoleAttribute)
     guard parentRole == kAXMenuBarRole as String else {
         return false
     }
@@ -1240,41 +1636,32 @@ func shouldContinueRendering(
     nextIndex < limits.maxNodeCount && depth < limits.maxDepth
 }
 
-private func summarizeTraits(of element: AXUIElement) -> [String] {
+private func summarizeTraits(of element: AXUIElement, rawValue: CFTypeRef?, fields: LiveRenderAttributes?) -> [String] {
     var values: [String] = []
 
-    if boolValue(of: element, attribute: kAXSelectedAttribute) == true {
+    if boolValue(of: element, attribute: kAXSelectedAttribute, fields: fields) == true {
         values.append("selected")
     }
 
-    if boolValue(of: element, attribute: kAXExpandedAttribute) == true {
+    if boolValue(of: element, attribute: kAXExpandedAttribute, fields: fields) == true {
         values.append("expanded")
     }
 
-    if boolValue(of: element, attribute: kAXEnabledAttribute) == false {
+    if boolValue(of: element, attribute: kAXEnabledAttribute, fields: fields) == false {
         values.append("disabled")
     }
 
     if isSettable(of: element, attribute: kAXValueAttribute) {
         values.append("settable")
-    }
-
-    if let valueType = valueTypeTrait(of: element) {
-        values.append(valueType)
+        if let rawValue, let valueType = valueTypeTrait(of: element, value: rawValue) {
+            values.append(valueType)
+        }
     }
 
     return values
 }
 
-private func valueTypeTrait(of element: AXUIElement) -> String? {
-    guard isSettable(of: element, attribute: kAXValueAttribute) else {
-        return nil
-    }
-
-    guard let value = attributeValue(of: element, attribute: kAXValueAttribute) else {
-        return nil
-    }
-
+private func valueTypeTrait(of element: AXUIElement, value: CFTypeRef) -> String? {
     if CFGetTypeID(value) == CFStringGetTypeID() {
         return "string"
     }
@@ -1320,7 +1707,8 @@ private func copyActions(_ element: AXUIElement) -> [String]? {
     return actions as? [String]
 }
 
-private func attributeValue(of element: AXUIElement, attribute: String) -> CFTypeRef? {
+private func attributeValue(of element: AXUIElement, attribute: String, protectedText: Bool? = nil) -> CFTypeRef? {
+    guard AXTextPrivacy.permits(attribute, protected: protectedText ?? AXTextPrivacy.protected(element)) else { return nil }
     var value: CFTypeRef?
     let error = AXUIElementCopyAttributeValue(element, attribute as CFString, &value)
     guard error == .success else {
@@ -1330,8 +1718,8 @@ private func attributeValue(of element: AXUIElement, attribute: String) -> CFTyp
     return value
 }
 
-private func stringValue(of element: AXUIElement, attribute: String) -> String? {
-    guard let value = attributeValue(of: element, attribute: attribute) else {
+private func stringValue(of element: AXUIElement, attribute: String, fields: LiveRenderAttributes? = nil) -> String? {
+    guard let value = fields?[attribute] ?? attributeValue(of: element, attribute: attribute) else {
         return nil
     }
 
@@ -1355,8 +1743,8 @@ private func copySelectedText(_ element: AXUIElement, textLimit: SnapshotTextLim
     return sanitized.isEmpty ? nil : sanitized
 }
 
-private func boolValue(of element: AXUIElement, attribute: String) -> Bool? {
-    guard let value = attributeValue(of: element, attribute: attribute) else {
+private func boolValue(of element: AXUIElement, attribute: String, fields: LiveRenderAttributes? = nil) -> Bool? {
+    guard let value = fields?[attribute] ?? attributeValue(of: element, attribute: attribute) else {
         return nil
     }
 
@@ -1376,13 +1764,14 @@ private func isSettable(of element: AXUIElement, attribute: String) -> Bool {
 }
 
 private func sanitizedValue(of element: AXUIElement, textLimit: SnapshotTextLimit = .defaults) -> String? {
-    if let string = stringValue(of: element, attribute: kAXValueAttribute) {
+    sanitizedValue(attributeValue(of: element, attribute: kAXValueAttribute), of: element, textLimit: textLimit)
+}
+
+private func sanitizedValue(_ value: CFTypeRef?, of element: AXUIElement, textLimit: SnapshotTextLimit) -> String? {
+    guard let value else { return nil }
+    if let string = value as? String {
         let sanitized = sanitizeText(string, textLimit: textLimit)
         return sanitized.isEmpty ? nil : sanitized
-    }
-
-    guard let value = attributeValue(of: element, attribute: kAXValueAttribute) else {
-        return nil
     }
 
     if let number = value as? NSNumber {
@@ -1396,9 +1785,9 @@ private func sanitizedValue(of element: AXUIElement, textLimit: SnapshotTextLimi
     return nil
 }
 
-private func placeholderValue(of element: AXUIElement, textLimit: SnapshotTextLimit = .defaults) -> String? {
+private func placeholderValue(of element: AXUIElement, textLimit: SnapshotTextLimit, fields: LiveRenderAttributes?) -> String? {
     for attribute in ["AXPlaceholderValue", "AXPlaceholder"] {
-        if let string = stringValue(of: element, attribute: attribute) {
+        if let string = stringValue(of: element, attribute: attribute, fields: fields) {
             let sanitized = sanitizeText(string, textLimit: textLimit)
             if !sanitized.isEmpty {
                 return sanitized
@@ -1431,7 +1820,7 @@ private func numericValueRepresentsBoolean(for element: AXUIElement, value: CFTy
 }
 
 private func preferredDisplayTitle(
-    for element: AXUIElement,
+    for element: AXUIElement, fields: LiveRenderAttributes?,
     role: String,
     label: String?,
     identifier: String?,
@@ -1439,7 +1828,7 @@ private func preferredDisplayTitle(
     rowTexts: [String],
     textLimit: SnapshotTextLimit = .defaults
 ) -> String? {
-    if let title = stringValue(of: element, attribute: kAXTitleAttribute), !title.isEmpty {
+    if let title = stringValue(of: element, attribute: kAXTitleAttribute, fields: fields), !title.isEmpty {
         return sanitizeText(title, textLimit: textLimit)
     }
 
@@ -1660,20 +2049,16 @@ private func displayIdentifierSegment(for element: AXUIElement, role: String, id
     return " ID: \(identifier)"
 }
 
-private func resolveLocalFrame(of element: AXUIElement, windowBounds: CGRect?) -> CGRect? {
-    var positionValue: CFTypeRef?
-    var sizeValue: CFTypeRef?
-    let positionError = AXUIElementCopyAttributeValue(element, kAXPositionAttribute as CFString, &positionValue)
-    let sizeError = AXUIElementCopyAttributeValue(element, kAXSizeAttribute as CFString, &sizeValue)
-    guard
-        positionError == .success,
-        sizeError == .success,
-        let positionValue,
-        let sizeValue
-    else {
-        return nil
+private func resolveLocalFrame(of element: AXUIElement, windowBounds: CGRect?, fields: LiveRenderAttributes? = nil) -> CGRect? {
+    var positionValue: CFTypeRef? = fields?[kAXPositionAttribute]
+    var sizeValue: CFTypeRef? = fields?[kAXSizeAttribute]
+    if positionValue == nil || sizeValue == nil {
+        // Refresh both halves together. Never mix geometry from two reads.
+        let positionError = AXUIElementCopyAttributeValue(element, kAXPositionAttribute as CFString, &positionValue)
+        let sizeError = AXUIElementCopyAttributeValue(element, kAXSizeAttribute as CFString, &sizeValue)
+        guard positionError == .success, sizeError == .success else { return nil }
     }
-
+    guard let positionValue, let sizeValue else { return nil }
     let positionAXValue = positionValue as! AXValue
     let sizeAXValue = sizeValue as! AXValue
     var position = CGPoint.zero
@@ -2472,11 +2857,11 @@ func screenshotFrameSegment(
         windowBounds: windowBounds,
         screenshotPixelSize: screenshotPixelSize
     )
-    guard pixels.width >= 1, pixels.height >= 1 else {
+    guard pixels.width >= 1, pixels.height >= 1, let rendered = pixels.renderedLocalFrame else {
         return ""
     }
 
-    return " ScreenshotFrame: \(pixels.renderedLocalFrame)"
+    return " ScreenshotFrame: \(rendered)"
 }
 
 func compositeWindowScreenshot(base: CGImage, baseBounds: CGRect, overlay: CGImage, overlayBounds: CGRect) -> CGImage? {
@@ -2518,8 +2903,371 @@ func compositeWindowScreenshot(base: CGImage, baseBounds: CGRect, overlay: CGIma
     return context.makeImage()
 }
 
-private extension CGRect {
-    var renderedLocalFrame: String {
-        "x=\(Int(origin.x)), y=\(Int(origin.y)), w=\(Int(width)), h=\(Int(height))"
+extension CGRect {
+    // Accessibility providers can report null rectangles or sentinel coordinates.
+    // Omit those labels instead of trapping or inventing a valid click position.
+    var renderedLocalFrame: String? {
+        guard let x = Int(exactly: origin.x.rounded(.towardZero)),
+              let y = Int(exactly: origin.y.rounded(.towardZero)),
+              let w = Int(exactly: width.rounded(.towardZero)),
+              let h = Int(exactly: height.rounded(.towardZero)) else { return nil }
+        return "x=\(x), y=\(y), w=\(w), h=\(h)"
+    }
+}
+
+/// A sheet can own AXFocusedWindow while CG captures its document. Never
+/// substitute the service's window number or treat a matching PID as proof.
+enum SkyDiveSheet {
+    static func saveName(index: String, depth: Int, role: String, enabled: Bool, identifier: String?) -> String? {
+        guard depth == 2, role == kAXTextFieldRole as String, enabled, identifier == "saveAsNameTextField",
+              let i = Int(index), (0..<2500).contains(i), String(i) == index else { return nil }
+        return index
+    }
+
+    struct Link {
+        let node: AXUIElement
+        let id: CGWindowID
+        let frame: CGRect
+    }
+    case ambiguous
+    case attached([Link])
+
+    // Follow the unique sheet chain, not arbitrary windows at equal coordinates.
+    // Record every parent so a nested confirmation invalidates the outer form.
+    static func chain<Node>(root: Node, key: Node, equal: (Node, Node) -> Bool,
+                            parent: (Node) -> Node?, sheets: (Node) -> [Node]?,
+                            owned: (Node) -> Bool, id: (Node) -> CGWindowID?) -> [Node]? {
+        guard owned(root), let first = id(root), first != 0 else { return nil }
+        var nodes = [root], seen: Set<CGWindowID> = [first]
+        while let last = nodes.last, nodes.count <= 5 {
+            guard let children = sheets(last), children.count <= 1 else { return nil }
+            guard let child = children.first else {
+                return nodes.count > 1 && equal(last, key) ? nodes : nil
+            }
+            guard owned(child), let owner = parent(child), equal(last, owner),
+                  let next = id(child), next != 0, seen.insert(next).inserted else { return nil }
+            nodes.append(child)
+        }
+        return nil
+    }
+
+    static func capture(application: AXUIElement, root: AXUIElement, owner: pid_t, id: CGWindowID?,
+                        key: AXUIElement? = nil) -> SkyDiveSheet? {
+        guard let key = key ?? AXWindowIdentity.copyElement(application, attribute: kAXFocusedWindowAttribute),
+              !CFEqual(root, key), stringValue(of: key, attribute: kAXRoleAttribute) == kAXSheetRole as String
+        else { return nil }
+        guard owner > 0, let id, id != 0, AXWindowIdentity.windowID(of: root) == id,
+              let main = AXWindowIdentity.copyElement(application, attribute: kAXMainWindowAttribute), CFEqual(main, root),
+              let path = chain(root: root, key: key, equal: { CFEqual($0, $1) },
+                parent: { AXWindowIdentity.copyElement($0, attribute: kAXParentAttribute) },
+                sheets: { element in
+                    guard let children = copyArray(element, attribute: kAXChildrenAttribute) else { return nil }
+                    return children.filter { stringValue(of: $0, attribute: kAXRoleAttribute) == kAXSheetRole as String }
+                },
+                owned: { pid(of: $0) == owner }, id: AXWindowIdentity.windowID)
+        else { return .ambiguous }
+        var links = [Link]()
+        for node in path {
+            guard let number = AXWindowIdentity.windowID(of: node),
+                  let frame = resolveLocalFrame(of: node, windowBounds: nil),
+                  !frame.isEmpty, !frame.isInfinite, frame.origin.x.isFinite, frame.origin.y.isFinite
+            else { return .ambiguous }
+            links.append(Link(node: node, id: number, frame: frame))
+        }
+        guard let again = AXWindowIdentity.copyElement(application, attribute: kAXFocusedWindowAttribute),
+              CFEqual(again, key) else { return .ambiguous }
+        return .attached(links)
+    }
+
+    static func same(_ first: SkyDiveSheet?, _ second: SkyDiveSheet?) -> Bool {
+        switch (first, second) {
+        case (nil, nil): return true
+        case let (.attached(before), .attached(after)):
+            return before.count >= 2 && before.elementsEqual(after) {
+                $0.id == $1.id && $0.frame == $1.frame && CFEqual($0.node, $1.node)
+            }
+        default: return false
+        }
+    }
+
+    // AXWindow can point to the document even for controls behind the sheet.
+    // Require the actual ancestry of the destination in the innermost panel.
+    static func descends<Node>(_ node: Node, from sheet: Node, equal: (Node, Node) -> Bool,
+                               owner: (Node) -> Bool, parent: (Node) -> Node?) -> Bool {
+        var current = node
+        for _ in 0..<64 {
+            guard owner(current) else { return false }
+            if equal(current, sheet) { return true }
+            guard let next = parent(current), !equal(current, next) else { return false }
+            current = next
+        }
+        return false
+    }
+
+    func contains(_ element: AXUIElement, owner: pid_t) -> Bool {
+        guard case .attached(let path) = self, let leaf = path.last else { return false }
+        return Self.descends(element, from: leaf.node, equal: { CFEqual($0, $1) },
+            owner: { pid(of: $0) == owner },
+            parent: { AXWindowIdentity.copyElement($0, attribute: kAXParentAttribute) })
+    }
+
+    func current(in snapshot: AppSnapshot, key: AXUIElement? = nil) -> Bool {
+        let owner = snapshot.app.pid
+        guard let root = snapshot.targetWindowElement, owner > 0,
+              NSWorkspace.shared.frontmostApplication?.processIdentifier == owner,
+              Self.same(self, Self.capture(application: AXUIElementCreateApplication(owner), root: root,
+                    owner: owner, id: snapshot.targetWindowID, key: key)) else { return false }
+        return NSWorkspace.shared.frontmostApplication?.processIdentifier == owner
+    }
+
+    // Only the active, directly attached sheet can close back to this same
+    // document. Re-use the post-action snapshot, then recheck its real AX
+    // parent and focus. Absence of a sheet hint alone is not proof.
+    func dismissedAfterPress(in source: AppSnapshot, observed: AppSnapshot) -> CGWindowID? {
+        guard case .attached(let path) = self, path.count == 2,
+              Self.same(self, source.liveSheet), source.mode == .accessibility, observed.mode == .accessibility,
+              let root = source.targetWindowElement, CFEqual(root, path[0].node),
+              let current = observed.targetWindowElement, CFEqual(current, root),
+              let window = source.targetWindowID, window > 0, path[0].id == window,
+              path[1].id > 0, path[1].id != window, observed.targetWindowID == window,
+              let priorID = source.observationID, let nextID = observed.observationID,
+              !priorID.isEmpty, !nextID.isEmpty, priorID != nextID,
+              observed.liveSheet == nil, observed.relatedWindowIDs.isEmpty,
+              source.app.pid == observed.app.pid, source.app.pid > 1, pid(of: current) == source.app.pid,
+              AXWindowIdentity.windowID(of: current) == window else { return nil }
+        let owner = source.app.pid
+        let app = AXUIElementCreateApplication(owner)
+        func focused() -> Bool {
+            guard NSWorkspace.shared.frontmostApplication?.processIdentifier == owner,
+                  let main = AXWindowIdentity.copyElement(app, attribute: kAXMainWindowAttribute),
+                  let key = AXWindowIdentity.copyElement(app, attribute: kAXFocusedWindowAttribute)
+            else { return false }
+            return CFEqual(current, main) && CFEqual(current, key)
+        }
+        guard focused(), let children = copyArray(current, attribute: kAXChildrenAttribute),
+              !children.isEmpty, children.allSatisfy({ child in
+                  guard !CFEqual(child, path[1].node),
+                        let role = stringValue(of: child, attribute: kAXRoleAttribute) else { return false }
+                  return role != kAXSheetRole as String && role != "AXDialog"
+              }), focused() else { return nil }
+        return path[1].id
+    }
+
+    func require(_ element: AXUIElement?, in snapshot: AppSnapshot) throws {
+        guard let element, contains(element, owner: snapshot.app.pid), current(in: snapshot) else {
+            throw SkyDiveInputWithheld("Observe the active sheet and choose a control inside it.")
+        }
+    }
+
+    // A title relation alone is not a window boundary. Both peers must still
+    // belong to this render tree, without traversing another sheet or window.
+    static func caption<Node>(field: Node, label: Node, tree: Node, owner: pid_t,
+                              equal: (Node, Node) -> Bool, process: (Node) -> pid_t, role: (Node) -> String?,
+                              parent: (Node) -> Node?, isPrivate: (Node) -> Bool,
+                              text: (Node, Bool) -> String?, limit: SnapshotTextLimit = .defaults) -> String? {
+        func member(_ node: Node) -> Bool {
+            descends(node, from: tree, equal: equal, owner: { n in
+                guard process(n) == owner, let kind = role(n) else { return false }
+                return equal(n, tree) || (kind != "AXSheet" && kind != "AXWindow")
+            }, parent: parent)
+        }
+        guard owner > 1, !equal(label, field), role(label) == "AXStaticText",
+              member(field), member(label), !isPrivate(label), !isPrivate(field) else { return nil }
+        for useValue in [false, true] {
+            if let raw = text(label, useValue), let value = shortLabel(raw, limit) { return value }
+        }
+        return nil
+    }
+
+    static func shortLabel(_ raw: String, _ limit: SnapshotTextLimit) -> String? {
+        guard !raw.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else { return nil }
+        let value = sanitizeText(raw, textLimit: limit)
+        return !value.isEmpty && value.utf8.count <= 256 ? value : nil
+    }
+
+    /// AppKit hosts some responders in an Apple view service. The AX
+    /// elements can report the document owner's PID even when only that
+    /// service receives key events. A service never becomes an app target.
+    enum Keyboard: Equatable {
+        case document
+        case unavailable
+        case hosted(Endpoint)
+
+        struct Endpoint: Equatable {
+            let pid: pid_t
+            let started: UInt64
+            let window: CGWindowID
+        }
+
+        var receiver: pid_t? {
+            if case .hosted(let endpoint) = self { return endpoint.pid }
+            return nil
+        }
+
+        var stillRunning: Bool {
+            switch self {
+            case .document: return true
+            case .unavailable: return false
+            case .hosted(let host): return Self.start(host.pid) == host.started
+            }
+        }
+
+        // A release can run after cancellation, when a fresh focus check
+        // is deliberately skipped. Recheck the node's process and the
+        // identity of the original service even on that path.
+        func trusts(_ node: AXUIElement, owner: pid_t) -> Bool {
+            trusts(nodePID: pid(of: node), owner: owner, verify: Self.verifiedPanel)
+        }
+
+        func trusts(nodePID: pid_t, owner: pid_t, verify: (pid_t) -> UInt64?) -> Bool {
+            guard owner > 1 else { return false }
+            switch self {
+            case .unavailable: return false
+            case .document: return nodePID == owner
+            case .hosted(let endpoint):
+                guard endpoint.pid > 1, endpoint.pid != owner, endpoint.started > 0,
+                      nodePID == owner || nodePID == endpoint.pid else { return false }
+                return verify(endpoint.pid) == endpoint.started
+            }
+        }
+
+        private static func start(_ pid: pid_t) -> UInt64? {
+            var info = proc_bsdinfo()
+            let size = Int32(MemoryLayout<proc_bsdinfo>.size)
+            guard pid > 1, proc_pidinfo(pid, PROC_PIDTBSDINFO, 0, &info, size) == size,
+                  info.pbi_pid == UInt32(pid), info.pbi_uid == geteuid(),
+                  info.pbi_start_tvsec > 0, info.pbi_start_tvusec < 1_000_000 else { return nil }
+            return info.pbi_start_tvsec * 1_000_000 + info.pbi_start_tvusec
+        }
+
+        func canRelease(to destination: pid_t, owner: pid_t) -> Bool {
+            receiver == destination && trusts(nodePID: destination, owner: owner, verify: Self.verifiedPanel)
+        }
+
+        private static func verifiedPanel(_ pid: pid_t) -> UInt64? {
+            let panel = "com.apple.appkit.xpc.openAndSavePanelService"
+            guard let stamp = start(pid), let app = NSRunningApplication(processIdentifier: pid),
+                  app.bundleIdentifier == panel, let bundle = app.bundleURL?.resolvingSymlinksInPath(),
+                  bundle.path.hasPrefix("/System/Library/"), let descriptor = Bundle(url: bundle),
+                  descriptor.bundleIdentifier == panel, let binary = descriptor.executableURL?.resolvingSymlinksInPath(),
+                  binary.path.hasPrefix(bundle.path + "/Contents/MacOS/") else { return nil }
+            var bytes = [UInt8](repeating: 0, count: 4096)
+            let length = bytes.withUnsafeMutableBytes { proc_pidpath(pid, $0.baseAddress, UInt32($0.count)) }
+            guard length > 0, length < bytes.count, let path = String(bytes: bytes.prefix(Int(length)), encoding: .utf8),
+                  URL(fileURLWithPath: path).resolvingSymlinksInPath() == binary,
+                  !app.isTerminated, start(pid) == stamp else { return nil }
+            return stamp
+        }
+
+        static func accepts(owner: pid_t, peers: Set<pid_t>, endpoint: Endpoint, hierarchy: Set<CGWindowID>,
+                            field: CGWindowID?, content: Set<CGWindowID>, hostFocus: Bool, serviceFocus: Bool) -> Bool {
+            guard owner > 1, endpoint.pid > 1, endpoint.pid != owner, peers == [endpoint.pid],
+                  endpoint.started > 0, endpoint.window > 0, !hierarchy.contains(endpoint.window),
+                  hostFocus, serviceFocus else { return false }
+            if let field { return field == endpoint.window }
+            // A nested field may lack an AX window number. It must still
+            // belong directly to the key sheet, with an unambiguous view.
+            return hierarchy.count > 2 && content == [endpoint.window]
+        }
+
+        static func localReceiver(hierarchy: Set<CGWindowID>, field: CGWindowID?, content: Set<CGWindowID>) -> Keyboard {
+            guard hierarchy.count >= 2, !hierarchy.contains(0) else { return .unavailable }
+            // A missing service is not proof of a local responder. Prefer
+            // the field's own window over evidence from sibling controls.
+            if let field { return hierarchy.contains(field) ? .document : .unavailable }
+            return content.isSubset(of: hierarchy) ? .document : .unavailable
+        }
+
+        static func resolve(_ sheet: SkyDiveSheet?, pid owner: pid_t, focus: AXUIElement?) -> Keyboard {
+            guard let sheet else { return .document }
+            guard case .attached(let links) = sheet, links.count >= 2, let key = links.last else { return .unavailable }
+            var peers = Set<pid_t>(), content = Set<CGWindowID>()
+            // Inspect only the document's sheet containers. Never enumerate
+            // service processes, filenames, rows, or arbitrary peer windows.
+            var groups = links.dropFirst().map { ($0.node, 0) }, budget = 128
+            while let (node, depth) = groups.popLast() {
+                guard let children = copyArray(node, attribute: kAXChildrenAttribute),
+                      children.count <= budget else { return .unavailable }
+                budget -= children.count
+                for child in children {
+                    let childPID = pid(of: child)
+                    guard childPID > 1 else { return .unavailable }
+                    if childPID != owner {
+                        guard let parent = AXWindowIdentity.copyElement(child, attribute: kAXParentAttribute),
+                              CFEqual(parent, node) else { return .unavailable }
+                        peers.insert(childPID)
+                    }
+                    let role = stringValue(of: child, attribute: kAXRoleAttribute)
+                    if CFEqual(node, key.node), role != kAXSheetRole as String,
+                       let id = AXWindowIdentity.windowID(of: child) { content.insert(id) }
+                    if childPID == owner, depth < 2, role == kAXSplitGroupRole as String || role == kAXGroupRole as String {
+                        groups.append((child, depth + 1))
+                    }
+                }
+            }
+            let field = focus.flatMap(AXWindowIdentity.windowID)
+            let hierarchy = Set(links.map(\.id))
+            guard !peers.isEmpty else {
+                return localReceiver(hierarchy: hierarchy, field: field, content: content)
+            }
+            guard peers.count == 1, let peer = peers.first, let stamp = verifiedPanel(peer),
+                  let focus, sheet.contains(focus, owner: owner), !AXTextPrivacy.protected(focus),
+                  stringValue(of: focus, attribute: kAXRoleAttribute) == kAXTextFieldRole as String,
+                  SkyDiveFocus.hasSelfReportedFocus(focus),
+                  let appFocus = SkyDiveFocus.focusedElement(pid: owner),
+                  let peerFocus = SkyDiveFocus.focusedElement(pid: peer),
+                  let window = AXWindowIdentity.copyElement(AXUIElementCreateApplication(peer), attribute: kAXFocusedWindowAttribute),
+                  [owner, peer].contains(pid(of: window)),
+                  let number = AXWindowIdentity.windowID(of: window) else { return .unavailable }
+            if field == nil {
+                guard let parent = AXWindowIdentity.copyElement(focus, attribute: kAXParentAttribute),
+                      CFEqual(parent, key.node) else { return .unavailable }
+            }
+            let endpoint = Endpoint(pid: peer, started: stamp, window: number)
+            guard accepts(owner: owner, peers: peers, endpoint: endpoint, hierarchy: hierarchy,
+                          field: field, content: content, hostFocus: CFEqual(appFocus, focus),
+                          serviceFocus: CFEqual(peerFocus, focus)),
+                  start(peer) == stamp else { return .unavailable }
+            return .hosted(endpoint)
+        }
+
+        // An ordinary tap may open or dismiss one child sheet before its
+        // key-up. No other change of responder qualifies. The destination
+        // remains the original service instance, never the new window's PID.
+        static func adjacent<Node>(_ before: [Node], _ after: [Node], equal: (Node, Node) -> Bool) -> Bool {
+            let n = min(before.count, after.count)
+            guard n >= 2, n < 5, abs(before.count - after.count) == 1 else { return false }
+            return zip(before, after).allSatisfy(equal)
+        }
+
+        func sameService(as other: Self, owner: pid_t) -> Bool {
+            guard case .hosted(let old) = self, case .hosted(let next) = other,
+                  owner > 1, old.pid > 1, old.pid != owner, old.pid == next.pid,
+                  old.started > 0, old.started == next.started, old.window > 0, next.window > 0
+            else { return false }
+            return true
+        }
+
+        func permitsSheetRelease(_ snapshot: AppSnapshot) -> Bool {
+            let owner = snapshot.app.pid
+            guard case .hosted = self, stillRunning, case .attached(let from) = snapshot.liveSheet,
+                  let root = snapshot.targetWindowElement, let id = snapshot.targetWindowID,
+                  NSWorkspace.shared.frontmostApplication?.processIdentifier == owner,
+                  let current = SkyDiveSheet.capture(application: AXUIElementCreateApplication(owner),
+                      root: root, owner: owner, id: id), case .attached(let to) = current,
+                  Self.adjacent(from, to, equal: {
+                      $0.id == $1.id && $0.frame == $1.frame && CFEqual($0.node, $1.node)
+                  }),
+                  let focus = SkyDiveFocus.focusedElement(pid: owner),
+                  sameService(as: Self.resolve(current, pid: owner, focus: focus), owner: owner),
+                  current.current(in: snapshot), stillRunning else { return false }
+            return true
+        }
+
+        func requireCurrent(_ snapshot: AppSnapshot) throws {
+            guard snapshot.liveSheet != nil else { return }
+            guard stillRunning, self == Self.resolve(snapshot.liveSheet, pid: snapshot.app.pid, focus: snapshot.focusedElement)
+            else { throw SkyDiveInputWithheld("The active sheet's keyboard receiver changed.") }
+        }
     }
 }

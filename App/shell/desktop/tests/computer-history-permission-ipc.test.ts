@@ -63,6 +63,8 @@ function loadPermissionIpc(platform: NodeJS.Platform) {
     mainVariable("shouldRelaunchAfterQuitCleanup"),
     mainVariable("hasCapturedMacPermissionRestart"),
     mainVariable("MACOS_PERMISSION_RELAUNCH_ARG"),
+    mainVariable("sourceSession"),
+    mainVariable("launchSession"),
     permissionIpcStatements("registerIpcHandlers", "handle"),
     mainFunction("relaunchAfterQuitCleanupIfRequested").getText(mainAst),
     `return {
@@ -103,7 +105,7 @@ function loadPermissionIpc(platform: NodeJS.Platform) {
       if (specifier === "electron") return electron;
       throw new Error(`Unexpected preload dependency: ${specifier}`);
     },
-    module, module.exports, { platform },
+    module, module.exports, { platform, argv: ["Memmy"] },
   );
   if (!api) throw new Error("Preload did not expose the Memmy API");
   return { api, app, deferred, handlers, createSessionId, ipcRenderer, stopComputerUseAgentForPermissionRestart, warn,
@@ -111,6 +113,34 @@ function loadPermissionIpc(platform: NodeJS.Platform) {
 }
 
 describe("Computer History permission IPC", () => {
+  it("requests device control without demanding all apps and reads SideDive scope without changing History", async () => {
+    const binary = "/Applications/Memmy.app/Contents/MacOS/MemmyComputerUse";
+    const helper = "/Applications/Memmy.app";
+    const limited = JSON.stringify({ accessibility: true, allApplications: false, postEventAccess: false, screenRecording: true });
+    const full = JSON.stringify({ accessibility: true, allApplications: true, postEventAccess: true, screenRecording: true });
+    const guide = vi.fn(async (reason: string, _: unknown, controls: GuideControls) => {
+      expect(reason).toBe("accessibility");
+      expect(controls.skyDiveControl).toBe(true);
+      expect(await controls.observe!()).toMatchObject({ accessibility: "granted", controlStatus: "limited" });
+      expect(await controls.check()).toMatchObject({ accessibility: "granted" });
+      return true;
+    });
+    const run = vi.fn().mockResolvedValueOnce({ stdout: limited }).mockResolvedValueOnce({ stdout: limited })
+      .mockResolvedValueOnce({ stdout: full });
+    const body = ts.transpileModule(mainFunction("guideMemmySystemPermission").getText(mainAst), {
+      compilerOptions: { target: ts.ScriptTarget.ES2022 },
+    }).outputText;
+    const open = Function("memmyPermissionOnboarding", "resolveComputerUseBinary", "computerUseApp", "app", "process",
+      "runHelperCommand", "memmyPermissionSnapshot", body + "\nreturn guideMemmySystemPermission;")(
+        { guide }, async () => binary, () => helper, { isPackaged: true }, { env: {} }, run, memmyPermissionSnapshot,
+      );
+    await expect(open("skyDiveControl")).resolves.toBe(true);
+    const check = ["sky-dive-permissions"];
+    expect(run.mock.calls).toEqual([[binary, ["sky-dive-permissions", "--request-accessibility"]], [binary, check], [binary, check]]);
+    expect(memmyPermissionSnapshot(limited).accessibility).toBe("granted");
+    expect(memmyPermissionSnapshot(limited).controlStatus).toBeUndefined();
+  });
+
   it("observes the native permission flags while the settings guide is open", async () => {
     const binary = "/Applications/Memmy.app/Contents/Resources/Memmy Computer Use.app/Contents/MacOS/MemmyComputerUse";
     const helper = "/Applications/Memmy.app/Contents/Resources/Memmy Computer Use.app";

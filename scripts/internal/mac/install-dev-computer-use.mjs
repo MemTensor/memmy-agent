@@ -1,12 +1,11 @@
 import fs from 'node:fs';
-import os from 'node:os';
 import path from 'node:path';
 import { execFileSync } from 'node:child_process';
 import { fileURLToPath } from 'node:url';
+import { sourceHelperDirectory } from './memmy-dev-app.mjs';
 import { MEMMY_COMPUTER_USE_APP, MEMMY_COMPUTER_USE_LEGACY_BUNDLE_ID, bundleManifest, verifyMemmyComputerUse } from './verify-memmy-computer-use.mjs';
 
 const executableRelativePath = 'Contents/MacOS/MemmyComputerUse';
-const lsregister = '/System/Library/Frameworks/CoreServices.framework/Frameworks/LaunchServices.framework/Support/lsregister';
 const run = (command, args) => execFileSync(command, args, { encoding: 'utf8', stdio: ['ignore', 'pipe', 'pipe'] });
 const defaultSource = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '../../../App/native-computer-use/dist', MEMMY_COMPUTER_USE_APP);
 
@@ -64,9 +63,9 @@ function acquireLock(lock) {
   }
 }
 
-/** Keep one stable development path so macOS grants target Memmy's own helper. */
-export function installDevComputerUse({ sourceApp = defaultSource, destinationRoot = path.join(os.homedir(), 'Applications', 'Memmy Development'),
-  register = app => run(lsregister, ['-f', app]), log = message => process.stderr.write(`${message}\n`),
+/** Keep the source helper at a stable path. The development Memmy.app owns consent. */
+export function installDevComputerUse({ sourceApp = defaultSource, destinationRoot = sourceHelperDirectory,
+  register, log = message => process.stderr.write(`${message}\n`),
   stopDevAgents = false, snapshot = readProcesses, signal = process.kill } = {}) {
   if (process.platform !== 'darwin') throw new Error('The development Computer Use helper requires macOS');
   const source = path.resolve(sourceApp), destination = path.resolve(destinationRoot, MEMMY_COMPUTER_USE_APP);
@@ -76,7 +75,7 @@ export function installDevComputerUse({ sourceApp = defaultSource, destinationRo
   });
   verify(source);
   const expected = JSON.stringify(bundleManifest(source));
-  fs.mkdirSync(destinationRoot, { recursive: true });
+  fs.mkdirSync(destinationRoot, { recursive: true, mode: 0o700 });
   const lock = path.join(destinationRoot, '.ocu-install.lock');
   acquireLock(lock);
   let staging;
@@ -96,7 +95,9 @@ export function installDevComputerUse({ sourceApp = defaultSource, destinationRo
       catch (error) { if (fs.existsSync(backup)) fs.renameSync(backup, destination); throw error; }
       log(`Installed Memmy Computer Use at ${destination}`);
     }
-    register(destination);
+    // LaunchServices starts Memmy itself. Its private child does not need
+    // a separate entry in the user's Applications folder or app picker.
+    register?.(destination);
     return executable;
   } finally {
     if (staging) fs.rmSync(staging, { recursive: true, force: true });

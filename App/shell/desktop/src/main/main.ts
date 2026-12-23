@@ -6,6 +6,7 @@ import {
 } from "./mac-update-session.js";
 import { createDesktopScreenCapture } from './desktop-screen-capture.js';
 import { compareVersionSegments, parseUpdatePackageVersion } from './version-compare.js';
+import { MemmySkyDive } from './sky-dive-memmy/service.js';
 import { captureMemmyScreen, computerUseApp, memmyPermissionSnapshot, resolveComputerUseBinary, runHelperCommand } from './memmy-screen-permission.js';
 import { desktopSaveFileName } from './save-file-name.js';
 import { saveCreditsCsv } from './credits-export.js';
@@ -43,7 +44,7 @@ import { isMacPermissionSystemQuit, isMacSystemSessionQuit, MacPermissionRestart
   MACOS_PERMISSION_SETTINGS_DEEPLINKS, openMacPermissionSettingsFromRenderer,
   type MacPermissionQuitContext } from './mac-permission-quit.js';
 import { NativeAppAllowAll, nativeAppAccessDecision } from './native-app-allow-all.js';
-import { isComputerUsePermissionPanelFocused, showComputerUsePermissionPanel } from './computer-use-permission-panel.js';
+import { isComputerUsePermissionPanelFocused, permissionDragTarget, showComputerUsePermissionPanel } from './computer-use-permission-panel.js';
 import { createHttpMemmyAgentAdminClient, createLocalBackend, loadCloudServiceEnv, syncRuntimeConfigForStartup, trackAnalyticsEvent, type BootstrapScenario, type LocalBackend } from "@memmy/backend";
 import { BROWSER_NATIVE_ALLOW_ALL_FILE_ENV, CreditsUsageExportQuerySchema, browserUsePatternMatches, parseBrowserTaskSitePermission, resolveCloudServiceBaseUrl,
   type BrowserAllowAllState, type BrowserUseCapability, type BrowserUseSiteRule,
@@ -66,13 +67,14 @@ import type {
   DesktopUpdateMode,
   MicrophoneAccessStatus
 } from "@memmy/desktop-interface";
+import { resolveDisplayLanguage } from "@memmy/desktop-interface";
 import { app, BrowserWindow, clipboard, dialog, ipcMain, Menu, nativeImage, nativeTheme, Notification, powerMonitor, powerSaveBlocker, screen, session, shell, systemPreferences, Tray, type Event as ElectronEvent, type FileFilter, type IpcMainEvent, type MenuItemConstructorOptions, type Rectangle, type WebContents } from "electron";
 import { execFileSync, spawn, spawnSync } from "node:child_process";
 import { createRequire } from "node:module";
 import { randomUUID } from "node:crypto";
-import { constants as fsConstants, existsSync, readFileSync } from "node:fs";
+import { constants as fsConstants, existsSync, readFileSync, writeFileSync } from "node:fs";
 import { access, appendFile, chmod, copyFile, lstat, mkdir, open, readFile, readdir, rename, rm, stat, symlink, unlink, writeFile } from "node:fs/promises";
-import { homedir } from "node:os";
+import { homedir, tmpdir } from "node:os";
 import { basename, dirname, extname, isAbsolute, join, relative, resolve, sep } from "node:path";
 import {
   fullWindowOptions,
@@ -86,6 +88,7 @@ import {
   resolveBootWindowMode,
   resolvePetWindowBounds,
   resolvePetWindowDragAnchor,
+  DEV_RENDERER_URL,
   resolveRendererUrl as resolveDesktopRendererUrl,
   type DesktopWindowMode,
   type RendererRouteTarget,
@@ -192,6 +195,27 @@ let memmyPermissionOnboarding: ReturnType<typeof createComputerUseOnboarding> | 
 let pipScreenPermissionGuide: ReturnType<typeof createComputerUsePIPScreenPermissionGuide> | null = null;
 let petWindow: BrowserWindow | null = null;
 let localBackend: LocalBackend | null = null;
+let skyDive: MemmySkyDive | null = null;
+async function startSkyDive(backend: LocalBackend | null) {
+  if (process.platform !== "darwin" || !backend?.skyDive || skyDive) return;
+  const binary = await resolveComputerUseBinary(app.isPackaged, process.resourcesPath, process.env.MEMMY_DEV_COMPUTER_USE_BINARY);
+  if (isQuitting) return;
+  skyDive = new MemmySkyDive({
+    userData: app.getPath("userData"), backend: backend.skyDive, binary,
+    manageControlPermissions: () => guideMemmySystemPermission("skyDiveControl"),
+    microphone: getMicrophoneAccessStatus,
+    language: () => resolveDisplayLanguage(backend.getAppSettings().language, resolveDefaultDesktopDisplayLanguage()),
+    hostWindow: () => mainWindow && !mainWindow.isDestroyed() && mainWindow.isVisible() && !mainWindow.isMinimized()
+      ? mainWindow.getMediaSourceId() : undefined,
+    captureChanged: status => {
+      if (mainWindow && !mainWindow.isDestroyed() && !mainWindow.webContents.isDestroyed())
+        mainWindow.webContents.send("memmy:sky-dive:capture-status", status);
+    },
+    trusted: (event) => !!mainWindow && !mainWindow.isDestroyed() &&
+      event.sender === mainWindow.webContents && event.senderFrame === mainWindow.webContents.mainFrame,
+  });
+  void skyDive.restore();
+}
 let menuBarTray: Tray | null = null;
 let historyTrayIndicatorEnabled = false;
 let historyTrayRecording = false;
@@ -493,16 +517,32 @@ interface DiagnosticsReportExportSuccess {
 type DiagnosticsReportExportResult = { canceled: true } | DiagnosticsReportExportSuccess;
 
 configureAppIdentity();
+// A foreground source run belongs to its dev-start terminal, even though
+// LaunchServices is the parent process. Packaged builds never use this path.
+const sourceSession = !app.isPackaged && process.platform === "darwin" && process.env.MEMMY_DEV_LAUNCH_SESSION;
+const launchSession = sourceSession && dirname(sourceSession) === resolve(tmpdir()) &&
+  /^memmy-desktop-[a-zA-Z0-9]{6}$/.test(basename(sourceSession)) ? sourceSession : undefined;
+if (launchSession) {
+  const timer = setInterval(() => {
+    if (existsSync(launchSession)) return;
+    clearInterval(timer);
+    app.quit();
+  }, 750);
+  timer.unref();
+}
 
 /**
  * Starts the loopback renderer server used by packaged builds.
  */
 async function startPackagedRendererServerIfNeeded(): Promise<void> {
-  if (!app.isPackaged || packagedRendererServer) {
+  // The isolated profile can also run against the workspace Vite server.
+  // The standalone command still serves its built renderer without Vite.
+  const useVite = !app.isPackaged && (!isLocalSkyDive() || process.env.MEMMY_RENDERER_URL === DEV_RENDERER_URL);
+  if (useVite || packagedRendererServer) {
     return;
   }
 
-  const rendererRoot = join(import.meta.dirname, "../renderer");
+  const rendererRoot = isLocalSkyDive() ? resolve(import.meta.dirname, "../../../../frontend/desktop/dist") : join(import.meta.dirname, "../renderer");
   packagedRendererServer = await startPackagedRendererStaticServer({ rootDirectory: rendererRoot });
   packagedRendererBaseUrl = packagedRendererServer.baseUrl;
 }
@@ -836,7 +876,7 @@ async function boot(): Promise<void> {
           const token = macPermissionRestartIntent.begin();
           return approved => macPermissionRestartIntent.finish(token, approved);
         },
-        copyPath: value => clipboard.writeText(value),
+        copyPath: value => clipboard.writeText(permissionDragTarget(value)),
         reportError: error => console.warn('[computer-use] Permission guide failed:', error),
       })),
       } : {}),
@@ -913,6 +953,8 @@ async function boot(): Promise<void> {
         isCanceled: () => isQuitting
       }) || isQuitting) return;
     }
+    await startSkyDive(localBackend);
+    if (isQuitting) return;
     bootStage = "renderer";
     void writePackagedStartupLog(`boot:stage:${JSON.stringify({ stage: bootStage, elapsedMs: Date.now() - bootStartedAt })}`);
     const initialWindow = createInitialWindow();
@@ -1518,9 +1560,10 @@ function showPackagedStartupError(error: unknown): void {
 
   const message = formatStartupError(error);
   const truncatedMessage = message.length > 4000 ? `${message.slice(0, 4000)}\n...` : message;
+  const chinese = resolveCurrentStartupSplashLanguage() === "zh-CN";
   dialog.showErrorBox(
-    "Memmy 启动失败",
-    `${truncatedMessage}\n\n启动日志：${startupLogPath()}`
+    chinese ? "Memmy 启动失败" : "Memmy could not start",
+    `${truncatedMessage}\n\n${chinese ? "启动日志：" : "Startup log: "}${startupLogPath()}`
   );
 }
 
@@ -1673,12 +1716,21 @@ function resolveShowItemInFolderPath(filePath: string): string | null {
  * Registers the IPC handlers the renderer uses to read the runtime config.
  * @returns Nothing.
  */
-async function guideMemmySystemPermission(permission: "accessibility" | "inputMonitoring" | "screenRecording",
+async function guideMemmySystemPermission(request: "accessibility" | "inputMonitoring" | "screenRecording" | "skyDiveControl" | "skyDiveScreen",
   readHostScreenGranted?: () => boolean): Promise<boolean> {
+  const skyDiveControl = request === "skyDiveControl";
+  const permission = skyDiveControl ? "accessibility" : request === "skyDiveScreen" ? "screenRecording" : request;
   const onboarding = memmyPermissionOnboarding;
   const binary = await resolveComputerUseBinary(app.isPackaged, process.resourcesPath, process.env.MEMMY_DEV_COMPUTER_USE_BINARY);
   const helper = binary ? computerUseApp(binary) : null;
   if (!onboarding || !helper || !binary) return false;
+  // Request through the same helper the guide is about to show. On newer
+  // macOS versions this makes the helper available under Recently Requested.
+  const args = skyDiveControl || permission === "screenRecording"
+    ? ["sky-dive-permissions"] : ["__memmy-history", "--permissions"];
+  // Only the user-initiated SideDive request may ask for all applications.
+  // The helper selects the scope for its own macOS version.
+  if (permission === "accessibility") await runHelperCommand(binary, [...args, "--request-accessibility"]);
   const reason = permission === "screenRecording" ? "screenCaptureUnavailable" : permission;
   // Read flags while Settings retains focus so enabling a switch can finish
   // this guide without requiring the user to close it first.
@@ -1687,9 +1739,11 @@ async function guideMemmySystemPermission(permission: "accessibility" | "inputMo
       try { return { accessibility: 'unknown', screenRecording: readHostScreenGranted() ? 'granted' : 'required' }; }
       catch { return { accessibility: 'unknown', screenRecording: 'unknown', failure: 'unavailable' }; }
     }
-    return memmyPermissionSnapshot((await runHelperCommand(binary, ["__memmy-history", "--permissions"])).stdout);
+    return memmyPermissionSnapshot((await runHelperCommand(binary, args)).stdout, skyDiveControl);
   };
   return onboarding.guide(reason, helper, {
+    skyDiveControl,
+    skyDiveScreen: request === "skyDiveScreen",
     signal: AbortSignal.timeout(120_000),
     canContinue: false,
     check: readPermissions,
@@ -1910,7 +1964,12 @@ function registerIpcHandlers(): void {
 
   ipcMain.handle("memmy:guide-memmy-permission", async (event, permission: unknown) => {
     if (!mainWindow || mainWindow.isDestroyed() || BrowserWindow.fromWebContents(event.sender) !== mainWindow) return false;
-    if (permission !== "accessibility" && permission !== "inputMonitoring" && permission !== "screenRecording") return false;
+    if (permission === "manageDeviceControl" && process.platform === "darwin") {
+      await shell.openExternal("x-apple.systempreferences:com.apple.preference.security?Privacy_Accessibility");
+      return true;
+    }
+    if (permission !== "accessibility" && permission !== "inputMonitoring" && permission !== "screenRecording"
+      && permission !== "skyDiveControl" && permission !== "skyDiveScreen") return false;
     return guideMemmySystemPermission(permission);
   });
 
@@ -2674,10 +2733,10 @@ function resolveWindowsUpdatePromptLanguageFromAppSettings(): WindowsUpdatePromp
 /**
  * Display language used before the app settings are available.
  *
- * @returns The default display language of the current edition.
+ * @returns The supported UI language for the first system language preference.
  */
 function resolveDefaultDesktopDisplayLanguage(): StartupSplashLanguage {
-  return resolveCurrentDesktopEdition() === "intl" ? "en-US" : "zh-CN";
+  return resolveDisplayLanguage(undefined, app.getPreferredSystemLanguages()[0]);
 }
 
 /**
@@ -4457,10 +4516,10 @@ function showUpdateInstallSplashWindow(version?: string): void {
     () => closeSplashWindow("update-timeout"));
 }
 
-function resolveCurrentStartupSplashLanguage(): StartupSplashLanguage {
+function resolveCurrentStartupSplashLanguage(systemLanguage = resolveDefaultDesktopDisplayLanguage()): StartupSplashLanguage {
   return resolveStartupSplashLanguage(
     join(app.getPath("userData"), "app.sqlite"),
-    resolveDefaultDesktopDisplayLanguage()
+    systemLanguage
   );
 }
 
@@ -5855,7 +5914,12 @@ function flushPendingInviteCodes(target: WebContents): void {
  * <p>打包后由 electron-builder 写进 Info.plist / 注册表；开发态要手动指到 Electron 本体与本次入口，
  * 否则浏览器唤起的是另一个 Electron 应用。</p>
  */
+function isLocalSkyDive(): boolean {
+  return !app.isPackaged && process.env.MEMMY_SKY_DIVE_LOCAL === "1" && !!process.env.MEMMY_DEV_PROFILE_DIR;
+}
+
 function registerInviteProtocolClient(): void {
+  if (isLocalSkyDive() || localTestProfile) return;
   try {
     if (app.isPackaged) {
       app.setAsDefaultProtocolClient(INVITE_LINK_SCHEME);
@@ -6050,13 +6114,20 @@ function configurePetWindowPriority(targetWindow: BrowserWindow): void {
  * @returns The BrowserWindow webPreferences configuration.
  */
 function createWebPreferences() {
+  const systemDisplayLanguage = resolveDefaultDesktopDisplayLanguage();
+  const initialDisplayLanguage = resolveCurrentStartupSplashLanguage(systemDisplayLanguage);
+  const additionalArguments = [
+    `--memmy-system-display-language=${systemDisplayLanguage}`,
+    `--memmy-initial-display-language=${initialDisplayLanguage}`
+  ];
   return {
     // preload: path to the CommonJS preload file, responsible for exposing the controlled IPC bridge.
     preload: join(import.meta.dirname, "../preload/preload.cjs"),
     // contextIsolation: isolates the web page context from the Electron preload context.
     contextIsolation: true,
     // nodeIntegration: forbids the renderer from directly accessing Node.js APIs.
-    nodeIntegration: false
+    nodeIntegration: false,
+    additionalArguments
   } as const;
 }
 
@@ -6159,7 +6230,8 @@ function attachRendererShortcutGuards(targetWindow: BrowserWindow): void {
  */
 function resolveRendererUrl(mode: DesktopWindowMode, target: RendererRouteTarget | null = null): string {
   return resolveDesktopRendererUrl({
-    explicitUrl: process.env.MEMMY_RENDERER_URL,
+    explicitUrl: isLocalSkyDive() && packagedRendererBaseUrl
+      ? packagedRendererBaseUrl + "/index.html" : process.env.MEMMY_RENDERER_URL,
     isPackaged: app.isPackaged,
     mainDir: import.meta.dirname,
     mode,
@@ -6383,7 +6455,7 @@ function attachShellRendererRecovery(targetWindow: BrowserWindow, mode: DesktopW
     },
     reload: () => targetWindow.loadURL(rendererRecoveryUrl(targetWindow.webContents.getURL(), resolveRendererUrl(mode))),
     showRecoveryDialog: async () => {
-      const chinese = app.getLocale().toLowerCase().startsWith("zh");
+      const chinese = resolveCurrentStartupSplashLanguage() === "zh-CN";
       const result = await dialog.showMessageBox(targetWindow, {
         type: "error", title: "Memmy",
         message: chinese ? "界面暂时无法显示" : "The Memmy interface is unavailable",
@@ -6661,6 +6733,13 @@ function relaunchAfterQuitCleanupIfRequested(): void {
     return;
   }
   void writePackagedStartupLog("quit:relaunching-after-cleanup");
+  if (launchSession) {
+    try {
+      writeFileSync(join(launchSession, "restart"), hasCapturedMacPermissionRestart ? "permission" : "reopen",
+        { mode: 0o600, flag: "wx" });
+    } catch { /* The source terminal is already gone. */ }
+    return;
+  }
   // Do not let a later ordinary relaunch inherit this one-process permission marker.
   const args = process.argv.slice(1).filter(arg => arg !== MACOS_PERMISSION_RELAUNCH_ARG);
   if (process.platform === 'darwin' && hasCapturedMacPermissionRestart) args.push(MACOS_PERMISSION_RELAUNCH_ARG);
@@ -6808,6 +6887,9 @@ async function cleanupBeforeQuit(): Promise<void> {
   const services = runtimeServices;
   runtimeServices = null;
   memoryServiceControl = null;
+  let recordingDrain: Promise<void> | undefined;
+  try { recordingDrain = skyDive?.dispose(); } catch { console.warn("[sky-dive] Could not finish cleanup"); }
+  skyDive = null;
   const backend = localBackend;
   localBackend = null;
   browserWebviewDownloads?.dispose();
@@ -6828,6 +6910,7 @@ async function cleanupBeforeQuit(): Promise<void> {
     });
   } finally {
     await nativeAgentShutdown;
+    await recordingDrain;
   }
   browserSidebarBridge?.dispose();
   browserSidebarBridge = null;
@@ -6842,6 +6925,7 @@ async function cleanupBeforeQuit(): Promise<void> {
 }
 
 function readStopMemoryServiceOnExitSetting(): boolean {
+  if (isLocalSkyDive()) return true;
   try {
     // Windows updates and reboot handoffs cannot safely leave a detached
     // Memmy.exe memory-service behind: it shares the app executable and can

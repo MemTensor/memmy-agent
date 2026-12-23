@@ -280,6 +280,189 @@ final class OpenComputerUseKitTests: XCTestCase {
         XCTAssertEqual(size.height, 24)
     }
 
+    func testLiveWindowPNGSkipsUnneededFullSizeEncodingOnlyWhenReducing() throws {
+        let image = try makeSolidTestImage(width: 640, height: 480)
+        for live in [false, true] {
+            var calls: [Int] = []
+            let result = boundedScreenshotPNGData(for: image, maxDimension: 320, liveWindow: live) { frame in
+                calls.append(frame.width)
+                return Data([7])
+            }
+            XCTAssertEqual(result, Data([7]))
+            XCTAssertEqual(calls, live ? [320] : [640, 320])
+        }
+        for limit: CGFloat in [640, 800, 80] {
+            var calls: [Int] = []
+            _ = boundedScreenshotPNGData(for: image, maxDimension: limit, liveWindow: true) { frame in
+                calls.append(frame.width)
+                return Data([1])
+            }
+            XCTAssertEqual(calls, [640])
+        }
+    }
+
+    func testLiveWindowPNGUsesTheSameOriginalOnInitialResizeFailure() throws {
+        let image = try makeSolidTestImage(width: 640, height: 480)
+        for fallback in [Data([13]), nil] {
+            var calls: [Int] = []
+            let result = boundedScreenshotPNGData(for: image, maxDimension: 320, liveWindow: true) { frame in
+                calls.append(frame.width)
+                return frame.width == 640 ? fallback : nil
+            }
+            XCTAssertEqual(calls, [320, 640])
+            XCTAssertEqual(result, fallback)
+        }
+    }
+
+    func testLiveWindowPNGPreservesBestSmallerEncodingOnLaterFailure() throws {
+        let image = try makeSolidTestImage(width: 640, height: 480)
+        var calls: [Int] = []
+        let result = boundedScreenshotPNGData(for: image, maxBytes: 1, maxDimension: 320, liveWindow: true) { frame in
+            calls.append(frame.width)
+            return frame.width == 320 ? Data([1, 2]) : nil
+        }
+        XCTAssertEqual(result, Data([1, 2]))
+        XCTAssertEqual(calls, [320, 272])
+    }
+
+    func testLiveWindowPNGMatchesOrdinaryEncodingByteForByte() throws {
+        for image in [try makeNoisyTestImage(width: 800, height: 600), try makeSolidTestImage(width: 32, height: 24)] {
+            for limit in [1, 50_000, 1_000_000] {
+                let ordinary = try XCTUnwrap(boundedScreenshotPNGData(for: image, maxBytes: limit, maxDimension: 320))
+                let live = try XCTUnwrap(boundedScreenshotPNGData(for: image, maxBytes: limit, maxDimension: 320, liveWindow: true))
+                XCTAssertEqual(ordinary, live)
+            }
+        }
+    }
+
+    func testLiveRenderBatchIsScopedToOneNodeAndOnlyDisplayAttributes() throws {
+        var enabled = true
+        var calls = 0
+        let expected = [
+            kAXDescriptionAttribute, kAXHelpAttribute, kAXIdentifierAttribute,
+            kAXSelectedAttribute, kAXExpandedAttribute, kAXEnabledAttribute,
+            "AXPlaceholderValue", kAXPositionAttribute, kAXSizeAttribute, kAXTitleAttribute,
+        ]
+        for index in [1, 2] {
+            let fields = try XCTUnwrap(LiveRenderAttributes.read(enabled: &enabled) { names in
+                calls += 1
+                XCTAssertEqual(names, expected)
+                XCTAssertTrue(names.allSatisfy { AXTextPrivacy.permits($0, protected: true) })
+                return names.map { name in
+                    switch name {
+                    case kAXSelectedAttribute, kAXExpandedAttribute, kAXEnabledAttribute:
+                        return NSNumber(value: index == 1)
+                    case kAXPositionAttribute:
+                        var point = CGPoint(x: index, y: 4)
+                        return AXValueCreate(.cgPoint, &point)!
+                    case kAXSizeAttribute:
+                        var size = CGSize(width: 100, height: 20)
+                        return AXValueCreate(.cgSize, &size)!
+                    default:
+                        return "\(name)-\(index)" as NSString
+                    }
+                }
+            })
+            XCTAssertEqual(fields[kAXTitleAttribute] as? String, "AXTitle-\(index)")
+            XCTAssertEqual(fields[kAXIdentifierAttribute] as? String, "AXIdentifier-\(index)")
+            XCTAssertEqual(fields[kAXEnabledAttribute] as? Bool, index == 1)
+            XCTAssertEqual(fields[kAXSelectedAttribute] as? Bool, index == 1)
+            XCTAssertNotNil(fields[kAXPositionAttribute])
+            XCTAssertNotNil(fields[kAXSizeAttribute])
+            for key in [kAXRoleAttribute, kAXSubroleAttribute, kAXValueAttribute, kAXSelectedTextAttribute,
+                        kAXSelectedTextRangeAttribute, kAXFocusedAttribute, kAXChildrenAttribute] {
+                XCTAssertNil(fields[key])
+            }
+        }
+        XCTAssertEqual(calls, 2)
+    }
+
+    func testLiveRenderBatchKeepsFalseAndFallsBackForIndividualAXErrors() throws {
+        var enabled = true
+        let fields = try XCTUnwrap(LiveRenderAttributes.read(enabled: &enabled) { names in
+            names.map { name in
+                switch name {
+                case kAXEnabledAttribute: return NSNumber(value: false)
+                case kAXTitleAttribute: return "Example" as NSString
+                case kAXSelectedAttribute: return "yes" as NSString
+                case kAXIdentifierAttribute: return NSNumber(value: 1)
+                case kAXPositionAttribute:
+                    var status = AXError.attributeUnsupported
+                    return AXValueCreate(.axError, &status)!
+                case kAXSizeAttribute:
+                    var point = CGPoint(x: 3, y: 4)
+                    return AXValueCreate(.cgPoint, &point)!
+                default: return NSNull()
+                }
+            }
+        })
+        XCTAssertTrue(enabled)
+        XCTAssertEqual(fields[kAXEnabledAttribute] as? Bool, false)
+        XCTAssertEqual(fields[kAXTitleAttribute] as? String, "Example")
+        for key in [kAXIdentifierAttribute, kAXSelectedAttribute, kAXExpandedAttribute, kAXDescriptionAttribute,
+                    kAXPositionAttribute, kAXSizeAttribute] {
+            XCTAssertNil(fields[key])
+        }
+    }
+
+    func testLiveRenderBatchDisablesFurtherAttemptsForThisRendererOnFailure() {
+        for result in 0...3 {
+            var enabled = true
+            var attempts = 0
+            for _ in 0..<4 {
+                let fields = LiveRenderAttributes.read(enabled: &enabled) { names in
+                    attempts += 1
+                    switch result {
+                    case 0: return nil
+                    case 1: return ["short" as NSString]
+                    case 2: return Array(repeating: NSNull(), count: names.count + 1)
+                    default: return Array(repeating: NSNull(), count: names.count)
+                    }
+                }
+                XCTAssertNil(fields?[kAXEnabledAttribute])
+                XCTAssertNil(fields?[kAXTitleAttribute])
+            }
+            XCTAssertFalse(enabled)
+            XCTAssertEqual(attempts, 1)
+        }
+    }
+
+    func testLiveRenderBatchDoesNotRunInAnOrdinarySnapshot() {
+        var enabled = false
+        let result = LiveRenderAttributes.read(enabled: &enabled) { _ in
+            XCTFail("Non-live reads must remain scalar")
+            return nil
+        }
+        XCTAssertNil(result)
+    }
+
+    func testLiveWebPathCountsFromTheFirstWebArea() {
+        let path = LiveWebPath.outside.child(of: kAXWindowRole, live: true)
+        XCTAssertEqual(path, .outside)
+        let first = path.child(of: "AXWebArea", live: true)
+        let nested = first.child(of: kAXGroupRole, live: true).child(of: "AXWebArea", live: true)
+        XCTAssertEqual(first, .inside(1))
+        XCTAssertEqual(nested, .inside(3))
+        XCTAssertEqual(nested.depth(for: kAXStaticTextRole, passive: true) { XCTFail(); return nil }, 3)
+        XCTAssertNil(path.depth(for: kAXImageRole, passive: true) { XCTFail(); return 1 })
+    }
+
+    func testLiveWebPathRechecksUnresolvedAndInteractiveElements() {
+        let path = LiveWebPath.outside
+        var reads = 0
+        func read() -> Int? { reads += 1; return 7 }
+        for role in [kAXButtonRole, kAXMenuBarItemRole, kAXTextAreaRole, kAXTextFieldRole, "AXWebArea"] {
+            XCTAssertEqual(path.depth(for: role, passive: true, read: read), 7)
+        }
+        XCTAssertEqual(path.depth(for: kAXStaticTextRole, passive: false, read: read), 7)
+        for branch in [path.child(of: "AXWebArea", live: false), path.child(of: nil, live: true),
+                       path.child(of: kAXUnknownRole, live: true)] {
+            XCTAssertEqual(branch, .unresolved)
+            XCTAssertEqual(branch.child(of: "AXWebArea", live: true).depth(for: kAXImageRole, passive: true, read: read), 7)
+        }
+        XCTAssertEqual(reads, 9)
+    }
+
     func testToolDefinitionCount() {
         XCTAssertEqual(ToolDefinitions.all.count, 9)
     }
@@ -2244,6 +2427,36 @@ final class OpenComputerUseKitTests: XCTestCase {
         XCTAssertFalse(shouldIncludeSupplementalWindow(frame: CGRect(x: 2_000, y: 120, width: 280, height: 460), mainBounds: main))
         XCTAssertFalse(shouldIncludeSupplementalWindow(frame: CGRect(x: 0, y: 32, width: 1512, height: 884), mainBounds: main))
         XCTAssertFalse(shouldIncludeSupplementalWindow(frame: nil, mainBounds: main))
+    }
+
+    func testAXFrameDescriptionRejectsUnrepresentableCoordinates() {
+        for bad: CGFloat in [.nan, .infinity, -.infinity, .greatestFiniteMagnitude, -.greatestFiniteMagnitude, CGFloat(Int.max)] {
+            XCTAssertNil(CGRect(x: bad, y: 8, width: 12, height: 16).renderedLocalFrame)
+            XCTAssertNil(CGRect(x: 1, y: bad, width: 12, height: 16).renderedLocalFrame)
+            XCTAssertNil(CGRect(x: 1, y: 8, width: bad, height: 16).renderedLocalFrame)
+            XCTAssertNil(CGRect(x: 1, y: 8, width: 12, height: bad).renderedLocalFrame)
+        }
+        XCTAssertNil(CGRect.null.renderedLocalFrame)
+        XCTAssertNil(CGRect.infinite.renderedLocalFrame)
+    }
+
+    func testAXFrameDescriptionPreservesOriginAndTruncation() {
+        XCTAssertEqual(CGRect.zero.renderedLocalFrame, "x=0, y=0, w=0, h=0")
+        XCTAssertEqual(CGRect(x: -5.9, y: 11.4, width: 10.8, height: 9.75).renderedLocalFrame, "x=-5, y=11, w=10, h=9")
+        XCTAssertEqual(CGRect(x: -0.7, y: -1.8, width: 19.7, height: 20.9).renderedLocalFrame, "x=0, y=-1, w=19, h=20")
+    }
+
+    func testAXFrameDescriptionNeverProjectsAnInvalidNumber() {
+        let window = CGRect(x: -800, y: 12, width: 800, height: 600)
+        for bad: CGFloat in [.greatestFiniteMagnitude, .infinity, .nan] {
+            XCTAssertEqual(screenshotFrameSegment(role: kAXButtonRole,
+                localFrame: CGRect(x: bad, y: 15, width: 24, height: 24), windowBounds: window,
+                screenshotPixelSize: CGSize(width: 1600, height: 1200), force: true), "")
+        }
+        XCTAssertEqual(screenshotFrameSegment(role: kAXButtonRole,
+            localFrame: CGRect(x: 10, y: 15, width: 24, height: 24), windowBounds: window,
+            screenshotPixelSize: CGSize(width: 1600, height: 1200), force: true),
+            " ScreenshotFrame: x=20, y=30, w=48, h=48")
     }
 
     func testScreenshotFrameUsesImagePixelsAndDropsFramesOutsideTheWindow() {

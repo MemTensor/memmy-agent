@@ -52,6 +52,18 @@ install_name_tool -id @loader_path/libcrypto.4.dylib "$CRYPTO_TARGET"
 install_name_tool -id @loader_path/libsqlcipher.dylib "$SQLCIPHER_TARGET"
 install_name_tool -change "$CRYPTO_INSTALL_NAME" @loader_path/libcrypto.4.dylib "$SQLCIPHER_TARGET"
 
+# SQLCipher can retain its build-time library search path even after
+# rewriting the install name. Its only non-system dependency is now local.
+while IFS= read -r rpath; do
+  case "$rpath" in
+    /*) install_name_tool -delete_rpath "$rpath" "$SQLCIPHER_TARGET" ;;
+  esac
+done < <(otool -l "$SQLCIPHER_TARGET" | awk '/cmd LC_RPATH/ {getline; getline; sub(/^ *path /,""); sub(/ \(offset [0-9]+\)$/,""); print}')
+if LC_ALL=C grep -aqF '/Users/' "$SQLCIPHER_TARGET" "$CRYPTO_TARGET"; then
+  echo "Bundled libraries contain build machine paths. Rebuild with build-wechat-sqlcipher.sh." >&2
+  exit 1
+fi
+
 # Staging signatures make local dynamic-load tests meaningful. electron-builder
 # replaces them with the package identity when it signs the finished app.
 codesign --force --sign - --timestamp=none "$CRYPTO_TARGET"

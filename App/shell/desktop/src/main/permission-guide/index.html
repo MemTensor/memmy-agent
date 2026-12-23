@@ -1,0 +1,19 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+  <meta charset="utf-8">
+  <meta http-equiv="Content-Security-Policy" content="default-src 'none'; script-src 'self'; style-src 'self'; img-src 'self'; base-uri 'none'; form-action 'none'">
+  <title>SideDive 权限引导</title>
+  <link rel="stylesheet" href="card.css">
+  <script type="module" src="card.js"></script>
+</head>
+<body>
+  <main id="guide" role="dialog" aria-labelledby="title">
+    <header><i aria-hidden="true"></i><span id="kind">SideDive</span><button id="close" aria-label="关闭">×</button></header>
+    <div class="pixel-art" aria-hidden="true"></div>
+    <section id="content" aria-live="polite"></section>
+    <p id="message" role="status" hidden></p>
+    <nav id="actions"></nav>
+  </main>
+</body>
+</html>

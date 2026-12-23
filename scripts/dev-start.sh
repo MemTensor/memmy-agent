@@ -389,10 +389,19 @@ import { isAbsolute, join } from "node:path";
 
 const [name, launcher] = process.argv.slice(2);
 const lines = readFileSync(launcher, "utf8").split(/\r?\n/u);
-if (lines[0] !== "#!/usr/bin/env bash" || lines[2] !== "# Memmy CLI launcher"
-  || !lines.includes('  local launcher="$app/Contents/Resources/cli/' + name + '"')) process.exit(1);
-
-const candidates = lines.filter(line => line.startsWith("search_app "));
+// Match the complete generated launcher before considering it replaceable.
+// Never execute a candidate script or replace a customized launcher.
+const header = [
+  "#!/usr/bin/env bash", "set -euo pipefail", "# Memmy CLI launcher",
+  "search_app() {", '  local app="$1"', "  shift",
+  '  local launcher="$app/Contents/Resources/cli/' + name + '"',
+  '  if [ -x "$launcher" ]; then', '    exec "$launcher" "$@"', "  fi", "}",
+];
+if (!header.every((line, index) => lines[index] === line)) process.exit(1);
+if (lines.at(-1) === "") lines.pop();
+if (lines.pop() !== "exit 127"
+  || lines.pop() !== "echo '" + name + ": 找不到 Memmy。请把 Memmy 放到「应用程序」后重新打开。' >&2") process.exit(1);
+const candidates = lines.slice(header.length);
 if (!candidates.length) process.exit(1);
 for (const line of candidates) {
   const match = /^search_app ('.*') "\$@"$/u.exec(line);
@@ -431,22 +440,16 @@ is_managed_user_cli_target() {
 
   [[ -f "$path" ]] || return 1
   contents="$(<"$path")"
-  # Match the desktop-generated launcher, not just its marker comment.
-  if [[ "$contents" == $'#!/usr/bin/env bash\nset -euo pipefail\n# Memmy CLI launcher\n'* ]] \
-    && [[ "$contents" == *$'\nsearch_app() {\n  local app="$1"\n  shift\n'* ]] \
-    && [[ "$contents" == *$'\n  local launcher="$app/Contents/Resources/cli/'"$name"$'"\n'* ]] \
-    && [[ "$contents" == *$'\n  if [ -x "$launcher" ]; then\n    exec "$launcher" "$@"\n  fi\n}\nsearch_app '* ]] \
-    && [[ "$contents" == *$'\nexit 127' ]]; then
-    return 0
+  # The packaged launcher can still serve the user's installed app.
+  if [[ "$contents" == *'# Memmy CLI launcher'* ]]; then
+    is_orphaned_packaged_mac_cli "$name" "$path"
+    return
   fi
   contents="$(printf '%s' "$contents" | tr '\\' '/')"
   if [[ "$contents" == '#!/usr/bin/env bash'* ]] && [[ "$contents" == *'exec node "'*"$expected_suffix"'" "$@"'* ]]; then
     return 0
   fi
   if [[ "$contents" == $'#!/bin/sh\nexec env ELECTRON_RUN_AS_NODE=1 '*"$expected_suffix"*' "$@"' ]]; then
-    return 0
-  fi
-  if [[ "$contents" == *'# Memmy CLI launcher'* ]] && is_orphaned_packaged_mac_cli "$name" "$path"; then
     return 0
   fi
   [[ "$contents" == *'rem Managed by Memmy dev-start.'* ]] \

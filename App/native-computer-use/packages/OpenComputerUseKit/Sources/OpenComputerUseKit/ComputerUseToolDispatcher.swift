@@ -45,6 +45,127 @@ public final class ComputerUseToolDispatcher {
     }
 
     public func callTool(name: String, arguments: [String: Any]) throws -> ToolCallResult {
+        guard skyDiveSession else { return try standardTool(name: name, arguments: arguments) }
+        if name != "press_key" { service.discardFileSelection() }
+        defer { if name == "press_key" { service.discardFileSelection() } }
+        return try SkyDiveInputLease.perform(action: name) {
+            try dispatchTool(name: name, arguments: arguments)
+        }
+    }
+
+    private func dispatchTool(name: String, arguments: [String: Any]) throws -> ToolCallResult {
+        switch name {
+        case "click":
+            let flags = try SkyDiveGesture.pointerModifiers(arguments["modifiers"])
+            let duration = try SkyDiveGesture.duration(arguments["duration_ms"])
+            if !flags.isEmpty || duration > 0, let value = arguments["click_count"] {
+                guard let number = value as? NSNumber, CFGetTypeID(number) != CFBooleanGetTypeID(),
+                      number.doubleValue == 1 else {
+                    throw ComputerUseError.invalidArguments("Modified or held clicks require click_count 1")
+                }
+            }
+            return try service.click(
+                app: requireString("app", in: arguments),
+                windowID: try normalizedWindowIDArgument(arguments["window_id"]),
+                observationID: try normalizedObservationIDArgument(arguments["observation_id"]),
+                elementIndex: optionalElementIndex(in: arguments),
+                x: optionalDouble("x", in: arguments),
+                y: optionalDouble("y", in: arguments),
+                clickCount: Int(optionalDouble("click_count", in: arguments) ?? 1),
+                mouseButton: optionalString("mouse_button", in: arguments) ?? "left",
+                clickMethod: try parseClickMethod(optionalString("click_method", in: arguments)),
+                foreground: try optionalBool("foreground", in: arguments) ?? false,
+                modifierFlags: flags,
+                durationMS: duration,
+                probeSelection: FileSelectionPolicy.request(arguments["_memmate_sky_selection"],
+                    live: ProcessInfo.processInfo.environment["OPEN_COMPUTER_USE_SKY_DIVE"] == "1")
+            )
+        case "perform_secondary_action":
+            return try service.performSecondaryAction(
+                app: requireString("app", in: arguments),
+                windowID: try normalizedWindowIDArgument(arguments["window_id"]),
+                observationID: try normalizedObservationIDArgument(arguments["observation_id"]),
+                elementIndex: requireElementIndex(in: arguments),
+                action: requireString("action", in: arguments)
+            )
+        case "scroll":
+            let deltas = try SkyDiveGesture.scrollPixels(arguments,
+                live: ProcessInfo.processInfo.environment["OPEN_COMPUTER_USE_SKY_DIVE"] == "1")
+            return try service.skyDiveScroll(
+                app: requireString("app", in: arguments),
+                windowID: try normalizedWindowIDArgument(arguments["window_id"]),
+                observationID: try normalizedObservationIDArgument(arguments["observation_id"]),
+                direction: requireString("direction", in: arguments),
+                elementIndex: optionalElementIndex(in: arguments),
+                x: optionalDouble("x", in: arguments),
+                y: optionalDouble("y", in: arguments),
+                pages: optionalDouble("pages", in: arguments) ?? 1,
+                pixels: deltas
+            )
+        case "drag":
+            let options = try SkyDiveGesture.DragOptions.parse(arguments,
+                live: ProcessInfo.processInfo.environment["OPEN_COMPUTER_USE_SKY_DIVE"] == "1")
+            return try service.drag(
+                app: requireString("app", in: arguments),
+                windowID: try normalizedWindowIDArgument(arguments["window_id"]),
+                observationID: try normalizedObservationIDArgument(arguments["observation_id"]),
+                fromX: requireDouble("from_x", in: arguments),
+                fromY: requireDouble("from_y", in: arguments),
+                toX: requireDouble("to_x", in: arguments),
+                toY: requireDouble("to_y", in: arguments),
+                options: options
+            )
+        case "type_text":
+            let (app, window, observation, index, text, paste) = try SkyDiveTextFailure.capture(.validation) {
+                let index = optionalElementIndex(in: arguments)
+                if arguments["element_index"] != nil, index == nil {
+                    throw ComputerUseError.invalidArguments("element_index must identify an observed element")
+                }
+                return (try requireString("app", in: arguments), try normalizedWindowIDArgument(arguments["window_id"]),
+                        try normalizedObservationIDArgument(arguments["observation_id"]), index,
+                        try requireString("text", in: arguments), try optionalBool("paste", in: arguments) ?? false)
+            }
+            return try service.skyDiveType(app: app, windowID: window, observationID: observation,
+                                          elementIndex: index, text: text, paste: paste)
+        case "press_key":
+            let transfer = arguments["_memmate_sky_transfer"]
+            if transfer != nil && (!(transfer is [String: Any]) || arguments["system_shortcut"] != nil) {
+                throw ComputerUseError.invalidArguments("Invalid clipboard operation.")
+            }
+            if arguments["system_shortcut"] != nil {
+                guard ProcessInfo.processInfo.environment["OPEN_COMPUTER_USE_SKY_DIVE"] == "1",
+                      arguments["duration_ms"] == nil, arguments["modifiers"] == nil,
+                      try requireString("key", in: arguments) == "system_shortcut" else {
+                    throw ComputerUseError.invalidArguments("Unexpected system shortcut.")
+                }
+                return try service.systemShortcut(
+                    app: requireString("app", in: arguments),
+                    windowID: try normalizedWindowIDArgument(arguments["window_id"]),
+                    observationID: try normalizedObservationIDArgument(arguments["observation_id"]),
+                    name: requireString("system_shortcut", in: arguments))
+            }
+            return try service.skyDiveKey(
+                app: requireString("app", in: arguments),
+                windowID: try normalizedWindowIDArgument(arguments["window_id"]),
+                observationID: try normalizedObservationIDArgument(arguments["observation_id"]),
+                key: requireString("key", in: arguments),
+                durationMS: try SkyDiveGesture.duration(arguments["duration_ms"]),
+                transfer: transfer as? [String: Any]
+            )
+        case "set_value":
+            return try service.skyDiveSetValue(
+                app: requireString("app", in: arguments),
+                windowID: try normalizedWindowIDArgument(arguments["window_id"]),
+                observationID: try normalizedObservationIDArgument(arguments["observation_id"]),
+                elementIndex: requireElementIndex(in: arguments),
+                value: requireString("value", in: arguments)
+            )
+        default:
+            return try standardTool(name: name, arguments: arguments)
+        }
+    }
+
+    private func standardTool(name: String, arguments: [String: Any]) throws -> ToolCallResult {
         switch name {
         case "list_apps":
             return service.listApps()
@@ -130,19 +251,41 @@ public final class ComputerUseToolDispatcher {
     }
 
     public func callToolAsResult(name: String, arguments: [String: Any]) -> ToolCallResult {
+        SkyDiveDispatchClock.measure(action: name, live: ProcessInfo.processInfo.environment["OPEN_COMPUTER_USE_SKY_DIVE"] == "1") {
+            resultForTool(name: name, arguments: arguments)
+        }
+    }
+
+    private func resultForTool(name: String, arguments: [String: Any]) -> ToolCallResult {
         do {
             return try callTool(name: name, arguments: arguments)
-        } catch let error as ObservationChanged {
-            return error.toolResult
-        } catch let error as TargetWindowUnavailable {
-            return error.toolResult
-        } catch let error as ComputerUseError {
-            return ToolCallResult.text(
-                error.errorDescription ?? String(describing: error),
-                isError: error.toolResultIsError
-            )
+        } catch let error as SkyDiveTextFailure {
+            return error.annotating(resultForError(error.underlying))
         } catch {
-            let message = (error as? LocalizedError)?.errorDescription ?? String(describing: error)
+            let result = resultForError(error)
+            // The input lease can refuse a call before dispatchTool is reached.
+            if skyDiveSession, name == "type_text", error is SkyDiveInputWithheld {
+                return SkyDiveTextFailure.classify(error, phase: .validation).annotating(result)
+            }
+            return result
+        }
+    }
+
+    private func resultForError(_ failure: Error) -> ToolCallResult {
+        switch failure {
+        case let error as ObservationChanged: return error.toolResult
+        case let error as TargetWindowUnavailable: return error.toolResult
+        case let error as SkyDiveInputWithheld: return error.toolResult
+        case let error as SkyClickDispatchFailure where skyDiveSession:
+            return SkyDiveUnconfirmed(message: error.localizedDescription, attemptedMethod: "sky_click").toolResult
+        case let error as AccessibilityActionUncertain where skyDiveSession:
+            return SkyDiveUnconfirmed(message: error.localizedDescription, attemptedMethod: "accessibility_action",
+                                       dispatched: false).toolResult
+        case let error as SkyDiveUnconfirmed: return error.toolResult
+        case let error as ComputerUseError:
+            return ToolCallResult.text(error.errorDescription ?? String(describing: error), isError: error.toolResultIsError)
+        default:
+            let message = (failure as? LocalizedError)?.errorDescription ?? String(describing: failure)
             return ToolCallResult.text(message, isError: true)
         }
     }

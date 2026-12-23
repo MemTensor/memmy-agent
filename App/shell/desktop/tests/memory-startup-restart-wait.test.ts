@@ -10,11 +10,12 @@ const roots: string[] = [];
 afterEach(async () => {
   vi.useRealTimers();
   vi.unstubAllGlobals();
+  vi.unstubAllEnvs();
   for (const child of children.splice(0)) await stopManagedChild(child);
   for (const root of roots.splice(0)) await rm(root, { recursive: true, force: true });
 });
 
-async function fixture() {
+async function fixture(onRestartRequested?: () => void) {
   const root = await mkdtemp(join(tmpdir(), "memmy-slow-start-"));
   roots.push(root);
   const memoryEntry = join(root, "memory.cjs");
@@ -28,7 +29,7 @@ async function fixture() {
   const startup = new MemoryStartup();
   const start = () => startup.run(() => ensureMemoryService({ memoryEntry, agentEntry: "" }, config, children,
     { appPath: root, appDatabaseFile: "", resourcesPath: root, logDirectory: root, logLevel: "info" },
-    true, undefined, undefined, startup));
+    true, onRestartRequested, undefined, startup));
   return { config, startup, start };
 }
 
@@ -172,4 +173,31 @@ it("detaches on desktop close without terminating a child preparing storage", as
   await expect(done).rejects.toThrow(/stopped observing/);
   expect(children).toHaveLength(1);
   expect(children[0]!.process.exitCode).toBeNull();
+});
+
+it("recovers an exited local SideDive Memory process while Desktop stays open", async () => {
+  let restart: Promise<void> | undefined;
+  const { startup, start } = await fixture(() => { restart = start(); });
+  vi.stubEnv("MEMMY_SKY_DIVE_LOCAL", "1");
+  vi.stubEnv("MEMMY_DEV_PROFILE_DIR", roots[0]!);
+  vi.stubGlobal("fetch", async (url: string, init: RequestInit) => {
+    if (!children.length) throw new Error("no listener yet");
+    if (url.endsWith("/health")) return health("ready");
+    return Object.hasOwn(init.headers!, "authorization")
+      ? Response.json({ authenticated: true, authVersion: 1 })
+      : new Response(null, { status: 401 });
+  });
+  await start();
+  const original = children[0]!;
+  await stopManagedChild(original);
+  expect(restart).toBeDefined();
+  await restart;
+  expect(startup.state.status).toBe("ready");
+  expect(children).toHaveLength(1);
+  expect(children[0]).not.toBe(original);
+
+  const completedRestart = restart;
+  startup.close();
+  await stopManagedChild(children[0]!);
+  expect(restart).toBe(completedRestart);
 });

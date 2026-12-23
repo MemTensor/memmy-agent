@@ -17,7 +17,7 @@ let promptOpen = false;
 export function isTaskTokenGiftPromptOpen(): boolean { return promptOpen; }
 
 /** Offers a notice only after the cloud has idempotently credited the signed-in account. */
-export function TaskTokenGiftPromptHost() {
+export function TaskTokenGiftPromptHost({ showNotice = true }: { showNotice?: boolean }) {
   const { state, dispatch } = useAppState();
   // 新手引导演示期间不弹任何赠送提示：蒙版下只走一条关键路径。
   const demoGuideActive = isDemoGuideActive();
@@ -76,6 +76,13 @@ export function TaskTokenGiftPromptHost() {
             .catch((error: unknown) => console.warn("[task-gift] acknowledgement failed:", error));
           return;
         }
+        if (!showNotice) {
+          if (notice.hasGift) {
+            offeredForRef.current = userId;
+            refreshBalance();
+          }
+          return;
+        }
         // A grant may finish after the announcement claims this run. Keep the
         // credited balance current, but leave its unseen notice unacknowledged.
         if (isCollabLaunchPromptOpen() || hasCollabLaunchPromptClaimedThisRun()) {
@@ -93,7 +100,7 @@ export function TaskTokenGiftPromptHost() {
     const timer = window.setTimeout(check, 450);
     window.addEventListener("focus", check);
     return () => { window.clearTimeout(timer); window.removeEventListener("focus", check); };
-  }, [clients, dispatch, offer, ready, state.account.userId]);
+  }, [clients, dispatch, offer, ready, showNotice, state.account.userId]);
 
   if (!offer || offer.userId !== state.account.userId) return null;
   return <TaskTokenGiftDialog gift={offer.gift}

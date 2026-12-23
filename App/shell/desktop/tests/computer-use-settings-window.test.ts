@@ -52,3 +52,15 @@ it('validates native frames and stops the window watcher on guide disposal', () 
   process.stdout.emit('data', Buffer.from(`${JSON.stringify(frame)}\n`));
   expect(received).toHaveLength(2);
 });
+
+it('keeps the add button and the full-height system confirmation sheet clear', () => {
+  const frame = { x: 379, y: 32, width: 740, height: 886 };
+  const area = { x: 0, y: 32, width: 1512, height: 920 };
+  const guide = permissionPanelBounds(frame, area, 365, true);
+  expect(guide.x).toBeGreaterThanOrEqual(frame.x + frame.width);
+  expect(guide.x + guide.width).toBeLessThanOrEqual(area.width);
+  const toLeft = permissionPanelBounds({ ...frame, x: 746 }, area, 365, true);
+  expect(toLeft.x + toLeft.width).toBeLessThan(746);
+  const narrow = permissionPanelBounds({ ...frame, x: 142 }, { ...area, width: 1024 }, 365, true);
+  expect(narrow.x).toBeGreaterThan(512 + 270);
+});

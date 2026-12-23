@@ -500,16 +500,14 @@ function ocuPermissionMessage(status: PermissionPreflight): string {
   if (status.state === 'unknown' && status.reason === 'connectionFailed') return `电脑操作辅助程序连接或读取失败，本次应用操作未执行。请重新发送消息，Memmy 会重新连接；这次错误不能确认系统权限是否已开启。${status.diagnostic ? `诊断编号：${status.diagnostic.id}。` : ''}`;
   if (process.platform === 'win32') return 'Memmy Computer Use 未能确认本次电脑操作，操作未执行。请确认 Windows 11 已登录且桌面未锁定；若目标程序以管理员身份运行，请改用普通权限打开。UAC 安全桌面需要你亲自处理，然后重新发送消息。';
   if (status.state === 'unknown' && status.reason === 'helperPauseFailed') return '未能安全暂停当前 Memmy Computer Use 辅助程序，本次操作未执行，未打开授权设置。请关闭正在使用它的其他任务后重新发送消息。';
-  if (status.state === 'unknown' && status.reason === 'desktopUnavailable') return '请返回 Memmy 的可见聊天窗口后重新发送消息，以便检查 Memmy Computer Use 的权限。本次应用操作未执行。';
+  if (status.state === 'unknown' && status.reason === 'desktopUnavailable') return '请返回 Memmy 的聊天窗口后重新发送消息，以便检查 Memmy 的权限。本次应用操作未执行。';
   if (process.env.MEMMY_DESKTOP_MANAGED_GATEWAY === '1' && (status.state === 'missing' || (status.state === 'unknown' && status.reason === 'screenCaptureUnavailable'))) return '电脑操作已暂停，尚未完成权限设置。你可以重新发送消息，在授权面板中完成设置后点击“继续任务”。';
-  if (status.state === 'unknown' && status.reason === 'screenCaptureUnavailable') return 'Memmy Computer Use 已能读取 Memmy 界面，但未取得截图，本次应用操作未执行。辅助程序已暂停，请在 Memmy 的引导框点击“打开系统设置”，检查 Memmy Computer Use 的屏幕录制权限。完成后重新发送消息，Memmy 会启动当前辅助程序并重新检查。';
-  if (status.state !== 'missing') return '无法确认 Memmy Computer Use 的系统权限或连接状态，本次应用操作未执行。请检查辅助程序后重新发送消息。';
+  if (status.state === 'unknown' && status.reason === 'screenCaptureUnavailable') return 'Memmy 未能获取桌面画面，本次应用操作未执行。请在系统设置中检查 Memmy 的屏幕录制权限。如果刚刚开启，请重启 Memmy 后重新发送消息。';
+  if (status.state !== 'missing') return '无法确认 Memmy 的系统权限或连接状态，本次应用操作未执行。请检查辅助程序后重新发送消息。';
   const permissions = status.missingPermissions ?? [status.permission];
   const labels = permissions.map(p => p === 'screenRecording' ? '屏幕录制' : p === 'inputMonitoring' ? '输入监控' : '辅助功能');
   const settings = labels.map(label => `系统设置 → 隐私与安全性 → ${label === '屏幕录制' ? '屏幕与系统音频录制（屏幕录制）' : label}`).join('\n');
-  const guide = process.env.MEMMY_DESKTOP_MANAGED_GATEWAY === '1' ? '请在 Memmy 的引导框点击“打开系统设置”。' : '请打开 Memmy 客户端完成授权。';
-  const restart = process.env.MEMMY_DESKTOP_MANAGED_GATEWAY === '1' ? '辅助程序已暂停。完成后重新发送消息，Memmy 会启动当前辅助程序并重新检查；本次操作不会自动继续。' : '若系统提示「退出并重新打开」，请重启 Memmy Computer Use 辅助程序；Memmy 无需退出。完成后重新发送消息，我会重新检查权限。';
-  return `Memmy Computer Use 缺少 macOS「${labels.join('、')}」权限，本次应用操作未执行。\n\n${guide}若找不到窗口，请打开：\n${settings}\n开启其中的 Memmy Computer Use。\n\n${restart}`;
+  return `Memmy 缺少 macOS「${labels.join('、')}」权限，本次应用操作未执行。请打开 Memmy 客户端，按提示在以下位置为当前运行的 Memmy 开启权限。\n\n${settings}\n\n若系统提示「退出并重新打开」，请重启 Memmy。完成后请重新发送消息，我会重新检查权限。`;
 }
 
 export class MCPToolWrapper extends Tool {

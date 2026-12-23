@@ -8,9 +8,9 @@ import { NicknameModal } from "./components/nickname-modal.js";
 import {
   formatRendererFailure,
   registerRendererFailureDiagnostics,
-  resolveStartupErrorLanguage,
   StartupErrorBoundary
 } from "./components/startup-error-boundary.js";
+import { resolveDesktopDisplayLanguage } from "./i18n/display-language.js";
 import { I18nProvider } from "./i18n/i18n-provider.js";
 import { randomNickname } from "./lib/nickname.js";
 import { MemoryPluginConflictModal } from "./pages/memory-plugin-conflict-modal.js";
@@ -37,6 +37,8 @@ const removeFailureDiagnostics = registerRendererFailureDiagnostics(window, repo
 import.meta.hot?.dispose(removeFailureDiagnostics);
 
 applyWindowPlatformClass(window.memmy?.platform);
+const initialLanguage = resolveDesktopDisplayLanguage();
+document.documentElement.lang = initialLanguage;
 
 initGtag();
 
@@ -113,7 +115,7 @@ if (import.meta.env.DEV) {
 
 reactRoot.render(
   <StartupErrorBoundary
-    language={resolveStartupErrorLanguage(navigator.language)}
+    language={initialLanguage}
     onRetry={() => window.location.reload()}
   >
     <StrictMode>

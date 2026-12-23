@@ -491,70 +491,11 @@ describe("AppFrame", () => {
     expect(source).not.toContain("temporary review entry");
   });
 
-  it("shows the improvement plan on the first sidebar interaction (any entry) only for non-BYOK users who have not chosen yet", () => {
-    const appFrameSource = readFileSync(resolve(__dirname, "..", "app-frame.tsx"), "utf8");
-    const onboardingSource = readFileSync(resolve(__dirname, "..", "onboarding-page.tsx"), "utf8");
-
-    expect(onboardingSource).toContain("dispatch(appActions.onboardingUpdated(completionPatch));");
-    expect(onboardingSource).toContain("dispatch(appActions.navigate(nextRoute));");
-    expect(onboardingSource).toContain("productTourStartRoute(includeLogs)");
-    expect(onboardingSource).toContain("void persistReportConversationCompletion(completionPatch)");
-    // Handles expect.
-    expect(appFrameSource).not.toContain("consumeReportTaskDeferredImprovement");
-    expect(appFrameSource).not.toContain("triggerDeferredImprovementProgram");
-    expect(appFrameSource).not.toContain("DeferredImprovementPending");
-    expect(appFrameSource).toContain("function handleFirstSidebarInteraction()");
-    expect(appFrameSource).toContain("balance: creditAccount.summary?.account.spendable }");
-    expect(appFrameSource).not.toContain("if (targetPath === state.navigation.currentPath)");
-    // App frame tests.
-    // Handles expect.
-    expect(appFrameSource).toContain('if (deferredGuidanceStep !== "armed")');
-    expect(appFrameSource).toContain('state.bootstrap?.app.userMode !== "byok" && state.bootstrap?.onboarding.improvementProgram === "unset" ? "improvement" : "product_tour"');
-    expect(appFrameSource).toContain("writeDeferredGuidanceStep(storage, firstStep)");
-    expect(appFrameSource).toContain("useGuidanceProgress()");
-    expect(appFrameSource).toContain("handleFirstSidebarInteraction();");
-    expect(appFrameSource).toContain('deferredGuidanceStep === "improvement" && state.bootstrap?.app.userMode !== "byok" && state.bootstrap?.onboarding.improvementProgram === "unset"');
-    expect(appFrameSource).toContain('writeDeferredGuidanceStep(storage, "product_tour")');
-    expect(appFrameSource).toContain("productTourIncludesLogs");
-    expect(appFrameSource).toContain("productTourStartRoute(includeLogs)");
-    expect(appFrameSource).toContain("<ImprovementProgramModal");
-    expect(appFrameSource).toContain('openExternalUrl(getLegalLinkUrl("data", language, state.bootstrap?.legal))');
-    expect(appFrameSource).toContain("function chooseDeferredImprovementProgram(accepted: boolean)");
-    expect(appFrameSource).toContain(".setImprovementProgram(accepted)");
-    expect(appFrameSource).not.toContain("setShowGuide(true)");
-    // Product tour + nickname overlays live on AppRouter (covers /memory & /tools without AppFrame).
-    const routerSource = readFileSync(resolve(__dirname, "..", "..", "app", "router.tsx"), "utf8");
-    expect(routerSource).toContain("<ProductTourGuide");
-    expect(routerSource).toContain('workspaceGuidanceStep === "product_tour"');
-    expect(routerSource).toContain("productTourIncludesLogs(state.bootstrap?.onboarding.scanPermission)");
-    expect(routerSource).toContain('writeDeferredGuidanceStep(storage, "nickname")');
-    expect(routerSource).toContain("clearDeferredGuidanceStep");
-    expect(routerSource).toContain("<NicknameModal");
-    expect(routerSource).toContain("function submitDeferredNickname()");
-    expect(routerSource).toContain("persistNickname({");
-    expect(routerSource).toContain('isByok: state.bootstrap?.app.userMode === "byok"');
-    expect(routerSource).toContain("buildProductTourStepEvent");
-    expect(routerSource).toContain('choice: "viewed"');
-    expect(routerSource).toContain('if (result === "skipped")');
-    expect(routerSource).toContain('choice: "skipped"');
-    expect(routerSource).not.toContain('choice: "completed"');
-    expect(routerSource).toContain('step: "nickname"');
-    expect(routerSource).toContain("buildOnboardingCompletedEvent(scanPermission)");
-    expect(routerSource).not.toContain("buildProductTourStepViewedEvent");
-    expect(routerSource).not.toContain('step: "product_tour"');
-    expect(appFrameSource).toContain("buildOnboardingStepCompletedEvent");
-    expect(appFrameSource).toContain('step: "improvement_program"');
-  });
-
-  it("never shows the improvement plan modal in BYOK mode", () => {
-    // App frame tests.
-    // Definition for app frame source.
-    const appFrameSource = readFileSync(resolve(__dirname, "..", "app-frame.tsx"), "utf8");
-
-    // Handles expect.
-    expect(appFrameSource).toContain('state.bootstrap?.app.userMode !== "byok" && state.bootstrap?.onboarding.improvementProgram === "unset" ? "improvement" : "product_tour"');
-    // Handles expect.
-    expect(appFrameSource).toContain('deferredGuidanceStep === "improvement" && state.bootstrap?.app.userMode !== "byok" && state.bootstrap?.onboarding.improvementProgram === "unset"');
+  it("does not attach deferred guidance or a demo to ordinary sidebar actions", () => {
+    const source = readFileSync(resolve(__dirname, "..", "app-frame.tsx"), "utf8");
+    expect(source).not.toContain("<ImprovementProgramModal");
+    expect(source).not.toContain("handleFirstSidebarInteraction");
+    expect(source).toContain("function newProject() {\n    requestCreateProject();");
   });
 
   it("does not keep New Agent highlighted while a session is current", () => {

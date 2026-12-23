@@ -63,11 +63,13 @@ enum MacOSAppAgentProxy {
         }
         let client = try connectOrLaunchAgent(socketPath: defaultSocketPath())
         if arguments.contains("--permissions") {
-            let response = try client.request([
+            var request: [String: Any] = [
                 "kind": "historyPermissions",
                 "requestInputMonitoring": arguments.contains("--request-input-monitoring"),
                 "requestAccessibility": arguments.contains("--request-accessibility"),
-            ])
+            ]
+            if arguments.contains("--sky-dive-control") { request["skyDiveControl"] = true }
+            let response = try client.request(request)
             let data = try JSONSerialization.data(withJSONObject: response)
             FileHandle.standardOutput.write(data + Data([10]))
             return EXIT_SUCCESS
@@ -121,12 +123,31 @@ enum MacOSAppAgentProxy {
             unlink(socketPath)
         }
 
-        let configuration = NSWorkspace.OpenConfiguration()
-        configuration.arguments = [appAgentCommand, socketPath]
-        configuration.activates = false
-        configuration.createsNewApplicationInstance = true
-
-        NSWorkspace.shared.openApplication(at: appURL, configuration: configuration) { @Sendable _, _ in }
+        let arguments = [appAgentCommand, socketPath]
+        if Bundle.main.object(forInfoDictionaryKey: "MemmyComputerUseAppVariant") as? String == "dev",
+           Bundle.main.bundleURL.standardizedFileURL == appURL.standardizedFileURL,
+           let executable = Bundle.main.executableURL {
+            // Keep the development agent in Memmy.app's responsible process
+            // chain, like sky-dive-watch. LaunchServices would give this
+            // ad-hoc signed helper a second, unrelated set of permissions.
+            let agent = Process()
+            agent.executableURL = executable
+            agent.arguments = arguments
+            agent.environment = ProcessInfo.processInfo.environment.filter { key, _ in
+                ["HOME", "USER", "LOGNAME", "PATH", "TMPDIR", "LANG", "LC_ALL", "LC_CTYPE", "TZ",
+                 "__CF_USER_TEXT_ENCODING"].contains(key)
+            }
+            agent.standardInput = FileHandle.nullDevice
+            agent.standardOutput = FileHandle.nullDevice
+            agent.standardError = FileHandle.nullDevice
+            try agent.run()
+        } else {
+            let configuration = NSWorkspace.OpenConfiguration()
+            configuration.arguments = arguments
+            configuration.activates = false
+            configuration.createsNewApplicationInstance = true
+            NSWorkspace.shared.openApplication(at: appURL, configuration: configuration) { @Sendable _, _ in }
+        }
 
         let deadline = Date().addingTimeInterval(10)
         while Date() < deadline {
@@ -379,15 +400,24 @@ private final class AppAgentConnection: @unchecked Sendable {
                 return ["ok": true]
             case "historyPermissions":
                 return DispatchQueue.main.sync {
-                    permissionsPayload(
-                        request: false,
-                        requestInputMonitoring: request["requestInputMonitoring"] as? Bool == true,
-                        requestAccessibility: request["requestAccessibility"] as? Bool == true
-                    )
+                    let requestAccessibility = request["requestAccessibility"] as? Bool == true
+                    func history(_ prompt: Bool) -> [String: Any] {
+                        permissionsPayload(
+                            request: false,
+                            requestInputMonitoring: request["requestInputMonitoring"] as? Bool == true,
+                            requestAccessibility: prompt
+                        )
+                    }
+                    guard request["skyDiveControl"] as? Bool == true else { return history(requestAccessibility) }
+                    return SkyDiveControlPermissions.payload(requestAccessibility: requestAccessibility, history: history)
                 }
             case "mcp":
                 let line = request["line"] as? String ?? ""
-                let environment = request["environment"] as? [String: String] ?? [:]
+                var environment = request["environment"] as? [String: String] ?? [:]
+                // Never take a descriptor from a request. The accepted socket
+                // belongs to this one live MCP proxy. EOF cancels its gesture.
+                environment["OPEN_COMPUTER_USE_LIVE_FD"] = environment["OPEN_COMPUTER_USE_SKY_DIVE"] == "1"
+                    ? String(fileDescriptor) : nil
                 let response = AppAgentEnvironment.withOverrides(environment) {
                     return server.handle(line: line)
                 }

@@ -4,12 +4,13 @@ import type { BrowserWindow } from 'electron';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import type { PermissionPanel, PermissionPanelState } from '../src/main/computer-use-onboarding.js';
 
-const mocks = vi.hoisted(() => ({ getFileIcon: vi.fn(), thumbnail: vi.fn(), stat: vi.fn(), follow: vi.fn(),
+const mocks = vi.hoisted(() => ({ getFileIcon: vi.fn(), thumbnail: vi.fn(), stat: vi.fn(), follow: vi.fn(), returnFocus: vi.fn(),
   workArea: { x: 0, y: 0, width: 1200, height: 900 }, windows: [] as any[] }));
 vi.mock('node:fs/promises', () => ({ stat: mocks.stat }));
 vi.mock('../src/main/computer-use-settings-window.js', async importOriginal => ({
   ...await importOriginal<typeof import('../src/main/computer-use-settings-window.js')>(),
   watchSystemSettingsWindow: mocks.follow,
+  returnToSystemSettings: mocks.returnFocus,
 }));
 vi.mock('electron', async () => {
   const { EventEmitter } = await import('node:events');
@@ -26,10 +27,14 @@ vi.mock('electron', async () => {
     setPosition = vi.fn();
     setAlwaysOnTop = vi.fn();
     showInactive = vi.fn();
+    setIgnoreMouseEvents = vi.fn();
+    setVisibleOnAllWorkspaces = vi.fn();
+    hide = vi.fn();
+    loadFile = vi.fn().mockResolvedValue(undefined);
     show = vi.fn();
     focus = vi.fn();
     isDestroyed() { return this.destroyed; }
-    isVisible() { return true; }
+    isVisible() { return this.options.focusable !== false; }
     loadURL() { return Promise.resolve(); }
     destroy() { this.destroyed = true; this.emit('closed'); }
   }
@@ -40,7 +45,7 @@ vi.mock('electron', async () => {
   };
 });
 import { ipcMain, screen } from 'electron';
-import { permissionDragTarget, showComputerUsePermissionPanel } from '../src/main/computer-use-permission-panel.js';
+import { permissionDragTarget, permissionGuideForMacOS, showComputerUsePermissionPanel } from '../src/main/computer-use-permission-panel.js';
 import { computerUsePermissionHtml } from '../src/main/computer-use-permission-view.js';
 
 const channel = 'memmy:computer-use-permission-panel';
@@ -67,13 +72,87 @@ beforeEach(() => {
   mocks.getFileIcon.mockResolvedValue(icon);
   mocks.thumbnail.mockResolvedValue(icon);
   mocks.follow.mockReturnValue(vi.fn());
+  mocks.returnFocus.mockReturnValue(false);
 });
 afterEach(() => panel?.close());
 function show() {
   panel = showComputerUsePermissionPanel(Object.assign(new EventEmitter(), { getBounds: () => ({ x: 0, y: 0, width: 1200, height: 900 }) }) as BrowserWindow, initial(), vi.fn());
 }
 
+function showPicker(value = initial()) {
+  const parent = Object.assign(new EventEmitter(), { getBounds: () => mocks.workArea, isDestroyed: () => false, isVisible: () => false }) as BrowserWindow;
+  const act = vi.fn();
+  const descriptor = Object.getOwnPropertyDescriptor(process, 'getSystemVersion');
+  try {
+    Object.defineProperty(process, 'getSystemVersion', { configurable: true, value: () => '27.3.1' });
+    panel = showComputerUsePermissionPanel(parent, value, act);
+  } finally {
+    if (descriptor) Object.defineProperty(process, 'getSystemVersion', descriptor);
+    else Reflect.deleteProperty(process, 'getSystemVersion');
+  }
+  const { webContents } = active();
+  const handler = vi.mocked(ipcMain.handle).mock.calls.at(-1)![1];
+  const click = (action: string, frame = webContents.mainFrame) =>
+    handler({ sender: webContents, senderFrame: frame } as any, action);
+  return { parent, act, click };
+}
+
+describe('System Settings picker keyboard focus', () => {
+  it('copies first, then gives the existing picker the keyboard for Shift-Command-G', () => {
+    const { click, act, parent } = showPicker();
+    click('copyPath');
+    expect(act).toHaveBeenCalledExactlyOnceWith('copyPath');
+    expect(mocks.returnFocus).toHaveBeenCalledExactlyOnceWith(active(), 'window');
+    expect(act.mock.invocationCallOrder[0]).toBeLessThan(mocks.returnFocus.mock.invocationCallOrder[0]!);
+    active().emit('blur');
+    parent.emit('focus');
+    expect(active().focus).not.toHaveBeenCalled();
+    expect(active().show).not.toHaveBeenCalled();
+    expect(active().showInactive).toHaveBeenCalledOnce();
+  });
+
+  it('preserves an open dialog but still navigates to the privacy pane when there is no dialog', () => {
+    const { click, act } = showPicker();
+    mocks.returnFocus.mockReturnValueOnce(true);
+    click('screenRecording');
+    expect(mocks.returnFocus).toHaveBeenCalledExactlyOnceWith(active(), 'dialog');
+    expect(act).not.toHaveBeenCalled();
+    click('screenRecording');
+    expect(act).toHaveBeenCalledExactlyOnceWith('screenRecording');
+  });
+
+  it('never redirects a recheck, blocked action, subframe or stale request', () => {
+    const { click, act } = showPicker();
+    click('recheck');
+    expect(act).toHaveBeenCalledExactlyOnceWith('recheck');
+    click('copyPath', {});
+    click('screenRecording', {});
+    panel.update({ ...initial(), busy: true });
+    click('copyPath');
+    click('screenRecording');
+    panel.update(initial());
+    panel.close();
+    click('copyPath');
+    expect(mocks.returnFocus).not.toHaveBeenCalled();
+  });
+});
+
 describe('permission panel native file drag', () => {
+  it.each([
+    ['14.0', false, '辅助功能'],
+    ['26.6.1', false, '辅助功能'],
+    ['27.0', false, '设备控制与数据访问'],
+    ['27.2', false, '设备控制与数据访问'],
+    ['27.3', true, '系统与 App 保护覆盖'],
+    ['27.3.1', true, '系统与 App 保护覆盖'],
+    ['28.0', true, '系统与 App 保护覆盖'],
+  ])(
+    'uses the matching authorization flow and pane name on macOS %s',
+    (version, appPicker, deviceControlPane) => {
+      expect(permissionGuideForMacOS(version)).toEqual({ appPicker, deviceControlPane });
+    },
+  );
+
   it('keeps a close control on the drag guide', () => {
     const html = computerUsePermissionHtml('nonce');
     expect(html).toContain('aria-label="关闭"');
@@ -113,6 +192,14 @@ describe('permission panel native file drag', () => {
     expect(preload).not.toContain('ipcRenderer.send(`${channel}:drag-helper`)');
   });
 
+  it('does not start a list or file-picker drag on 27.3 even for a direct IPC request', async () => {
+    const { click } = showPicker();
+    await click('ready');
+    expect(viewState()).toMatchObject({ appPicker: true, canDragHelper: false });
+    expect(drag().returnValue).toBe(false);
+    expect(active().webContents.startDrag).not.toHaveBeenCalled();
+  });
+
   it('replies after starting a drag so subsequent close clicks remain responsive', async () => {
     show();
     await vi.waitFor(() => expect(viewState()?.canDragHelper).toBe(true));
@@ -121,6 +208,24 @@ describe('permission panel native file drag', () => {
     ipcMain.emit(`${channel}:drag-helper`, event);
     expect(active().webContents.startDrag).toHaveBeenCalledExactlyOnceWith({ file: helperApp, icon });
     expect(event.returnValue).toBe(true);
+  });
+
+  it.each([helperApp, '/Users/test/Library/Application Support/Memmy Sky Dive Local/desktop-runtime/Memmy Computer Use (Dev).app'])(
+    'shows and drags the running source Memmy instead of %s', async devApp => {
+    const host = '/Users/test/Library/Application Support/Memmy Development/Memmy.app';
+    const original = process.execPath;
+    try {
+      process.execPath = host + '/Contents/MacOS/Electron';
+      panel = showComputerUsePermissionPanel(
+        Object.assign(new EventEmitter(), { getBounds: () => mocks.workArea }) as BrowserWindow,
+        { ...initial(), helperApp: devApp }, vi.fn(),
+      );
+    } finally { process.execPath = original; }
+    await vi.waitFor(() => expect(viewState()?.canDragHelper).toBe(true));
+    expect(viewState()).toMatchObject({ appName: 'Memmy', helperApp: host });
+    expect(mocks.thumbnail).toHaveBeenCalledWith(host + '/Contents/Resources/icon.icns', { width: 64, height: 64 });
+    expect(drag().returnValue).toBe(true);
+    expect(active().webContents.startDrag).toHaveBeenCalledExactlyOnceWith({ file: host, icon });
   });
 
   it('replies to rejected synchronous drags without starting them', async () => {
@@ -221,6 +326,13 @@ describe('permission panel native file drag', () => {
     expect(active().setBounds).not.toHaveBeenCalled();
   });
 
+  it.each(['Memmy Computer Use.app', 'Memmy Computer Use (Dev).app'])('always guides the user to the running Memmy, including %s', name => {
+    const host = '/Users/example/Library/Application Support/Memmy Development/Memmy.app';
+    const child = '/Users/example/local/' + name;
+    expect(permissionDragTarget(child, host + '/Contents/MacOS/Electron')).toBe(host);
+    expect(permissionDragTarget(child, '/Applications/Memmy.app/Contents/MacOS/Memmy')).toBe('/Applications/Memmy.app');
+  });
+
   it('drags the signed Memmy app when the helper lives inside it', () => {
     const helper = '/Applications/Memmy.app/Contents/Resources/app.asar.unpacked/dist/native-computer-use/Memmy Computer Use.app';
     expect(permissionDragTarget(helper)).toBe('/Applications/Memmy.app');
@@ -291,4 +403,42 @@ describe('permission panel native file drag', () => {
     expect(active().webContents.send).not.toHaveBeenCalled();
     expect(active().webContents.startDrag).not.toHaveBeenCalled();
   });
+});
+
+it('follows the latest Settings control without taking input and clears the marker on lost focus or grant', () => {
+  const state: PermissionPanelState = {
+    ...initial(), requiredPermission: 'accessibility', followSettings: true, skyDiveControl: true,
+    permissions: { accessibility: 'required', screenRecording: 'granted' },
+  };
+  showPicker(state);
+  const card = active();
+  expect(card.loadFile).toHaveBeenCalledWith(expect.stringContaining('permission-guide/index.html'));
+  const observe = mocks.follow.mock.calls[0]![1];
+  const frame = { x: 325, y: 50, width: 720, height: 755 };
+  const target = { x: 594, y: 543, width: 9, height: 9 };
+  observe(frame, { step: 'add', target });
+  const marker = active();
+  expect(marker.options.focusable).toBe(false);
+  expect(marker.setIgnoreMouseEvents).toHaveBeenCalledWith(true);
+  marker.emit('ready-to-show');
+  expect(marker.showInactive).toHaveBeenCalledOnce();
+  expect(marker.getBounds()).toEqual({ x: 576, y: 494, width: 45, height: 74 });
+  observe(frame, { step: 'add', target: { ...target, y: 587 } });
+  expect(marker.getBounds().y).toBe(538);
+  panel.update({ ...state, busy: true });
+  expect(marker.hide).toHaveBeenCalledOnce();
+  panel.update(state);
+  expect(marker.getBounds().y).toBe(538);
+  const checked = [true, false, true, true, true];
+  observe(frame, { step: 'review', checked, target: { x: 710, y: 286, width: 38, height: 28 } });
+  expect(card.webContents.send.mock.calls.at(-1)[1].hint.checked).toEqual(checked);
+  observe(frame, undefined);
+  expect(marker.hide).toHaveBeenCalledTimes(2);
+  expect(card.webContents.send.mock.calls.at(-1)[1].hint).toBeUndefined();
+  panel.update({ ...state, permissions: { ...state.permissions, accessibility: 'granted' } });
+  marker.showInactive.mockClear();
+  observe(frame, { step: 'existing', target });
+  expect(marker.showInactive).not.toHaveBeenCalled();
+  panel.close();
+  expect(marker.isDestroyed()).toBe(true);
 });

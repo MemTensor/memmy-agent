@@ -18,6 +18,8 @@ import {
 import { resolveDefaultRuntimeConfigPath, writeRuntimeConfigFile } from "./infrastructure/cli-binary/index.js";
 import {
   createMemmyConfigWriter,
+  resolveAssignedModelFromMemmyConfig,
+  resolveMemmyAccountApiBase,
   readBundledPluginPreferences,
   readConfiguredAgentTimeZone,
   readAgentGatewayBootstrapSecret
@@ -26,9 +28,11 @@ import {
   createMemoryScanPreferencesStore,
   ensureMemoryScanPreferences
 } from "./infrastructure/memmy-config/agent-access.js";
+import { toCloudStreamUrl } from "./services/asr-stream-service.js";
 import { createPermissionManager } from "./permission/index.js";
 import { createLocalApiServer } from "./adapters/inbound/local-api/server.js";
 import { createBackendServices, createCatalogAgentTaskModelResolver, type BootstrapScenario } from "./services/index.js";
+import { createSkyDiveMemory, withMemoryInvalidation } from "./services/sky-dive-memory.js";
 import { migrateLegacyCollabInstructions } from "./services/collab-instructions-service.js";
 import { createCollabCloudRequest, createCollabService } from "./services/collab-service.js";
 import { createCollabAssistService } from "./services/collab-assist-service.js";
@@ -114,7 +118,15 @@ export interface CreateLocalBackendOptions {
   skipAgentMcpReload?: boolean;
 }
 
+/** Main-process only. These functions never become local API routes or renderer data. */
+export interface SkyDiveBackend {
+  memory?: ReturnType<typeof createSkyDiveMemory>["port"];
+  account(): { accountId: string; credential: string; apiBase: string; asrUrl: string; region: string } | null;
+  byokSpeech(): Promise<{ apiBase: string; apiKey: string; model: string } | null>;
+}
+
 export interface LocalBackend {
+  skyDive?: SkyDiveBackend;
   runtimeConfig: RuntimeConfig;
   getPersonalToolConfigs(): PersonalToolConfig[];
   /** Reads get app settings. */
@@ -181,6 +193,7 @@ export async function createLocalBackend(options: CreateLocalBackendOptions): Pr
       runtimeToken: options.localToken
     });
     const memoryClient = options.memoryClient ?? createDefaultMemoryClient(process.env, memmyConfigPath, options.onMemoryReadInterrupted);
+    const skyMemory = createSkyDiveMemory(memoryClient);
     const memmyConfigWriter = createMemmyConfigWriter({
       configPath: memmyConfigPath,
       accountChannel: options.accountChannel
@@ -220,7 +233,8 @@ export async function createLocalBackend(options: CreateLocalBackendOptions): Pr
     const services = createBackendServices({
       appStateStore,
       agentAdapterRegistry,
-      memoryClient,
+      memoryClient: withMemoryInvalidation(memoryClient, skyMemory.invalidate),
+      onAccountChanged: skyMemory.invalidate,
       cloudClient,
       permissionManager,
       bootstrapScenario: options.bootstrapScenario,
@@ -585,6 +599,25 @@ export async function createLocalBackend(options: CreateLocalBackendOptions): Pr
     return {
       runtimeConfig,
       getPersonalToolConfigs: services.personalTools.forAgent,
+      skyDive: {
+        memory: skyMemory.port,
+        account() {
+          const current = getCloudAccount();
+          if (!current) return null;
+          return {
+            accountId: current.accountId, credential: current.credential,
+            apiBase: resolveMemmyAccountApiBase(), asrUrl: toCloudStreamUrl(cloudConfig.baseUrl),
+            region: process.env.MEMMY_APP_EDITION?.trim().toLowerCase() === "intl" ? "intl" : "cn"
+          };
+        },
+        async byokSpeech() {
+          const result = await resolveAssignedModelFromMemmyConfig(memmyConfigPath, {
+            mode: "byok", activeAccountId: getCloudAccount()?.accountId ?? null, capability: "asr"
+          });
+          if (!result.ok || result.context.source !== "byok" || !result.provider.apiKey) return null;
+          return { apiBase: result.provider.apiBase, apiKey: result.provider.apiKey, model: result.context.model };
+        }
+      },
       getAppSettings() {
         return appStateStore.repositories.bootstrap.getAppSettings();
       },
@@ -592,6 +625,7 @@ export async function createLocalBackend(options: CreateLocalBackendOptions): Pr
         return appStateStore.repositories.bootstrap.recordLastLaunchMode(mode);
       },
       async close() {
+        skyMemory.invalidate();
         clearInterval(collabSyncTimer);
         collabAssistTimer?.();
         await stopMcpBridgeWrites();
@@ -726,6 +760,10 @@ function createDefaultMemoryClient(
     return createHttpMemoryClient(memoryLayerConfig, {
       onReadInterrupted,
       resolveToken: () => {
+        // The managed desktop supplies the highest-priority URL/token pair.
+        // Avoid a synchronous read and YAML parse on each background request.
+        const token = env.MEMMY_MEMORY_LAYER_TOKEN?.trim();
+        if (token && sameHttpOrigin(memoryLayerConfig.baseUrl, env.MEMMY_MEMORY_LAYER_URL?.trim() ?? "")) return token;
         const current = readMemoryLayerConfig(env, configPath);
         return current && sameHttpOrigin(memoryLayerConfig.baseUrl, current.baseUrl) ? current.token : undefined;
       }

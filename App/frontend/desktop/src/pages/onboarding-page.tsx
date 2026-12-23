@@ -5,18 +5,11 @@ import type { AgentSourceMemoryPluginConflict, AgentSourceView, ScanPermission }
 import { useApiClients } from "../app/providers.js";
 import { createHttpCollabClient } from "../api/collab-client.js";
 import {
-  productTourIncludesLogs,
-  productTourStartMemorySubPage,
-  productTourStartRoute
-} from "../app/product-tour.js";
-import {
   buildOnboardingCompletionPatch,
-  clearProductTourStep,
   readGuidanceCompleted,
   resolvePostOnboardingRoute,
   writeDeferredGuidanceStep,
   writePreferredMode,
-  type AppRoutePath,
   type PreferredMode
 } from "../app/routes.js";
 import { useAnalytics } from "../analytics/use-analytics.js";
@@ -51,8 +44,8 @@ import {
 import { HomePage } from "./home-page.js";
 import { MemoryPluginConflictModal } from "./memory-plugin-conflict-modal.js";
 import { scheduleMemoryPanelCachePrefetch } from "./memory/memory-panel-prefetch.js";
-import { writeMemorySubPage } from "./memory-sub-page-storage.js";
 import { OnboardingScanAnimation } from "./onboarding-scan-animation.js";
+import { StartupScreen } from "./startup-screen.js";
 
 type FirstScanStep = "checking_plugins" | "plugin_conflict" | "scanning" | "preparing_report" | "report";
 
@@ -76,10 +69,13 @@ export function OnboardingPage() {
   const [firstReportShouldSimulate, setFirstReportShouldSimulate] = useState(false);
   const [firstReportError, setFirstReportError] = useState<string | null>(null);
   const [firstScanAnimationStartedAt, setFirstScanAnimationStartedAt] = useState<number | null>(null);
-  const [, setCompletionFeedback] = useState<string | null>(null);
+  const [completionFeedback, setCompletionFeedback] = useState<string | null>(null);
   const [pluginConflictOpen, setPluginConflictOpen] = useState(false);
   const [pluginConflicts, setPluginConflicts] = useState<AgentSourceMemoryPluginConflict[]>([]);
   const [pluginConflictResolving, setPluginConflictResolving] = useState(false);
+  // Only a fresh account-mode choice includes collaboration consent. A resumed
+  // scan does not tell us whether the collaboration option was shown.
+  const pendingCollabGrant = useRef(false);
   const isCompletingOnboarding = useRef(false);
   const hasStartedAgentSourceScan = useRef(false);
   const hasResumedFirstScan = useRef(false);
@@ -158,21 +154,22 @@ export function OnboardingPage() {
   }, [activeFirstScanStep, clients, dispatch, firstReportPayload, onboarding?.scanPermission, track]);
 
   useEffect(() => {
-    if (!shouldResumeFirstScan || firstScanStep || !clients || hasResumedFirstScan.current) {
+    if (!shouldResumeFirstScan || !onboarding || firstScanStep || !clients || hasResumedFirstScan.current) {
       return;
     }
 
     hasResumedFirstScan.current = true;
-    void resumeFirstScan().catch((error) => {
+    void beginFirstScan(onboarding.scanPermission).catch((error) => {
       console.warn("resume first agent source scan failed", error);
     });
-  }, [clients, firstScanStep, shouldResumeFirstScan]);
+  }, [clients, firstScanStep, shouldResumeFirstScan, onboarding?.scanPermission]);
 
   // The report samples locally. Only the durable import needs a current
   // Memory snapshot. Observe scans started by Memory even while the list lags.
   const { isScanning, scanStamp, scanControl, memoryDataClearing, memoryServiceRestarting } = state.agentSources;
   useEffect(() => {
     if (!clients || !firstScanStep || !scanAuthorized || onboarding?.completed || hasStartedAgentSourceScan.current) return;
+    if (firstScanStep === "checking_plugins" || firstScanStep === "plugin_conflict") return;
     if (isScanning || scanStamp?.status === "running" || scanStamp?.status === "paused" ||
         (hasResumedFirstScan.current && scanStamp?.status === "completed")) {
       hasStartedAgentSourceScan.current = true;
@@ -282,41 +279,14 @@ export function OnboardingPage() {
       scanPermission: permission
     }));
     if (permission !== "none") {
-      prepareFirstScanUi(permission === "scan_and_write_skill" ? "checking_plugins" : "scanning");
-      if (clients) {
-        try {
-          if (permission === "scan_and_write_skill") {
-            // 选「全部允许」同时算授权在常用 Agent 中使用协作项目：组件在后台装，不拖慢扫描。
-            if (clients) {
-              void createHttpCollabClient(clients.runtimeConfig).setAgentAccess(true).catch((error: unknown) => {
-                console.warn("granting collab agent access failed", error);
-              });
-            }
-            startFirstReport(detectedFirstEncounterAgents(state.agentSources.items));
-            const conflicts = await detectExistingMemoryPluginConflicts();
-            if (conflicts.length > 0) {
-              setPluginConflicts(conflicts);
-              setPluginConflictOpen(true);
-              setFirstScanStep("plugin_conflict");
-              return;
-            }
-          }
-          startFirstScanWithAnimation();
-        } catch (error) {
-          console.warn("start first agent source scan failed", error);
-        }
-      }
+      pendingCollabGrant.current = isAccountMode && permission === "scan_and_write_skill";
+      await beginFirstScan(permission);
     }
   }
 
-  async function resumeFirstScan() {
-    if (!clients) {
-      return;
-    }
-
-    prepareFirstScanUi(onboarding?.scanPermission === "scan_and_write_skill" ? "checking_plugins" : "scanning");
-    if (onboarding?.scanPermission === "scan_and_write_skill") {
-      startFirstReport(detectedFirstEncounterAgents(state.agentSources.items));
+  async function beginFirstScan(permission: ScanPermission) {
+    prepareFirstScanUi(permission === "scan_and_write_skill" ? "checking_plugins" : "scanning");
+    if (permission === "scan_and_write_skill") {
       const conflicts = await detectExistingMemoryPluginConflicts();
       if (conflicts.length > 0) {
         setPluginConflicts(conflicts);
@@ -361,7 +331,7 @@ export function OnboardingPage() {
 
   /** Handles resolve memory plugin conflict. */
   async function resolveMemoryPluginConflict(replace: boolean) {
-    if (!clients || pluginConflictResolving) {
+    if (!clients || pluginConflictResolving || permissionSavingRef.current) {
       return;
     }
 
@@ -387,18 +357,9 @@ export function OnboardingPage() {
       permissionSavingRef.current = false;
     }
 
+    pendingCollabGrant.current = false;
     setPluginConflictOpen(false);
     setPluginConflicts([]);
-    setPluginConflictResolving(false);
-    setFirstScanAgents(null);
-    setFirstReportPayload(null);
-    setFirstReportIsStreaming(false);
-    setFirstReportShouldSimulate(false);
-    setFirstReportError(null);
-    setFirstScanAnimationStartedAt(null);
-    hasStartedAgentSourceScan.current = false;
-    hasStartedFirstReport.current = false;
-    firstScanVisualComplete.current = false;
     setFirstScanStep(null);
     dispatch(appActions.onboardingUpdated(onboardingPatch));
     dispatch(appActions.scanPreferencesUpdated(preferences));
@@ -428,6 +389,13 @@ export function OnboardingPage() {
   }
 
   function startFirstScanWithAnimation() {
+    // A plugin conflict can still send the user back to choose a narrower permission.
+    if (pendingCollabGrant.current && isAccountMode && clients) {
+      pendingCollabGrant.current = false;
+      void createHttpCollabClient(clients.runtimeConfig).setAgentAccess(true).catch((error: unknown) => {
+        console.warn("granting collab agent access failed", error);
+      });
+    }
     setFirstScanStep("scanning");
     setFirstScanAnimationStartedAt(Date.now());
     startFirstReport(detectedFirstEncounterAgents(state.agentSources.items));
@@ -633,12 +601,7 @@ export function OnboardingPage() {
     const completionPatch = buildOnboardingCompletionPatch(new Date().toISOString());
     const storage = typeof window === "undefined" ? undefined : window.sessionStorage;
     const localStorageRef = typeof window === "undefined" ? undefined : window.localStorage;
-    const guidanceStep = isAccountMode && state.bootstrap?.onboarding.improvementProgram === "unset"
-      ? "improvement"
-      : "product_tour";
-    const nextRoute: AppRoutePath = guidanceStep === "product_tour"
-      ? "/memory"
-      : resolvePostOnboardingRoute("full");
+    const nextRoute = resolvePostOnboardingRoute("full");
 
     writePreferredMode(localStorageRef, "full");
     if (createConversation) {
@@ -664,11 +627,7 @@ export function OnboardingPage() {
     }
     dispatch(appActions.preferredModeUpdated("full"));
     dispatch(appActions.onboardingUpdated(completionPatch));
-    clearProductTourStep(storage);
-    if (guidanceStep === "product_tour") {
-      writeMemorySubPage(storage, "logs");
-    }
-    writeDeferredGuidanceStep(storage, guidanceStep);
+    writeDeferredGuidanceStep(storage, "nickname");
     dispatch(appActions.navigate(nextRoute));
     // first_entry = first workspace entry; onboarding_completed fires later after nickname.
     track({ name: "first_entry", params: { page_location: resolveAnalyticsPageLocation(nextRoute) }, consentTier: "basic" });
@@ -694,14 +653,18 @@ export function OnboardingPage() {
    * Completes the onboarding flow and writes the default startup mode.
    *
    * @param mode The default startup form the user selected.
+   * @param skipFailedReport True only when the user explicitly skips a failed report.
    */
-  async function completeOnboarding(mode: PreferredMode) {
+  async function completeOnboarding(mode: PreferredMode, skipFailedReport = false) {
     if (isCompletingOnboarding.current) {
       return;
     }
 
     const completionPatch = buildOnboardingCompletionPatch(new Date().toISOString());
-    const targetRoute = resolvePostOnboardingRoute(mode);
+    if (skipFailedReport) {
+      completionPatch.firstEncounterReportStatus = "skipped";
+    }
+    const nextRoute = resolvePostOnboardingRoute(mode);
     isCompletingOnboarding.current = true;
     setCompletionFeedback(null);
 
@@ -712,31 +675,20 @@ export function OnboardingPage() {
 
       await clients.config.updatePreferredMode(mode);
       const persistedPatch = await clients.config.updateOnboarding(completionPatch);
-      // In account mode, whether onboarding is finished is determined by the cloud hasFinishedGuide, which must be set on completion;
-      // otherwise the next login's reconcile finds it unfinished in the cloud and pulls the local completed state back to the onboarding start, causing onboarding to pop up again.
-      // BYOK has no cloud account and only needs the local onboarding completion state.
+      // As in the successful report path, a cloud sync failure must not strand
+      // a user whose local choices have already been saved.
       if (isAccountMode) {
-        await clients.account.markGuideFinished();
+        try {
+          await clients.account.markGuideFinished();
+        } catch (error) {
+          console.warn("sync account onboarding completion failed", error);
+        }
       }
       writePreferredMode(typeof window === "undefined" ? undefined : window.localStorage, mode);
       dispatch(appActions.preferredModeUpdated(mode));
       dispatch(appActions.onboardingUpdated(persistedPatch ?? completionPatch));
       const storage = typeof window === "undefined" ? undefined : window.sessionStorage;
-      const guidanceStep = isAccountMode && state.bootstrap?.onboarding.improvementProgram === "unset"
-        ? "improvement"
-        : "product_tour";
-      // Deny-scan skips the logs tour step and opens on cross-agent sources (4/4).
-      const includeLogs = productTourIncludesLogs(
-        persistedPatch?.scanPermission ?? state.bootstrap?.onboarding.scanPermission
-      );
-      const nextRoute: AppRoutePath = guidanceStep === "product_tour"
-        ? productTourStartRoute(includeLogs)
-        : targetRoute;
-      if (guidanceStep === "product_tour") {
-        clearProductTourStep(storage);
-        writeMemorySubPage(storage, productTourStartMemorySubPage(includeLogs));
-      }
-      writeDeferredGuidanceStep(storage, guidanceStep);
+      writeDeferredGuidanceStep(storage, "nickname");
       dispatch(appActions.navigate(nextRoute));
       // first_entry = first workspace entry; onboarding_completed fires later after nickname.
       track({ name: "first_entry", params: { page_location: resolveAnalyticsPageLocation(nextRoute) }, consentTier: "basic" });
@@ -750,6 +702,9 @@ export function OnboardingPage() {
   }
 
   if (productTourOpen) {
+    if (completionFeedback) {
+      return <StartupScreen message={completionFeedback} onRetry={() => void completeOnboarding("full")} />;
+    }
     return <HomePage />;
   }
 
@@ -765,9 +720,9 @@ export function OnboardingPage() {
           progress={state.agentSources.scanProgress}
           isScanning={state.agentSources.isScanning}
           isPreparingReport={activeFirstScanStep === "preparing_report"}
-          errorMessage={firstReportError}
+          errorMessage={completionFeedback ?? firstReportError}
           onComplete={completeFirstScan}
-          onSkip={() => void completeOnboarding("full")}
+          onSkip={() => void completeOnboarding("full", true)}
         />
       </main>
     );
@@ -797,9 +752,9 @@ export function OnboardingPage() {
             progress={state.agentSources.scanProgress}
             isScanning={state.agentSources.isScanning}
             isPreparingReport={true}
-            errorMessage={firstReportError}
+            errorMessage={completionFeedback ?? firstReportError}
             onComplete={completeFirstScan}
-            onSkip={() => void completeOnboarding("full")}
+            onSkip={() => void completeOnboarding("full", true)}
           />
         </main>
       );
@@ -833,12 +788,18 @@ export function OnboardingPage() {
     <main className="min-h-screen bg-canvas-oat">
       {scanOpen && (
         <div className="fixed inset-0 z-50 flex items-center justify-center bg-text-ink/30 backdrop-blur-sm">
-          <div className="bg-background-paper rounded-card-lg shadow-2xl w-full max-w-md mx-4 overflow-hidden border border-border-stone/30">
+          <div
+            role="dialog"
+            aria-modal="true"
+            aria-labelledby="onboarding-scan-permission-title"
+            className="bg-background-paper rounded-card-lg shadow-2xl w-full max-w-md mx-4 overflow-y-auto border border-border-stone/30"
+            style={{ maxHeight: "calc(100vh - 32px)" }}
+          >
             <div className="px-7 pt-7 pb-5 text-center">
               <div className="flex justify-center mb-2">
                 <Memmy pose="shield" size={96} className="memmy-bob" />
               </div>
-              <h2 className="text-lg font-bold text-text-ink">{t("onboarding.permission.title")}</h2>
+              <h2 id="onboarding-scan-permission-title" className="text-lg font-bold text-text-ink">{t("onboarding.permission.title")}</h2>
               <p className="text-sm text-text-ink/50 mt-1.5">{t("onboarding.permission.subtitle")}</p>
             </div>
 

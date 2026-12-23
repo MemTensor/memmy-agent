@@ -1,12 +1,12 @@
 /** Providers module. */
-import { createContext, useContext, useMemo, useState, type Dispatch, type ReactNode, type SetStateAction } from "react";
+import { createContext, useContext, useEffect, useMemo, useState, type Dispatch, type ReactNode, type SetStateAction } from "react";
 import type { AppClients } from "../api/client-types.js";
 import { I18nProvider } from "../i18n/i18n-provider.js";
 import { TaskBusProvider } from "../lib/task-bus.js";
 import { AppStateProvider, useAppState } from "../state/app-state.js";
 import { ThemeProvider } from "../theme/theme-provider.js";
 import { useWindowFullScreenSync } from "../utils/window-fullscreen.js";
-import { resolveDesktopDisplayLanguage } from "./account-channel.js";
+import { resolveDesktopDisplayLanguage } from "../i18n/display-language.js";
 import { PluginUiProvider } from "./plugin-ui-context.js";
 import { TeachModeRecordingController } from "./teach-mode-recording-controller.js";
 import { isCreditsPreviewMode } from "./credits-preview-mode.js";
@@ -59,6 +59,9 @@ function VisualProviders(props: { children: ReactNode }) {
     : resolveDesktopDisplayLanguage(state.bootstrap?.app.language);
   const theme = state.bootstrap?.app.theme ?? "system";
   useWindowFullScreenSync();
+  useEffect(() => {
+    document.documentElement.lang = language;
+  }, [language]);
 
   return (
     <I18nProvider language={language}>

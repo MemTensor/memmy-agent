@@ -11,8 +11,14 @@ directories:
   output: release
   buildResources: build
 
+beforePack: ./sky-dive-distribution.cjs
 files:
   - dist/**/*
+  - "!dist/main/sky-dive*/**/*.{map,d.ts,tsbuildinfo}"
+  - "!dist/preload/sky-dive*.{map,d.ts,d.cts}"
+  - "!dist/main/{sky-dive,sky-dive-memmy}/**/*.{jsonl,wav,mov,mp4}"
+  - "!dist/**/sky-dive*/**/{connection,conversation,preferences,auth}.json"
+  - "!dist/**/{sky-dive-diagnostics.jsonl*,developer-recordings/**,local-keys/**}"
   - package.json
   - "!**/node_modules/@koromix/koffi-*/**"
   - "!**/node_modules/koffi/**"
@@ -44,6 +50,9 @@ asarUnpack:
   - "**/plugin-runtime/windows/**"
   - "dist/native/memmy-pip.node"
   - "dist/native/menu-bar-appearance.node"
+  - "dist/native/sky-dive-glass.node"
+  - "dist/native/sky-dive-focus-guard"
+  - "dist/desktop-tools/sky-dive-worker.mjs"
   - "dist/runtime/memmy-agent/dist/tools/computer-history/mac/native/**"
   - "dist/runtime/memmy-agent/dist/tools/computer-history/mac/wechat/**"
   - "dist/runtime/memmy-agent/dist/tools/computer-history/wechat_identity.py"

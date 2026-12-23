@@ -15,6 +15,7 @@
  * boundary.
  */
 import { Component, type ErrorInfo, type ReactNode } from "react";
+import { resolveDesktopDisplayLanguage } from "../i18n/display-language.js";
 import { formatMessage, messageCatalogs, type ResolvedLanguage } from "../i18n/messages.js";
 
 export interface ErrorBoundaryProps {
@@ -29,17 +30,10 @@ interface ErrorBoundaryState {
   showDetails: boolean;
 }
 
-/** Picks a language without the i18n provider, which may be the thing that broke. */
-function preferredLanguage(): ResolvedLanguage {
-  if (typeof navigator === "undefined") return "zh-CN";
-  const languages = navigator.languages?.length ? navigator.languages : [navigator.language];
-  return languages.some((value) => value?.toLowerCase().startsWith("zh")) ? "zh-CN" : "en-US";
-}
-
 export class ErrorBoundary extends Component<ErrorBoundaryProps, ErrorBoundaryState> {
   state: ErrorBoundaryState = {
     error: null,
-    language: preferredLanguage(),
+    language: resolveDesktopDisplayLanguage(),
     attempt: 0,
     showDetails: false
   };

@@ -12,14 +12,33 @@ struct InstalledAppIdentityResolution {
     let status: Status
     let app: InstalledAppIdentity?
 
-    func jsonText() throws -> String {
+    func jsonText(forDesktopControl: Bool = false) throws -> String {
         var object: [String: Any] = ["platform": "darwin", "status": status.rawValue]
         if let app, status == .resolved {
-            object["app"] = ["appId": app.appId, "displayName": app.displayName]
+            var identity = ["appId": app.appId, "displayName": app.displayName]
+            if forDesktopControl {
+                // Bind the observation to this installation. The watch process
+                // independently checks the bundle, executable and running instance.
+                guard let bundle = Bundle(url: app.url), bundle.bundleIdentifier == app.appId,
+                      let file = bundle.executableURL?.resolvingSymlinksInPath().standardizedFileURL,
+                      file.path.hasPrefix(app.url.path + "/Contents/MacOS/"),
+                      (try? file.resourceValues(forKeys: [.isRegularFileKey]).isRegularFile) == true,
+                      FileManager.default.isExecutableFile(atPath: file.path) else {
+                    return try InstalledAppIdentityResolution(status: .unavailable, app: nil).jsonText()
+                }
+                identity["executablePath"] = file.path
+            }
+            object["app"] = identity
         }
         let data = try JSONSerialization.data(withJSONObject: object, options: [.sortedKeys])
         return String(decoding: data, as: UTF8.self)
     }
+}
+
+/// Display control resolves the same OS identity and validates the actual
+/// receiver at dispatch. A metadata lookup does not authorize an input.
+public func skyDiveInstalledAppIdentityJSON(_ query: String) throws -> String {
+    try InstalledAppIdentityLookup.lookup(query, spokenName: true).jsonText(forDesktopControl: true)
 }
 
 /// This scan reads installed bundles only. It never queries AX/TCC, launches an
@@ -28,11 +47,31 @@ enum InstalledAppIdentityLookup {
     static func resolve(_ query: String, roots: [URL] = AppDiscovery.standardApplicationSearchRoots,
                         maxVisitedEntries: Int = 100_000, maxDuration: TimeInterval = 3,
                         clock: () -> TimeInterval = { ProcessInfo.processInfo.systemUptime }) -> InstalledAppIdentityResolution {
+        let result = lookup(query, roots: roots, maxVisitedEntries: maxVisitedEntries,
+                            maxDuration: maxDuration, clock: clock)
+        if let app = result.app, AppSafetyPolicy.isBlocked(bundleIdentifier: app.appId) {
+            return InstalledAppIdentityResolution(status: .blocked, app: nil)
+        }
+        return result
+    }
+
+    fileprivate static func lookup(_ query: String, spokenName: Bool = false, roots: [URL] = AppDiscovery.standardApplicationSearchRoots,
+                                   maxVisitedEntries: Int = 100_000, maxDuration: TimeInterval = 3,
+                                   clock: () -> TimeInterval = { ProcessInfo.processInfo.systemUptime }) -> InstalledAppIdentityResolution {
         let wanted = normalized(query)
         guard !wanted.isEmpty, query.count <= 256, !query.contains("\0") else {
             return InstalledAppIdentityResolution(status: .notFound, app: nil)
         }
         let wantedName = wanted.hasSuffix(".app") ? String(wanted.dropLast(4)) : wanted
+        // ASR can space the letters of an initialism. Accept only an entire
+        // uppercase product token printed in the installed display name.
+        // Do not guess initials from words, prefixes or bundle identifiers.
+        // A conflicting installed identity always makes lookup ambiguous.
+        let words = query.split(whereSeparator: { $0.isWhitespace })
+        let letters = words.joined()
+        let spelled = spokenName && (words.count == 1 || words.allSatisfy { $0.count == 1 })
+            && letters.utf8.count >= 2 && letters.utf8.allSatisfy { (65...90).contains($0) || (97...122).contains($0) }
+            ? letters.uppercased() : nil
         let start = clock()
         var visited = 0
         var seenPaths: Set<String> = []
@@ -60,7 +99,12 @@ enum InstalledAppIdentityLookup {
                     let canonical = url.resolvingSymlinksInPath().standardizedFileURL
                     guard canonical.path.hasPrefix(rootPath + "/"), seenPaths.insert(canonical.path).inserted,
                           let app = identity(at: canonical) else { continue }
-                    if normalized(app.appId) == wanted || app.names.contains(wantedName) { matches.append(app) }
+                    let printed = spelled.map { token in
+                        app.displayName.split(whereSeparator: { $0.isWhitespace }).first == Substring(token)
+                    } ?? false
+                    if normalized(app.appId) == wanted || app.names.contains(wantedName) || printed {
+                        matches.append(app)
+                    }
                 } else if (try? url.resourceValues(forKeys: [.isSymbolicLinkKey]).isSymbolicLink) == true {
                     enumerator.skipDescendants()
                 }
@@ -70,9 +114,6 @@ enum InstalledAppIdentityLookup {
         }
         guard matches.count == 1, let app = matches.first else {
             return InstalledAppIdentityResolution(status: matches.isEmpty ? .notFound : .ambiguous, app: nil)
-        }
-        guard !AppSafetyPolicy.isBlocked(bundleIdentifier: app.appId) else {
-            return InstalledAppIdentityResolution(status: .blocked, app: nil)
         }
         return InstalledAppIdentityResolution(status: .resolved, app: app)
     }

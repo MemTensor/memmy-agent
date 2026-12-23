@@ -102,7 +102,8 @@ export function resolveOpenComputerUseCommand(
     // resolve the shared Memmy permission identity. Never silently use the broken temp copy.
     if (!path.isAbsolute(devBinary)) throw new Error("MEMMY_DEV_COMPUTER_USE_BINARY must be an absolute path");
     const devApp = path.dirname(path.dirname(path.dirname(devBinary)));
-    if (path.basename(devApp) !== 'Memmy Computer Use.app' || path.basename(devBinary) !== 'MemmyComputerUse')
+    if (!['Memmy Computer Use.app', 'Memmy Computer Use (Dev).app'].includes(path.basename(devApp))
+      || devBinary !== path.join(devApp, 'Contents/MacOS/MemmyComputerUse'))
       throw new Error('Development Computer Use binary must be inside Memmy Computer Use.app');
     try {
       accessSync(devBinary, constants.X_OK);

@@ -889,7 +889,7 @@ describe("PetPageView SSR", () => {
 
   it("进入桌宠窗口前已完成 onboarding 持久化，避免 petWindow 重新 bootstrap 到引导页", () => {
     const source = readFileSync(fileURLToPath(new URL("../onboarding-page.tsx", import.meta.url)), "utf8");
-    const completeHandlerIndex = source.indexOf("async function completeOnboarding(mode: PreferredMode)");
+    const completeHandlerIndex = source.indexOf("async function completeOnboarding(");
     const persistIndex = source.indexOf("await clients.config.updateOnboarding(completionPatch)", completeHandlerIndex);
     const navigateIndex = source.indexOf("dispatch(appActions.navigate(nextRoute));", completeHandlerIndex);
 

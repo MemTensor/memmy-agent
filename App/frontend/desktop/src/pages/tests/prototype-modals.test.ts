@@ -7,7 +7,7 @@ const pageDir = resolve(__dirname, "..");
 const appDir = resolve(__dirname, "../..");
 
 describe("2026-06-04 prototype modals", () => {
-  it("改进计划弹窗照抄原型文案、Gift 图标和了解更多入口", () => {
+  it("实验版启动不显示改进计划弹窗", () => {
     const pageSource = readSource(resolve(pageDir, "app-frame.tsx"));
     const modalSource = readSource(resolve(pageDir, "improvement-program-modal.tsx"));
     const messagesSource = readSource(resolve(appDir, "i18n/messages.ts"));
@@ -19,9 +19,8 @@ describe("2026-06-04 prototype modals", () => {
     expect(lucideImport).toContain("Gift");
     expect(modalSource).toContain('<Gift size={16} className="text-action-sky" />');
     expect(modalSource).toContain("<ExternalLink size={10} />");
-    expect(pageSource).toContain("<ImprovementProgramModal");
-    expect(pageSource).toContain('openExternalUrl(getLegalLinkUrl("data", language, state.bootstrap?.legal))');
-    expect(pageSource).toContain(".setImprovementProgram(accepted)");
+    expect(pageSource).not.toContain("<ImprovementProgramModal");
+    expect(pageSource).not.toContain(".setImprovementProgram(accepted)");
   });
 
   it("扫描授权弹窗允许扫描后检测插件冲突，同时后台提前启动 agent source 扫描", () => {
@@ -92,7 +91,7 @@ describe("2026-06-04 prototype modals", () => {
 });
 
 describe("2026-06-09 prototype modals", () => {
-  it("新的新人导览挂在全局 Router，由 onboarding 完成状态触发", () => {
+  it("实验版新人流程只挂载昵称弹窗", () => {
     const onboardingSource = readSource(resolve(pageDir, "onboarding-page.tsx"));
     const routerSource = readSource(resolve(appDir, "app/router.tsx"));
     const tourSource = readSource(resolve(appDir, "app/product-tour.tsx"));
@@ -101,13 +100,14 @@ describe("2026-06-09 prototype modals", () => {
     const appFrameSource = readSource(resolve(pageDir, "app-frame.tsx"));
     expect(onboardingSource).not.toContain("ProductTourGuide");
     expect(appFrameSource).not.toContain("<ProductTourGuide");
-    expect(routerSource).toContain("<ProductTourGuide");
+    expect(routerSource).not.toContain("<ProductTourGuide");
+    expect(routerSource).toContain("<NicknameModal");
     expect(messagesSource).toContain('"productTour.memory.title": "记忆管理"');
     expect(messagesSource).toContain('"productTour.tools.title": "连接与工具"');
     expect(tourSource).toContain('t("onboarding.featureDig.memory.title")');
   });
 
-  it("记忆插件冲突弹窗挂在扫描授权「全部允许」后的检测流程上", () => {
+  it("初见报告沿用记忆插件冲突弹窗", () => {
     const modalSource = readSource(resolve(pageDir, "memory-plugin-conflict-modal.tsx"));
     const onboardingSource = readSource(resolve(pageDir, "onboarding-page.tsx"));
     const messagesSource = readSource(resolve(appDir, "i18n/messages.ts"));
@@ -158,7 +158,7 @@ describe("2026-06-09 prototype modals", () => {
     expect(onboardingSource).toContain("resolving={pluginConflictResolving}");
   });
 
-  it("新的桌宠引导弹窗只挂在首次关闭或最小化主窗口的 IPC 流程上", () => {
+  it("首次关闭或最小化主窗口直接执行窗口操作", () => {
     const petGuideSource = readSource(resolve(appDir, "app/pet-guide.tsx"));
     const messagesSource = readSource(resolve(appDir, "i18n/messages.ts"));
     const routerSource = readSource(resolve(appDir, "app/router.tsx"));
@@ -168,8 +168,8 @@ describe("2026-06-09 prototype modals", () => {
     expect(petGuideSource).toContain('t("petGuide.title")');
     expect(petGuideSource).toContain("PET_GUIDE_COMPLETED_STORAGE_KEY");
     expect(routerSource).toContain("onMainWindowActionRequest");
-    expect(routerSource).toContain("readPetGuideCompleted(storage)");
-    expect(routerSource).toContain("setPetGuideRequest(request)");
+    expect(routerSource).toContain("readCloseMainWindowAction(storage)");
+    expect(routerSource).not.toContain("<PetGuideModal");
     expect(mainSource).toContain('mainWindow.on("close", handleMainWindowClose)');
     expect(mainSource).toContain('on("minimize", handleMainWindowMinimize)');
     expect(mainSource).toContain('webContents.send("memmy:main-window-action-requested"');

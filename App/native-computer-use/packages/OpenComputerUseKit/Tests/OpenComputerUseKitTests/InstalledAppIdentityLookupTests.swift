@@ -160,6 +160,36 @@ final class InstalledAppIdentityLookupTests: XCTestCase {
         XCTAssertEqual(parsed, ["platform": "darwin", "status": "ambiguous"])
     }
 
+    func testDesktopResolutionRequiresAnExecutableInsideTheSelectedBundle() throws {
+        let root = try temporaryRoot()
+        let app = try application(in: root, fileName: "Fixture", id: "example.fixture", displayName: "Fixture")
+        let directory = app.appendingPathComponent("Contents/MacOS", isDirectory: true)
+        try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
+        let file = directory.appendingPathComponent("Fixture")
+        let identity = InstalledAppIdentityLookup.resolve("Fixture", roots: [root])
+        let unavailable = try InstalledAppIdentityResolution(status: .unavailable, app: nil).jsonText()
+        XCTAssertEqual(try identity.jsonText(forDesktopControl: true), unavailable)
+        try Data("fixture".utf8).write(to: file)
+        XCTAssertEqual(try identity.jsonText(forDesktopControl: true), unavailable)
+        try FileManager.default.removeItem(at: file)
+        try FileManager.default.createSymbolicLink(at: file, withDestinationURL: URL(fileURLWithPath: "/usr/bin/true"))
+        XCTAssertEqual(try identity.jsonText(forDesktopControl: true), unavailable)
+        XCTAssertFalse(try identity.jsonText().contains("executablePath"))
+    }
+
+    func testSkyDiveResolverSuppliesTheExecutableToDesktopControlWithoutLaunching() throws {
+        let url = URL(fileURLWithPath: "/System/Applications/Calculator.app")
+        guard let bundle = Bundle(url: url) else { throw XCTSkip("System Calculator is not installed") }
+        let expected = try XCTUnwrap(bundle.executableURL?.resolvingSymlinksInPath().standardizedFileURL.path)
+        let json = try skyDiveInstalledAppIdentityJSON("计算器")
+        let payload = try XCTUnwrap(JSONSerialization.jsonObject(with: Data(json.utf8)) as? [String: Any])
+        XCTAssertEqual(payload["status"] as? String, "resolved")
+        let app = try XCTUnwrap(payload["app"] as? [String: String])
+        XCTAssertEqual(app["appId"], bundle.bundleIdentifier)
+        XCTAssertEqual(app["executablePath"], expected)
+        XCTAssertFalse(try resolveInstalledAppIdentityJSON(query: "计算器").contains("executablePath"))
+    }
+
     func testSystemCalculatorIdentityIsReadFromItsInstalledBundleWithoutLaunch() throws {
         guard FileManager.default.fileExists(atPath: "/System/Applications/Calculator.app") else {
             throw XCTSkip("System Calculator is not installed")

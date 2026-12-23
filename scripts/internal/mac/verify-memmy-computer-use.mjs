@@ -8,6 +8,27 @@ export const MEMMY_COMPUTER_USE_BUNDLE_ID = 'cn.memtensor.memmy';
 export const MEMMY_COMPUTER_USE_LEGACY_BUNDLE_ID = 'cn.memtensor.memmy.computeruse';
 const plistValue = (plist, key) => execFileSync('/usr/libexec/PlistBuddy', ['-c', `Print :${key}`, plist], { encoding: 'utf8', stdio: ['ignore', 'pipe', 'pipe'] }).trim();
 
+// Equal display names alone do not make two apps the same macOS privacy client.
+// Check the final, nested binaries after electron-builder finishes signing.
+export function verifyMemmyPermissionOwner(app, { signed = true } = {}) {
+  const helper = path.join(app, 'Contents/Resources/app.asar.unpacked/dist/runtime/memmy-agent/dist/native-computer-use', MEMMY_COMPUTER_USE_APP);
+  verifyMemmyComputerUse(helper);
+  const plist = path.join(app, 'Contents/Info.plist');
+  if (plistValue(plist, 'CFBundleIdentifier') !== MEMMY_COMPUTER_USE_BUNDLE_ID ||
+      plistValue(plist, 'CFBundleDisplayName') !== 'Memmy' || !plistValue(plist, 'NSMicrophoneUsageDescription'))
+    throw Error('Unexpected Memmy desktop permission identity');
+  if (!signed) return;
+  const requirement = bundle => {
+    const run = args => execFileSync('/usr/bin/codesign', args, { encoding: 'utf8', stdio: ['ignore', 'pipe', 'pipe'] });
+    run(['--verify', '--strict', '-R', '=anchor apple generic and certificate leaf[field.1.2.840.113635.100.6.1.13] exists', bundle]);
+    const dr = run(['-d', '-r-', bundle]).trim();
+    if (!dr.startsWith('designated => ')) throw Error('Missing Memmy designated requirement');
+    return dr;
+  };
+  if (requirement(app) !== requirement(helper))
+    throw Error('Memmy and its Computer Use helper have different permission identities');
+}
+
 export function verifyNoLockScreenSupport(app) {
   for (const name of ['MemmyLockScreenAuthorizationPlugin.bundle', 'policy-tool',
     'lock-installer', 'lock-guardian', 'authorize-install.applescript']) {

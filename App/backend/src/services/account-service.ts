@@ -69,6 +69,8 @@ export interface CreateAccountServiceOptions {
   accountChannel?: AccountChannel;
   /** Invoked after the cloud profile is refreshed so entitlement-gated features can be reconciled. */
   onAccountGrantsRefreshed?: () => Promise<void>;
+  /** Login or actual local credential removal, independent of routine profile refresh. */
+  onAccountChanged?(): void;
 }
 
 /** Creates create account service. */
@@ -325,13 +327,15 @@ async function finalizeCloudLogin(
       authChannel
     })
   );
+  options.onAccountChanged?.();
 
   const refreshedSession = await refreshCloudGuideState({
     cloudClient: options.cloudClient,
     accountSessionRepository: options.accountSessionRepository,
     session,
     cloudUuid: loginResult.uuid,
-    onGrantsRefreshed: options.onAccountGrantsRefreshed
+    onGrantsRefreshed: options.onAccountGrantsRefreshed,
+    deferGrantReconciliation: true
   });
   return AccountLoginResultViewSchema.parse({
     session: refreshedSession,
@@ -366,9 +370,10 @@ async function clearLocalAccountState(
     expectedCloudUuid
   });
   if (expectedCloudUuid) {
-    options.accountSessionRepository.clearIfCloudUuid(expectedCloudUuid);
+    if (options.accountSessionRepository.clearIfCloudUuid(expectedCloudUuid)) options.onAccountChanged?.();
   } else {
     options.accountSessionRepository.clear();
+    options.onAccountChanged?.();
   }
   await reloadMemoryConfigIfNeeded(projection, options);
   await options.onAccountGrantsRefreshed?.().catch((error: unknown) => {
@@ -383,6 +388,7 @@ async function refreshCloudGuideState(input: {
   session: AccountSessionView;
   cloudUuid?: string;
   onGrantsRefreshed?: () => Promise<void>;
+  deferGrantReconciliation?: boolean;
   onAuthenticationInvalid?: () => Promise<void>;
 }): Promise<AccountSessionView> {
   if (!input.session.authenticated) {
@@ -413,10 +419,11 @@ async function refreshCloudGuideState(input: {
       isNewUser: input.session.isNewUser
     })
   );
-  // Entitlement-gated features reconcile in the background; a failure here must not fail the login.
-  await input.onGrantsRefreshed?.().catch((error: unknown) => {
+  // First-time plugin downloads can continue after the verified login returns.
+  const reconciliation = input.onGrantsRefreshed?.().catch((error: unknown) => {
     console.warn(`Account grant reconciliation failed: ${error instanceof Error ? error.message : String(error)}`);
   });
+  if (!input.deferGrantReconciliation) await reconciliation;
   return refreshed;
 }
 

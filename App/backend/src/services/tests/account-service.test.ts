@@ -6,6 +6,7 @@ import { describe, expect, it } from "vitest";
 import { LOCAL_BYOK_ACCOUNT_UUID } from "../../infrastructure/app-state-store/account-context.js";
 import { createAppStateStore } from "../../infrastructure/app-state-store/index.js";
 import { INSTALLATION_SCAN_SCOPE_UUID } from "../../infrastructure/installation-scan-scope.js";
+import { createMockCloudClient } from "../../tests/support/mock-cloud-client.js";
 import {
   createAccountService as createAccountServiceImplementation,
   type CreateAccountServiceOptions
@@ -28,6 +29,27 @@ function createAccountService(options: TestAccountServiceOptions) {
 }
 
 describe("AccountService", () => {
+  it("changes the identity scope only at login and credential removal", async () => {
+    const root = mkdtempSync(join(tmpdir(), "memmy-account-scope-"));
+    const store = createAppStateStore({ databasePath: join(root, "app.sqlite") });
+    let changes = 0;
+    try {
+      const service = createAccountService({
+        cloudClient: createMockCloudClient(), accountSessionRepository: store.repositories.accountSession,
+        onAccountChanged: () => { changes++; }
+      });
+      await service.verifyCode({ channel: "phone", phoneNumber: "13800138000", verificationCode: "123456", loginSource: "Memmy" });
+      expect(changes).toBe(1);
+      await service.getSession();
+      expect(changes).toBe(1);
+      await service.logout();
+      expect(changes).toBe(2);
+    } finally {
+      store.close();
+      rmSync(root, { recursive: true, force: true });
+    }
+  });
+
   it("coalesces pending email sends across identifier casing", async () => {
     let finish!: () => void;
     let calls = 0;

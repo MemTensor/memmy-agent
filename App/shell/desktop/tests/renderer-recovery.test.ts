@@ -231,7 +231,7 @@ describe("shell renderer recovery", () => {
 // Exercise the actual main.ts wiring without importing Electron or starting user services.
 const mainSource = ts.createSourceFile("main.ts", readFileSync(new URL("../src/main/main.ts", import.meta.url), "utf8"), ts.ScriptTarget.Latest, true);
 const functions = new Set(["attachShellRendererRecovery", "recordShellProcessDiagnostic", "handleMainWindowClose", "handleMainWindowMinimize", "requestMainWindowAction"]);
-const variables = new Set(["mainWindow", "rendererRecoveries", "rendererReadyWebContentsIds", "rendererReadyWaiters", "pendingMainWindowAction", "nextMainWindowActionId", "isReplayingMainWindowAction", "isQuitting", "startupRendererCleanup", "programmaticPetWindowCloses"]);
+const variables = new Set(["macUpdateSession", "mainWindow", "rendererRecoveries", "rendererReadyWebContentsIds", "rendererReadyWaiters", "pendingMainWindowAction", "nextMainWindowActionId", "isReplayingMainWindowAction", "isQuitting", "startupRendererCleanup", "programmaticPetWindowCloses"]);
 const selected = mainSource.statements.filter(statement => {
   if (ts.isFunctionDeclaration(statement)) return functions.has(statement.name?.text ?? "");
   if (ts.isVariableStatement(statement)) return statement.declarationList.declarations.some(declaration => variables.has(declaration.name.getText(mainSource)));
@@ -256,6 +256,7 @@ function setupWiring(mode: "full" | "pet" = "full") {
   const dialog = { showMessageBox: vi.fn(() => choice.promise) };
   const context = createContext({ app, ipcMain, dialog, writeProcessDiagnostic, writePackagedStartupLog, flushPendingInviteCodes,
     attachRendererRecovery, rendererRecoveryUrl, resolveRendererUrl: () => "http://127.0.0.1:19100/?memmyMode=" + mode,
+    resolveCurrentStartupSplashLanguage: () => "zh-CN",
     window, mode });
   runInContext(wiringCode, context);
   runInContext('mainWindow = window; attachShellRendererRecovery(window, mode); window.on("close", handleMainWindowClose);', context);
