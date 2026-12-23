@@ -1,3 +1,5 @@
+import { once } from "node:events";
+import { setTimeout as delay } from "node:timers/promises";
 import { createServer, type Server } from "node:http";
 import { createReadStream, existsSync } from "node:fs";
 import { access, stat } from "node:fs/promises";
@@ -33,6 +35,7 @@ export interface StartPackagedRendererStaticServerOptions {
   rootDirectory: string;
   host?: string;
   port?: number;
+  platform?: NodeJS.Platform;
 }
 
 /**
@@ -50,7 +53,7 @@ export async function startPackagedRendererStaticServer(
     void handleRendererRequest(request, response, rootDirectory);
   });
 
-  await listenOnLoopback(server, port);
+  await listenOnLoopback(server, port, options.platform ?? process.platform);
   const resolvedPort = readListeningPort(server, port);
   return {
     baseUrl: `http://${host}:${resolvedPort}`,
@@ -148,14 +151,23 @@ function resolveContentType(filePath: string): string {
   return MIME_TYPES[extname(filePath).toLowerCase()] ?? "application/octet-stream";
 }
 
-function listenOnLoopback(server: Server, port: number): Promise<void> {
-  return new Promise((resolvePromise, reject) => {
-    server.once("error", reject);
-    server.listen(port, "127.0.0.1", () => {
-      server.off("error", reject);
-      resolvePromise();
-    });
-  });
+async function listenOnLoopback(server: Server, port: number, platform: NodeJS.Platform): Promise<void> {
+  // Keep the renderer origin stable. Wait for teardown, but never terminate
+  // a listener or load its pages based on a port number alone.
+  const retries = platform === "win32" && port !== 0 ? 8 : 0;
+  for (let attempt = 0; ; attempt++) {
+    try {
+      await once(server.listen(port, "127.0.0.1"), "listening");
+      return;
+    } catch (error) {
+      if (!retries || !(error instanceof Error) || !("code" in error) || error.code !== "EADDRINUSE") throw error;
+      if (attempt === retries) {
+        throw new Error(`Memmy 界面端口 127.0.0.1:${port} 仍被占用。请确认旧版已完全退出，再重新打开 Memmy。`, { cause: error });
+      }
+      if (attempt === 0) console.warn(`Waiting for the Windows renderer port ${port} to be released`);
+      await delay(250);
+    }
+  }
 }
 
 function readListeningPort(server: Server, requestedPort: number): number {
