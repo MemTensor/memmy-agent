@@ -306,48 +306,9 @@ function Wait-MemmyProcessExit([int]$ProcessId, [int]$TimeoutSeconds) {
   }
 }
 
-function Get-MemmyInstallProcesses {
-  $expectedPaths = @($sourceAppExe, $appExe) |
-    ForEach-Object { [System.IO.Path]::GetFullPath($_) } |
-    Select-Object -Unique
-  foreach ($process in @(Get-Process -Name 'Memmy' -ErrorAction SilentlyContinue)) {
-    try {
-      $processPath = [System.IO.Path]::GetFullPath($process.Path)
-      if ($expectedPaths | Where-Object {
-          [string]::Equals($_, $processPath, [System.StringComparison]::OrdinalIgnoreCase)
-        }) {
-        $process
-      }
-    } catch {
-      continue
-    }
-  }
-}
-
 function Wait-MemmyInstallProcessesExit([int]$TimeoutSeconds) {
-  $deadline = [DateTime]::UtcNow.AddSeconds($TimeoutSeconds)
-  $remaining = @(Get-MemmyInstallProcesses)
-  while ($remaining.Count -gt 0 -and [DateTime]::UtcNow -lt $deadline) {
-    Start-Sleep -Milliseconds 250
-    $remaining = @(Get-MemmyInstallProcesses)
-  }
-  if ($remaining.Count -eq 0) {
-    return
-  }
-
-  $remainingIds = @($remaining | ForEach-Object { $_.Id })
-  Write-MemmyUpgradeLog "forcing remaining installed app processes to exit after timeout: $($remainingIds -join ',')"
-  foreach ($process in $remaining) {
-    Stop-Process -Id $process.Id -Force -ErrorAction SilentlyContinue
-  }
-  $forceDeadline = [DateTime]::UtcNow.AddSeconds(10)
-  do {
-    Start-Sleep -Milliseconds 250
-    $remaining = @(Get-MemmyInstallProcesses)
-  } while ($remaining.Count -gt 0 -and [DateTime]::UtcNow -lt $forceDeadline)
-  if ($remaining.Count -gt 0) {
-    throw "installed Memmy processes did not exit: $(@($remaining | ForEach-Object { $_.Id }) -join ',')"
-  }
+  & (Join-Path $PSScriptRoot 'MemmyWindowsInstallGuard.ps1') -SourceDir $normalizedSourceInstallDir -TargetDir $normalizedTargetInstallDir -GraceSeconds $TimeoutSeconds |
+    ForEach-Object { Write-MemmyUpgradeLog $_ }
 }
 
 function Assert-MemmySameVolume([string]$Source, [string]$Destination) {

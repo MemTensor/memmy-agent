@@ -28,23 +28,61 @@
   StrCpy $isForceCurrentInstall "1"
 !macroend
 
-; electron-builder omits its own $pid declaration whenever customCheckAppRunning exists, so this
-; declaration must be visible while compiling both the installer and the generated uninstaller.
-Var pid
+!ifdef BUILD_UNINSTALLER
+  ; Only the standalone uninstaller uses electron-builder's process macro.
+  Var pid
+!endif
 
-; Keep electron-builder's localized running-app prompt and its normal-then-forced termination
-; retries. Force the exact-image/current-user cmd fallback instead of the default $INSTDIR prefix
-; check: a custom-drive uninstaller can otherwise resolve a stale/default install directory, miss
-; the live Memmy process, and delete resources underneath the tray process. _CHECK_APP_RUNNING
-; aborts before file or shortcut cleanup if the process still exists after the forced retry.
+!macro MemmyCloseInstalledProcesses
+  InitPluginsDir
+  memmy_guard_check:
+    ClearErrors
+    File /oname=$PLUGINSDIR\MemmyWindowsInstallGuard.ps1 "${BUILD_RESOURCES_DIR}\MemmyWindowsInstallGuard.ps1"
+    IfErrors memmy_guard_failed
+    StrCpy $R0 "$MemmyPreviousInstallDir"
+    StrCmp $MemmyIsRelayedUpgrade "1" 0 +2
+    StrCpy $R0 "$MemmyUpgradeSourceInstallDir"
+    StrCmp $R0 "" 0 +2
+    StrCpy $R0 "$INSTDIR"
+
+    StrCpy $R1 ""
+    ${IfNot} ${isUpdated}
+    ${AndIfNot} ${Silent}
+      StrCpy $R1 "-CheckOnly"
+    ${EndIf}
+
+  memmy_guard_run:
+    nsExec::ExecToStack /TIMEOUT=45000 '"$SYSDIR\WindowsPowerShell\v1.0\powershell.exe" -NoProfile -NonInteractive -ExecutionPolicy Bypass -File "$PLUGINSDIR\MemmyWindowsInstallGuard.ps1" -SourceDir "$R0" -TargetDir "$INSTDIR" $R1'
+    Pop $0
+    Pop $1
+    DetailPrint "Memmy exit check ($0) $1"
+    StrCmp $0 "0" memmy_guard_done
+    StrCmp $0 "10" 0 memmy_guard_failed
+    StrCmp $R1 "-CheckOnly" 0 memmy_guard_failed
+    MessageBox MB_OKCANCEL|MB_ICONEXCLAMATION "$(appRunning)" /SD IDCANCEL IDCANCEL memmy_guard_cancel
+    DetailPrint "$(appClosing)"
+    StrCpy $R1 ""
+    Goto memmy_guard_run
+
+  memmy_guard_failed:
+    MessageBox MB_RETRYCANCEL|MB_ICONEXCLAMATION "$(appCannotBeClosed)" /SD IDCANCEL IDRETRY memmy_guard_check
+  memmy_guard_cancel:
+    SetErrorLevel 5
+    Quit
+  memmy_guard_done:
+!macroend
+
 !macro customCheckAppRunning
-  !insertmacro IS_POWERSHELL_AVAILABLE
-  StrCpy $IsPowerShellAvailable "1"
-  !insertmacro _CHECK_APP_RUNNING
+  !ifdef BUILD_UNINSTALLER
+    ; A standalone uninstaller can have a stale $INSTDIR. Preserve its current-user fallback.
+    !insertmacro IS_POWERSHELL_AVAILABLE
+    StrCpy $IsPowerShellAvailable "1"
+    !insertmacro _CHECK_APP_RUNNING
+  !endif
 
-  ; Data migration is an installer transaction. The uninstaller only performs the shared
-  ; close-and-verify flow above and must never prepare or mutate migration state.
   !ifndef BUILD_UNINSTALLER
+    ; Both the fast path and a relay child must verify exit before skipping migration.
+    !insertmacro MemmyCloseInstalledProcesses
     StrCmp $MemmyIsRelayedUpgrade "1" memmy_check_app_running_done
     StrCmp $MemmyStandardUpgradeSafe "1" memmy_check_app_running_done
     Call MemmyPrepareDirectDataMigration
@@ -814,6 +852,8 @@ Function MemmyRelayLegacyUpgrade
     ClearErrors
     CreateDirectory "$R1"
     SetOutPath "$R1"
+    File /oname=MemmyWindowsInstallGuard.ps1 "${BUILD_RESOURCES_DIR}\MemmyWindowsInstallGuard.ps1"
+    IfErrors memmy_relay_failed
     File /oname=MemmyWindowsUpgradeRelay.ps1 "${BUILD_RESOURCES_DIR}\MemmyWindowsUpgradeRelay.ps1"
     IfErrors memmy_relay_failed
     IfFileExists "$R3" 0 memmy_relay_failed
