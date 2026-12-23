@@ -260,6 +260,9 @@ Var pid
 !endif
 
 !ifndef BUILD_UNINSTALLER
+; PowerShell cold starts can exceed 10 s, especially on Windows ARM.
+!define MEMMY_RELAY_READY_TIMEOUT_MS 60000
+
 Function MemmyLogLaunchResult
   ; The Finish page closes immediately after this callback, so keep its result
   ; in a small per-user log instead of relying on the hidden NSIS details view.
@@ -771,6 +774,7 @@ Function MemmyRelayLegacyUpgrade
       StrCpy $MemmyRelayInstallerMode "Silent"
     ${EndIf}
 
+    StrCpy $R9 "staging"
     System::Call 'kernel32::GetCurrentProcessId() i .r2'
     StrCmp $2 "" memmy_relay_failed
     StrCmp $2 "0" memmy_relay_failed
@@ -830,19 +834,35 @@ Function MemmyRelayLegacyUpgrade
     IfFileExists "$R4" 0 memmy_relay_failed
     IfFileExists "$R5" 0 memmy_relay_failed
     Delete "$R8"
+    Delete "$R8.accepted"
+    Delete "$R8.failed"
+    IfFileExists "$R8" memmy_relay_failed
+    IfFileExists "$R8.accepted" memmy_relay_failed
+    IfFileExists "$R8.failed" memmy_relay_failed
 
+    StrCpy $R9 "launch"
     ClearErrors
-    ExecShell "open" "$R5" '-NoProfile -NonInteractive -ExecutionPolicy Bypass -WindowStyle Hidden -File $\"$R3$\" -InstallerPath $\"$R4$\" -SourceInstallDir $\"$MemmyUpgradeSourceInstallDir$\" -TargetInstallDir $\"$MemmyUpgradeTargetInstallDir$\" -OriginalInstallerPid $2 -LegacyHelperPid $3 -ExpectedVersion $\"${VERSION}$\" -InstalledVersion $\"$MemmyPreviousInstalledVersion$\" -InstallerMode $MemmyRelayInstallerMode -ReopenAfterInstall $R6 -ReadyPath $\"$R8$\" -WorkDir $\"$R1$\" -LogPath $\"$R7$\"' SW_HIDE
+    ExecShell "open" "$R5" '-NoProfile -NonInteractive -ExecutionPolicy Bypass -WindowStyle Hidden -File $\"$R3$\" -InstallerPath $\"$R4$\" -SourceInstallDir $\"$MemmyUpgradeSourceInstallDir$\" -TargetInstallDir $\"$MemmyUpgradeTargetInstallDir$\" -RequireParentAck -OriginalInstallerPid $2 -LegacyHelperPid $3 -ExpectedVersion $\"${VERSION}$\" -InstalledVersion $\"$MemmyPreviousInstalledVersion$\" -InstallerMode $MemmyRelayInstallerMode -ReopenAfterInstall $R6 -ReadyPath $\"$R8$\" -WorkDir $\"$R1$\" -LogPath $\"$R7$\"' SW_HIDE
     IfErrors memmy_relay_failed
-    StrCpy $R9 "0"
+    System::Call 'kernel32::GetTickCount() i.r4'
 
   memmy_relay_wait_ready:
+    StrCpy $R9 "relay-error"
+    IfFileExists "$R8.failed" memmy_relay_failed
     IfFileExists "$R8" memmy_relay_ready
+    System::Call 'kernel32::GetTickCount() i.r5'
+    IntOp $5 $5 - $4
+    StrCpy $R9 "ready-timeout"
+    IntCmpU $5 ${MEMMY_RELAY_READY_TIMEOUT_MS} memmy_relay_failed 0 memmy_relay_failed
     Sleep 100
-    IntOp $R9 $R9 + 1
-    IntCmp $R9 100 memmy_relay_failed memmy_relay_wait_ready memmy_relay_failed
+    Goto memmy_relay_wait_ready
 
   memmy_relay_ready:
+    ; Only the parent can grant ownership. A late relay must never install after a timeout.
+    StrCpy $R9 "accept"
+    ClearErrors
+    Rename "$R8" "$R8.accepted"
+    IfErrors memmy_relay_failed
 
     ; The old 1.0.8 helper must not reopen the old executable while the relay owns the upgrade.
     StrCmp $MemmyRelayInstallerMode "Interactive" memmy_relay_interactive_parent_done
@@ -861,6 +881,15 @@ Function MemmyRelayLegacyUpgrade
     Return
 
   memmy_relay_failed:
+    CreateDirectory "$LOCALAPPDATA\Memmy\upgrade-logs"
+    ClearErrors
+    FileOpen $0 "$LOCALAPPDATA\Memmy\upgrade-logs\installer-relay.log" a
+    IfErrors memmy_relay_failed_done
+    FileSeek $0 0 END
+    ${GetTime} "" "L" $1 $2 $3 $4 $5 $6 $7
+    FileWrite $0 "$1-$2-$3 $5:$6:$7 version=${VERSION} pid=$MemmyInstallerPid stage=$R9 exit=2$\r$\n"
+    FileClose $0
+  memmy_relay_failed_done:
     SetOutPath "$INSTDIR"
     SetErrorLevel 2
     Quit
