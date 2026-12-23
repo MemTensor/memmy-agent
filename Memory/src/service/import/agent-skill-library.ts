@@ -3,7 +3,7 @@ import { recallRevision } from "../../storage/recall-index.js";
 import { SkillSourceIndex } from "./skill-source-index.js";
 import { runSkillSteps, scanMetrics, type ScanMetrics, type SkillScanControl, type SkillSteps } from "./skill-sync.js";
 import {
-  acknowledgeWithdrawal, hideSkill, withdrawalSnapshot, type Withdrawal
+  acknowledgeWithdrawal, hideSkill, matchingWithdrawals, withdrawalSnapshot, withdrawalTargetLookup, withdrawalTargets, type Withdrawal
 } from "../../storage/skill-permissions.js";
 import { createMemoryLogger, memoryErrorFields } from "../../logging/logger.js";
 import { isBusy } from "../../storage/fts-maintenance.js";
@@ -166,8 +166,7 @@ export class AgentSkillLibrary<Deps extends SkillMaintenanceDeps = AgentSkillLib
     const source = normalizeAgentIdKey(rawSource);
     const owner = this.deps.resolveUserId({});
     const { db } = this.deps.repos;
-    const visible = db.prepare(`SELECT id,current_id,permission_revision FROM skill_instances
-      WHERE owner=? AND source=? AND installation=? AND visible=1`);
+    const lookup = withdrawalTargetLookup(db);
     let legacy: Map<string, Withdrawal> | undefined;
     let register: ReturnType<typeof withdrawalSnapshot>["register"] | undefined;
     const fence = (event: Withdrawal) => {
@@ -177,8 +176,7 @@ export class AgentSkillLibrary<Deps extends SkillMaintenanceDeps = AgentSkillLib
     return (skill: AgentSkillReconcileSkill) => {
       const reason = restriction(skill);
       if (!reason) return;
-      const event = visible.get(owner, source, skill.sourceSkillId) as
-        Pick<Withdrawal, "id" | "current_id" | "permission_revision"> | undefined;
+      const event = lookup.get(owner, source, skill.sourceSkillId);
       if (event) fence({ ...event, owner, source, reason });
       else {
         legacy ??= this.unprojected(source, owner);
@@ -619,19 +617,12 @@ export class AgentSkillLibrary<Deps extends SkillMaintenanceDeps = AgentSkillLib
     const observed = new Map(request.skills.map(s => [s.sourceSkillId, s]));
     const blocked = restriction;
     if (!disconnecting && !request.complete && !request.skills.some(blocked)) return [];
-    const rows = this.deps.repos.db.prepare(
-      "SELECT i.id,i.current_id,i.permission_revision,i.source,i.installation," +
-      " json_extract(m.properties_json,'$.internal_info.source_skill_path') AS path," +
-      " json_extract(m.properties_json,'$.internal_info.source_skill_id') AS explicit," +
-      " json_extract(m.properties_json,'$.internal_info.source_raw_content_hash') AS hash" +
-      " FROM skill_instances i JOIN memories m ON m.id=i.current_id WHERE i.visible=1 AND i.source=? AND i.owner=?" +
-      " AND json_extract(m.properties_json,'$.internal_info.read_only')=1"
-    ).all(source,owner) as (Omit<Withdrawal, "reason"> & {installation:string; path:string; explicit:string; hash:string})[];
+    const rows = withdrawalTargets(this.deps.repos.db, owner, source);
     const possibleMoves = new Map<string, AgentSkillReconcileSkill | undefined>();
     const existing = new Set(rows.map(row => row.installation));
     const missing = new Set<string>(), ambiguous = new Set<string>();
     for (const row of rows) {
-      if (observed.has(row.installation)) continue;
+      if (!row.visible || observed.has(row.installation)) continue;
       if (missing.has(row.hash)) ambiguous.add(row.hash);
       missing.add(row.hash);
     }
@@ -642,7 +633,13 @@ export class AgentSkillLibrary<Deps extends SkillMaintenanceDeps = AgentSkillLib
         possibleMoves.set(hash, possibleMoves.has(hash) ? undefined : skill);
     }
     const out: Withdrawal[] = [];
-    for (const {id,current_id,permission_revision,installation,path,explicit,hash} of rows) {
+    for (const {id,current_id,permission_revision,installation,path,explicit,hash,visible} of rows) {
+      if (!visible) {
+        const restored = observed.get(installation);
+        const reason = restored && blocked(restored);
+        if (reason) out.push({ id, current_id, permission_revision, source, owner, reason });
+        continue;
+      }
       const moved = possibleMoves.get(hash);
       const skill = observed.get(installation) ?? (!explicit && path ? request.skills.find(s => s.sourceSkillPath === path) : undefined)
         ?? (path && moved?.sourceSkillPath !== path ? moved : undefined);
@@ -684,19 +681,8 @@ export class AgentSkillLibrary<Deps extends SkillMaintenanceDeps = AgentSkillLib
   ): SkillSteps<boolean> {
     const { repos } = this.deps;
     const { db } = repos;
-    const active = db.prepare(
-      "SELECT 1 FROM skill_instances WHERE id=? AND owner=? AND current_id=? AND source=? AND permission_revision=? AND visible=1"
-    );
-    const legacy = db.prepare(
-      "SELECT 1 FROM memories WHERE id=? AND user_id=? AND version=? AND " +
-      "memmy_imported_skill_agent_id(json_extract(properties_json,'$.internal_info.source_agent_id'))=?"
-    );
-    const matches = (e: Withdrawal) => e.recordVersion !== undefined
-      ? legacy.get(e.current_id, e.owner, e.recordVersion, e.source)
-      : active.get(e.id, e.owner, e.current_id, e.source, e.permission_revision);
-
     // Skip committed chunks without a write lock. Recheck the binding after admission.
-    const remaining = rows.filter(matches);
+    const remaining = matchingWithdrawals(db, rows);
     for (let offset = 0; offset < remaining.length;) {
       if (metrics.replayed >= limit) return true;
       const batch = remaining.slice(offset, offset + Math.min(16, limit - metrics.replayed));
@@ -704,8 +690,7 @@ export class AgentSkillLibrary<Deps extends SkillMaintenanceDeps = AgentSkillLib
         phase: "permissions",
         write: () => {
           const at = this.deps.nowIso();
-          for (const event of batch) {
-            if (!matches(event)) continue;
+          for (const event of matchingWithdrawals(db, batch)) {
             if (event.reason === "disconnected")
               this.recordConnection({ sourceAgentId: event.source, skills: [], complete: false, disconnected: true }, at);
             const row = repos.memories.getWithoutVectors(event.current_id);

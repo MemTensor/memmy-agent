@@ -6,6 +6,7 @@ import { setTimeout as delay } from "node:timers/promises";
 import { afterEach, expect, it, vi } from "vitest";
 import { createMemoryServiceFixture } from "./fixtures/memory-service-fixture.js";
 import { Repositories } from "../src/storage/repositories.js";
+import { MemoryDb } from "../src/storage/db.js";
 import { SkillRecall } from "../src/service/retrieval/skill-recall.js";
 import * as scanStore from "../src/agent-source/scan-store.js";
 import { createAgentSourceExecutor } from "../src/agent-source/runtime.js";
@@ -153,6 +154,80 @@ it("deduplicates discovery across attempts and replays a later disconnect before
   }
 });
 
+it.each(["discovery", "inventory", "user archive"])(
+  "protects a missing installation restored with a restriction during %s and replays once on restart",
+  async (entry) => {
+    const { service, db: { db } } = fixture.createTestService();
+    const repos = new Repositories(db);
+    const item = skill(8);
+    const scan = (skills: AgentSkillReconcileSkill[]) => service.reconcileAgentSkills({ ...source, skills });
+    const old = scan([item]).skills[0]!.memoryId!;
+    const content = item.content + " Second version";
+    const file = { ...item, content, contentHash: importedSkillContentHash(content) };
+    const id = scan([file]).skills[0]!.memoryId!;
+    expect(id).not.toBe(old);
+    if (entry === "user archive") service.archiveMemory(id, {});
+    const copy = service.reconcileAgentSkills({ ...source, sourceAgentId: "cursor", skills: [file] }).skills[0]!.memoryId!;
+    scan([]);
+    const marker = "PRIVATE_BODY_8_";
+    const log = repos.runtime.insertApiLog({
+      toolName: "memory_search", inputJson: "{}", outputJson: JSON.stringify({ candidates: [{ refId: old, content: item.content }] }),
+      durationMs: 0, success: true, calledAt: new Date().toISOString()
+    });
+    const detail = () => JSON.stringify(new PanelLogReader(db).detail(log.id));
+    const observe = service.skillRestrictionObserver(source.sourceAgentId);
+    observe(file);
+    observe(blocked({ ...file, sourceSkillId: "copy", sourceSkillPath: "/another/SKILL.md" }));
+    expect(pendingWithdrawals(db)).toHaveLength(0);
+    expect(detail()).toContain(marker);
+    const restricted = entry === "user archive" ? { ...file, policyError: "unreadable" } : blocked(file);
+    db.pragma("query_only=ON");
+    try {
+      if (entry !== "inventory") {
+        observe(restricted);
+        expect(pendingSkillAccess(db).records).toEqual(new Set([old, id]));
+      }
+      expect(() => scan([restricted])).toThrow(/readonly/i);
+      expect(pendingSkillAccess(db).records).toEqual(new Set([old, id]));
+      expect(detail()).not.toContain(marker);
+    } finally {
+      db.pragma("query_only=OFF");
+    }
+    const receipts = pendingWithdrawals(db).flatMap(([, rows]) => rows);
+    expect(receipts).toHaveLength(1);
+    expect(JSON.stringify(receipts)).not.toContain(file.sourceSkillPath);
+    expect(JSON.stringify(receipts)).not.toContain(marker);
+    const path = db.name;
+    await service.stop();
+    db.close();
+    const reopened = new MemoryDb({ path });
+    expect(pendingSkillAccess(reopened.db).records).toEqual(new Set([old, id]));
+    const next = fixture.createTestMemoryService({ db: reopened });
+    const live = new Repositories(reopened.db);
+    expect(pendingWithdrawals(reopened.db)).toHaveLength(0);
+    for (const record of [old, id]) {
+      expect(live.memories.getWithoutVectors(record)?.memoryValue).toBe("");
+      expect(live.runtime.getKv(cleanupPrefix + record)?.value).toMatchObject({ done: false });
+    }
+    expect(live.memories.getWithoutVectors(copy)?.memoryValue).toContain(marker);
+    if (entry === "user archive") {
+      expect(live.memories.getWithoutVectors(id)?.properties.internal_info).toMatchObject({
+        archive_reason: "user", source_state: "policy_unknown"
+      });
+    }
+    // A crash after commit can leave the original receipt at the same permission revision.
+    journalWithdrawals(reopened.db, receipts);
+    expect(pendingSkillAccess(reopened.db).records.size).toBe(0);
+    expect(JSON.stringify(live.runtime.listApiLogs())).not.toContain(marker);
+    next.reconcileAgentSkills({ ...source, skills: [file] });
+    expect(live.memories.getWithoutVectors(id)?.memoryValue).toContain(marker);
+    journalWithdrawals(reopened.db, receipts);
+    expect(pendingSkillAccess(reopened.db).records.size).toBe(0);
+    next.reconcileAgentSkills({ ...source, skills: [blocked(file)] });
+    expect(live.memories.getWithoutVectors(id)?.memoryValue).toBe("");
+  }
+);
+
 it("limits automatic replay to 64 withdrawals and leaves history cleanup to a scan", async () => {
   const { service, db: { db } } = fixture.createTestService();
   const skills = Array.from({ length: 65 }, (_, n) => skill(n));
@@ -228,6 +303,20 @@ it.each([500, 3000, 5500, 7200])(
     writeFileSync(join(folder, "SKILL.md"), name.content);
     writeFileSync(join(folder, "agents", "openai.yaml"), "policy:\n  allow_implicit_invocation: false\n");
     const id = service.reconcileAgentSkills({ ...source, skills: [name] }).skills[0]!.memoryId!;
+    const repos = new Repositories(db);
+    if (hold >= 5500) {
+      service.reconcileAgentSkills({ ...source, skills: [] });
+      repos.runtime.insertApiLog({
+        toolName: "memory_search", inputJson: "{}", outputJson: JSON.stringify({ candidates: [{ refId: id, content: name.content }] }),
+        durationMs: 0, success: true, calledAt: new Date().toISOString()
+      });
+      expect(JSON.stringify(repos.runtime.exportBundleTables(true))).toContain("PRIVATE_BODY_0_");
+    }
+    const checkCopies = () => {
+      expect(JSON.stringify(repos.runtime.listChanges())).not.toContain("PRIVATE_BODY_0_");
+      expect(JSON.stringify(repos.runtime.listApiLogs())).not.toContain("PRIVATE_BODY_0_");
+      expect(JSON.stringify(repos.runtime.exportBundleTables(true))).not.toContain("PRIVATE_BODY_0_");
+    };
     vi.stubEnv("HOME", root);
     const executor = createAgentSourceExecutor({
       service,
@@ -290,6 +379,7 @@ it.each([500, 3000, 5500, 7200])(
       // Pause immediately on observing the journal, even for the shortest lock.
       await Promise.all([call(scan + "/stop", {}), probe()]);
       expect(executor.scanStatus().status).toBe("paused");
+      checkCopies();
       await probe();
       if (hold === 5500) {
         await call(scan + "/cancel", {});
@@ -301,6 +391,7 @@ it.each([500, 3000, 5500, 7200])(
       }
       while (child.exitCode === null) await probe();
       await exited;
+      checkCopies();
       if (hold === 7200) {
         expect(executor.scanStatus()).toMatchObject({
           status: "failed",

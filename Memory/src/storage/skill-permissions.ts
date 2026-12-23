@@ -145,45 +145,82 @@ export function withdrawalSnapshot(db: Database.Database, owner?: string, source
   return { previous, receipt, register };
 }
 
-/** Resolve a whole read set with one journal snapshot. Old receipts may survive a crash after commit. */
-export function pendingSkillAccess(db: Database.Database) {
-  const events = pendingWithdrawals(db).flatMap(([, rows]) => rows);
-  const instances = new Set<string>(),
-    records = new Set<string>();
-  if (events.length) {
-    // The panel also checks this during migration, before repository SQL functions are registered.
-    const rows = db
-      .prepare(
-        `WITH events AS (
-        SELECT key AS event_index,json_extract(value,'$.id') id,json_extract(value,'$.current_id') current_id,
-          json_extract(value,'$.permission_revision') revision,json_extract(value,'$.source') source,
-          json_extract(value,'$.owner') owner,json_extract(value,'$.recordVersion') legacy
-        FROM json_each(?)
-      ) SELECT i.id,i.current_id,v.record_id,NULL AS legacy_index,NULL AS legacy_source FROM events e JOIN skill_instances i
-        ON i.id=e.id AND i.source=e.source AND i.current_id=e.current_id AND i.permission_revision=e.revision
-          AND i.owner=e.owner AND i.visible=1
-        LEFT JOIN skill_versions v ON v.instance_id=i.id
-      UNION ALL SELECT i.id,m.id,NULL,e.event_index,json_extract(m.properties_json,'$.internal_info.source_agent_id')
-        FROM events e JOIN memories m ON m.id=e.current_id AND m.user_id=e.owner
-        LEFT JOIN skill_instances i ON i.current_id=m.id AND i.owner=e.owner AND i.source=e.source
-        WHERE e.legacy IS NOT NULL AND m.version=e.legacy`
-      )
-      .all(JSON.stringify(events)) as {
-        id: string | null; current_id: string; record_id: string | null;
-        legacy_index: number | null; legacy_source: string | null;
+// A missing file hides its installation without erasing history. Only a new
+// policy observation at that installation can withdraw the retained content.
+const retainedMissing = `i.visible=0 AND m.deleted_at IS NULL AND m.status!='deleted' AND m.memory_value!=''
+  AND (json_extract(m.properties_json,'$.internal_info.archive_reason')='source_missing'
+    OR json_extract(m.properties_json,'$.internal_info.source_state')='source_missing')`;
+const targetFrom = `FROM skill_instances i JOIN memories m ON m.id=i.current_id AND m.user_id=i.owner
+  WHERE i.owner=? AND i.source=? AND json_extract(m.properties_json,'$.internal_info.read_only')=1
+    AND (i.visible=1 OR (${retainedMissing}))`;
+
+type Binding = Pick<Withdrawal, "id" | "current_id" | "permission_revision">;
+
+export function withdrawalTargetLookup(db: Database.Database) {
+  return db.prepare<[string, string, string], Binding>(
+    `SELECT i.id,i.current_id,i.permission_revision ${targetFrom} AND i.installation=?`
+  );
+}
+
+export function withdrawalTargets(db: Database.Database, owner: string, source: string) {
+  return db.prepare(`SELECT i.id,i.current_id,i.permission_revision,i.visible,i.installation,
+    json_extract(m.properties_json,'$.internal_info.source_skill_path') AS path,
+    json_extract(m.properties_json,'$.internal_info.source_skill_id') AS explicit,
+    json_extract(m.properties_json,'$.internal_info.source_raw_content_hash') AS hash
+    ${targetFrom}`).all(owner, source) as (Binding & {
+      visible: number; installation: string; path: string; explicit: string; hash: string;
+    })[];
+}
+
+type PendingAccess = { instances: Set<string>; records: Set<string> };
+
+/** The same binding check gates reads and replay, including after write admission.
+ * Hiding an already hidden instance does not bump its revision. Once its body
+ * is stripped, the cleanup scope committed with it protects outstanding copies. */
+export function matchingWithdrawals(db: Database.Database, events: Withdrawal[], access?: PendingAccess): Withdrawal[] {
+  if (!events.length) return [];
+  // No repository SQL functions here: the panel also reads during migration.
+  const rows = db.prepare(`WITH events AS (
+      SELECT key AS event_index,json_extract(value,'$.id') id,json_extract(value,'$.current_id') current_id,
+        json_extract(value,'$.permission_revision') revision,json_extract(value,'$.source') source,
+        json_extract(value,'$.owner') owner,json_extract(value,'$.recordVersion') legacy,
+        json_extract(value,'$.reason') reason FROM json_each(?)
+    )
+    SELECT e.event_index,i.id,${access ? "v.record_id" : "NULL"} AS record_id,NULL AS legacy_source
+      FROM events e JOIN skill_instances i ON i.id=e.id AND i.source=e.source AND i.current_id=e.current_id
+        AND i.permission_revision=e.revision AND i.owner=e.owner
+      JOIN memories m ON m.id=i.current_id AND m.user_id=i.owner
+      ${access ? "LEFT JOIN skill_versions v ON v.instance_id=i.id" : ""}
+      WHERE e.legacy IS NULL AND (i.visible=1 OR
+        (e.reason IN ('invocation_policy','policy_unknown') AND ${retainedMissing}))
+    UNION ALL SELECT e.event_index,i.id,NULL,json_extract(m.properties_json,'$.internal_info.source_agent_id')
+      FROM events e JOIN memories m ON m.id=e.current_id AND m.user_id=e.owner
+      LEFT JOIN skill_instances i ON i.current_id=m.id AND i.owner=e.owner AND i.source=e.source
+      WHERE e.legacy IS NOT NULL AND m.version=e.legacy`).all(JSON.stringify(events)) as {
+        event_index: number; id: string | null; record_id: string | null; legacy_source: string | null;
       }[];
-    for (const row of rows) {
-      if (row.legacy_index !== null) {
-        const event = events[row.legacy_index]!;
-        if (normalizeAgentIdKey(String(row.legacy_source ?? "")) !== event.source) continue;
-        for (const id of event.records ?? []) records.add(id);
-      }
-      if (row.id) instances.add(row.id);
-      records.add(row.current_id);
-      if (row.record_id) records.add(row.record_id);
+  const active: Withdrawal[] = [];
+  for (const row of rows) {
+    const event = events[row.event_index]!;
+    if (event.recordVersion !== undefined) {
+      if (normalizeAgentIdKey(String(row.legacy_source ?? "")) !== event.source) continue;
+      for (const id of event.records ?? []) access?.records.add(id);
+    }
+    if (!access) active.push(event);
+    else {
+      if (row.id) access.instances.add(row.id);
+      access.records.add(event.current_id);
+      if (row.record_id) access.records.add(row.record_id);
     }
   }
-  return { instances, records };
+  return active;
+}
+
+/** Resolve a whole read set with one journal snapshot. Old receipts may survive a crash after commit. */
+export function pendingSkillAccess(db: Database.Database) {
+  const access = { instances: new Set<string>(), records: new Set<string>() };
+  matchingWithdrawals(db, pendingWithdrawals(db).flatMap(([, rows]) => rows), access);
+  return access;
 }
 
 export function withdrawnIds(db: Database.Database) {
