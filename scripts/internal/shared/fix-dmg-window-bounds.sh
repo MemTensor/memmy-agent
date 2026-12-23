@@ -25,65 +25,46 @@ if [ ! -f "$LARGE_BG" ] || [ ! -f "$LARGE_BG_2X" ]; then
   exit 0
 fi
 
-VOLUME_PATH="/Volumes/$VOLUME_TITLE"
-TMP_DIR="$(mktemp -d /tmp/memmy-dmg.XXXXXX)"
+# Keep the image and temporary output on the same filesystem. The original
+# image survives a failed conversion and is only replaced after verification.
+TMP_DIR="$(mktemp -d "$(dirname "$DMG_PATH")/.memmy-dmg.XXXXXX")"
 RW_DMG="$TMP_DIR/rw.dmg"
 TMP_TIFF="$TMP_DIR/background.tiff"
-MOUNTED_VOLUME_PATH=""
+MOUNT_PATH="$TMP_DIR/volume"
+MOUNTED=0
 
 cleanup() {
-  if [ -n "$MOUNTED_VOLUME_PATH" ] && mount | grep -qF "$MOUNTED_VOLUME_PATH" 2>/dev/null; then
-    hdiutil detach "$MOUNTED_VOLUME_PATH" -quiet 2>/dev/null || hdiutil detach -force "$MOUNTED_VOLUME_PATH" -quiet 2>/dev/null || true
-  elif mount | grep -qF "$VOLUME_PATH" 2>/dev/null; then
-    hdiutil detach "$VOLUME_PATH" -quiet 2>/dev/null || hdiutil detach -force "$VOLUME_PATH" -quiet 2>/dev/null || true
+  if [ "$MOUNTED" = 1 ]; then
+    hdiutil detach "$MOUNT_PATH" -quiet || return
   fi
   rm -rf "$TMP_DIR"
 }
 trap cleanup EXIT
 
-hdiutil convert "$DMG_PATH" -format UDRW -o "$RW_DMG" -quiet -ov
-hdiutil attach "$RW_DMG" -noverify -noautoopen -quiet
+tiffutil -cathidpicheck "$LARGE_BG" "$LARGE_BG_2X" -out "$TMP_TIFF"
+hdiutil convert "$DMG_PATH" -format UDRW -o "$RW_DMG" -quiet
 
-MOUNTED_VOLUME_PATH="$(hdiutil info | awk -v image_path="$RW_DMG" '
-  $1 == "image-path" {
-    in_image = ($3 == image_path)
-    next
-  }
-  in_image && $0 ~ /\/Volumes\// {
-    print substr($0, index($0, "/Volumes/"))
-    exit
-  }
-')"
-
-if [ -z "$MOUNTED_VOLUME_PATH" ] || [ ! -d "$MOUNTED_VOLUME_PATH" ]; then
-  echo "Failed to mount read-write DMG for $DMG_PATH" >&2
+# The builder may leave less free space than the replacement TIFF needs.
+# Grow the writable HFS+ volume before copying. The final UDZO compresses
+# unused blocks. Keep the builder's window layout and avoid scripting Finder
+# or selecting another mounted installer by its display name.
+IMAGE_BYTES="$(stat -f %z "$RW_DMG")"
+TIFF_BYTES="$(stat -f %z "$TMP_TIFF")"
+IMAGE_MIB="$(( (IMAGE_BYTES + TIFF_BYTES + 1048575) / 1048576 + 16 ))"
+hdiutil resize -size "${IMAGE_MIB}m" "$RW_DMG" -quiet
+mkdir "$MOUNT_PATH"
+hdiutil attach "$RW_DMG" -mountpoint "$MOUNT_PATH" -nobrowse -noautoopen -quiet
+MOUNTED=1
+if [ ! -f "$MOUNT_PATH/.background.tiff" ] || [ -L "$MOUNT_PATH/.background.tiff" ]; then
+  echo "Missing installer background for $VOLUME_TITLE" >&2
   exit 1
 fi
+cp "$TMP_TIFF" "$MOUNT_PATH/.background.tiff"
+cmp "$TMP_TIFF" "$MOUNT_PATH/.background.tiff"
+hdiutil detach "$MOUNT_PATH" -quiet
+MOUNTED=0
 
-tiffutil -cathidpicheck "$LARGE_BG" "$LARGE_BG_2X" -out "$TMP_TIFF"
-cp "$TMP_TIFF" "$MOUNTED_VOLUME_PATH/.background.tiff"
-
-osascript <<APPLESCRIPT || true
-tell application "Finder"
-  tell disk "$VOLUME_TITLE"
-    open
-    delay 1
-    set installerWindow to container window
-    set current view of installerWindow to icon view
-    set toolbar visible of installerWindow to false
-    set statusbar visible of installerWindow to false
-    set bounds of installerWindow to {200, 120, 740, 500}
-    close
-  end tell
-end tell
-APPLESCRIPT
-
-sync
-hdiutil detach "$MOUNTED_VOLUME_PATH" -quiet
-MOUNTED_VOLUME_PATH=""
-
-mv "$DMG_PATH" "$DMG_PATH.bak"
-hdiutil convert "$RW_DMG" -format UDZO -o "$DMG_PATH" -quiet
-rm -f "$DMG_PATH.bak"
-
+hdiutil convert "$RW_DMG" -format UDZO -o "$TMP_DIR/final.dmg" -quiet
+hdiutil verify "$TMP_DIR/final.dmg" -quiet
+mv -f "$TMP_DIR/final.dmg" "$DMG_PATH"
 echo "Installed oversized DMG background on $(basename "$DMG_PATH")"
