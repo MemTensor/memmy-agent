@@ -3,7 +3,7 @@ import { renderToString } from "react-dom/server";
 import { MANAGED_AGENT_DISCOVERY_PENDING_DATA_PATH } from "@memmy/local-api-contracts";
 import { readFileSync } from "node:fs";
 import { resolve } from "node:path";
-import { describe, expect, it } from "vitest";
+import { describe, expect, it, onTestFinished, vi } from "vitest";
 import { ApiRequestError } from "../../../api/http.js";
 import { AppProviders } from "../../../app/providers.js";
 import { enUSMessages, zhCNMessages } from "../../../i18n/messages.js";
@@ -303,11 +303,23 @@ describe("SourcesSubPage", () => {
     expect(zhCNMessages).not.toHaveProperty("memory.daemonAddress");
   });
 
+  it.each([
+    [undefined, "https://memmy.cn/docs/memory/overview/"],
+    ["cn", "https://memmy.cn/docs/memory/overview/"],
+    ["intl", "https://memmy.bot/docs/memory/overview/"]
+  ] as const)("未传入地区时按 MEMMY_APP_EDITION=%s 选择记忆服务文档", (edition, expected) => {
+    vi.stubEnv("MEMMY_APP_EDITION", edition);
+    onTestFinished(() => {
+      vi.unstubAllEnvs();
+    });
+    expect(resolveMemoryDocsUrl()).toBe(expected);
+  });
+
   it("记忆服务帮助入口按应用版本打开对应官网文档", () => {
     expect(resolveMemoryDocsUrl("intl")).toBe("https://memmy.bot/docs/memory/overview/");
     expect(resolveMemoryDocsUrl("INTL")).toBe("https://memmy.bot/docs/memory/overview/");
     expect(resolveMemoryDocsUrl("cn")).toBe("https://memmy.cn/docs/memory/overview/");
-    expect(resolveMemoryDocsUrl(undefined)).toBe("https://memmy.cn/docs/memory/overview/");
+    expect(resolveMemoryDocsUrl("")).toBe("https://memmy.cn/docs/memory/overview/");
 
     const source = readFileSync(resolve(__dirname, "..", "..", "memory-sources-page.tsx"), "utf8");
     expect(source).toContain("openExternalUrl(resolveMemoryDocsUrl())");

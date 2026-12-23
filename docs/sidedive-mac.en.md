@@ -73,6 +73,18 @@ swift test --package-path App/native-computer-use
 
 After launching the source build once, run `node scripts/internal/mac/check-memmy-permissions.mjs --local --agent --frames` to display three test colors per monitor. Keep the desktop unlocked. `verified` means the capture and device control checks passed. Check for `microphone` set to `granted` separately. This test makes no model calls. Confirm actual input in a test app too.
 
+### Run the repository test suite
+
+The SideDive checks above run independently. For `npm test` in a fresh checkout, first build the local Office plugin files used by the backend tests. These commands do not publish the plugin.
+
+```bash
+npm ci --prefix plugins/office
+npm run package:mpp --prefix plugins/office
+npm test
+```
+
+On Node.js 25 with experimental Web Storage enabled, use `NODE_OPTIONS=--no-experimental-webstorage npm test` for the last command.
+
 ### Optional diagnostics
 
 Diagnostics and developer recording are off by default. Quit the development app, then run one of the following commands. Enable recording only in a test environment where everyone involved has consented and no private material is visible or audible.

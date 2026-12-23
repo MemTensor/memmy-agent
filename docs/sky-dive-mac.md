@@ -73,6 +73,18 @@ swift test --package-path App/native-computer-use
 
 如只想核对真实授权，先启动一次源码版，再运行 `node scripts/internal/mac/check-memmy-permissions.mjs --local --agent --frames`。它会在每块屏幕上依次显示三种颜色，请保持桌面解锁。`verified` 表示取画和设备控制检测通过。麦克风请另看 `microphone` 是否为 `granted`。这项检查不会连接模型，也不能替代实际输入测试。
 
+### 运行整个仓库的测试
+
+上面的 SideDive 检查可以单独运行。要在新下载的源码里运行根目录的 `npm test`，先在本机生成 Office 插件测试所需的文件。这个步骤不需要发布插件。
+
+```bash
+npm ci --prefix plugins/office
+npm run package:mpp --prefix plugins/office
+npm test
+```
+
+如果用的是启用了实验性 Web Storage 的 Node.js 25，将最后一行改为 `NODE_OPTIONS=--no-experimental-webstorage npm test`。
+
 ### 可选调试
 
 诊断和开发录制默认关闭。退出开发版后，可按需要选择以下命令。仅在获得同意且没有私人信息的测试环境中开启录制。

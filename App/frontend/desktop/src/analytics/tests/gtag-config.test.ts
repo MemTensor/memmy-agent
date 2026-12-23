@@ -1,4 +1,4 @@
-import { describe, expect, it } from "vitest";
+import { describe, expect, it, onTestFinished, vi } from "vitest";
 import {
   resolveAnalyticsAppEdition,
   resolveAnalyticsAppEnv,
@@ -12,12 +12,24 @@ describe("gtag config", () => {
     expect(resolveAnalyticsAppEnv(false)).toBe("dev");
   });
 
-  it("maps MEMMY_APP_EDITION to app_edition and defaults to cn", () => {
+  it("normalizes an explicit app edition", () => {
     expect(resolveAnalyticsAppEdition("intl")).toBe("intl");
     expect(resolveAnalyticsAppEdition("INTL")).toBe("intl");
     expect(resolveAnalyticsAppEdition("cn")).toBe("cn");
     expect(resolveAnalyticsAppEdition("")).toBe("cn");
-    expect(resolveAnalyticsAppEdition(undefined)).toBe("cn");
+  });
+
+  it.each([
+    [undefined, "cn"],
+    ["cn", "cn"],
+    ["intl", "intl"]
+  ] as const)("reads app_edition from MEMMY_APP_EDITION=%s", (edition, expected) => {
+    vi.stubEnv("MEMMY_APP_EDITION", edition);
+    onTestFinished(() => {
+      vi.unstubAllEnvs();
+    });
+    expect(resolveAnalyticsAppEdition()).toBe(expected);
+    expect(resolveGtagConfigOptions().app_edition).toBe(expected);
   });
 
   it("enables debug_mode in dev or when explicitly requested", () => {
