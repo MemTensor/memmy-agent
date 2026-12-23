@@ -2254,6 +2254,8 @@ async function ingestAgentSkills(
   const root = resolveAgentSkillRoot(sourceId);
   if (!root)
     return { rootExists: false, written: 0, memoryIdCount: 0, errorCount: 0, errors: [] as string[], skills: stats };
+  // An empty inventory can still wait on reconciliation of previously installed skills.
+  onProgress?.({ sourceId, phase: "finding_skills", current: 0, total: 0 });
   const errors: string[] = [];
   let written = 0;
   let memoryIdCount = 0;

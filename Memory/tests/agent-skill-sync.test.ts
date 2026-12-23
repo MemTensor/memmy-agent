@@ -1,6 +1,7 @@
 import { once } from "node:events";
 import { spawn } from "node:child_process";
-import { mkdirSync, writeFileSync } from "node:fs";
+import { mkdirSync, unlinkSync, writeFileSync } from "node:fs";
+import * as sourceCore from "@memmy/agent-source-core";
 import { join } from "node:path";
 import { setTimeout as delay } from "node:timers/promises";
 import { afterEach, expect, it, vi } from "vitest";
@@ -521,6 +522,65 @@ it("S11 retains the successful source and restores a skill-only interrupted scan
     expect(messages()).toBe(saved);
   } finally {
     await running.dispose();
+  }
+}, 15000);
+
+it("enters skill discovery before a slow first read and stays there while reconciling an empty directory", async () => {
+  const { root, service, db: { db } } = fixture.createTestService();
+  vi.stubEnv("HOME", root);
+  const sourceId = "codex";
+  const folder = join(root, "skills", skill(1).title);
+  mkdirSync(folder, { recursive: true });
+  writeFileSync(join(folder, "SKILL.md"), skill(1).content);
+  const executor = createAgentSourceExecutor({
+    service,
+    configPath: join(root, "config.yaml"),
+    resolveAgentSkillRoot: () => root,
+    sourceRegistry: createSourceRegistry([{
+      descriptor: { sourceId, displayName: "Codex", builtin: true, dataPath: root },
+      detect: async () => true,
+      async *scan() {
+        for (const role of ["user", "assistant"] as const) yield {
+          sourceId, role, messageId: role, conversationId: "session", content: "Message " + role,
+          createdAt: role === "user" ? "2026-01-01T00:00:00Z" : "2026-01-01T00:01:00Z",
+          workspacePath: null, gitRoot: null, rawMeta: {}
+        };
+      }
+    }])
+  });
+  const request = { sourceId, mode: "full" as const };
+  const finish = () => vi.waitFor(() => expect(executor.scanStatus().running).toBe(false), { timeout: 8000 });
+  const finding = { sourceId, phase: "finding_skills", current: 0, total: 0 };
+  let child: ReturnType<typeof spawn> | undefined;
+  try {
+    await executor.startScan(request);
+    await finish();
+    expect(executor.scanStatus().results?.[0]).toMatchObject({ emittedMessages: 2, skills: { imported: 1 } });
+    unlinkSync(join(folder, "SKILL.md"));
+    const read = sourceCore.readAgentSkillInventory;
+    let beforeRead;
+    vi.spyOn(sourceCore, "readAgentSkillInventory").mockImplementationOnce(async (...args) => {
+      beforeRead = executor.scanStatus().progress;
+      const lock = spawn(process.execPath, ["-e",
+        'const db=new (require("node:sqlite").DatabaseSync)(process.argv[1]);db.exec("BEGIN IMMEDIATE");console.log("locked");setTimeout(()=>db.close(),3000)',
+        db.name
+      ], { stdio: ["ignore", "pipe", "inherit"] });
+      child = lock;
+      await once(lock.stdout, "data");
+      return read(...args);
+    });
+    await executor.startScan(request);
+    await vi.waitFor(() => expect(pendingWithdrawals(db)).toHaveLength(1), { timeout: 2500 });
+    expect(beforeRead).toMatchObject(finding);
+    for (let n = 0; n < 4; n++) {
+      await delay(400);
+      expect(executor.scanStatus().progress).toMatchObject(finding);
+    }
+    await finish();
+    expect(executor.scanStatus()).toMatchObject({ status: "completed", results: [{ skills: { checked: 0 } }] });
+  } finally {
+    if (child?.exitCode === null) child.kill();
+    await executor.dispose();
   }
 }, 15000);
 
