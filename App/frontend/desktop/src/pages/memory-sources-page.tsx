@@ -128,6 +128,17 @@ export interface MemorySourcesContentProps {
 
 export const MANUAL_AGENT_NAME_PRESETS = ["kimi code", "zcode", "minimax code", "coder"] as const;
 
+function ScanSweep() {
+  return (
+    <div className="mm-sweep" aria-hidden="true">
+      <svg viewBox="0 0 20 20" fill="none" stroke="currentColor" strokeWidth="1.65" strokeLinecap="round">
+        <path d="M2 6V4.75Q2 2 4.75 2H6M14 2h1.25Q18 2 18 4.75V6M18 14v1.25Q18 18 15.25 18H14M6 18H4.75Q2 18 2 15.25V14" />
+      </svg>
+      <div className="mm-window"><div className="mm-line" /></div>
+    </div>
+  );
+}
+
 export function MemorySourcesContent(props: MemorySourcesContentProps = {}) {
   const { state, dispatch } = useAppState();
   const { clients } = useApiClients();
@@ -899,13 +910,10 @@ export function MemorySourcesContent(props: MemorySourcesContentProps = {}) {
       </div>
 
       {showScanProgress && (
-        <div className="mb-5 bg-background-paper border border-action-sky/20 rounded-card-lg p-5 animate-in fade-in" aria-busy={isScanning && !scanCancelling}>
+        <div className="agent-sync-progress mb-5 bg-background-paper border border-action-sky/20 rounded-card-lg p-5 animate-in fade-in" aria-busy={isScanning && !scanCancelling}>
           <div className="flex items-start justify-between gap-3 mb-4">
             <div className="flex items-center gap-3 min-w-0">
-              <div className="relative">
-                <Radar size={20} className={isScanning && !scanCancelling ? "text-action-sky animate-spin" : "text-text-ink/45"} />
-                {isScanning && !scanCancelling && <span className="absolute -top-0.5 -right-0.5 w-2 h-2 bg-action-sky rounded-full animate-ping" />}
-              </div>
+              <ScanSweep />
               <div className="min-w-0">
                 <div className="text-sm font-medium text-text-ink" role="status" aria-live="polite">{sync.title}</div>
                 <div className="text-xs text-text-ink/55 mt-0.5">{sync.body}</div>
