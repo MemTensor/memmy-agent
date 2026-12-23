@@ -254,6 +254,97 @@ describe("SourcesSubPage memory service recovery", () => {
     expect(container.textContent).not.toContain("暂不可用");
   });
 
+  it.each(["summary", "embedding", "skill"].flatMap(model => [true, false].map(paused => ({ model, paused }))))(
+    "unlocks a fresh post-restart state when $model fails (paused=$paused)", async ({ model, paused }) => {
+      let ready = false;
+      const clients = createClients(async () => ({ ok: false, storage: { ready }, [model]: { error: "offline" } }));
+      const version = { generation: 2, sequence: 1 };
+      clients.agentSources.startScan = vi.fn();
+      clients.agentSources.getScanStatus = vi.fn(async () => ({
+        active: false, version, status: paused ? "paused" as const : "idle" as const,
+        progress: paused ? { jobId: "recovered", sourceId: "codex", phase: "stopped" as const, pausedPhase: "skills" as const,
+          current: 328, total: 420, version } : null
+      }));
+      await render(clients);
+      await act(async () => restartButton().click());
+      expect(stateApi.state.agentSources.scanStateSyncRequired).toBe(true);
+      expect(clients.agentSources.getScanStatus).not.toHaveBeenCalled();
+      ready = true;
+      await advance(1_000);
+      expect(clients.agentSources.getScanStatus).toHaveBeenCalledOnce();
+      expect(stateApi.state.agentSources.scanStateSyncRequired).toBe(false);
+      expect(container.textContent).toContain("运行中");
+      expect(clients.agentSources.startScan).not.toHaveBeenCalled();
+      if (paused) {
+        expect(container.textContent).toContain("同步已暂停");
+        for (const label of ["继续", "停止"]) {
+          expect(container.querySelector<HTMLButtonElement>(`button[aria-label="${label}"]`)?.disabled).toBe(false);
+        }
+      } else {
+        expect([...container.querySelectorAll("button")].find(button => button.textContent === "同步新增")?.disabled).toBe(false);
+      }
+    }
+  );
+
+  it.each([[9, 120], [10, 119], [10, 120]])("requires both thresholds after %i failures over %i seconds", async (count, seconds) => {
+    await render(createClients(async () => healthy));
+    const version = { generation: 1, sequence: 5 };
+    const progress = { jobId: "job", sourceId: "codex", phase: "skills" as const, current: 328, total: 420, version };
+    await act(async () => stateApi.dispatch(appActions.agentSourceScanProgressReceived(progress)));
+    const fail = () => act(async () => stateApi.dispatch(appActions.backgroundScanStatus({
+      active: false, progress: null, unavailable: { code: "memory_layer_unavailable", message: "timeout" }
+    }, 0, 0)));
+    for (let n = 1; n < count; n++) await fail();
+    await advance(seconds * 1000);
+    expect(container.textContent).not.toContain("后台持续处理中");
+    await fail();
+    const delayed = count >= 10 && seconds >= 120;
+    const progressText = () => container.querySelector('[role="progressbar"]')?.getAttribute("aria-valuetext");
+    expect(progressText()).toBe("Codex · 已处理 328/420 个技能" + (delayed ? " · 后台持续处理中" : ""));
+    expect(container.querySelector('[role="progressbar"]')?.getAttribute("aria-valuenow")).toBe("78");
+    expect(container.querySelector<HTMLButtonElement>('button[aria-label="暂停"]')?.disabled).toBe(true);
+    expect(container.textContent).toContain("运行中");
+    await act(async () => stateApi.dispatch(appActions.backgroundScanStatus({ active: true, progress, version }, 0, 0)));
+    expect(container.textContent).not.toContain("后台持续处理中");
+    expect(container.querySelector<HTMLButtonElement>('button[aria-label="暂停"]')?.disabled).toBe(false);
+    await fail();
+    expect(stateApi.state.agentSources.scanQueryFailures?.count).toBe(1);
+    await act(async () => stateApi.dispatch(appActions.agentSourceScanProgressReceived({
+      ...progress, current: 410, version: { generation: 1, sequence: 6 }
+    })));
+    expect(progressText()).toBe("Codex · 已处理 410/420 个技能");
+    expect(container.querySelector('[role="progressbar"]')?.getAttribute("aria-valuenow")).toBe("97");
+  });
+
+  it("keeps health and progress failure windows independent and hides stale feedback on a service failure", async () => {
+    const warn = vi.spyOn(console, "warn").mockImplementation(() => {});
+    const health = vi.fn().mockResolvedValueOnce(healthy).mockRejectedValue(new Error("timeout"));
+    await render(createClients(health));
+    const progress = { jobId: "job", sourceId: "codex", phase: "skills" as const, current: 328, total: 420,
+      version: { generation: 1, sequence: 2 } };
+    await act(async () => stateApi.dispatch(appActions.agentSourceScanProgressReceived(progress)));
+    const fail = () => act(async () => stateApi.dispatch(appActions.backgroundScanStatus(null, 0, 0)));
+    await fail();
+    await advance(125_000);
+    expect(warn).toHaveBeenCalledWith("[Memory] health checks delayed", expect.objectContaining({ count: 25 }));
+    expect(container.textContent).not.toContain("后台持续处理中");
+    for (let n = 0; n < 9; n++) await fail();
+    expect(container.textContent).toContain("后台持续处理中");
+    health.mockResolvedValueOnce(healthy);
+    await advance(5_000);
+    expect(container.textContent).toContain("后台持续处理中");
+    await act(async () => stateApi.dispatch(appActions.backgroundScanStatus({
+      active: true, progress, version: { generation: 1, sequence: 1 }
+    }, 0, 0)));
+    expect(container.textContent).toContain("后台持续处理中");
+    health.mockRejectedValueOnce(new Error("connection refused"));
+    await advance(5_000);
+    expect(container.textContent).toContain("暂不可用");
+    expect(container.textContent).not.toContain("后台持续处理中");
+    await act(async () => stateApi.dispatch(appActions.agentSourceRestartStarted(1)));
+    expect(stateApi.state.agentSources.scanQueryFailures).toBeUndefined();
+  });
+
   it("preserves counts during status timeouts and when paused, restoring the correct phase", async () => {
     await render(createClients(async () => healthy));
     const progress = { jobId: "skill-task", sourceId: "codex", phase: "skills" as const, current: 328, total: 420 };

@@ -5,6 +5,7 @@ import type { AppRoutePath, PreferredMode } from "../app/routes.js";
 import type { InvitationToastKind } from "../app/invitation-result.js";
 import type { ModelProviderConfig } from "../api/config-client.js";
 import type { AgentSourceScanCompletion, AgentSourceScanProgress, AppAction, EventConnectionStatus, RecordingSidebarStatus } from "./app-actions.js";
+import { recordQueryFailure, type QueryFailures } from "./query-failures.js";
 import { updateSkillIssues, type SkillSyncIssue } from "./skill-sync-issues.js";
 import { agentReducer, initialAgentState, type AgentAction, type AgentState } from "./agent-chat-slice.js";
 import { initialToolsState, toolsReducer, type ToolsAction, type ToolsState } from "./tools-slice.js";
@@ -42,6 +43,7 @@ export interface AgentSourcesState {
   scanStateSyncRequireVersionAdvance: boolean;
   scanControl?: { control: "start" | "pause" | "resume" | "cancel"; token: string } | null;
   scanUnavailable: AgentSourceScanUnavailable | null;
+  scanQueryFailures?: QueryFailures;
   sourcesStatus: "idle" | "pending" | "ready" | "stale";
   sourcesRevision: number;
   items: AgentSourceView[];
@@ -132,6 +134,7 @@ const defaultModelConfig: ModelProviderConfig = {
 function emptySourceData() {
   return {
     scanUnavailable: null,
+    scanQueryFailures: undefined,
     items: [],
     sourcesRevision: 0,
     isLoading: false,
@@ -371,16 +374,25 @@ export function appReducer(state: AppState, action: AppAction): AppState {
     case "agentSources/backgroundScanStatus": {
       if (state.agentSources.scanStateSyncRequired || action.generation !== state.agentSources.scanStateSyncGeneration) return state;
       const current = state.agentSources;
-      if (action.requestGeneration !== (current.scanRequestGeneration ?? 0) && !action.status.version) return state;
-      const available = { ...state, agentSources: { ...current, scanUnavailable: action.status.unavailable ?? null } };
-      return action.status.unavailable ? available : appReducer(available, {
-        type: "agentSources/scanStatus", status: action.status, requestGeneration: action.requestGeneration
-      });
+      const { status } = action;
+      if (action.requestGeneration !== (current.scanRequestGeneration ?? 0) && (!status?.version || status.unavailable)) return state;
+      if (current.scanStamp?.version && status?.version && compareScanVersions(status.version, current.scanStamp.version) < 0) return state;
+      if (!status || status.unavailable) {
+        // Only an explicit unavailable response changes the existing control state.
+        return { ...state, agentSources: { ...current,
+          scanUnavailable: status?.unavailable ?? current.scanUnavailable,
+          scanQueryFailures: recordQueryFailure(current.scanQueryFailures, action.at) } };
+      }
+      const next = appReducer(state, { type: "agentSources/scanStatus", status, requestGeneration: action.requestGeneration });
+      // An unchanged version is a successful probe even though it cannot replace the scan.
+      if (next === state && !(status.version && current.scanStamp?.version &&
+          compareScanVersions(status.version, current.scanStamp.version) === 0)) return state;
+      return { ...next, agentSources: { ...next.agentSources, scanUnavailable: null, scanQueryFailures: undefined } };
     }
     case "agentSources/scanAvailability":
       return { ...state, agentSources: { ...state.agentSources, scanUnavailable: action.unavailable } };
     case "agentSources/restartStarted":
-      return { ...state, agentSources: { ...state.agentSources, memoryServiceRestarting: true,
+      return { ...state, agentSources: { ...state.agentSources, memoryServiceRestarting: true, scanQueryFailures: undefined,
         sourcesStatus: state.agentSources.sourcesStatus === "ready" ? "stale" : state.agentSources.sourcesStatus,
         scanStateSyncRequired: true, scanStateSyncGeneration: state.agentSources.scanStateSyncGeneration + 1,
         scanStateSyncBaseGeneration: action.baseGeneration, scanStateSyncBaseVersion: null, scanStateSyncReason: "restart",
@@ -388,7 +400,7 @@ export function appReducer(state: AppState, action: AppAction): AppState {
     case "agentSources/restartFinished":
       return { ...state, agentSources: { ...state.agentSources, memoryServiceRestarting: false } };
     case "agentSources/clearStarted":
-      return { ...state, agentSources: { ...state.agentSources, memoryDataClearing: true,
+      return { ...state, agentSources: { ...state.agentSources, memoryDataClearing: true, scanQueryFailures: undefined,
         scanStateSyncRequired: true, scanStateSyncGeneration: state.agentSources.scanStateSyncGeneration + 1,
         scanStateSyncBaseGeneration: action.baseVersion?.generation ?? null,
         scanStateSyncBaseVersion: action.baseVersion, scanStateSyncReason: "clear", scanStateSyncRequireVersionAdvance: false } };
@@ -454,7 +466,7 @@ export function appReducer(state: AppState, action: AppAction): AppState {
       if (!stamp.version && !confirmedCancellation && (state.agentSources.scanControl ||
         (state.agentSources.isScanning && action.requestGeneration === undefined))) return state;
       const cancelled = stamp.status === "cancelled" && stamp.jobId ? agentSourceScanExecutionKey({ ...stamp, jobId: stamp.jobId }) : null;
-      return { ...state, agentSources: { ...state.agentSources, scanStamp: stamp,
+      return { ...state, agentSources: { ...state.agentSources, scanStamp: stamp, scanQueryFailures: undefined,
         scanRequestGeneration: (state.agentSources.scanRequestGeneration ?? 0) + (reconciledExecution && !stamp.version ? 1 : 0),
         isScanning: false, activeScanSourceId: null, scanProgress: null, cancellingScanJobId: null, scanControl: null,
         ...(cancelled && stamp.jobId && state.agentSources.scanProgress?.jobId === stamp.jobId
@@ -473,7 +485,7 @@ export function appReducer(state: AppState, action: AppAction): AppState {
     case "agentSources/scanStarted":
       return {
         ...state,
-        agentSources: { ...state.agentSources, error: null, scanFeedback: null, scanRequestGeneration: (state.agentSources.scanRequestGeneration ?? 0) + 1 }
+        agentSources: { ...state.agentSources, error: null, scanFeedback: null, scanQueryFailures: undefined, scanRequestGeneration: (state.agentSources.scanRequestGeneration ?? 0) + 1 }
       };
     case "agentSources/scanProgress":
       if (!acceptsScanUpdate(state.agentSources.scanStamp, action.progress)) return state;
@@ -496,6 +508,8 @@ export function appReducer(state: AppState, action: AppAction): AppState {
         agentSources: {
           ...state.agentSources,
           scanStamp: action.progress,
+          scanQueryFailures: undefined,
+          scanUnavailable: state.agentSources.scanUnavailable?.code === "memory_scan_upgrade_required" ? state.agentSources.scanUnavailable : null,
           scanFeedback: null,
           scanRequestGeneration: (state.agentSources.scanRequestGeneration ?? 0) + (!action.progress.version &&
             (!state.agentSources.scanProgress || agentSourceScanExecutionKey(state.agentSources.scanProgress) !== agentSourceScanExecutionKey(action.progress)) ? 1 : 0),
@@ -543,6 +557,7 @@ export function appReducer(state: AppState, action: AppAction): AppState {
         agentSources: {
           ...state.agentSources,
           isScanning: false,
+          scanQueryFailures: undefined,
           activeScanSourceId: null,
           error: alreadyFinished ? state.agentSources.error : null,
           scanProgress: null,

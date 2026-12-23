@@ -35,7 +35,7 @@ export function AgentSourceScanReconciler() {
       try {
         if (scanStateSyncReason === "restart") {
           const health = await raceWithAbort(clients.memoryRuntime.health(controller.signal));
-          if (!active || controller.signal.aborted || !health.ok || !health.storage.ready) return;
+          if (!active || controller.signal.aborted || !health.storage.ready) return;
         }
         const status = await raceWithAbort(clients.agentSources.getScanStatus({ signal: controller.signal }));
         if (!active || controller.signal.aborted) return;

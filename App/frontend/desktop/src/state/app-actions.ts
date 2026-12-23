@@ -114,7 +114,7 @@ export type AppAction =
   | { type: "agentSources/loading" }
   | { type: "agentSources/refreshRequested" }
   | { type: "agentSources/loaded"; sources: AgentSourceView[]; request: { generation: number; revision: number } }
-  | { type: "agentSources/backgroundScanStatus"; status: AgentSourceScanStatusResponse; generation: number; requestGeneration: number }
+  | { type: "agentSources/backgroundScanStatus"; status: AgentSourceScanStatusResponse | null; at: number; generation: number; requestGeneration: number }
   | { type: "agentSources/manualAdded"; source: AgentSourceView; generation: number }
   | { type: "agentSources/error"; message: string }
   | { type: "agentSources/scanAvailability"; unavailable: AgentSourceScanUnavailable | null }
@@ -235,8 +235,8 @@ export const appActions = {
     return { type: "agentSources/loaded", sources, request };
   },
 
-  backgroundScanStatus(status: AgentSourceScanStatusResponse, generation: number, requestGeneration: number): AppAction {
-    return { type: "agentSources/backgroundScanStatus", status, generation, requestGeneration };
+  backgroundScanStatus(status: AgentSourceScanStatusResponse | null, generation: number, requestGeneration: number): AppAction {
+    return { type: "agentSources/backgroundScanStatus", status, generation, requestGeneration, at: Date.now() };
   },
 
   agentSourceManualAdded(source: AgentSourceView, generation: number): AppAction {

@@ -28,6 +28,7 @@ import {
   appActions
 } from "../state/app-actions.js";
 import type { AgentSourceScanProgress } from "../state/app-actions.js";
+import { recordQueryFailure, type QueryFailures } from "../state/query-failures.js";
 import { useAppState } from "../state/app-state.js";
 import { writePendingFirstEncounterTaskLaunch } from "./first-encounter-task-launch.js";
 import { AGENT_SOURCE_LOGOS } from "./agent-source-logos.js";
@@ -112,6 +113,7 @@ interface MemoryServiceMonitor {
   requestId: number;
   pendingHealth: Promise<MemoryServiceHealthResult> | null;
   healthController: AbortController | null;
+  failures?: QueryFailures;
   refresh(): Promise<MemoryServiceHealthResult>;
 }
 
@@ -170,7 +172,10 @@ export function MemorySourcesContent(props: MemorySourcesContentProps = {}) {
   const scanControlBusy = !state.agentSources.scanStamp || Boolean(state.agentSources.scanUnavailable) || startup.blocked || memoryServiceBusy || state.agentSources.memoryServiceRestarting || state.agentSources.memoryDataClearing || state.agentSources.scanStateSyncRequired || Boolean(state.agentSources.scanControl);
   const showScanProgress = isScanning || scanStopped || scanCancelling;
   const memoryUnavailable = !startup.blocked && memoryServiceStatus === "unavailable";
-  const sync = describeSync(scanProgress, state.agentSources.items, t, memoryUnavailable || startup.failed);
+  const delayed = state.agentSources.scanQueryFailures?.prolonged && isScanning && !scanCancelling &&
+    !memoryServiceBusy && !startup.blocked && !state.agentSources.scanStateSyncRequired &&
+    state.agentSources.scanUnavailable?.code !== "memory_scan_upgrade_required";
+  const sync = describeSync(scanProgress, state.agentSources.items, t, memoryUnavailable || startup.failed, delayed);
   const scanPercent = sync.percent ?? 0;
   const hasDeterminateScanProgress = sync.percent !== null;
   const feedback = !showScanProgress && !startup.blocked ? state.agentSources.scanFeedback : null;
@@ -244,12 +249,20 @@ export function MemorySourcesContent(props: MemorySourcesContentProps = {}) {
             // Model availability is independent of local storage and scan control.
             const ready = health.storage.ready;
             if (isCurrent()) {
+              monitor.failures = undefined;
               setMemoryServiceStatus(ready ? "ok" : "unavailable");
               setMemoryServiceError("");
             }
             return { ready };
           } catch (error) {
             const message = formatErrorMessage(error);
+            if (isCurrent()) {
+              const previous = monitor.failures;
+              monitor.failures = recordQueryFailure(previous, Date.now());
+              if (monitor.failures.prolonged && !previous?.prolonged) {
+                console.warn("[Memory] health checks delayed", { count: monitor.failures.count, elapsedMs: Date.now() - monitor.failures.firstAt });
+              }
+            }
             // A slow request does not prove the local service stopped. Preserve the last observation.
             if (isCurrent() && !controller.signal.aborted && !/timeout|timed out|超时|abort/i.test(message)) {
               setMemoryServiceStatus("unavailable");
@@ -286,6 +299,10 @@ export function MemorySourcesContent(props: MemorySourcesContentProps = {}) {
       if (memoryServiceMonitor.current === monitor) memoryServiceMonitor.current = null;
     };
   }, [clients, startup.blocked]);
+
+  useEffect(() => {
+    if (memoryServiceMonitor.current) memoryServiceMonitor.current.failures = undefined;
+  }, [scanProgress?.jobId, scanProgress?.attemptId, state.agentSources.scanStateSyncGeneration]);
 
   useEffect(() => {
     if (!clients || startup.blocked || state.agentSources.scanStateSyncRequired) return;

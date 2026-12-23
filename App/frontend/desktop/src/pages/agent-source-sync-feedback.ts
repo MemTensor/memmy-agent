@@ -23,7 +23,8 @@ export function describeSync(
   progress: AgentSourceScanProgress | null,
   sources: Sources,
   t: Translate,
-  interrupted = false
+  interrupted = false,
+  delayed = false
 ) {
   const paused = progress?.phase === "stopped";
   const phase = paused ? progress.pausedPhase : progress?.phase;
@@ -59,6 +60,7 @@ export function describeSync(
     percent = Math.min(100, Math.max(0, Math.floor((current * 100) / total)));
   }
   if (interrupted || paused) title = t(interrupted ? "memory.sync.interrupted" : "memory.sync.paused");
+  else if (delayed && progress) body += " · " + t("memory.sync.processing");
   return { step, title: t("memory.sync.stage", { step, title }), body: agent + " · " + body, percent };
 }
 

@@ -71,6 +71,18 @@ it("changes counts and percentages with the real stage and the active source", (
   });
 });
 
+it("adds the delay message only to active progress and keeps the original percentage", () => {
+  const active = { ...progress, phase: "skills" as const, current: 328, total: 420 };
+  expect(describeSync(active, sources, en, false, true)).toMatchObject({
+    percent: 78, body: "Codex · Processed 328 of 420 skills · Still processing in the background"
+  });
+  expect(describeSync({ ...active, phase: "finding_skills", current: 0, total: 0 }, sources, zh, false, true))
+    .toMatchObject({ percent: null, body: "Codex · 正在检查技能目录 · 后台持续处理中" });
+  expect(describeSync({ ...active, phase: "stopped" }, sources, zh, false, true).body).not.toContain("后台");
+  expect(describeSync(active, sources, zh, true, true).body).not.toContain("后台");
+  expect(describeSync(null, sources, zh, false, true).body).not.toContain("后台");
+});
+
 const sources = [
   { sourceId: "codex", displayName: "Codex" },
   { sourceId: "cursor", displayName: "Cursor" },
