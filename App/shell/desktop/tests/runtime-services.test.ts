@@ -2018,6 +2018,7 @@ describe("Memory lock owner identification", () => {
   it("matches only the active pointer during a runtime takeover", () => {
     expect(matchesMemoryServiceCommandLine(`node "${previousEntry}"`, activeEntry, serviceHome, true)).toBe(false);
     expect(matchesMemoryServiceCommandLine(`node "${activeEntry}"`, activeEntry, serviceHome, true)).toBe(true);
+    expect(matchesMemoryServiceCommandLine(`node "${activeEntry}.bak"`, activeEntry, serviceHome, true)).toBe(false);
   });
 
   it("rejects a service from another home and unrelated processes", () => {
