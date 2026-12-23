@@ -382,6 +382,37 @@ describe("model config catalog", () => {
     );
   });
 
+  it.each(["sglang", "vllm"] as const)("keeps a saved %s preset through a Desktop edit", async (provider) => {
+    const endpoint = { apiBase: "http://127.0.0.1:8000/v1", protocol: "openai-chat-completions" as const, inheritProviderDefaults: false };
+    const assignments = emptyAssignments();
+    assignments.account = { ...emptyAssignment("account-owner"), memoryEvolution: "memory-preset" };
+    const preset = { provider, endpoint: "local", model: "Qwen3-8B", source: "byok", capabilities: ["memory_evolution"] };
+    const file = fixture({
+      app: { userMode: "account", userId: "account-owner" },
+      providers: { [provider]: { endpoints: { local: endpoint } } },
+      modelPresets: { "memory-preset": preset },
+      modelAssignments: assignments
+    });
+
+    const current = await readModelConfigCatalog(file);
+    expect(current.providers).toMatchObject([{ provider, models: [{ presetId: "memory-preset", available: true }] }]);
+    const saved = await writeModelConfigCatalog(file, {
+      configRevision: current.configRevision,
+      providers: [{
+        provider,
+        endpoints: [{ endpointId: "local", ...endpoint }],
+        models: [{ presetId: "memory-preset", endpointId: "local", model: "Qwen3-8B-Edited", source: "byok", capabilities: ["memory_evolution"] }]
+      }],
+      modelAssignments: current.modelAssignments
+    });
+
+    expect(saved.modelAssignments.account.memoryEvolution).toBe("memory-preset");
+    expect(saved.providers).toMatchObject([{ provider, models: [{ presetId: "memory-preset", model: "Qwen3-8B-Edited" }] }]);
+    expect(YAML.parse(readFileSync(file, "utf8")).memmyMemory.evolution).toMatchObject({
+      provider, sourceProvider: provider, endpoint: endpoint.apiBase, model: "Qwen3-8B-Edited"
+    });
+  });
+
   it("persists the reserved built-in local Embedding assignment without a preset", async () => {
     const file = fixture({ modelAssignments: emptyAssignments() });
     const current = await readModelConfigCatalog(file);

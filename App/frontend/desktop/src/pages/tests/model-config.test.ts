@@ -640,6 +640,8 @@ describe("model config helpers", () => {
     expect(modelProviderLogoUrl("custom")).toMatch(/^data:image\/svg\+xml/);
     expect(modelProviderLogoUrl("custom")).not.toBe(modelProviderLogoUrl("openai"));
     expect(modelProviderLogoUrl("openai_responses")).toBe(modelProviderLogoUrl("openai"));
+    expect(modelProviderLogoUrl("sglang")).toBe(modelProviderLogoUrl("custom"));
+    expect(modelProviderLogoUrl("vllm")).toBe(modelProviderLogoUrl("custom"));
   });
 
   it("为阶跃星辰和小米 MiMo 解析出品牌 logo", () => {

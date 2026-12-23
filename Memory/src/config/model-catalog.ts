@@ -214,7 +214,7 @@ function catalogProviderId(connection: Record<string, unknown>): string {
   return [
     "openai", "anthropic", "gemini", "deepseek", "zhipu", "dashscope",
     "moonshot", "minimax", "qianfan", "volcengine", "stepfun", "xiaomi_mimo",
-    "custom"
+    "custom", "sglang", "vllm"
   ].includes(provider) ? provider : "openai";
 }
 

@@ -4,6 +4,7 @@ import { join } from "node:path";
 import YAML from "yaml";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { loadMemmyConfig, type LlmConfig } from "../src/config/index.js";
+import { syncMemoryModelCatalog } from "../src/config/model-catalog.js";
 import { createLlmClient } from "../src/model/llm.js";
 
 const roots: string[] = [];
@@ -16,6 +17,78 @@ afterEach(() => {
 });
 
 describe("memory LLM thinking configuration", () => {
+  it.each(["openai_responses", "sglang", "vllm"] as const)(
+    "preserves the explicit %s provider in fixed memory configuration",
+    (provider) => {
+      const root = mkdtempSync(join(tmpdir(), "memmy-provider-"));
+      roots.push(root);
+      const file = join(root, "config.yaml");
+      writeFileSync(file, YAML.stringify({
+        memmyMemory: {
+          roleRouting: { summary: "fixed" },
+          summary: { provider, endpoint: "https://api.example.test/v1", model: "qwen3.8-27b" }
+        }
+      }));
+
+      expect(loadMemmyConfig(file).config.summary.provider).toBe(provider);
+    }
+  );
+
+  it.each(["sglang", "vllm"] as const)(
+    "keeps %s thinking in the chat template after saving the account evolution model",
+    async (provider) => {
+      const folder = mkdtempSync(join(tmpdir(), "memmy-catalog-thinking-"));
+      roots.push(folder);
+      const file = join(folder, "config.yaml");
+      const evolution = {
+        provider,
+        endpoint: `https://${provider}.example.test/v1`,
+        model: "qwen3-8b",
+        extraBody: { chat_template_kwargs: { tokenizer_option: "preserved" } }
+      };
+      const memory = { roleRouting: { evolution: "fixed" }, evolution };
+      const root = {
+        app: { userMode: "account", userId: "owner" },
+        modelAssignments: { account: { ownerAccountId: "owner" } },
+        memmyMemory: memory
+      };
+      syncMemoryModelCatalog(root, memory, { evolution });
+      writeFileSync(file, YAML.stringify(root));
+
+      const fetchMock = openAiFetch();
+      vi.stubGlobal("fetch", fetchMock);
+      const effective = loadMemmyConfig(file).config.evolution;
+      await createLlmClient(effective).complete([{ role: "user", content: "evolve" }], {
+        operation: "evolution.induction",
+        thinkingMode: "disabled"
+      });
+      expect(requestBody(fetchMock)).toMatchObject({
+        chat_template_kwargs: { enable_thinking: false, tokenizer_option: "preserved" }
+      });
+      expect(requestBody(fetchMock)).not.toHaveProperty("enable_thinking");
+      expect(effective.provider).toBe(provider);
+    }
+  );
+
+  it.each(["sglang", "vllm"] as const)(
+    "requires an explicit endpoint for the %s provider",
+    async (provider) => {
+      const fetchMock = openAiFetch();
+      vi.stubGlobal("fetch", fetchMock);
+      const client = createLlmClient(llmConfig({
+        provider,
+        endpoint: undefined,
+        model: "qwen3-8b"
+      }));
+
+      expect(client.isConfigured()).toBe(false);
+      await expect(client.complete([{ role: "user", content: "filter" }], {
+        operation: "retrieval.filter"
+      })).rejects.toThrow(`LLM provider is not configured: ${provider}`);
+      expect(fetchMock).not.toHaveBeenCalled();
+    }
+  );
+
   it("sends every Bailian thinking switch to the Memmy account gateway", async () => {
     const fetchMock = openAiFetch();
     vi.stubGlobal("fetch", fetchMock);
@@ -272,6 +345,150 @@ describe("memory LLM thinking configuration", () => {
     expect(requestBody(fetchMock)).not.toHaveProperty("thinking_budget");
   });
 
+  it.each(["sglang", "vllm"] as const)(
+    "routes Qwen thinking through chat_template_kwargs for the %s provider",
+    async (provider) => {
+      const fetchMock = openAiFetch();
+      vi.stubGlobal("fetch", fetchMock);
+      const client = createLlmClient(llmConfig({
+        provider,
+        vendor: "qwen",
+        endpoint: `https://${provider}.example/v1`,
+        model: "qwen3.8-27b",
+        enableThinking: true,
+        extraBody: { chat_template_kwargs: { tokenizer_option: "preserved" } }
+      }));
+
+      await client.complete([{ role: "user", content: "filter" }], {
+        operation: "retrieval.filter",
+        thinkingMode: "disabled"
+      });
+      expect(requestBody(fetchMock)).toMatchObject({
+        chat_template_kwargs: {
+          enable_thinking: false,
+          tokenizer_option: "preserved"
+        }
+      });
+      expect(requestBody(fetchMock)).not.toHaveProperty("enable_thinking");
+
+      fetchMock.mockClear();
+      await client.complete([{ role: "user", content: "evolve" }], {
+        operation: "evolution.induction",
+        thinkingMode: "enabled"
+      });
+      expect(requestBody(fetchMock)).toMatchObject({
+        chat_template_kwargs: { enable_thinking: true }
+      });
+    }
+  );
+
+  it.each(["sglang", "vllm"] as const)(
+    "replaces malformed chat_template_kwargs for the %s provider",
+    async (provider) => {
+      const fetchMock = openAiFetch();
+      vi.stubGlobal("fetch", fetchMock);
+      const client = createLlmClient(llmConfig({
+        provider,
+        vendor: "qwen",
+        endpoint: `https://${provider}.example/v1`,
+        model: "qwen3.8-27b",
+        enableThinking: true,
+        extraBody: {
+          chat_template_kwargs: "invalid",
+          tokenizer_option: "preserved"
+        }
+      }));
+
+      await client.complete([{ role: "user", content: "filter" }], {
+        operation: "retrieval.filter",
+        thinkingMode: "disabled"
+      });
+
+      expect(requestBody(fetchMock)).toMatchObject({
+        chat_template_kwargs: { enable_thinking: false },
+        tokenizer_option: "preserved"
+      });
+      expect(requestBody(fetchMock)).not.toHaveProperty("enable_thinking");
+    }
+  );
+
+  it.each(["sglang", "vllm"] as const)(
+    "routes inferred thinking styles through chat_template_kwargs for the %s provider",
+    async (provider) => {
+      const fetchMock = openAiFetch();
+      vi.stubGlobal("fetch", fetchMock);
+
+      for (const [vendor, model, disabled, enabled] of [
+        [
+          "deepseek",
+          "deepseek-v3.2",
+          { thinking: { type: "disabled" } },
+          { thinking: { type: "enabled" } }
+        ],
+        [
+          "openai_compatible",
+          "gpt-5.2",
+          { reasoning_effort: "none" },
+          { reasoning_effort: "medium" }
+        ]
+      ] as const) {
+        const client = createLlmClient(llmConfig({
+          provider,
+          vendor,
+          endpoint: `https://${provider}.example/v1`,
+          model,
+          enableThinking: true,
+          extraBody: { chat_template_kwargs: { tokenizer_option: "preserved" } }
+        }));
+
+        await client.complete([{ role: "user", content: "filter" }], {
+          operation: "retrieval.filter",
+          thinkingMode: "disabled"
+        });
+        expect(requestBody(fetchMock)).toMatchObject({
+          chat_template_kwargs: { ...disabled, tokenizer_option: "preserved" }
+        });
+        expect(requestBody(fetchMock)).not.toHaveProperty("thinking");
+        expect(requestBody(fetchMock)).not.toHaveProperty("reasoning_effort");
+
+        fetchMock.mockClear();
+        await client.complete([{ role: "user", content: "evolve" }], {
+          operation: "evolution.induction",
+          thinkingMode: "enabled"
+        });
+        expect(requestBody(fetchMock)).toMatchObject({
+          chat_template_kwargs: { ...enabled, tokenizer_option: "preserved" }
+        });
+        expect(requestBody(fetchMock)).not.toHaveProperty("thinking");
+        expect(requestBody(fetchMock)).not.toHaveProperty("reasoning_effort");
+        fetchMock.mockClear();
+      }
+    }
+  );
+
+  it("keeps chat_template_kwargs opt-in data isolated on the generic OpenAI-compatible provider", async () => {
+    const fetchMock = openAiFetch();
+    vi.stubGlobal("fetch", fetchMock);
+    const client = createLlmClient(llmConfig({
+      provider: "openai_compatible",
+      vendor: "qwen",
+      endpoint: "https://cloud-provider.example/v1",
+      model: "qwen3.8-27b",
+      extraBody: { chat_template_kwargs: { tokenizer_option: "preserved" } }
+    }));
+
+    await client.complete([{ role: "user", content: "filter" }], {
+      operation: "retrieval.filter",
+      thinkingMode: "disabled"
+    });
+
+    expect(requestBody(fetchMock)).toMatchObject({
+      enable_thinking: false,
+      chat_template_kwargs: { tokenizer_option: "preserved" }
+    });
+    expect(requestBody(fetchMock).chat_template_kwargs).toEqual({ tokenizer_option: "preserved" });
+  });
+
   it.each([
     ["DeepSeek", "deepseek", "https://api.deepseek.com", "deepseek-v4-pro"],
     ["Zhipu", "zhipu", "https://open.bigmodel.cn/api/paas/v4", "glm-5.1"],
@@ -430,6 +647,36 @@ describe("memory LLM thinking configuration", () => {
       reasoning_split: true
     });
   });
+
+  it.each(["sglang", "vllm"] as const)(
+    "routes M3.1 Flash summary effort through chat_template_kwargs for the %s provider",
+    async (provider) => {
+      const fetchMock = openAiFetch();
+      vi.stubGlobal("fetch", fetchMock);
+      const client = createLlmClient(llmConfig({
+        provider,
+        vendor: "minimax",
+        endpoint: `https://${provider}.example/v1`,
+        model: "MiniMax-M3.1-Flash-Preview",
+        extraBody: { chat_template_kwargs: { tokenizer_option: "preserved" } }
+      }));
+
+      await client.completeJson([{ role: "user", content: "summarize" }], {
+        operation: "capture.summarize",
+        thinkingMode: "disabled"
+      });
+
+      const body = requestBody(fetchMock);
+      expect(body).toHaveProperty("reasoning_split", true);
+      expect(body.chat_template_kwargs).toEqual({
+        thinking: { type: "adaptive" },
+        reasoning_effort: "low",
+        tokenizer_option: "preserved"
+      });
+      expect(body).not.toHaveProperty("thinking");
+      expect(body).not.toHaveProperty("reasoning_effort");
+    }
+  );
 
   it.each([
     ["minimax", "https://api.minimax.io/v1", "MiniMax-M3.1-Flash-Preview", { thinking: { type: "adaptive" }, reasoning_split: true }],

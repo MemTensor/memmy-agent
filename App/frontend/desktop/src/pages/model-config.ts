@@ -21,7 +21,7 @@ import {
 } from "./model-config-validation.js";
 
 /** Type definition for protocol. */
-export type Protocol = "openai" | "openai_responses" | "anthropic" | "gemini" | "deepseek" | "zhipu" | "qwen" | "moonshot" | "minimax" | "baidu" | "doubao" | "stepfun" | "xiaomi" | "custom";
+export type Protocol = "openai" | "openai_responses" | "anthropic" | "gemini" | "deepseek" | "zhipu" | "qwen" | "moonshot" | "minimax" | "baidu" | "doubao" | "stepfun" | "xiaomi" | "sglang" | "vllm" | "custom";
 
 /** Contract for model config. */
 export interface ModelConfig {
@@ -126,6 +126,8 @@ export const PROTOCOL_OPTIONS: ProtocolOption[] = [
   { value: "doubao", labelKey: "apiKey.provider.doubao" },
   { value: "stepfun", labelKey: "apiKey.provider.stepfun" },
   { value: "xiaomi", labelKey: "apiKey.provider.xiaomi" },
+  { value: "sglang", labelKey: "apiKey.provider.sglang" },
+  { value: "vllm", labelKey: "apiKey.provider.vllm" },
   { value: "custom", labelKey: "apiKey.provider.custom" }
 ];
 
@@ -145,6 +147,8 @@ export const DEFAULT_ENDPOINTS: Record<Protocol, string> = {
   doubao: "https://ark.cn-beijing.volces.com/api/v3",
   stepfun: "https://api.stepfun.com/v1",
   xiaomi: "https://api.xiaomimimo.com/v1",
+  sglang: "",
+  vllm: "",
   custom: ""
 };
 
@@ -162,6 +166,8 @@ export const DEFAULT_MODEL_IDS: Record<Protocol, string> = {
   doubao: "doubao-pro-256k",
   stepfun: "step-3.5-flash",
   xiaomi: "mimo-v2.5-pro",
+  sglang: "",
+  vllm: "",
   custom: ""
 };
 
@@ -695,7 +701,7 @@ export function filterDesktopTextModelProviders(
 export function desktopTextProviderApiType(
   provider: string
 ): TextModelProviderConfig["apiType"] {
-  return provider === "openai" ? "chatCompletions" : "auto";
+  return provider === "openai" || provider === "sglang" || provider === "vllm" ? "chatCompletions" : "auto";
 }
 
 export function textProviderDisplayName(
