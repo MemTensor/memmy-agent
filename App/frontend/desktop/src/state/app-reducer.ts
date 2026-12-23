@@ -6,7 +6,7 @@ import type { InvitationToastKind } from "../app/invitation-result.js";
 import type { ModelProviderConfig } from "../api/config-client.js";
 import type { AgentSourceScanCompletion, AgentSourceScanProgress, AppAction, EventConnectionStatus, RecordingSidebarStatus } from "./app-actions.js";
 import { recordQueryFailure, type QueryFailures } from "./query-failures.js";
-import { updateSkillIssues, type SkillSyncIssue } from "./skill-sync-issues.js";
+import { failedConversationSources, updateSkillIssues, type SkillSyncIssue } from "./skill-sync-issues.js";
 import { agentReducer, initialAgentState, type AgentAction, type AgentState } from "./agent-chat-slice.js";
 import { initialToolsState, toolsReducer, type ToolsAction, type ToolsState } from "./tools-slice.js";
 
@@ -571,7 +571,7 @@ export function appReducer(state: AppState, action: AppAction): AppState {
             : state.agentSources.finishedScanJobIds,
           // Keep the last result after the temporary green button expires. Repeated polls cannot reopen it.
           scanFeedback: alreadyFinished ? state.agentSources.scanFeedback :
-            action.scan?.results?.some(result => result.skills) ? action.scan : null,
+            action.scan?.succeeded === false || action.scan?.results?.some(result => result.skills) ? action.scan : null,
           skillIssues: action.scan && !alreadyFinished
             ? updateSkillIssues(state.agentSources.skillIssues, action.scan)
             : state.agentSources.skillIssues,
@@ -587,11 +587,14 @@ export function appReducer(state: AppState, action: AppAction): AppState {
     case "agentSources/sourceRemoved":
       return { ...state, agentSources: { ...state.agentSources,
         skillIssues: state.agentSources.skillIssues.filter(issue => issue.sourceId !== action.sourceId) } };
-    case "agentSources/skillIssuesDismissed":
+    case "agentSources/skillIssuesDismissed": {
+      const hidden = failedConversationSources(state.agentSources.scanFeedback);
       return { ...state, agentSources: { ...state.agentSources,
-        skillIssues: state.agentSources.skillIssues.map(issue => ({ ...issue, dismissed: true })),
+        skillIssues: state.agentSources.skillIssues.map(issue =>
+          hidden.has(issue.sourceId) ? issue : { ...issue, dismissed: true }),
         // Closing a warning must not reveal the last successful single-source scan.
         scanFeedback: state.agentSources.scanFeedback?.succeeded === false ? state.agentSources.scanFeedback : null } };
+    }
     case "agentSources/scanFeedbackDismissed":
       return { ...state, agentSources: { ...state.agentSources, scanFeedback: null } };
     case "agentSources/scanCompletionExpired":

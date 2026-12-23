@@ -612,6 +612,12 @@ export const ScanResultSchema = z.object({
 });
 export type ScanResult = z.infer<typeof ScanResultSchema>;
 
+/** Memory stores skill failures alongside conversation failures in the scan detail page. */
+export function conversationScanErrors(result: ScanResult) {
+    if (result.conversationErrorCount === 0) return [];
+    return result.errors.filter(({ conversationId }) => conversationId !== "skills" && !conversationId.startsWith("skill:"));
+}
+
 export const AgentSourceScanStatusResponseSchema = z.object({
     version: ScanVersionSchema.optional(),
     status: ScanLifecycleSchema.optional(),

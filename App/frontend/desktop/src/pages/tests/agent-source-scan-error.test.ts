@@ -80,6 +80,18 @@ describe("Agent source scan errors", () => {
     expect(enMessage).not.toContain("database disk image");
   });
 
+  it("deduplicates conversation paths and ignores skill details, even with legacy or truncated results", () => {
+    const skill = { conversationId: "skill:demo", reason: "ENOENT: open '/skills/private'" };
+    const scan = failedScan("cursor", "ENOENT: scandir '/sessions'");
+    const errors = [skill, ...scan.errors, ...scan.errors];
+    const format = (result: ScanResult) => formatScanCompletedError([result], [cursorSource], translator("zh-CN"));
+    expect(format({ ...scan, errors })).toBe("找不到路径：/sessions");
+    expect(format({ ...scan, errors: [skill, { ...skill, conversationId: "skills" }] })).toBeNull();
+    expect(format({ ...scan, errors: [skill], conversationErrorCount: 1, detailsTruncated: true }))
+      .toBe("扫描 Cursor 失败，请稍后重试。");
+    expect(format({ ...scan, errors: [], conversationErrorCount: 2 })).toBe("扫描 Cursor 失败，请稍后重试。");
+  });
+
   it("localizes scan request failures before they enter GUI state", () => {
     const error = new ApiRequestError(
       "Claude Code is not installed or its directory is unavailable",

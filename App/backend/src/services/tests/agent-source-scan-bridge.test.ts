@@ -193,3 +193,39 @@ it("keeps stage and per-source outcomes through polling as well as events, inclu
     expect(completed.mock.calls[0]![0].results[1].skills).toEqual(skills);
   } finally { await bridge.dispose(); }
 });
+
+it("keeps conversation path errors if polling wins the completion race, without forwarding private IDs or skill details", async () => {
+  const path = "ENOENT: scandir '/sessions'";
+  const result = {
+    sourceId: "codex", discoveredConversations: 2, emittedMessages: 0, skipped: 0,
+    memoryIds: ["private-memory"], conversationErrorCount: 2,
+    skills: { checked: 1, imported: 0, created: 0, updated: 0, unchanged: 0, skipped: 0, format: 1,
+      restricted: 0, unknown: 0, failed: 0 },
+    errors: [
+      { conversationId: "private-id", reason: path }, { conversationId: "another-id", reason: path },
+      { conversationId: "skill:private", reason: "ENOENT: open '/private/skill'" }
+    ]
+  };
+  const state = { ...empty(), jobId: "job", sourceId: "codex", completedAt: new Date().toISOString(), results: [result] };
+  const bridge = createAgentSourceScanBridge({ status: async () => state } as AgentSourceScanClient, createProgressBus(), 60_000);
+  try {
+    const { completion } = await bridge.status();
+    expect(completion?.results?.[0]).toMatchObject({ conversationErrorCount: 2, errorCount: 3 });
+    expect(completion?.results?.[0]?.errors).toEqual([{ conversationId: "scan", reason: path }]);
+    expect(JSON.stringify(completion)).not.toContain("private");
+  } finally { await bridge.dispose(); }
+});
+
+it("distinguishes older skill-only details from truncated conversation errors and failed requests", async () => {
+  const base = { sourceId: "cursor", discoveredConversations: 0, emittedMessages: 0, skipped: 0 };
+  let state: MemoryAgentSourceScanState = { ...empty(), jobId: "legacy", sourceId: "cursor", completedAt: new Date().toISOString(),
+    results: [{ ...base, errors: [{ conversationId: "skills", reason: "unreadable" }] }] };
+  const bridge = createAgentSourceScanBridge({ status: async () => state } as AgentSourceScanClient, createProgressBus(), 60_000);
+  try {
+    expect((await bridge.status()).completion?.results?.[0]).toMatchObject({ conversationErrorCount: 0, errorCount: 1, errors: [] });
+    state = { ...state, jobId: "truncated", results: [{ ...base, conversationErrorCount: 1, errors: [], detailsTruncated: true }] };
+    expect((await bridge.status()).completion?.succeeded).toBe(false);
+    state = { ...state, jobId: "unavailable", results: [], error: "Cursor is not installed or its directory is unavailable" };
+    expect((await bridge.status()).completion?.results?.[0]?.errors).toEqual([{ conversationId: "scan", reason: state.error }]);
+  } finally { await bridge.dispose(); }
+});

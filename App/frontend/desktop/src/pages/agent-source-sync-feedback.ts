@@ -1,7 +1,7 @@
-import type { AgentSourceView } from "@memmy/local-api-contracts";
+import { compareScanVersions, type AgentSourceView } from "@memmy/local-api-contracts";
 import type { AgentSourceScanCompletion, AgentSourceScanProgress } from "../state/app-actions.js";
 import type { AgentSourceScanErrorTranslator } from "./agent-source-scan-error.js";
-import { hasSkillIssue, type SkillSyncIssue } from "../state/skill-sync-issues.js";
+import { failedConversationSources, hasSkillIssue, type SkillSyncIssue } from "../state/skill-sync-issues.js";
 import { agentSourceDisplayName } from "./agent-source-logos.js";
 
 type Translate = AgentSourceScanErrorTranslator;
@@ -71,8 +71,11 @@ function incomplete({ skills }: SkillSyncIssue) {
 }
 
 /** Keep the actual reasons intact. Only the banner collapses C > A > B. */
-export function describeSkillWarning(issues: readonly SkillSyncIssue[], sources: Sources, t: Translate) {
-  const visible = issues.filter(issue => !issue.dismissed);
+export function describeSkillWarning(
+  issues: readonly SkillSyncIssue[], sources: Sources, t: Translate, completion?: AgentSourceScanCompletion | null
+) {
+  const failed = failedConversationSources(completion);
+  const visible = issues.filter(issue => !issue.dismissed && !failed.has(issue.sourceId));
   if (!visible.length) return null;
   const order = new Map(sources.map((source, index) => [source.sourceId, index]));
   const rank = (id: string) => order.get(id) ?? sources.length;
@@ -85,31 +88,21 @@ export function describeSkillWarning(issues: readonly SkillSyncIssue[], sources:
     visible.length === 2 ? "memory.sync.pair" : retryLater ? "memory.sync.group" : "memory.sync.fileGroup",
     { first, second: name(visible[1]!.sourceId, sources, t), count: visible.length }
   );
-  return t(retryLater ? "memory.sync.incomplete" : files ? "memory.sync.fileIssue" : "memory.sync.accessIssue", { agent });
+  const warning = t(retryLater ? "memory.sync.incomplete" : files ? "memory.sync.fileIssue" : "memory.sync.accessIssue", { agent });
+  // Historical issues survive new scans, but only a current issue can announce conversation success.
+  const current = completion && !failed.size && completion.status !== "cancelled" && completion.status !== "paused" &&
+    visible.some(issue => completion.version && issue.version
+      ? compareScanVersions(issue.version, completion.version) === 0
+      : completion.results?.some(result => result.sourceId === issue.sourceId && result.skills && hasSkillIssue(result.skills)));
+  return current ? t("memory.sync.conversationsSynced", { warning }) : warning;
 }
 
 export function describeSyncResult(completion: AgentSourceScanCompletion, sources: Sources, t: Translate) {
   if (completion.status === "cancelled") return { tone: "info" as const, lines: [t("memory.sync.stopped")] };
   const results = completion.results ?? [];
-  const lines: string[] = [];
-  let skillFailure = false;
-  let synced = 0;
-  let messages = 0;
-  for (const result of results) {
-    const agent = name(result.sourceId, sources, t);
-    const skills = result.skills;
-    messages += result.emittedMessages;
-    synced += skills?.imported ?? 0;
-    const conversationErrors =
-      result.conversationErrorCount ?? (skills ? 0 : (result.errorCount ?? result.errors.length));
-    if (conversationErrors)
-      lines.push(t("memory.sync.conversationFailure", { agent, count: count(conversationErrors) }));
-    if (skills && hasSkillIssue(skills)) skillFailure = true;
-    else if (!conversationErrors && (result.errorCount || result.errors.length)) lines.push(t("memory.scanSourceFailed", { agent }));
-  }
-  if (lines.length) return { tone: "warning" as const, lines };
-  if (skillFailure) return null;
-  if (!completion.succeeded || !results.length) return { tone: "warning" as const, lines: [t("memory.scanFailed")] };
+  if (!completion.succeeded || !results.length || results.some(result => result.skills && hasSkillIssue(result.skills))) return null;
+  const messages = results.reduce((total, result) => total + result.emittedMessages, 0);
+  const synced = results.reduce((total, result) => total + (result.skills?.imported ?? 0), 0);
   const agent = name(results[0]!.sourceId, sources, t);
   const key =
     results.length > 1

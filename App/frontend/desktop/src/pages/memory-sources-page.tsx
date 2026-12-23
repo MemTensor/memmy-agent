@@ -192,7 +192,7 @@ export function MemorySourcesContent(props: MemorySourcesContentProps = {}) {
   const feedback = !showScanProgress && !startup.blocked ? state.agentSources.scanFeedback : null;
   const result = feedback ? describeSyncResult(feedback, state.agentSources.items, t) : null;
   const skillWarning = !startup.blocked && !memoryUnavailable && !memoryServiceBusy && !state.agentSources.memoryServiceRestarting
-    ? describeSkillWarning(state.agentSources.skillIssues, state.agentSources.items, t) : null;
+    ? describeSkillWarning(state.agentSources.skillIssues, state.agentSources.items, t, feedback) : null;
   const visibleSources = visibleAgentSources(state.agentSources.items);
   const connectedNames = new Set(visibleSources.map((source) => source.displayName.trim().toLocaleLowerCase()));
   const scannableSources = state.agentSources.items.filter((source) => source.available);
@@ -983,7 +983,7 @@ export function MemorySourcesContent(props: MemorySourcesContentProps = {}) {
           </Banner>
         </div>
       )}
-      {result && !memoryUnavailable && (!skillWarning || result.tone === "warning") && (
+      {result && !memoryUnavailable && !skillWarning && (
         <Banner tone={result.tone} onDismiss={() => dispatch({ type: "agentSources/scanFeedbackDismissed" })} dismissLabel={t("common.close")}>
           {result.lines.map((line, index) => <div key={index}>{line}</div>)}
         </Banner>

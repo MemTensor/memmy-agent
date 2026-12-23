@@ -102,10 +102,11 @@ const completion = (sequence: number, results: ScanResult[]) => ({
 it.each(["A", "B", "C", "AB", "AC", "BC", "ABC"])("combines %s into one bilingual warning without losing raw counts", types => {
   const failures = { read: types.includes("B") ? 2 : 0, write: types.includes("C") ? 3 : 0 };
   const raw = outcome("codex", { format: types.includes("A") ? 4 : 0, failures, failed: failures.read + failures.write });
-  const issues = updateSkillIssues([], completion(1, [raw, raw]));
+  const scan = completion(1, [raw, raw]);
+  const issues = updateSkillIssues([], scan);
   expect(issues).toHaveLength(1);
   expect(issues[0]?.skills).toEqual(raw.skills);
-  const texts = [describeSkillWarning(issues, sources, zh), describeSkillWarning(issues, sources, en)];
+  const texts = [describeSkillWarning(issues, sources, zh, scan), describeSkillWarning(issues, sources, en, scan)];
   expect(texts).toEqual(types.includes("C") ? [
     "对话已同步。Codex 的技能同步未完成，请稍后重试。",
     "Conversations synced. Skill sync didn’t finish for Codex — please try again later."
@@ -122,16 +123,16 @@ it("orders operational failures first, retains all sources and recomputes the ba
   let state = createInitialAppState();
   const finish = (sequence: number, results: ScanResult[]) => {
     state = appReducer(state, appActions.agentSourceScanCompleted(completion(sequence, results)));
-    return describeSkillWarning(state.agentSources.skillIssues, sources, zh);
+    return describeSkillWarning(state.agentSources.skillIssues, sources, zh, state.agentSources.scanFeedback);
   };
   const mixed = [source, outcome("cursor", read), outcome("workbuddy", busy), outcome("deepseek_harness", { failed: 1, failures: { history: 1 } })];
   expect(finish(1, mixed.reverse())).toBe("对话已同步。WorkBuddy、DeepSeek Harness 等 4 个 Agent 的技能同步未完成，请稍后重试。");
-  expect(describeSkillWarning(state.agentSources.skillIssues, sources, en)).toBe(
+  expect(describeSkillWarning(state.agentSources.skillIssues, sources, en, state.agentSources.scanFeedback)).toBe(
     "Conversations synced. Skill sync didn’t finish for 4 agents, including WorkBuddy and DeepSeek Harness — please try again later."
   );
-  expect(finish(2, [outcome("workbuddy")])).toBe("对话已同步。DeepSeek Harness、Codex 等 3 个 Agent 的技能同步未完成，请稍后重试。");
-  expect(finish(3, [outcome("deepseek_harness")])).toBe("对话已同步。Codex 和 Cursor 的部分技能文件存在异常，未能同步。");
-  expect(finish(4, [outcome("codex", { restricted: 4 })])).toBe("对话已同步。Cursor 的部分技能文件访问异常，未能同步。");
+  expect(finish(2, [outcome("workbuddy")])).toBe("DeepSeek Harness、Codex 等 3 个 Agent 的技能同步未完成，请稍后重试。");
+  expect(finish(3, [outcome("deepseek_harness")])).toBe("Codex 和 Cursor 的部分技能文件存在异常，未能同步。");
+  expect(finish(4, [outcome("codex", { restricted: 4 })])).toBe("Cursor 的部分技能文件访问异常，未能同步。");
   expect(finish(5, [outcome("cursor")])).toBeNull();
 });
 
@@ -148,7 +149,7 @@ it("keeps the file issue when only the write problem is resolved and ignores inc
   state = appReducer(state, finish(5, [outcome("codex", { unknown: 1 })]));
   state = appReducer(state, finish(1, [outcome("codex")]));
   expect(state.agentSources.skillIssues[0]?.skills).toMatchObject({ unknown: 1, failed: 0 });
-  expect(describeSkillWarning(state.agentSources.skillIssues, sources, zh)).toContain("文件存在异常");
+  expect(describeSkillWarning(state.agentSources.skillIssues, sources, zh, state.agentSources.scanFeedback)).toContain("文件存在异常");
 });
 
 it("dismisses all affected sources until a fresh failure and respects explicit removal and confirmed data clears", () => {
@@ -159,10 +160,10 @@ it("dismisses all affected sources until a fresh failure and respects explicit r
   state = appReducer(state, appActions.agentSourceScanCompletionExpired(first.jobId));
   state = appReducer(state, appActions.agentSourcesLoaded([], { generation: 0, revision: 0 }));
   state = appReducer(state, appActions.agentSourceScanCompleted(completion(3, [outcome("deepseek_harness")])));
-  expect(describeSkillWarning(state.agentSources.skillIssues, sources, zh)).toBeNull();
+  expect(describeSkillWarning(state.agentSources.skillIssues, sources, zh, state.agentSources.scanFeedback)).toBeNull();
   expect(state.agentSources.skillIssues).toHaveLength(3);
   state = appReducer(state, appActions.agentSourceScanCompleted(completion(4, [outcome("cursor", { failed: 1, reason: "catalog" })])));
-  expect(describeSkillWarning(state.agentSources.skillIssues, sources, zh)).toBe("对话已同步。Cursor 的技能同步未完成，请稍后重试。");
+  expect(describeSkillWarning(state.agentSources.skillIssues, sources, zh, state.agentSources.scanFeedback)).toBe("对话已同步。Cursor 的技能同步未完成，请稍后重试。");
   state = appReducer(state, { type: "agentSources/sourceRemoved", sourceId: "cursor" });
   expect(state.agentSources.skillIssues.map(issue => issue.sourceId)).toEqual(["codex", "workbuddy"]);
   for (const succeeded of [false, true]) {
@@ -174,13 +175,35 @@ it("dismisses all affected sources until a fresh failure and respects explicit r
   }
 });
 
-it("preserves conversation errors independently and never treats a policy restriction as a sync error", () => {
-  const ok = outcome("codex", { restricted: 5 });
-  const scan = completion(1, [ok]);
+it("keeps conversation failures out of the sync result banner and ignores policy restrictions", () => {
+  const scan = completion(1, [outcome("codex", { restricted: 5 })]);
   expect(updateSkillIssues([], scan)).toEqual([]);
-  expect(describeSyncResult(scan, sources, en)?.tone).toBe("warning");
+  expect(describeSyncResult(scan, sources, en)).toBeNull();
   expect(describeSyncResult({ ...scan, succeeded: true }, sources, en)?.tone).toBe("success");
   const mixed = completion(2, [{ ...source, conversationErrorCount: 2 }]);
-  expect(describeSyncResult(mixed, sources, zh)?.lines).toEqual(["Codex 的对话同步未完成，2 项失败。"]);
-  expect(describeSkillWarning(updateSkillIssues([], mixed), sources, zh)).toContain("对话已同步。");
+  expect(describeSyncResult(mixed, sources, zh)).toBeNull();
+  expect(describeSkillWarning(updateSkillIssues([], mixed), sources, zh, mixed)).toBeNull();
+});
+
+it("filters conversation failures before ranking and counting visible skill issues in both languages", () => {
+  const mixed = completion(1, [
+    { ...outcome("codex", busy), emittedMessages: 8, conversationErrorCount: 1 },
+    outcome("cursor", read), outcome("workbuddy", { format: 1 }), outcome("deepseek_harness", read)
+  ]);
+  const issues = updateSkillIssues([], mixed);
+  expect(describeSkillWarning(issues, sources, zh, mixed)).toBe("Cursor、WorkBuddy 等 3 个 Agent 的部分技能文件存在异常，未能同步。");
+  expect(describeSkillWarning(issues, sources, en, mixed)).toBe(
+    "Some skill files for 3 agents, including Cursor and WorkBuddy, contain errors and couldn’t be synced."
+  );
+  expect(issues).toHaveLength(4);
+});
+
+it("does not claim conversation success for pending, cancelled or historical feedback", () => {
+  const scan = completion(1, [outcome("cursor", read)]);
+  const issues = updateSkillIssues([], scan);
+  const text = "Some skill files for Cursor couldn’t be accessed and weren’t synced.";
+  for (const feedback of [null, { ...scan, status: "cancelled" as const }, completion(2, [outcome("codex")])]) {
+    expect(describeSkillWarning(issues, sources, en, feedback)).toBe(text);
+  }
+  expect(describeSkillWarning(issues, sources, en, scan)).toBe("Conversations synced. " + text);
 });
