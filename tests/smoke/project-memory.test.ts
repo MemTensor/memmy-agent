@@ -234,9 +234,11 @@ it("writes evaluation messages locally and to the configured project without a d
   const gateway = createMockProjectGateway();
   const submissions: Array<{ project_ids: string[]; submission_id: string; messages: Array<{ role: string; content: string }> }> = [];
   let dropFirstReceipt = true;
-  gateway.addHook("preHandler", async request => {
+  let overTokenLimit = false;
+  gateway.addHook("preHandler", async (request, reply) => {
     expect(request.headers.authorization).toBe("Bearer evaluation-token");
     submissions.push(request.body as typeof submissions[number]);
+    if (overTokenLimit) return reply.code(413).send({ code: 40305, message: "Input token limit exceeded" });
   });
   gateway.addHook("onSend", async (_request, reply, payload) => {
     if (!dropFirstReceipt) return payload;
@@ -306,6 +308,12 @@ it("writes evaluation messages locally and to the configured project without a d
     expect(nativeResult.status).toBe("stored");
     expect(nativeResult.projectMemory.submissions[0].project_id).toBe("evaluation-project");
     expect(submissions).toHaveLength(5);
+
+    overTokenLimit = true;
+    const rejected = await post("turns/too-long/complete", turn);
+    expect(rejected.status).toBe(413);
+    expect((await rejected.json()).error).toMatchObject({ code: "invalid_argument", message: expect.stringContaining("40305") });
+    expect(submissions).toHaveLength(6);
   } finally {
     await closeMemoryHttpServer(server);
     await gateway.close();
