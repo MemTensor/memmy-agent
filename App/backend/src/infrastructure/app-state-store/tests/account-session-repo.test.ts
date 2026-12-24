@@ -39,8 +39,6 @@ describe("account session repository", () => {
       }
       const saved = { ...profile, nickname: "小明", rawProfile: { userName: "小明" } };
       expect(repo.upsert({ profile: saved, rawProfileMode: "merge" }).profile?.hasCloudNickname).toBe(true);
-      const refreshed = repo.upsert({ profile: { ...saved, rawProfile: {} }, rawProfileMode: "merge" });
-      expect(refreshed.profile?.hasCloudNickname).toBe(true);
       expect(repo.get().profile).toMatchObject({ nickname: "小明", hasCloudNickname: true });
     } finally {
       store.close();

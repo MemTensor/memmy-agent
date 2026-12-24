@@ -244,10 +244,6 @@ export function createAccountSessionRepository(db: DatabaseSync, secretStore: Se
       }
       setActiveAccountUuid(db, accountUuid);
 
-      const userName = input.rawProfileMode === "merge" && previous?.user_id === input.profile.userId
-        && !Object.hasOwn(input.profile.rawProfile, "userName")
-        ? parseRawProfile(previous.raw_profile_json ?? "{}")?.userName
-        : input.profile.rawProfile.userName;
       return AccountSessionViewSchema.parse({
         authenticated: true,
         isNewUser,
@@ -257,7 +253,7 @@ export function createAccountSessionRepository(db: DatabaseSync, secretStore: Se
           email: input.profile.email,
           phoneNumber: input.profile.phoneNumber,
           nickname: input.profile.nickname,
-          hasCloudNickname: Boolean(readRawProfileString(userName)),
+          hasCloudNickname: Boolean(readRawProfileString(input.profile.rawProfile.userName)),
           avatarUrl: input.profile.avatarUrl,
           planType: input.profile.planType,
           hasFinishedGuide: input.profile.hasFinishedGuide,
