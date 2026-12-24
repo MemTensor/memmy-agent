@@ -26,7 +26,11 @@ describe("IMessageChannel", () => {
       .fn()
       .mockResolvedValueOnce({ stdout: JSON.stringify([{ maxId: 10 }]) }) // Imessage tests.
       .mockResolvedValueOnce({
-        stdout: JSON.stringify([{ rowid: 11, text: "你好", handle: "+8613800000000" }]),
+        stdout: JSON.stringify([
+          { ROWID: 11, text: "你好", id: "+8613800000000", guid: "chat-a" },
+          { ROWID: 12, text: "hello", id: null, guid: "chat-b" },
+          { ROWID: 13, text: "ignored", id: null, guid: null },
+        ]),
       });
     const channel = makeChannel(runCommand);
     const spy = vi.spyOn(channel, "handleMessage").mockResolvedValue(undefined);
@@ -39,8 +43,14 @@ describe("IMessageChannel", () => {
       chatId: "+8613800000000",
       content: "你好",
       isDm: true,
+      imRoute: { chatId: "+8613800000000", conversationId: "chat-a" },
     });
-    expect((channel as any).lastRowId).toBe(11);
+    expect(spy).toHaveBeenCalledTimes(2);
+    expect(spy).toHaveBeenLastCalledWith({
+      senderId: "", chatId: "chat-b", content: "hello", isDm: true,
+      imRoute: { chatId: "chat-b", conversationId: "chat-b" },
+    });
+    expect((channel as any).lastRowId).toBe(13);
     await channel.stop();
   });
 

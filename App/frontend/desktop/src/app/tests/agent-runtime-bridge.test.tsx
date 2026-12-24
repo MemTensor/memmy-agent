@@ -95,6 +95,8 @@ describe("AgentRuntimeBridge", () => {
 
   it("enables websocket runtime for the workspace and pet routes", () => {
     expect(isAgentRuntimeBridgeRoute("/main")).toBe(true);
+    expect(isAgentRuntimeBridgeRoute("/scheduled-tasks")).toBe(true);
+    expect(isAgentRuntimeBridgeRoute("/im-assistant")).toBe(true);
     expect(isAgentRuntimeBridgeRoute("/tools")).toBe(true);
     expect(isAgentRuntimeBridgeRoute("/settings")).toBe(true);
     expect(isAgentRuntimeBridgeRoute("/memory")).toBe(true);

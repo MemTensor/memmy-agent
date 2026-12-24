@@ -138,6 +138,31 @@ export function extractPostText(contentJson: any): string {
   return extractPostContent(contentJson)[0];
 }
 
+function feishuContent(raw: unknown, messageType: string): { text: string; files: Array<{ key: string; resourceType: 'image' | 'file'; type?: string; name?: string }> } {
+  let value: any = raw;
+  if (typeof value === 'string') { try { value = JSON.parse(value); } catch { return { text: value, files: [] }; } }
+  const files: ReturnType<typeof feishuContent>['files'] = [];
+  if (['share_chat', 'share_user', 'interactive', 'share_calendar_event', 'system', 'merge_forward'].includes(messageType)) return { text: extractShareCardContent(value ?? {}, messageType), files };
+  if (messageType === 'post' && value?.post) value = value.post;
+  if (messageType === 'image' && value?.image_key) files.push({ key: value.image_key, resourceType: 'image', type: 'image/jpeg', name: 'image.jpg' });
+  else if (['file', 'audio', 'media'].includes(messageType) && value?.file_key) files.push({ key: value.file_key, resourceType: 'file', type: messageType === 'audio' ? 'audio/ogg' : messageType === 'media' ? 'video/mp4' : undefined, name: value.file_name ?? (messageType === 'audio' ? 'audio.ogg' : messageType === 'media' ? 'video.mp4' : 'attachment') });
+  const text: string[] = [];
+  const walk = (item: any): void => {
+    if (Array.isArray(item)) { for (const child of item) walk(child); return; }
+    if (!item || typeof item !== 'object') return;
+    if (item.tag === 'at') text.push(`@${item.user_name ?? 'user'}`);
+    if (typeof item.text === 'string') text.push(item.tag === 'code_block' ? `\n\`\`\`${item.language ?? ''}\n${item.text}\n\`\`\`\n` : item.text);
+    if (typeof item.title === 'string') text.push(item.title);
+    if (item.tag === 'a' && item.href) text.push(String(item.href));
+    if (item.tag === 'img' && item.image_key) files.push({ key: item.image_key, resourceType: 'image', type: 'image/jpeg', name: 'image.jpg' });
+    if (item.content) walk(item.content);
+  };
+  // Localized rich posts contain one complete post per locale; choose one, never duplicate.
+  const post = messageType === 'post' && !value?.content ? value?.zh_cn ?? value?.en_us ?? Object.values(value ?? {})[0] : value;
+  walk(post);
+  return { text: text.join('\n').trim() || (!files.length && messageType !== 'text' ? `[${messageType}]` : ''), files };
+}
+
 export class FeishuConfig {
   enabled = false;
   appId = "";
@@ -306,6 +331,11 @@ export class FeishuChannel extends BaseChannel {
       if (!this.botOpenId && openId.startsWith("ou_") && !userId) return true;
     }
     return false;
+  }
+  private scheduleRoute(message: any, chatType: string, msgType: string) {
+    if (chatType === 'group' && !String(message.content ?? '').includes('@_all') && !(message.mentions ?? []).some((mention: any) => mention.key === '@_all' || mention.id?.open_id === 'all' || String(mention.id?.open_id ?? mention.open_id ?? '').startsWith('ou_') && !mention.id?.user_id && !mention.user_id)) return false;
+    const parsed = feishuContent(message.content, msgType);
+    return Boolean(parsed.text || parsed.files.length);
   }
   isGroupMessageForBot(message: any): boolean {
     if (this.config.groupPolicy === "open") return true;
@@ -976,6 +1006,9 @@ export class FeishuChannel extends BaseChannel {
     await this.handleMessage({
       senderId,
       chatId: replyTo,
+      imRoute: this.scheduleRoute(message, chatType, msgType)
+        ? { chatId, threadKey: threadId ?? rootId ?? undefined, metadata: { chatType, messageType: msgType } }
+        : null,
       content,
       media: mediaPaths,
       metadata: {

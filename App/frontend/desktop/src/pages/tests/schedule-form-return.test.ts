@@ -44,6 +44,15 @@ describe("schedule form return", () => {
     expect(readScheduleFormReturn(storage)).toEqual(snapshot);
   });
 
+  it("retains the edited job id and never restores another account's draft", () => {
+    const storage = new MemoryStorage();
+    const snapshot = { owner: "a", editingId: "job", draft: emptyEnterpriseScheduleDraft() };
+    rememberScheduleFormReturn(snapshot, storage);
+    expect(readScheduleFormReturn(storage, "a")).toEqual(snapshot);
+    expect(readScheduleFormReturn(storage, "b")).toBeNull();
+    expect(storage.getItem(SCHEDULE_FORM_RETURN_KEY)).toBeNull();
+  });
+
   it("drops a corrupt snapshot so the schedule list can open", () => {
     const storage = new MemoryStorage();
     storage.setItem(SCHEDULE_FORM_RETURN_KEY, "{");

@@ -27,6 +27,22 @@ describe("channels local api routes", () => {
     expect(dingtalkOffice).toHaveBeenCalledTimes(1);
   });
 
+  it("validates and protects Feishu office actions without exposing credentials", async () => {
+    const feishuOffice = vi.fn(async () => ({ provider: "feishu", status: "ready", cliName: "lark-cli", botSecret: "never-render" }));
+    app = createServer({ channels: { feishuOffice } });
+    expect((await app.inject({ method: "POST", url: "/api/v1/channels/feishu/office/start", payload: {} })).statusCode).toBe(401);
+    for (const action of ["state", "start", "cancel", "disable"]) {
+      const response = await injectJson("POST", `/api/v1/channels/feishu/office/${action}`, {});
+      expect(response.statusCode).toBe(200);
+      expect(response.json()).toEqual({ provider: "feishu", status: "ready", cliName: "lark-cli" });
+      expect(feishuOffice).toHaveBeenLastCalledWith(action, {});
+    }
+    expect((await injectJson("POST", "/api/v1/channels/feishu/office/start", { executable: "/untrusted" })).statusCode).toBe(400);
+    expect((await injectJson("POST", "/api/v1/channels/feishu/office/execute", {})).statusCode).toBe(400);
+    expect((await injectJson("POST", "/api/v1/channels/telegram/office/start", {})).statusCode).toBe(400);
+    expect(feishuOffice).toHaveBeenCalledTimes(4);
+  });
+
   it("validates and protects WeCom office actions without exposing credentials", async () => {
     const wecomOffice = vi.fn(async () => ({ provider: "wecom", status: "ready", cliName: "wecom-cli", botSecret: "never-render" }));
     app = createServer({ channels: { wecomOffice } });
@@ -39,7 +55,7 @@ describe("channels local api routes", () => {
     }
     expect((await injectJson("POST", "/api/v1/channels/wecom/office/start", { executable: "/untrusted" })).statusCode).toBe(400);
     expect((await injectJson("POST", "/api/v1/channels/wecom/office/execute", {})).statusCode).toBe(400);
-    expect((await injectJson("POST", "/api/v1/channels/feishu/office/start", {})).statusCode).toBe(400);
+    expect((await injectJson("POST", "/api/v1/channels/telegram/office/start", {})).statusCode).toBe(400);
     expect(wecomOffice).toHaveBeenCalledTimes(4);
   });
 

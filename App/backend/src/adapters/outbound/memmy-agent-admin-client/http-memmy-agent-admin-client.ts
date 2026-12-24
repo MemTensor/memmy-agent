@@ -146,6 +146,10 @@ class HttpMemmyAgentAdminClient implements MemmyAgentAdminClient {
     return this.request(`/api/channels/${encodeURIComponent(runtimeChannel)}/stop`, ChannelRuntimeActionResponseSchema, { method: "POST" });
   }
 
+  async cancelPendingLogin(provider: "feishu" | "weixin") {
+    return this.request(`/api/channels/${provider}/login/cancel`, z.object({ ok: z.boolean() }), { method: "POST" });
+  }
+
   async startWeixinLogin() {
     return this.request("/api/channels/weixin/login/start", WeixinLoginResponseSchema, { method: "POST" });
   }
@@ -167,6 +171,11 @@ class HttpMemmyAgentAdminClient implements MemmyAgentAdminClient {
 
   async dingtalkOffice(action: "state" | "start" | "cancel" | "disable", options?: OfficeIntegrationStartOptions) {
     return this.request(`/api/channels/dingtalk/office/${action}`, OfficeIntegrationStateSchema,
+      { method: "POST", headers: { "content-type": "application/json" }, body: JSON.stringify(options ?? {}) });
+  }
+
+  async feishuOffice(action: "state" | "start" | "cancel" | "disable", options?: OfficeIntegrationStartOptions) {
+    return this.request(`/api/channels/feishu/office/${action}`, OfficeIntegrationStateSchema,
       { method: "POST", headers: { "content-type": "application/json" }, body: JSON.stringify(options ?? {}) });
   }
 

@@ -2,9 +2,9 @@ import { useCallback, useEffect, useRef, useState } from "react";
 import type { OfficeIntegrationState, OfficeProvider, OfficeIntegrationStartOptions } from "@memmy/local-api-contracts";
 import type { ImOfficeClient } from "./api/im-office-client.js";
 import { imConnectionErrorMessage } from "./api/im-connection-errors.js";
+import { isOfficeProvider } from "./api/im-office-client.js";
 
-const isOfficeProvider = (value: string | null): value is "dingtalk" | "wecom" => value === "dingtalk" || value === "wecom";
-const PROVIDERS: OfficeProvider[] = ["dingtalk", "wecom"];
+const PROVIDERS: OfficeProvider[] = ["feishu", "dingtalk", "wecom"];
 
 /** Office setup has its own lifecycle; changing the message connection does not clear it. */
 export function useImOffice(selectedProvider: string | null, client: ImOfficeClient | null) {

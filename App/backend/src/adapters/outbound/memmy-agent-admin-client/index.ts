@@ -12,6 +12,7 @@ export interface MemmyAgentAdminClient {
     credentials?: { clientId: string; clientSecret: string };
   }>;
   dingtalkOffice?(action: "state" | "start" | "cancel" | "disable", options?: import("@memmy/local-api-contracts").OfficeIntegrationStartOptions): Promise<import("@memmy/local-api-contracts").OfficeIntegrationState>;
+  feishuOffice?(action: "state" | "start" | "cancel" | "disable", options?: import("@memmy/local-api-contracts").OfficeIntegrationStartOptions): Promise<import("@memmy/local-api-contracts").OfficeIntegrationState>;
   wecomOffice?(action: "state" | "start" | "cancel" | "disable", options?: import("@memmy/local-api-contracts").OfficeIntegrationStartOptions): Promise<import("@memmy/local-api-contracts").OfficeIntegrationState>;
   /** True for the entire Agent turn, including model thinking and interaction waits. */
   hasActiveTasks?(signal?: AbortSignal): Promise<boolean>;
@@ -23,6 +24,7 @@ export interface MemmyAgentAdminClient {
   getSessionWorkspace?(sessionKey: string): Promise<string | null>;
   configureChannel(runtimeChannel: string): Promise<{ status: ChannelStatus; running: boolean }>;
   stopChannel(runtimeChannel: string): Promise<{ status: ChannelStatus; running: boolean }>;
+  cancelPendingLogin?(provider: "feishu" | "weixin"): Promise<{ ok: boolean }>;
   startWeixinLogin(): Promise<{ status: ChannelStatus; qrCodeDataUrl?: string; pollToken?: string }>;
   pollWeixinLogin(pollToken: string): Promise<{ status: ChannelStatus; qrCodeDataUrl?: string; pollToken?: string }>;
   startFeishuLogin(): Promise<{ status: ChannelStatus; qrCodeDataUrl?: string; pollToken?: string }>;

@@ -102,17 +102,20 @@ export class IMessageChannel extends BaseChannel {
   async poll(): Promise<void> {
     try {
       const rows = await this.querySqlite(
-        "SELECT message.ROWID AS rowid, message.text AS text, handle.id AS handle " +
-          "FROM message JOIN handle ON message.handle_id = handle.ROWID " +
-          `WHERE message.ROWID > ${this.lastRowId} AND message.is_from_me = 0 AND message.text IS NOT NULL ` +
-          "ORDER BY message.ROWID",
+        "SELECT message.ROWID AS ROWID, message.text, message.date, handle.id, chat.guid " +
+          "FROM message JOIN handle ON message.handle_id=handle.ROWID " +
+          "LEFT JOIN chat_message_join ON chat_message_join.message_id=message.ROWID " +
+          "LEFT JOIN chat ON chat.ROWID=chat_message_join.chat_id " +
+          `WHERE message.is_from_me=0 AND message.ROWID>${this.lastRowId} ORDER BY message.ROWID ASC LIMIT 50;`,
       );
       for (const row of rows) {
-        this.lastRowId = Math.max(this.lastRowId, Number(row.rowid));
-        const handle = String(row.handle ?? "");
-        const text = String(row.text ?? "");
-        if (!handle || !text) continue;
-        await this.handleMessage({ senderId: handle, chatId: handle, content: text, isDm: true });
+        this.lastRowId = Math.max(this.lastRowId, Number(row.ROWID));
+        if (!row.text || (!row.id && !row.guid)) continue;
+        const chatId = String(row.id ?? row.guid);
+        await this.handleMessage({
+          senderId: String(row.id ?? ""), chatId, content: String(row.text), isDm: true,
+          imRoute: { chatId, conversationId: String(row.guid ?? row.id) },
+        });
       }
       this.lastError = null;
     } catch (err) {

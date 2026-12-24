@@ -1,6 +1,24 @@
 import { z } from "zod";
 import { CronExpressionParser } from "cron-parser";
 
+/**
+ * Desktop operator contract. Jobs stay on this device for the signed-in employee.
+ * Due and manual runs open an Engine Host session. Permission is not a job field;
+ * the operator reads the employee global tier when the run starts.
+ * IM delivery is pending when the chosen channel is connected, and a disconnected
+ * channel never fails the run. A completed run pushes its summary to the employee's
+ * own chat on that channel and settles as delivered or failed.
+ */
+export const ENTERPRISE_SCHEDULE_CONTRACT_STATUS = "desktop-operator" as const;
+
+export const ENTERPRISE_SCHEDULE_ENDPOINTS = {
+  jobs: "/api/v1/employee/schedules",
+  runs: "/api/v1/employee/schedule-runs",
+  job: "/api/v1/employee/schedules/:scheduleId",
+  runNow: "/api/v1/employee/schedules/:scheduleId/run",
+  batch: "/api/v1/employee/schedules/batch"
+} as const;
+
 const TimeOfDaySchema = z.string().regex(/^(?:[01]\d|2[0-3]):[0-5]\d$/u);
 const LocalDateSchema = z.string().regex(/^\d{4}-\d{2}-\d{2}$/u).refine(isValidLocalDate, "A valid local date is required.");
 const WeekdaySchema = z.number().int().min(1).max(7);
@@ -89,12 +107,6 @@ export const EnterpriseScheduleSourceSchema = z.object({
 export const EnterpriseScheduleJobStatusSchema = z.enum(["active", "paused", "running", "ended"]);
 
 export const EnterpriseScheduleJobSchema = EnterpriseScheduleDefinitionSchema.safeExtend({
-  // Legacy CLI jobs can predate the editor's limits or need a rule repaired.
-  // Only new definitions are validated against the stricter write schema.
-  name: z.string(),
-  prompt: z.string(),
-  rule: z.union([EnterpriseScheduleRuleSchema, z.object({ kind: z.literal("cron"), expression: z.string() }),
-    z.object({ kind: z.literal("every"), everySeconds: z.number() }), z.object({ kind: z.literal("at"), at: z.string() })]),
   system: z.boolean().optional(),
   id: z.string().min(1),
   version: z.number().int().positive(),
@@ -136,6 +148,43 @@ export const EnterpriseScheduleCapabilitiesSchema = z.object({
     context.addIssue({ code: "custom", path: ["imChannel"], message: "The auto-selected channel must be a connected target." });
   }
 });
+
+export const EnterpriseScheduleJobsResponseSchema = z.object({
+  revision: z.number().int().nonnegative(),
+  jobs: z.array(EnterpriseScheduleJobSchema),
+  capabilities: EnterpriseScheduleCapabilitiesSchema,
+  serverTime: z.string().datetime()
+}).strict().superRefine((snapshot, context) => {
+  const ids = snapshot.jobs.map((job) => job.id);
+  if (new Set(ids).size !== ids.length) {
+    context.addIssue({ code: "custom", path: ["jobs"], message: "Schedule IDs must be unique." });
+  }
+});
+
+export const EnterpriseScheduleCreateInputSchema = EnterpriseScheduleDefinitionSchema.safeExtend({
+  idempotencyKey: z.string().uuid(),
+  source: EnterpriseScheduleSourceSchema.optional()
+}).strict();
+
+export const EnterpriseScheduleRuntimeContextSchema = z.object({
+  permissionTier: z.enum(["default", "full_access"]),
+  imTargets: z.array(EnterpriseScheduleImTargetSchema).max(12)
+}).strict().superRefine((context, issue) => {
+  const channels = context.imTargets.map((target) => target.channel);
+  if (new Set(channels).size !== channels.length) {
+    issue.addIssue({ code: "custom", path: ["imTargets"], message: "Connected IM channels must be unique." });
+  }
+});
+
+export const EnterpriseScheduleUpdateInputSchema = EnterpriseScheduleDefinitionSchema.safeExtend({
+  expectedVersion: z.number().int().positive(),
+  idempotencyKey: z.string().uuid()
+}).strict();
+
+export const EnterpriseScheduleMutationResultSchema = z.object({
+  revision: z.number().int().nonnegative(),
+  job: EnterpriseScheduleJobSchema
+}).strict();
 
 export const EnterpriseScheduleRunStatusSchema = z.enum([
   "triggered",
@@ -185,6 +234,31 @@ export const EnterpriseScheduleRunSchema = z.object({
   }
 });
 
+export const EnterpriseScheduleRunsResponseSchema = z.object({
+  runs: z.array(EnterpriseScheduleRunSchema),
+  page: z.number().int().positive(),
+  pageSize: z.number().int().positive(),
+  total: z.number().int().nonnegative(),
+  hasNext: z.boolean(),
+  serverTime: z.string().datetime()
+}).strict().superRefine((snapshot, context) => {
+  const ids = snapshot.runs.map((run) => run.id);
+  if (new Set(ids).size !== ids.length) {
+    context.addIssue({ code: "custom", path: ["runs"], message: "Run IDs must be unique." });
+  }
+});
+
+export const EnterpriseScheduleRunNowInputSchema = z.object({
+  expectedVersion: z.number().int().positive(),
+  idempotencyKey: z.string().uuid()
+}).strict();
+
+export const EnterpriseScheduleRunNowResultSchema = z.object({
+  revision: z.number().int().nonnegative(),
+  job: EnterpriseScheduleJobSchema,
+  run: EnterpriseScheduleRunSchema
+}).strict();
+
 export const EnterpriseScheduleBatchInputSchema = z.object({
   action: z.enum(["pause", "resume", "end", "delete"]),
   jobs: z.array(z.object({ id: z.string().min(1), expectedVersion: z.number().int().positive() }).strict()).min(1),
@@ -196,6 +270,15 @@ export const EnterpriseScheduleBatchInputSchema = z.object({
   }
 });
 
+export const EnterpriseScheduleBatchResultSchema = z.object({
+  revision: z.number().int().nonnegative(),
+  affectedIds: z.array(z.string().min(1)).min(1),
+  jobs: z.array(EnterpriseScheduleJobSchema),
+  retainedRunIds: z.array(z.string().min(1)),
+  /** Ending always stops future triggers; failures here describe an in-flight turn that could not be stopped. */
+  cancellationFailures: z.array(z.object({ scheduleId: z.string().min(1), message: z.string().min(1) }).strict()).default([])
+}).strict();
+
 export type EnterpriseScheduleSource = z.infer<typeof EnterpriseScheduleSourceSchema>;
 export type EnterpriseScheduleRule = z.infer<typeof EnterpriseScheduleRuleSchema>;
 export type EnterpriseScheduleAttachment = z.infer<typeof EnterpriseScheduleAttachmentSchema>;
@@ -204,9 +287,19 @@ export type EnterpriseScheduleDelivery = z.infer<typeof EnterpriseScheduleDelive
 export type EnterpriseScheduleDefinition = z.infer<typeof EnterpriseScheduleDefinitionSchema>;
 export type EnterpriseScheduleJob = z.infer<typeof EnterpriseScheduleJobSchema>;
 export type EnterpriseScheduleCapabilities = z.infer<typeof EnterpriseScheduleCapabilitiesSchema>;
+export type EnterpriseScheduleJobsResponse = z.infer<typeof EnterpriseScheduleJobsResponseSchema>;
+export type EnterpriseScheduleCreateInput = z.infer<typeof EnterpriseScheduleCreateInputSchema>;
+export type EnterpriseScheduleUpdateInput = z.infer<typeof EnterpriseScheduleUpdateInputSchema>;
+export type EnterpriseScheduleMutationResult = z.infer<typeof EnterpriseScheduleMutationResultSchema>;
 export type EnterpriseScheduleRunStatus = z.infer<typeof EnterpriseScheduleRunStatusSchema>;
 export type EnterpriseScheduleRun = z.infer<typeof EnterpriseScheduleRunSchema>;
+export type EnterpriseScheduleRunsResponse = z.infer<typeof EnterpriseScheduleRunsResponseSchema>;
+export type EnterpriseScheduleRunNowInput = z.infer<typeof EnterpriseScheduleRunNowInputSchema>;
+export type EnterpriseScheduleRunNowResult = z.infer<typeof EnterpriseScheduleRunNowResultSchema>;
 export type EnterpriseScheduleBatchInput = z.infer<typeof EnterpriseScheduleBatchInputSchema>;
+export type EnterpriseScheduleBatchResult = z.infer<typeof EnterpriseScheduleBatchResultSchema>;
+export type EnterpriseScheduleRuntimeContext = z.infer<typeof EnterpriseScheduleRuntimeContextSchema>;
+export type EnterpriseSchedulePermissionTier = EnterpriseScheduleRuntimeContext["permissionTier"];
 
 function isValidTimeZone(value: string): boolean {
   try {

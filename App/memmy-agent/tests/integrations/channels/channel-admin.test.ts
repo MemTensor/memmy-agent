@@ -85,7 +85,7 @@ describe("channel admin API", () => {
         expect.objectContaining({
           id: "feishu",
           runtimeChannel: "feishu",
-          authKind: "form",
+          authKind: "qrCode",
           enabled: true,
         }),
         expect.objectContaining({

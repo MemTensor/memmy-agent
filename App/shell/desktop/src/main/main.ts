@@ -6408,6 +6408,9 @@ app.on("child-process-gone", (_event, details) => {
 });
 
 app.whenReady().then(async () => {
+  powerMonitor.on("resume", () => {
+    void wakeLocalSchedules().catch(() => console.warn("Schedule wake failed"));
+  });
   if (!(await waitForSingleInstanceLock())) {
     // An instance is already running: this instance exits directly, to avoid a second instance
     // contending for the fixed ports (memory 18960 / agent gateway) and causing a startup failure.
@@ -7100,6 +7103,21 @@ function isAgentGatewayUrl(url: URL): boolean {
     return false;
   }
   return url.host === gateway.host && url.protocol === gateway.protocol;
+}
+
+async function wakeLocalSchedules(): Promise<void> {
+  const base = runtimeConfig?.agentGateway?.baseUrl;
+  if (!base) return;
+  const url = new URL("/api/webui/scheduled-tasks/wake", base);
+  for (const force of [false, true]) {
+    const token = await ensureAgentGatewayToken({ force });
+    if (!token || runtimeConfig?.agentGateway?.baseUrl !== base) return;
+    const response = await fetch(url, {
+      method: "POST", headers: { Authorization: `Bearer ${token}` }, redirect: "error", signal: AbortSignal.timeout(10000)
+    });
+    await response.body?.cancel();
+    if (response.status !== 401) return;
+  }
 }
 
 async function ensureAgentGatewayToken(options: { force?: boolean } = {}): Promise<string | null> {

@@ -211,6 +211,12 @@ export function scheduleDraftFromTemplate(
   };
 }
 
+// Imported pre-catalog cron rules can be invalid. Keep their original fields editable.
+function formatStoredExpression(value: ScheduleExpression): string {
+  try { return formatScheduleExpression(value); }
+  catch { return JSON.stringify(value, null, 2); }
+}
+
 export function scheduleDraftFromJob(job: EnterpriseScheduleJob): EnterpriseScheduleDraft {
   return {
     name: job.name,
@@ -229,9 +235,9 @@ export function scheduleDraftFromJob(job: EnterpriseScheduleJob): EnterpriseSche
     monthDay: job.rule.kind === "monthly" ? job.rule.day : 1,
     intervalHours: job.rule.kind === "interval" ? job.rule.everyHours : 1,
     customFrequency: isCustomScheduleFrequency(job.rule.kind) ? job.rule.kind : "every",
-    customExpression: JSON.stringify({ rule: job.rule, timeZone: job.timeZone,
+    customExpression: formatStoredExpression({ rule: job.rule, timeZone: job.timeZone,
       activeFrom: job.rule.kind === "once" || job.rule.kind === "at" ? null : job.activeFrom,
-      activeUntil: job.rule.kind === "once" || job.rule.kind === "at" ? null : job.activeUntil, maxRuns: job.maxRuns ?? null }, null, 2),
+      activeUntil: job.rule.kind === "once" || job.rule.kind === "at" ? null : job.activeUntil, maxRuns: job.maxRuns ?? null }),
     maxRuns: job.maxRuns ?? null,
     everySeconds: job.rule.kind === "every" ? job.rule.everySeconds : 60,
     cronExpression: job.rule.kind === "cron" ? job.rule.expression : "0 9 * * *",

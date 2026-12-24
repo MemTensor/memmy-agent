@@ -23,7 +23,7 @@ export function officeRuntime(): OfficeIntegrations {
       service: new OfficeIntegrations({
         getStateDirectory: () => root,
         getChannelConfig: (provider) => {
-          if (provider !== "dingtalk" && provider !== "wecom") return null;
+          if (provider !== "feishu" && provider !== "dingtalk" && provider !== "wecom") return null;
           const config = loadConfig();
           return officeStateRoot(config) === root ? readChannelSection(config.channels, provider) : null;
         },

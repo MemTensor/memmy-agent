@@ -15,6 +15,7 @@ export type AppRoutePath =
   | "/onboarding"
   | "/main"
   | "/scheduled-tasks"
+  | "/im-assistant"
   | "/pet"
   | "/plugins"
   | "/tools"
@@ -75,6 +76,7 @@ export const routeTable: Record<AppRoutePath, AppRouteDefinition> = {
   "/api-key-optional": { path: "/api-key-optional", navKey: "nav.apiKeyOptional", requiresBootstrap: true },
   "/onboarding": { path: "/onboarding", navKey: "nav.onboarding", requiresBootstrap: true },
   "/main": { path: "/main", navKey: "nav.chat", requiresBootstrap: true },
+  "/im-assistant": { path: "/im-assistant", navKey: "nav.imAssistant", requiresBootstrap: true },
   "/scheduled-tasks": { path: "/scheduled-tasks", navKey: "home.skillMenu.cronTitle", requiresBootstrap: true },
   "/pet": { path: "/pet", navKey: "nav.pet", requiresBootstrap: true },
   "/plugins": { path: "/plugins", navKey: "nav.plugins", requiresBootstrap: true },

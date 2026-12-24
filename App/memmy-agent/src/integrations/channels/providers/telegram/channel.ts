@@ -211,6 +211,9 @@ export class TelegramChannel extends BaseChannel {
     bot.on("message", async (ctx: any) => {
       await this.processMessageUpdate(normalizeInboundTelegramUpdate(ctx.update), ctx);
     });
+    bot.on("edited_message", async (ctx: any) => {
+      await this.processMessageUpdate(normalizeInboundTelegramUpdate(ctx.update), ctx);
+    });
     bot.on("callback_query:data", async (ctx: any) => {
       await this.onCallbackQuery(normalizeInboundTelegramUpdate(ctx.update), ctx);
     });
@@ -377,6 +380,42 @@ export class TelegramChannel extends BaseChannel {
       : `telegram:${message.chat_id ?? message.chatId}:topic:${threadId}`;
   }
 
+  private forBot(message: any): boolean {
+    const botId = this.botUserId == null ? '' : String(this.botUserId);
+    const botUsername = this.botUsername?.toLowerCase();
+    if ((message.chat?.type ?? 'private') === 'private') return true;
+    if (botId && String(message.reply_to_message?.from?.id ?? message.reply_to_message?.from_user?.id ?? '') === botId) return true;
+    for (const [text, entities] of [[message.text, message.entities], [message.caption, message.caption_entities]]) {
+      for (const entity of entities ?? []) {
+        if (entity.type === 'text_mention' && botId && String(entity.user?.id) === botId) return true;
+        const value = String(text ?? '').slice(entity.offset, entity.offset + entity.length).toLowerCase();
+        if (botUsername && (entity.type === 'mention' && value === `@${botUsername}` || entity.type === 'bot_command' && value.endsWith(`@${botUsername}`))) return true;
+      }
+    }
+    return false;
+  }
+
+  private scheduleRoute(message: any) {
+    if (!(message.chat?.id ?? message.chat_id ?? message.chatId) || !this.forBot(message)) return null;
+    let files = telegramMedia(message);
+    if (!files.length && message.reply_to_message) files = telegramMedia(message.reply_to_message);
+    const text = String(message.text ?? message.caption ?? '');
+    return text || files.length ? TelegramChannel.inboundRoute(message) : null;
+  }
+
+  static inboundRoute(message: any) {
+    const threadId = message.message_thread_id ?? message.messageThreadId;
+    return {
+      chatId: String(message.chat_id ?? message.chatId),
+      threadKey: threadId ? String(threadId) : undefined,
+      metadata: {
+        chatType: message.chat?.type ?? "private",
+        replyToMessageId: message.reply_to_message?.message_id ?? message.replyToMessage?.messageId,
+        messageThreadId: threadId,
+      },
+    };
+  }
+
   static buildMessageMetadata(message: any, user: any): Record<string, any> {
     const reply = message?.reply_to_message ?? message?.replyToMessage;
     return {
@@ -526,6 +565,7 @@ export class TelegramChannel extends BaseChannel {
       senderId,
       chatId: String(message.chat_id ?? message.chatId),
       content,
+      imRoute: this.scheduleRoute(message),
       metadata: TelegramChannel.buildMessageMetadata(message, user),
       sessionKey: TelegramChannel.deriveTopicSessionKey(message),
       isDm: (message.chat?.type ?? "private") === "private",
@@ -570,12 +610,13 @@ export class TelegramChannel extends BaseChannel {
     }
     const content = contentParts.length ? contentParts.join("\n") : "[empty message]";
     const metadata = TelegramChannel.buildMessageMetadata(message, user);
+    const imRoute = this.scheduleRoute(message);
     const sessionKey = TelegramChannel.deriveTopicSessionKey(message);
     if (message.media_group_id) {
       const key = `${strChatId}:${message.media_group_id}`;
       let buf = this.mediaGroupBuffers.get(key);
       if (!buf) {
-        buf = { senderId, chatId: strChatId, contents: [], media: [], metadata, sessionKey };
+        buf = { senderId, chatId: strChatId, contents: [], media: [], metadata, imRoute, sessionKey };
         this.mediaGroupBuffers.set(key, buf);
         this.startTyping(strChatId);
         await this.addReaction(strChatId, metadata.message_id, this.config.reactEmoji);
@@ -599,6 +640,7 @@ export class TelegramChannel extends BaseChannel {
       chatId: strChatId,
       content,
       media: mediaPaths,
+      imRoute,
       metadata,
       sessionKey,
     });
@@ -619,6 +661,7 @@ export class TelegramChannel extends BaseChannel {
       content: buf.contents.join("\n") || "[empty message]",
       media: [...new Set<string>(buf.media)],
       metadata: buf.metadata,
+      imRoute: buf.imRoute,
       sessionKey: buf.sessionKey,
     });
   }
@@ -739,6 +782,7 @@ export class TelegramChannel extends BaseChannel {
       senderId,
       chatId: String(chatId),
       content: query.data ?? "",
+      imRoute: null,
       metadata: {
         callback_query_id: query.id,
         button_label: query.data ?? "",
@@ -814,6 +858,16 @@ function normalizeInboundTelegramUpdate(update: any): any {
   if (message) out.message = message;
   if (normalizedCallback) out.callback_query = normalizedCallback;
   return out;
+}
+
+function telegramMedia(message: any): { fileId: string; type?: string; name?: string }[] {
+  const image = message?.photo?.at(-1);
+  if (image) return [{ fileId: image.file_id, type: 'image/jpeg', name: 'photo.jpg' }];
+  for (const [key, mime, name] of [['document', undefined, undefined], ['voice', 'audio/ogg', 'voice.ogg'], ['audio', 'audio/mpeg', 'audio.mp3'], ['video', 'video/mp4', 'video.mp4'], ['video_note', 'video/mp4', 'video.mp4'], ['animation', 'video/mp4', 'animation.mp4']] as const) {
+    const file = message?.[key];
+    if (file?.file_id) return [{ fileId: file.file_id, type: file.mime_type ?? mime, name: file.file_name ?? name }];
+  }
+  return [];
 }
 
 function pickMessageMedia(message: any): [any, string] {

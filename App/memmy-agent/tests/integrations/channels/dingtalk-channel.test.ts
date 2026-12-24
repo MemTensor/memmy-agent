@@ -90,7 +90,9 @@ describe("DingTalk connector", () => {
     expect(client.socketCallBackResponse).toHaveBeenCalledOnce();
   });
   it("registers the robot callback and preserves direct/group identity and metadata", async () => {
-    const { client, inbound } = await fixture();
+    const { client, inbound, channel } = await fixture();
+    const route = vi.fn(async (message: InboundMessage) => message);
+    channel.routeInbound = route;
     expect(client.config).toEqual({ clientId: "app", clientSecret: "secret", debug: false });
     expect(client.registerCallbackListener).toHaveBeenCalledWith(
       "/v1.0/im/bot/messages/get",
@@ -107,6 +109,10 @@ describe("DingTalk connector", () => {
         sessionWebhook: "https://oapi.dingtalk.com/robot/send",
       }),
     );
+    expect(route).toHaveBeenCalledWith(expect.anything(), false, expect.objectContaining({
+      chatId: "group:team", threadKey: "team",
+      metadata: expect.objectContaining({ conversationType: 2, sessionWebhook: "https://oapi.dingtalk.com/robot/send" }),
+    }));
     expect(inbound.mock.calls[0]?.[0]).toMatchObject({
       senderId: "alice",
       chatId: "group:team",

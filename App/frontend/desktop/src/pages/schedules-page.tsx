@@ -11,6 +11,7 @@ import {
 } from "react";
 import { createPortal } from "react-dom";
 import "./schedules-page.css";
+import { AGENT_IMAGE_TARGET_MAX_BYTES } from "../lib/agent-image-encode.js";
 import { formatScheduleExpression, parseScheduleExpression } from "@memmy/local-api-contracts";
 import type {
   ScheduledTaskSnapshot, ScheduledTaskMutation,
@@ -26,7 +27,6 @@ import {
   CircleHelp,
   FileText,
   Filter,
-  GraduationCap,
   LayoutGrid,
   ListFilter,
   Loader2,
@@ -37,6 +37,9 @@ import {
   Trash2,
   X
 } from "lucide-react";
+import { normalizeAgentError } from "../api/schedule-error.js";
+import { errorDiagnostics, redactErrorDiagnostics } from "../lib/error-diagnostics.js";
+import { ScheduleErrorDetail } from "./schedule-error-detail.js";
 import { Button } from "../components/button.js";
 import { LoadingPlaceholder } from "../components/loading-placeholder.js";
 import { OperationToast } from "../components/operation-toast.js";
@@ -44,8 +47,8 @@ import { useTransientFeedback } from "../lib/use-transient-feedback.js";
 import { AgentFileIconTile } from "./agent-file-attachment-chip.js";
 import { ConfirmDialog } from "../components/confirm-dialog.js";
 import { Modal } from "../components/modal.js";
-import { AgentModelSelector } from "../components/agent-model-selector.js";
-import { Select } from "../components/Select.js";
+import { AgentModelSelector, defaultEngineAgentPresetId, engineAgentCandidates, scheduleDraftModelAvailable } from "../components/schedule-model-selector.js";
+import { Select } from "../components/schedule-select.js";
 import { Tooltip } from "../components/tooltip.js";
 import { resizeComposerTextarea } from "../lib/composer-textarea.js";
 import { localizedImChannelName, useScheduleTranslation, type ScheduleTranslate } from "../i18n/schedule-messages.js";
@@ -53,11 +56,11 @@ import { MemmyAgentRequestError } from "../api/memmy-agent-client.js";
 import { useOptionalApiClients } from "../app/providers.js";
 import { appActions, agentActions, createAgentOperationError } from "../state/app-actions.js";
 import { useAppState } from "../state/app-state.js";
-import { createModelWorkspace, getTaskModelCandidates, resolveModelSelection } from "../state/model-workspace.js";
+import { createModelWorkspace } from "../state/model-workspace.js";
 import {
-  agentAttachmentAccept,
-  classifyAgentAttachmentFile,
-} from "../lib/agent-attachment.js";
+  agentAttachmentAccept, agentAttachmentMaxBytes,
+  classifyAgentAttachmentFile, exceedsAttachmentCount,
+} from "../lib/schedule-attachment.js";
 import { AppFrame, shouldCreateNewAgentDraft } from "./app-frame.js";
 import { clearFocusedAgentTarget } from "../app/routes.js";
 import { agentChatScopeKey } from "../state/agent-composer-state.js";
@@ -92,12 +95,17 @@ type BatchAction = "pause" | "resume" | "end" | "delete";
 
 export const SCHEDULE_LIST_PAGE_SIZE = 10;
 
+function errorMessage(error: unknown, fallback: string): string {
+  if (error instanceof MemmyAgentRequestError && error.message.startsWith("memmy-agent request failed with status ")) return fallback;
+  return error instanceof Error && error.message ? redactErrorDiagnostics(error.message) : fallback;
+}
+
 // The page submits user intent; every persisted schedule state comes back from the service.
 export function SchedulesPage() {
   const { t, language } = useScheduleTranslation();
   const { state, dispatch } = useAppState();
   const { clients } = useOptionalApiClients();
-  const [restoredForm] = useState(() => readScheduleFormReturn());
+  const [restoredForm] = useState(() => readScheduleFormReturn(undefined, state.account.userId));
   const [tab, setTab] = useState<MainTab>("jobs");
   const [view, setView] = useState<PageView>(restoredForm ? "form" : "list");
   const [query, setQuery] = useState("");
@@ -126,14 +134,17 @@ export function SchedulesPage() {
   const fileInputRef = useRef<HTMLInputElement | null>(null);
   const listScrollRef = useRef<HTMLDivElement | null>(null);
   const loadGeneration = useRef(0);
+  const scheduleRevision = useRef(0);
   const saveIntent = useRef<{ fingerprint: string; key: string } | null>(null);
-  const previousScheduleClient = useRef(scheduleClient);
+  const previousOwner = useRef(state.account.userId);
+  const previousScheduleClient = useRef<typeof scheduleClient>(null);
   const scheduleClientGeneration = useRef(0);
   const hasLoadedSnapshot = scheduleClient !== null && loadedClient === scheduleClient;
   const projects = state.agent.projects;
-  const editingVersion = useRef<number | null>(null);
 
   const showSnapshot = useCallback((snapshot: ScheduledTaskSnapshot) => {
+    if (snapshot.revision != null && snapshot.revision < scheduleRevision.current) return;
+    scheduleRevision.current = snapshot.revision ?? 0;
     setJobs(snapshot.jobs);
     setCapabilities(snapshot.capabilities);
     setRuns(snapshot.runs);
@@ -152,8 +163,8 @@ export function SchedulesPage() {
     try {
       const snapshot = await scheduleClient.listScheduledTasks();
       if (generation === loadGeneration.current) showSnapshot(snapshot);
-    } catch {
-      if (generation === loadGeneration.current) setError(t("loadFailed"));
+    } catch (error) {
+      if (generation === loadGeneration.current) setError(errorMessage(error, t("loadFailed")));
     } finally {
       if (generation === loadGeneration.current) setLoading(false);
     }
@@ -166,11 +177,15 @@ export function SchedulesPage() {
   // A background refresh keeps this client's last snapshot, including an empty
   // list. A different client must load its own data before any list is shown.
   useLayoutEffect(() => {
-    const replacingClient = previousScheduleClient.current !== null;
+    const replacingClient = previousScheduleClient.current !== null
+      && (previousScheduleClient.current !== scheduleClient || previousOwner.current !== state.account.userId);
+    previousOwner.current = state.account.userId;
     previousScheduleClient.current = scheduleClient;
     scheduleClientGeneration.current += 1;
     setBusy(false);
+    setUploading(false);
     loadGeneration.current += 1;
+    scheduleRevision.current = 0;
     setLoadedClient(null);
     setJobs([]);
     setRuns([]);
@@ -188,27 +203,17 @@ export function SchedulesPage() {
       setEditingId(null);
       setDraft(emptyEnterpriseScheduleDraft());
     }
-  }, [scheduleClient]);
+  }, [scheduleClient, state.account.userId]);
 
   useEffect(() => {
-    void load();
-    return () => { loadGeneration.current++; };
-  }, [load]);
-
-  const running = jobs.some(job => job.runningCount > 0);
-  useEffect(() => {
-    if (!scheduleClient || busy) return;
-    const refresh = () => {
-      if (document.hidden || loading) return;
-      const generation = ++loadGeneration.current;
-      void scheduleClient.listScheduledTasks().then(snapshot => {
-        if (generation === loadGeneration.current) showSnapshot(snapshot);
-      }).catch(() => { /* Keep the previous snapshot on transient background errors. */ });
+    const refresh = () => { void load(); };
+    refresh();
+    window.addEventListener("memmy:schedules-changed", refresh);
+    return () => {
+      loadGeneration.current++;
+      window.removeEventListener("memmy:schedules-changed", refresh);
     };
-    const timer = window.setInterval(refresh, running ? 2000 : 30000);
-    window.addEventListener("focus", refresh);
-    return () => { window.clearInterval(timer); window.removeEventListener("focus", refresh); };
-  }, [scheduleClient, showSnapshot, busy, running, loading]);
+  }, [load, state.account.userId]);
 
   const editingJob = editingId ? jobs.find((job) => job.id === editingId) ?? null : null;
   const editingRuns = editingId ? runs.filter((run) => run.scheduleId === editingId) : [];
@@ -314,7 +319,6 @@ export function SchedulesPage() {
 
   function openEdit(job: EnterpriseScheduleJob) {
     saveIntent.current = null;
-    editingVersion.current = job.version;
     setEditingId(job.id);
     setDraft(scheduleDraftFromJob(job));
     setNotice(null);
@@ -322,8 +326,12 @@ export function SchedulesPage() {
     setView("form");
   }
 
+  function rememberDraft() {
+    rememberScheduleFormReturn({ owner: state.account.userId, editingId, draft });
+  }
+
   function openScheduleHome() {
-    rememberScheduleFormReturn({ editingId, draft });
+    rememberDraft();
     const createDraft = shouldCreateNewAgentDraft(state.agent);
     const requestId = state.agent.newChatRequestId + (createDraft ? 1 : 0);
     clearFocusedAgentTarget(window.sessionStorage, window.location, window.history);
@@ -334,9 +342,8 @@ export function SchedulesPage() {
   }
 
   function openImConnections() {
-    rememberScheduleFormReturn({ editingId, draft });
-    window.history.replaceState(window.history.state, "", "#tools-channels");
-    dispatch(appActions.navigate("/tools"));
+    rememberDraft();
+    dispatch(appActions.navigate("/im-assistant"));
   }
 
   function closeForm() {
@@ -347,7 +354,11 @@ export function SchedulesPage() {
     setUploading(false);
   }
 
-  async function mutate(input: ScheduledTaskMutation, fallback: string) {
+  async function mutate(
+    input: ScheduledTaskMutation,
+    fallback: string,
+    onSuccess: (result: ScheduledTaskSnapshot) => void,
+  ) {
     if (!scheduleClient || busy) return null;
     const generation = scheduleClientGeneration.current;
     loadGeneration.current++;
@@ -358,12 +369,12 @@ export function SchedulesPage() {
       const result = await scheduleClient.mutateScheduledTask(input);
       if (generation !== scheduleClientGeneration.current) return null;
       showSnapshot(result);
-      return result;
+      onSuccess(result);
+      await load();
+      return generation === scheduleClientGeneration.current ? result : null;
     } catch (error) {
       if (generation === scheduleClientGeneration.current) {
-        const code = error instanceof MemmyAgentRequestError ? error.code : null;
-        setError(code === "task_changed" ? t("jobsChanged") : code === "invalid_schedule"
-          ? t("invalidSchedule") : code === "invalid_media" ? t("attachmentUnsupported") : fallback);
+        setError(errorMessage(error, fallback));
       }
       return null;
     } finally {
@@ -373,46 +384,80 @@ export function SchedulesPage() {
 
   async function saveDraft() {
     if (busy || uploading || editingJob?.system || scheduleIsManuallyEnded(editingJob)) return;
-    if (editingId && !editingJob) return setError(t("saveRejected"));
+    if (editingId && !editingJob) {
+      if (!loading) setError(t("saveRejected"));
+      return;
+    }
+
     const validation = validateScheduleDraft(draft, projects.map(project => project.id), t, capabilities);
     if (validation) return setError(validation);
+    const mode = state.bootstrap?.app.userMode === "byok" ? "byok" : "account";
+    if (!scheduleDraftModelAvailable(draft, createModelWorkspace(state.modelConfig).catalog, mode)) {
+      setError(t("validationModel"));
+      return;
+    }
     const definition = scheduleDefinitionFromDraft(draft, capabilities);
-    const target = editingJob ? { id: editingJob.id, expectedVersion: editingVersion.current ?? editingJob.version } : null;
-    const idempotencyKey = intentKey(saveIntent, JSON.stringify({ target, definition }));
-    const result = await mutate({ action: "save", definition, target, idempotencyKey, language }, t("saveRejected"));
-    if (!result) return;
-    setNotice(t(editingJob ? "updateConfirmed" : "createConfirmed"));
-    saveIntent.current = null;
-    closeForm();
+    const target = editingJob ? { id: editingJob.id, expectedVersion: editingJob.version } : null;
+    const fingerprint = JSON.stringify({ scheduleId: editingJob?.id ?? null, version: editingJob?.version ?? null, definition });
+    const idempotencyKey = intentKey(saveIntent, fingerprint);
+    await mutate({ action: "save", definition, target, idempotencyKey, language }, t("saveRejected"), () => {
+      setNotice(t(editingJob ? "updateConfirmed" : "createConfirmed"));
+      saveIntent.current = null;
+      closeForm();
+    });
   }
 
   async function runNow(job: EnterpriseScheduleJob) {
-    const result = await mutate({ action: "run", target: { id: job.id, expectedVersion: job.version } }, t("runRejected"));
-    const run = result?.runs.find(item => item.id === result.runId);
-    if (run) {
+    if (!clients || busy || job.runningCount > 0 || job.status === "ended") return;
+    const target = { id: job.id, expectedVersion: job.version };
+    await mutate({ action: "run", idempotencyKey: newIdempotencyKey(), target }, t("runRejected"), result => {
+      const run = result.runs.find(item => item.id === result.runId);
+      if (!run) return;
       openRun(run);
       setNotice(t("runAccepted", { status: scheduleRunStatusLabel(run.status, t) }));
-    }
+    });
   }
 
   async function applyBatch(action: BatchAction, ids: string[]) {
-    const targets = jobs.filter(job => ids.includes(job.id)).map(job => ({ id: job.id, expectedVersion: job.version }));
-    if (targets.length !== ids.length) return setError(t("jobsChanged"));
-    const result = await mutate({ action: "batch", input: { action, jobs: targets, idempotencyKey: newIdempotencyKey() } }, t("batchRejected"));
-    setPendingBatch(null);
-    if (!result) return;
-    setNotice(t("batchConfirmed", { action: t(action), count: ids.length }));
-    setSelectedIds([]);
-    setBatchMode(false);
-    if (action === "delete" && editingId && ids.includes(editingId)) closeForm();
-    else if (editingId) editingVersion.current = result.jobs.find(job => job.id === editingId)?.version ?? null;
+    if (!clients || busy || ids.length === 0) return;
+    const clientGeneration = scheduleClientGeneration.current;
+    const selectedJobs = ids.map((id) => jobs.find((job) => job.id === id)).filter((job): job is EnterpriseScheduleJob => Boolean(job));
+    if (selectedJobs.length !== ids.length) {
+      setError(t("jobsChanged"));
+      return;
+    }
+    const input = {
+      action,
+      jobs: selectedJobs.map((job) => ({ id: job.id, expectedVersion: job.version })),
+      idempotencyKey: newIdempotencyKey()
+    };
+    const result = await mutate({ action: "batch", input }, t("batchRejected"), snapshot => {
+      const affectedIds = snapshot.affectedIds ?? ids;
+      const retainedRunIds = snapshot.retainedRunIds ?? [];
+      const verb = t(action);
+      setNotice(action === "delete" && retainedRunIds.length > 0
+        ? t("batchConfirmedRetained", { action: verb, count: affectedIds.length, retained: retainedRunIds.length })
+        : t("batchConfirmed", { action: verb, count: affectedIds.length }));
+      setSelectedIds([]);
+      setBatchMode(false);
+      setPendingBatch(null);
+      if (action === "delete" && editingId && ids.includes(editingId)) closeForm();
+    });
+    if (clientGeneration !== scheduleClientGeneration.current) return;
+    if (!result) setPendingBatch(null);
+    if (result?.cancellationFailures?.length) {
+      setError(t("endCancellationFailed", { message: result.cancellationFailures.map((failure) => failure.message).join("; ") }));
+    }
   }
 
   async function uploadAttachments(event: ChangeEvent<HTMLInputElement>) {
-    const files = [...(event.target.files ?? [])];
-    event.target.value = "";
+    const input = event.currentTarget;
+    const generation = scheduleClientGeneration.current;
+    const stillEditing = () => fileInputRef.current === input && generation === scheduleClientGeneration.current;
+    const files = [...(input.files ?? [])];
+    input.value = "";
     if (!clients || files.length === 0) return;
-    if (draft.attachments.length + files.length > 10) {
+    if (exceedsAttachmentCount(draft.attachments.length, files.length)) {
       setError(t("attachmentsTooMany", { count: draft.attachments.length + files.length }));
       return;
     }
@@ -421,35 +466,29 @@ export function SchedulesPage() {
       setError(t("attachmentUnsupported"));
       return;
     }
-    if (classified.some((item) => item.file.size > (item.classification?.kind === "audio" ? 50 : 10) * 1024 * 1024)) {
+    if (classified.some((item) => item.file.size > agentAttachmentMaxBytes(item.classification!))) {
       setError(t("attachmentTooLarge"));
       return;
+    }
+    for (const { file, classification } of classified) {
+      if (!file.size) return setError(t(classification?.kind === "image" ? "attachmentInvalidImage" : "attachmentEmpty"));
+      if (classification?.kind === "image" && file.size > AGENT_IMAGE_TARGET_MAX_BYTES) return setError(t("attachmentImageTooLarge"));
     }
     setUploading(true);
     setError(null);
     try {
-      const uploaded = await clients.memmyAgent.uploadAgentMedia(classified.map(({ file, classification }) => ({
-        blob: file,
-        name: file.name,
-        kind: classification!.kind,
-        mime: classification!.mime
+      const uploaded = await clients.memmyAgent.uploadScheduleAttachments(classified.map(({ file, classification }) => ({
+        file, mime: classification!.mime
       })));
-      setDraft((current) => ({
+      if (!stillEditing()) return;
+      setDraft(current => ({
         ...current,
-        attachments: [
-          ...current.attachments,
-          ...uploaded.filter((attachment) => !current.attachments.some((item) => item.reference === (attachment.path || attachment.url))).map((attachment) => ({
-            reference: attachment.path || attachment.url,
-            name: attachment.name,
-            mime: attachment.mime,
-            bytes: attachment.bytes
-          }))
-        ]
+        attachments: [...current.attachments, ...uploaded.filter(file => !current.attachments.some(item => item.reference === file.reference))]
       }));
-    } catch {
-      setError(t("attachmentUploadFailed"));
+    } catch (error) {
+      if (stillEditing()) setError(errorMessage(error, t("attachmentUploadFailed")));
     } finally {
-      setUploading(false);
+      if (stillEditing()) setUploading(false);
     }
   }
 
@@ -663,11 +702,11 @@ export function ScheduleForm(props: ScheduleFormProps) {
   const customRuleInvalid = scheduleDraftRuleError(props.draft) !== null;
   const { state } = useAppState();
   const mode = state.bootstrap?.app.userMode === "byok" ? "byok" : "account";
-  const workspace = createModelWorkspace(state.modelConfig);
-  const candidates = getTaskModelCandidates(workspace, mode);
-  const defaultPresetId = resolveModelSelection(workspace, mode, null).candidateId;
+  const modelCatalog = createModelWorkspace(state.modelConfig).catalog;
+  const defaultPresetId = defaultEngineAgentPresetId(modelCatalog, mode, props.draft.engineId);
   const selectedPresetId = props.draft.modelPresetId ?? defaultPresetId;
-  const modelUnavailable = Boolean(props.draft.modelPresetId && !candidates.some(item => item.id === selectedPresetId));
+  const modelUnavailable = !scheduleDraftModelAvailable(props.draft, modelCatalog, mode);
+  const FormMain = props.editingJob?.system ? "fieldset" : "main";
   const pushChannelId = useId();
   const pushAllowed = Boolean(props.capabilities?.imBound);
   const pushTarget = resolveScheduleImTarget(props.capabilities, props.draft.pushChannel);
@@ -690,7 +729,7 @@ export function ScheduleForm(props: ScheduleFormProps) {
           </div>
         </header>
         <div className={`schedule-form-body${props.editingJob ? " schedule-form-body--split" : ""}`}>
-          <main className="schedule-form-main">
+          <FormMain className="schedule-form-main" {...(props.editingJob?.system ? { disabled: true } : {})}>
             {props.editingJob ? <ScheduleSavedSummary job={props.editingJob} runs={props.runs} /> : null}
             <div className="schedule-banner" role="note">{t(props.editingJob?.system ? "protectedTask" : "policyBanner")}</div>
             {props.editingJob?.status === "paused" || props.editingJob?.status === "ended" ? (
@@ -732,23 +771,14 @@ export function ScheduleForm(props: ScheduleFormProps) {
                       </Tooltip>
                     </div>
                     <div className="composer-actions">
-                      <AgentModelSelector mode={mode} scopeKey="schedule" forcedPresetId={selectedPresetId} disabled={props.busy}
-                        onDefaultModelSelected={(presetId) => {
-                          const preset = candidates.find(item => item.id === presetId);
-                          const manual = preset && presetId !== defaultPresetId;
-                          props.onPatch({ modelPresetId: manual ? presetId : null, model: manual ? preset.model : null });
-                        }} />
+                      <AgentModelSelector mode={mode} scopeKey="schedule" engineId={props.draft.engineId || null} catalog={modelCatalog} selectedPresetId={selectedPresetId} disabled={props.busy} onSelect={(presetId) => {
+                        const preset = engineAgentCandidates(modelCatalog, mode, props.draft.engineId).find((item) => item.presetId === presetId);
+                        const manual = Boolean(preset && presetId !== defaultPresetId);
+                        props.onPatch({ modelPresetId: manual ? presetId : null, model: manual ? preset?.model ?? null : null });
+                      }} />
                     </div>
                   </div>
                   <input ref={props.fileInputRef} hidden type="file" multiple accept={agentAttachmentAccept()} onChange={props.onUpload} />
-                </div>
-                <div className="home-composer-toolbar schedule-composer-toolbar">
-                  <Select className="schedule-agent-picker" ariaLabel={t("executionEngine")} value="memmy" disabled
-                    options={[{ value: "memmy", label: "Memmy" }]} onValueChange={() => undefined} />
-                  <Select className="schedule-agent-picker" ariaLabel={t("agentInstance")} value="memmy" disabled
-                    options={[{ value: "memmy", label: "Memmy", icon: <GraduationCap size={13} /> }]} onValueChange={() => undefined} />
-                  <Select className="schedule-agent-picker" ariaLabel={t("permissionRequest")} value="default" disabled
-                    options={[{ value: "default", label: t("defaultPermission") }]} onValueChange={() => undefined} />
                 </div>
               </div>
               {modelUnavailable ? <small className="schedule-field__error">{t("validationModel")}</small> : null}
@@ -792,7 +822,7 @@ export function ScheduleForm(props: ScheduleFormProps) {
               ) : null}
             </div>
             {props.editingJob ? <p className="schedule-created">{t("createdMeta", { date: formatDateTime(props.editingJob.createdAt, language), source: props.editingJob.source.kind === "im" ? t("sourceIm", { channel: localizedImChannelName(language, props.editingJob.source.channel ?? "", "IM") }) : t("sourceDesktop") })}</p> : null}
-          </main>
+          </FormMain>
           {props.editingJob ? <aside className="schedule-history"><h2>{t("history", { count: props.runs.length })}</h2><p className="schedule-field__hint">{props.editingJob.timeZone}</p>{props.runs.length ? <ul>{props.runs.map((run) => <li key={run.id}><button type="button" onClick={() => props.onOpenRun(run)}><span>{formatDateTime(run.triggeredAt, language, props.editingJob!.timeZone)}<small className="schedule-history__meta">{run.trigger === "scheduled" ? run.ordinal ? t("automaticOrdinal", { count: run.ordinal }) : t("scheduledTrigger") : t("manualRunNote")}</small></span><strong className={`schedule-run-status schedule-run-status--${run.status}`}>{scheduleRunStatusLabel(run.status, t)}</strong></button></li>)}</ul> : <p className="schedule-empty-copy">{t("noHistory")}</p>}</aside> : null}
         </div>
       </div>
@@ -1160,10 +1190,12 @@ function TemplateDialog(props: { open: boolean; onClose: () => void; onPick: (te
 }
 
 export function ScheduleRunErrorNotice(props: { code: string | null; message: string; fallbackLabel: string }) {
+  const { t } = useScheduleTranslation();
+  const error = normalizeAgentError(props.message, props.code ?? undefined, t("engineFailed"));
   return <div className="schedule-run-detail__error">
     <span>{props.fallbackLabel}</span>
-    <strong className="schedule-run-detail__error-text">{props.message}</strong>
-    {props.code ? <code>{props.code}</code> : null}
+    <strong className="schedule-run-detail__error-text">{props.message.trim().startsWith("{") ? t("supportHint") : redactErrorDiagnostics(error.message)}</strong>
+    <ScheduleErrorDetail diagnostic={errorDiagnostics(error)} />
   </div>;
 }
 
@@ -1199,7 +1231,7 @@ export function RunDetail(props: { run: EnterpriseScheduleRun | null; timeZone?:
         <div className="schedule-run-delivery__status">
           <span>{t("imDelivery")}</span><strong>{scheduleDeliveryStatusLabel(run.deliveryStatus, t)}</strong>
         </div>
-        {run.deliveryError ? <strong className="schedule-run-detail__error-text">{run.deliveryError}</strong> : null}
+        {run.deliveryError ? <ScheduleErrorDetail diagnostic={errorDiagnostics({ message: run.deliveryError })} /> : null}
       </div> : null}
       {run.errorMessage ? <ScheduleRunErrorNotice code={run.errorCode} message={run.errorMessage} fallbackLabel={t(run.status === "failed" ? "runFailed" : "runReason")} /> : null}
       {run.summary ? <section className="schedule-run-summary"><h3>{t("runSummary")}</h3><p>{run.summary}</p></section> : null}

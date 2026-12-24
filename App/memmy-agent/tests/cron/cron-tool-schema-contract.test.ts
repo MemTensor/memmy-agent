@@ -71,7 +71,7 @@ describe("CronTool schema contract", () => {
     const tool = new CronTool(new ServiceStub() as any);
 
     expect(tool.parameters.properties.job_id.description).toContain("REQUIRED");
-    expect(tool.parameters.properties.job_id.description).toContain("action='remove'");
+    expect(tool.parameters.properties.job_id.description).toContain("update/pause/resume/end/remove");
   });
 
   it("keeps top-level required fields narrow", () => {

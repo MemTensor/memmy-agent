@@ -2,8 +2,12 @@ import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import { afterEach, describe, expect, it, vi } from "vitest";
+import { SessionManager } from "../../../src/core/session/manager.js";
+import { ChannelManager } from "../../../src/integrations/channels/manager.js";
 import { OutboundMessage } from "../../../src/core/runtime-messages/index.js";
 import { MessageBus } from "../../../src/core/runtime-messages/queue.js";
+import { SessionManager } from "../../../src/core/session/manager.js";
+import { ChannelManager } from "../../../src/integrations/channels/manager.js";
 import {
   BASE_INFO,
   ITEM_IMAGE,
@@ -139,6 +143,19 @@ describe("Weixin protocol helpers", () => {
     expect(decryptAesEcb(ciphertext, keyB64).toString()).toBe("hello-weixin-padding");
   });
 
+  it("discards a confirmed scan received after the IM dialog cancels it", async () => {
+    const { channel } = makeChannel(["*"], { appId: "cli_memmy" });
+    channel.client = {};
+    vi.spyOn(channel, "fetchQrCode").mockResolvedValue(["qr-1", "data:image/png;base64,qr"]);
+    vi.spyOn(channel, "apiGetWithBase").mockImplementation(async () => {
+      channel.cancelPendingLogin();
+      return { status: "confirmed", bot_token: "cancelled-token" };
+    });
+    const started = await channel.startLoginSession(true);
+    expect(await channel.pollLoginSession(started.pollToken)).toEqual({ status: "expired" });
+    expect(channel.authToken).not.toBe("cancelled-token");
+  });
+
   it("starts and polls a UI QR login session", async () => {
     const { channel, root } = makeChannel(["*"], { appId: "cli_memmy" });
     channel.client = {};
@@ -252,6 +269,32 @@ describe("Weixin inbound processing", () => {
     expect(inbound.content).toBe("hello");
     expect(channel.contextTokens["wx-user"]).toBe("ctx-1");
     expect(bus.inbound.size).toBe(0);
+  });
+
+  it("restores the scheduled recipient token without exposing it to the agent and prefers the live cache", async () => {
+    const { channel, bus, root } = makeChannel();
+    const sessions = new SessionManager(path.join(root, "sessions"));
+    const bind = () => {
+      const manager = new ChannelManager({}, bus, { sessionManager: sessions, imAccountId: () => "a" });
+      manager.register(channel);
+      return manager;
+    };
+    bind();
+    await channel.processMessage({ message_type: 1, message_id: "m-schedule", from_user_id: "wx-user",
+      context_token: "ctx-owner", item_list: [{ type: ITEM_TEXT, text_item: { text: "ping" } }] });
+    expect((await bus.consumeInbound()).metadata).not.toHaveProperty("contextToken");
+    const manager = bind();
+    channel.running = true;
+    channel.client = {};
+    channel.authToken = "token";
+    vi.spyOn(channel, "getTypingTicket").mockResolvedValue("");
+    const send = vi.spyOn(channel, "sendText").mockResolvedValue(undefined);
+    delete channel.contextTokens["wx-user"];
+    await manager.pushScheduleResult("wechat", "first");
+    expect(send).toHaveBeenLastCalledWith("wx-user", "first", "ctx-owner");
+    channel.contextTokens["wx-user"] = "ctx-new";
+    await manager.pushScheduleResult("wechat", "second");
+    expect(send).toHaveBeenLastCalledWith("wx-user", "second", "ctx-new");
   });
 
   it("uses cached context tokens for outbound replies", async () => {
@@ -1247,5 +1290,33 @@ describe("Weixin media transfer", () => {
     (channel as any).apiPost = vi.fn().mockResolvedValue({ ret: 2, errcode: 0, errmsg: "ret failed" });
 
     await expect(channel.sendText("wx-user", "bad", "ctx")).rejects.toThrow(/ret failed/);
+  });
+
+  it("marks normal inbound WeChat messages as direct so scheduled task results can push back", async () => {
+    const { channel, bus, root } = makeChannel();
+    channel.running = true;
+    channel.client = {};
+    channel.authToken = "token";
+    const sendText = vi.fn().mockResolvedValue(undefined);
+    (channel as any).sendText = sendText;
+    vi.stubEnv("MEMMY_AGENT_DATA_DIR", root);
+    const sessions = new SessionManager(path.join(root, "sessions"));
+    const manager = new ChannelManager({}, bus, { sessionManager: sessions, imAccountId: () => "account-a" });
+    manager.register(channel);
+
+    try {
+      await channel.processMessage({
+        message_type: 1,
+        message_id: "m-schedule-dm",
+        from_user_id: "wx-user",
+        context_token: "ctx-schedule-dm",
+        item_list: [{ type: ITEM_TEXT, text_item: { text: "hello" } }],
+      });
+
+      await expect(manager.pushScheduleResult("wechat", "scheduled result")).resolves.toBe("delivered");
+      expect(sendText).toHaveBeenCalledWith("wx-user", "scheduled result", "ctx-schedule-dm");
+    } finally {
+      vi.unstubAllEnvs();
+    }
   });
 });

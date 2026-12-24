@@ -32,19 +32,126 @@ describe("IM session policy", () => {
   });
   afterEach(() => { vi.restoreAllMocks(); vi.unstubAllEnvs(); rmSync(root, { recursive: true, force: true }); });
 
-  it("only resolves a single private schedule recipient on the current account", async () => {
+  it("uses the last inbound chat per account and provider, including group chats", async () => {
     let account = "account-a";
     const create = () => new ImSessionRouter(sessions, () => clock, undefined, () => account);
     const scoped = create();
     await scoped.route(inbound("group", {}, "telegram", "group"), reply, false);
-    expect(scoped.scheduleRecipient("telegram")).toBeNull();
+    expect(scoped.scheduleRecipient("telegram")).toBe("group");
     await scoped.route(inbound("hello"), reply, true);
+    expect(create().scheduleRecipient("telegram")).toBe("chat");
+    await scoped.route(inbound("button", {}, "telegram", "elsewhere"), reply, true, null);
     expect(create().scheduleRecipient("telegram")).toBe("chat");
     account = "account-b";
     expect(scoped.scheduleRecipient("telegram")).toBeNull();
     account = "account-a";
     await scoped.route(inbound("second", {}, "telegram", "other"), reply, true);
-    expect(scoped.scheduleRecipient("telegram")).toBeNull();
+    expect(scoped.scheduleRecipient("telegram")).toBe("other");
+    await scoped.route(inbound("last", {}, "telegram", "group-2"), reply, false);
+    await scoped.route(inbound("separate", {}, "discord", "discord-chat"), reply);
+    expect(create().scheduleRecipient("telegram")).toBe("group-2");
+    expect(create().scheduleRecipient("discord")).toBe("discord-chat");
+    account = "account-b";
+    await scoped.route(inbound("other account", {}, "telegram", "b"), reply, true);
+    expect(scoped.scheduleRecipient("telegram")).toBe("b");
+    account = "account-a";
+    expect(scoped.scheduleRecipient("telegram")).toBe("group-2");
+  });
+
+  it("persists the owner's private thread separately from the current session across /new", async () => {
+    const create = () => new ImSessionRouter(sessions, () => clock, undefined, () => "account");
+    const scoped = create();
+    await scoped.route(inbound("/new", { message_thread_id: 42, botId: "bot", message_id: "temporary" }), reply, true);
+    expect(create().scheduleRoute("telegram")).toEqual({ provider: "telegram", chatId: "chat", threadKey: "42", metadata: { botId: "bot" } });
+  });
+
+  it("replaces a WeChat token with the connector's explicit empty metadata on rebind", async () => {
+    const create = () => new ImSessionRouter(sessions, () => clock, undefined, () => "account");
+    const scoped = create();
+    const route = { chatId: "wx", threadKey: "wx" };
+    await scoped.route(inbound("one", {}, "weixin", "wx"), reply, true, { ...route, metadata: { contextToken: "old" } });
+    await scoped.route(inbound("two", {}, "weixin", "wx"), reply, true, { ...route, metadata: {} });
+    expect(create().scheduleRoute("wechat")).toEqual({ provider: "wechat", ...route, metadata: {} });
+  });
+
+  it("does not let a repeated WeCom reset overwrite a newer recipient or reset the new session", async () => {
+    let account = "a";
+    const scoped = new ImSessionRouter(sessions, () => clock, undefined, () => account);
+    const reset = (botId: string) => inbound("/new", { botId, message_id: "reset" }, "wecom", "first");
+    await scoped.route(reset("bot"), reply);
+    const next = () => scoped.route(inbound("next", {}, "wecom", "first"), reply);
+    const session = await next();
+    await scoped.route(inbound("hi", {}, "wecom", "group"), reply);
+    await scoped.route(reset("bot"), reply);
+    expect(scoped.scheduleRecipient("wecom")).toBe("group");
+    expect(reply).toHaveBeenCalledOnce();
+    expect((await next())?.sessionKey).toBe(session?.sessionKey);
+    await scoped.route(reset("different-bot"), reply);
+    account = "b";
+    await scoped.route(reset("bot"), reply);
+    expect(reply).toHaveBeenCalledTimes(3);
+    expect(scoped.scheduleRecipient("wecom")).toBe("first");
+  });
+
+  it("remembers a media-only chat and ignores empty or internal messages", async () => {
+    const scoped = new ImSessionRouter(sessions, () => clock, undefined, () => "account");
+    const media = inbound("", {}, "telegram", "media");
+    media.media = ["photo.png"];
+    await scoped.route(media, reply);
+    await scoped.route(inbound("  "), reply);
+    await scoped.route(new InboundMessage({ channel: "telegram", chatId: "internal", content: "job",
+      internal: { kind: "goal_continuation", goalId: "goal", goalUpdatedAt: new Date(clock).toISOString() } }), reply);
+    expect(scoped.scheduleRecipient("telegram")).toBe("media");
+  });
+
+  it("records the recipient before creating a session and survives failed creation", async () => {
+    const create = vi.fn(async () => { throw new Error("offline"); });
+    const scoped = new ImSessionRouter(sessions, () => clock, create, () => "account");
+    await expect(scoped.route(inbound("x", { conversationId: "conversation" }, "weixin", ""), reply)).rejects.toThrow("offline");
+    const restarted = new ImSessionRouter(sessions, () => clock, undefined, () => "account");
+    expect(restarted.scheduleRecipient("wechat")).toBe("conversation");
+    await restarted.route(inbound("x", {}, "weixin", ""), reply);
+    expect(restarted.scheduleRecipient("wechat")).toBe("user");
+  });
+
+  it("upgrades pre-v2 recipients without reviving deleted, unscoped or non-recipient bindings", async () => {
+    const live = (await router.route(inbound(), reply))!;
+    const file = path.join(sessions.root, "im-channels", "routes.local.bin");
+    const encryption = createLocalCredentialEncryption(sessions.root);
+    const binding = { sessionId: live.sessionKey, direct: true };
+    const key = (account: string, chat: string, topic = "") => [account, "telegram", chat, topic].join("\u0000");
+    writeFileSync(file, encryption.encryptString(JSON.stringify({
+      [key("a", "chat", "7")]: { ...binding, lastInboundAt: 3 },
+      [key("a", "chat", "4")]: { ...binding, lastInboundAt: 1 },
+      [key("b", "other")]: binding,
+      [key("a", "deleted")]: { ...binding, sessionId: "telegram:gone", lastInboundAt: 5 },
+      [key("a", "group")]: { ...binding, direct: false, lastInboundAt: 6 },
+      [["telegram", "shared", ""].join("\u0000")]: binding,
+    })));
+    const read = (account: string) => new ImSessionRouter(sessions, () => clock, undefined, () => account).scheduleRoute("telegram");
+    expect(read("a")).toMatchObject({ chatId: "chat", threadKey: "7" });
+    expect(read("b")?.chatId).toBe("other");
+    expect(read("c")).toBeNull();
+    expect(JSON.parse(encryption.decryptString(readFileSync(file))).version).toBe(3);
+    sessions.delete(live.sessionKey);
+    expect(read("a")?.chatId).toBe("chat");
+  });
+
+  it("migrates the latest v2 recipient by inbound time for each account", async () => {
+    await router.route(inbound(), reply);
+    const file = path.join(sessions.root, "im-channels", "routes.local.bin");
+    const encryption = createLocalCredentialEncryption(sessions.root);
+    const key = (account: string, chat: string) => [account, "telegram", chat].join("\u0000");
+    const entries = [["a", "later", 9], ["a", "earlier", 3], ["b", "other", 1]] as const;
+    writeFileSync(file, encryption.encryptString(JSON.stringify({
+      version: 2,
+      routes: Object.fromEntries(entries.map(([a, c, at]) => [key(a, c) + "\u0000", { sessionId: c, lastInboundAt: at }])),
+      recipients: Object.fromEntries(entries.map(([a, c]) => [key(a, c), { chatId: c, metadata: {} }])),
+    })));
+    const read = (account: string) => new ImSessionRouter(sessions, () => clock, undefined, () => account).scheduleRecipient("telegram");
+    expect(read("a")).toBe("later");
+    expect(read("b")).toBe("other");
+    expect(JSON.parse(encryption.decryptString(readFileSync(file))).recipients).toBeUndefined();
   });
 
   // Same boundaries as main im-agent-router.test.ts: the clock measures inbound gaps, not model completion.
@@ -171,7 +278,7 @@ describe("IM session policy", () => {
     const first = (await router.route(inbound(), reply))!;
     const file = path.join(sessions.root, "im-channels", "routes.local.bin");
     const encryption = createLocalCredentialEncryption(sessions.root);
-    const saved = JSON.parse(encryption.decryptString(readFileSync(file)));
+    const saved = JSON.parse(encryption.decryptString(readFileSync(file))).routes;
     for (const binding of Object.values(saved) as any[]) delete binding.lastInboundAt;
     writeFileSync(file, encryption.encryptString(JSON.stringify(saved)));
     clock += 2 * IM_SESSION_IDLE_MS;

@@ -172,6 +172,7 @@ export class WeixinChannel extends BaseChannel {
   typingTickets: Record<string, Record<string, any>> = {};
   pendingToolHints: Record<string, string[]> = {};
   sendToolHints = false;
+  private loginGeneration = 0;
   loginSessions = new Map<string, { qrcodeId: string; pollBaseUrl: string }>();
 
   static override defaultConfig(): Record<string, any> {
@@ -317,12 +318,19 @@ export class WeixinChannel extends BaseChannel {
    */
   async startLoginSession(force = false): Promise<{ status: string; qrCodeDataUrl: string; pollToken: string }> {
     this.requireMemmyAppIdentity();
+    const generation = this.loginGeneration;
     if (force) await this.clearLoginState();
     this.client = this.client ?? createFetchClient();
     const [qrcodeId, qrCodeDataUrl] = await this.fetchQrCode();
     const pollToken = `weixin-login-${crypto.randomUUID()}`;
+    if (generation !== this.loginGeneration) throw new Error("Login cancelled.");
     this.loginSessions.set(pollToken, { qrcodeId, pollBaseUrl: this.config.baseUrl });
     return { status: "pendingQr", qrCodeDataUrl, pollToken };
+  }
+
+  cancelPendingLogin(): void {
+    this.loginGeneration++;
+    this.loginSessions.clear();
   }
 
   private requireMemmyAppIdentity(): void {
@@ -346,6 +354,7 @@ export class WeixinChannel extends BaseChannel {
       params: { qrcode: session.qrcodeId },
       auth: false,
     });
+    if (this.loginSessions.get(pollToken) !== session) return { status: "expired" };
     const status = String(statusData?.status ?? "");
     if (status === "confirmed") {
       const token = String(statusData.bot_token ?? "");
@@ -673,7 +682,9 @@ export class WeixinChannel extends BaseChannel {
       chatId: fromUserId,
       content,
       media: mediaPaths,
+      imRoute: { chatId: fromUserId, threadKey: fromUserId, metadata: ctxToken ? { contextToken: ctxToken } : {} },
       metadata: { message_id: msgId, messageId: msgId },
+      isDm: true,
     });
   }
 
@@ -894,7 +905,7 @@ export class WeixinChannel extends BaseChannel {
     await this.flushToolHints(chatId);
     if (!isProgress) await this.stopTyping(chatId, { clearRemote: true });
 
-    let contextToken = this.contextTokens[chatId] ?? "";
+    let contextToken = String(this.contextTokens[chatId] ?? metadata.contextToken ?? "");
     contextToken = await this.refreshContextTokenIfStale(chatId, contextToken);
     if (!contextToken) throw new Error(`WeChat context_token missing for chat_id=${chatId}, cannot send`);
 

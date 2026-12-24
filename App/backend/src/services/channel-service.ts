@@ -43,7 +43,7 @@ const CHANNEL_DEFINITIONS: ChannelDefinitionsResponse = ChannelDefinitionsRespon
       id: "feishu",
       runtimeChannel: "feishu",
       name: "Feishu",
-      authKind: "form",
+      authKind: "qrCode",
       enabled: true,
       capabilities: ["receiveText", "sendText", "streaming"],
       fields: [
@@ -164,6 +164,7 @@ const LOCAL_CHANNEL_CONNECT: Partial<Record<ChannelProvider, { runtimeChannel: C
 
 export interface ChannelService {
   dingtalkOffice?(action: "state" | "start" | "cancel" | "disable", options?: OfficeIntegrationStartOptions): Promise<OfficeIntegrationState>;
+  feishuOffice?(action: "state" | "start" | "cancel" | "disable", options?: OfficeIntegrationStartOptions): Promise<OfficeIntegrationState>;
   wecomOffice?(action: "state" | "start" | "cancel" | "disable", options?: OfficeIntegrationStartOptions): Promise<OfficeIntegrationState>;
   listDefinitions(): Promise<ChannelDefinitionsResponse>;
   listConnections(): Promise<ChannelConnectionsResponse>;
@@ -215,6 +216,10 @@ export function createChannelService(options: CreateChannelServiceOptions): Chan
   });
 
   return {
+    async feishuOffice(action, input) {
+      if (!options.memmyAgentAdminClient.feishuOffice) throw new Error("Feishu office integration is unavailable. Restart the app.");
+      return options.memmyAgentAdminClient.feishuOffice(action, OfficeIntegrationStartOptionsSchema.parse(input ?? {}));
+    },
     async wecomOffice(action, input) {
       if (!options.memmyAgentAdminClient.wecomOffice) throw new Error("WeCom office integration is unavailable. Restart the app.");
       return options.memmyAgentAdminClient.wecomOffice(action, OfficeIntegrationStartOptionsSchema.parse(input ?? {}));
@@ -379,8 +384,20 @@ export function createChannelService(options: CreateChannelServiceOptions): Chan
     },
 
     async cancelPendingConnect(provider) {
-      if (provider !== "wecom" || !options.memmyAgentAdminClient.wecomLogin) throw Error("QR cancellation unavailable");
-      await options.memmyAgentAdminClient.wecomLogin("cancel");
+      const client = options.memmyAgentAdminClient;
+      if (provider === "wecom" && client.wecomLogin) {
+        await client.wecomLogin("cancel");
+      } else if (provider === "dingtalk") {
+        const state = registrations[provider];
+        ++state.epoch;
+        state.poll = undefined;
+        state.token = undefined;
+        await botLogin(provider, "cancel");
+      } else if ((provider === "feishu" || provider === "wechat") && client.cancelPendingLogin) {
+        await client.cancelPendingLogin(provider === "wechat" ? "weixin" : "feishu");
+      } else {
+        throw Error("QR cancellation unavailable");
+      }
       return { ok: true };
     },
 

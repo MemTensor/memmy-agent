@@ -7,6 +7,7 @@ import { ChannelManager } from "../../integrations/channels/manager.js";
 import { loadConfig } from "../../config/loader.js";
 import { readChannelSection } from "../../config/schema.js";
 import {
+  cancelFeishuRegistration,
   pollFeishuRegistration,
   startFeishuRegistration,
 } from "../../integrations/channels/providers/feishu/registration.js";
@@ -46,11 +47,13 @@ export interface ChannelAdminApi {
   wecomLogin(action: "start" | "poll" | "cancel" | "disconnect", token?: string, input?: ConnectChannelInput): Promise<ConnectChannelResponse>;
   dingtalkLogin(action: "start" | "poll" | "cancel", token?: string): Promise<Record<string, any>>;
   dingtalkOffice(action: OfficeAction, options?: unknown): Promise<OfficeIntegrationState>;
+  feishuOffice(action: OfficeAction, options?: unknown): Promise<OfficeIntegrationState>;
   wecomOffice(action: OfficeAction, options?: unknown): Promise<OfficeIntegrationState>;
   definitions(): { channels: ChannelDefinition[] };
   status(): Promise<{ connections: Array<Record<string, any>> }>;
   configure(runtimeChannel: string): Promise<{ status: ChannelStatus; running: boolean }>;
   stop(runtimeChannel: string): Promise<{ status: ChannelStatus; running: boolean }>;
+  cancelPendingLogin(provider: "feishu" | "weixin"): Promise<{ ok: true }>;
   startWeixinLogin(): Promise<Record<string, any>>;
   pollWeixinLogin(pollToken: string): Promise<Record<string, any>>;
   startFeishuLogin(): Promise<Record<string, any>>;
@@ -71,7 +74,7 @@ const CHANNEL_DEFINITIONS: ChannelDefinition[] = [
     id: "feishu",
     runtimeChannel: "feishu",
     name: "Feishu",
-    authKind: "form",
+    authKind: "qrCode",
     enabled: true,
     capabilities: ["receiveText", "sendText", "streaming"],
     fields: [
@@ -132,7 +135,7 @@ const CHANNEL_DEFINITIONS: ChannelDefinition[] = [
   },
 ];
 
-async function handleOfficeAction(provider: "dingtalk" | "wecom", action: OfficeAction, options?: unknown): Promise<OfficeIntegrationState> {
+async function handleOfficeAction(provider: "feishu" | "dingtalk" | "wecom", action: OfficeAction, options?: unknown): Promise<OfficeIntegrationState> {
   const office = officeRuntime();
   const state = action === "state" ? await office.getState(provider)
     : action === "start" ? await office.start(provider, OfficeIntegrationStartOptionsSchema.parse(options ?? {}))
@@ -152,6 +155,13 @@ export function createChannelAdmin(
   manager: ChannelManager,
   options: ChannelAdminOptions = {},
 ): ChannelAdminApi {
+  let feishuScan = 0;
+  let feishuToken: string | undefined;
+  function cancelFeishu() {
+    feishuScan++;
+    if (feishuToken) cancelFeishuRegistration(feishuToken);
+    feishuToken = undefined;
+  }
   const registrations = {
     dingtalk: new DingtalkRegistration(fetch, process.env.MEMMY_DINGTALK_REGISTRATION_SOURCE),
   };
@@ -190,6 +200,7 @@ export function createChannelAdmin(
       }
     },
     dingtalkOffice: (action, options) => handleOfficeAction("dingtalk", action, options),
+    feishuOffice: (action, options) => handleOfficeAction("feishu", action, options),
     wecomOffice: (action, options) => handleOfficeAction("wecom", action, options),
     definitions() {
       return {
@@ -275,8 +286,25 @@ export function createChannelAdmin(
       return result;
     },
 
+    async cancelPendingLogin(provider) {
+      if (provider === "feishu") cancelFeishu();
+      else {
+        const channel = manager.getChannel("weixin");
+        if (channel && "cancelPendingLogin" in channel && typeof channel.cancelPendingLogin === "function") channel.cancelPendingLogin();
+      }
+      return { ok: true };
+    },
+
     async startFeishuLogin() {
-      return startFeishuRegistration();
+      cancelFeishu();
+      const generation = feishuScan;
+      const result = await startFeishuRegistration();
+      if (generation !== feishuScan) {
+        if (result.pollToken) cancelFeishuRegistration(result.pollToken);
+        return { status: "expired" };
+      }
+      feishuToken = result.pollToken;
+      return result;
     },
 
     async pollFeishuLogin(pollToken) {

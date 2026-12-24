@@ -2,7 +2,7 @@ import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
-import { OutboundMessage } from "../../../src/core/runtime-messages/index.js";
+import { type InboundMessage, OutboundMessage } from "../../../src/core/runtime-messages/index.js";
 import { MessageBus } from "../../../src/core/runtime-messages/queue.js";
 import { WecomChannel, WecomConfig } from "../../../src/integrations/channels/providers/wecom/channel.js";
 const fixture = vi.hoisted(() => ({ instances: [] as any[] }));
@@ -33,12 +33,33 @@ const message = () => new OutboundMessage({ channel: "wecom", chatId: "user", co
 describe("WeCom runtime adapter", () => {
   it("uses authenticated status and preserves the incoming callback identity", async () => {
     const current = await channel(); const transport = fixture.instances[0]; const commit = vi.fn();
+    const route = vi.fn(async (message: InboundMessage) => message);
+    current.routeInbound = route;
     await transport.inbound({ chatId: "user", senderId: "user", text: "hello", messageId: "message", metadata: { wecomReqId: "request", chatType: "single" } }, undefined, { isCurrent: () => true, commit });
     expect((await current.bus.consumeInbound()).metadata).toMatchObject({ wecomReqId: "request", message_id: "message", wantsStream: true });
+    expect(route).toHaveBeenCalledWith(expect.anything(), true, expect.objectContaining({
+      chatId: "user", metadata: { wecomReqId: "request", chatType: "single" },
+    }));
     expect(commit).toHaveBeenCalledOnce();
     transport.options.onStatus("restarting", "disconnected");
     expect(current.running).toBe(false); expect(current.lastError).toBe("disconnected");
   });
+  it("sends a schedule to the last group proactively even with a saved callback", async () => {
+    const current = await channel();
+    const transport = fixture.instances[0];
+    const push = new OutboundMessage({ channel: "wecom", chatId: "group", content: "scheduled report",
+      metadata: { wecomProactive: true, botId: "bot", chatType: "group", wecomReqId: "last-callback", wecomCallbackAt: Date.now() } });
+    await current.send(push);
+    expect(transport.send).toHaveBeenCalledOnce();
+    expect(transport.send.mock.calls[0][0]).toMatchObject({
+      chatId: "group", wecomProactive: true, metadata: { botId: "bot", chatType: "group" },
+    });
+    expect(transport.stream).not.toHaveBeenCalled();
+    push.metadata.botId = "previous-bot";
+    await expect(current.send(push)).rejects.toThrow("WeCom push belongs to a different bot");
+    expect(transport.send).toHaveBeenCalledOnce();
+  });
+
   it("acknowledges only after Memmy accepts the inbound message", async () => {
     const current = await channel();
     let finish!: () => void;

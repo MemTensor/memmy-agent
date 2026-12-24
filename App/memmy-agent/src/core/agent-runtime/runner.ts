@@ -1956,10 +1956,11 @@ export class AgentRunner {
         });
         emptyContentRetries = 0;
         lengthRecoveries = 0;
+        // Publish completed tool events before injection can wait for child results.
+        await hook.afterIteration(context);
         const [drained, cycles] = await this.tryDrainInjections(spec, messages, null, injectionCycles, { phase: "after tool execution" });
         injectionCycles = cycles;
         if (drained) hadInjections = true;
-        await hook.afterIteration(context);
         continue;
       }
 

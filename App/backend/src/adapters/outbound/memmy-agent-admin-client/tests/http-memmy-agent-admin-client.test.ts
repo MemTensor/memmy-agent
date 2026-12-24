@@ -17,6 +17,20 @@ afterEach(async () => {
 });
 
 describe("http memmy-agent admin client", () => {
+  it.each(["state", "start", "cancel", "disable"] as const)("transports Feishu office %s over the authenticated runtime bridge", async action => {
+    const fetchFn = vi.fn(async (input: string | URL | Request, init?: RequestInit) => {
+      const path = new URL(String(input)).pathname;
+      if (path === "/webui/bootstrap") return Response.json({ token: "boot-token" });
+      expect(init?.headers).toMatchObject({ authorization: "Bearer boot-token" });
+      expect(init?.method).toBe("POST");
+      expect(path).toBe(`/api/channels/feishu/office/${action}`);
+      expect(JSON.parse(String(init?.body))).toEqual({});
+      return Response.json({ provider: "feishu", status: "ready", cliName: "lark-cli", secret: "never-render" });
+    });
+    const client = createHttpMemmyAgentAdminClient({ fetchFn });
+    expect(await client.feishuOffice!(action)).toEqual({ provider: "feishu", status: "ready", cliName: "lark-cli" });
+  });
+
   it.each(["state", "start", "cancel", "disable"] as const)("transports WeCom office %s over the authenticated runtime bridge", async action => {
     const fetchFn = vi.fn(async (input: string | URL | Request, init?: RequestInit) => {
       const path = new URL(String(input)).pathname;

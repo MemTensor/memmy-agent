@@ -91,6 +91,7 @@ describe("Telegram channel", () => {
 
     expect(grammyMock.Bot).toHaveBeenCalledWith("telegram-token");
     expect(grammyMock.instances[0].on).toHaveBeenCalledWith("message", expect.any(Function));
+    expect(grammyMock.instances[0].on).toHaveBeenCalledWith("edited_message", expect.any(Function));
     expect(grammyMock.instances[0].on).toHaveBeenCalledWith("callback_query:data", expect.any(Function));
     expect(grammyMock.instances[0].start).toHaveBeenCalled();
     expect(channel.botUserId).toBe(999);
@@ -211,6 +212,14 @@ describe("Telegram channel", () => {
       text: "<b>Hello</b>",
       parse_mode: "HTML",
     }));
+  });
+
+  it("preserves the Telegram topic and native metadata for a scheduled push", () => {
+    expect(TelegramChannel.inboundRoute({
+      chat_id: -123, chat: { type: "supergroup" }, message_thread_id: 42, reply_to_message: { message_id: 7 },
+    })).toEqual({
+      chatId: "-123", threadKey: "42", metadata: { chatType: "supergroup", messageThreadId: 42, replyToMessageId: 7 },
+    });
   });
 
   it("normalizes and forwards inbound Telegram messages", async () => {
@@ -389,6 +398,23 @@ describe("Telegram channel", () => {
     const [channel] = channelWithBot();
 
     expect(await channel.extractReplyContext({ reply_to_message: { text: null, caption: null } })).toBeNull();
+  });
+
+  it("only binds scheduled delivery for gateway messages addressed to this bot", async () => {
+    const [channel] = channelWithBot({ groupPolicy: "open" });
+    channel.botUsername = "Memmy_Bot";
+    channel.startTyping = vi.fn();
+    channel.addReaction = async () => undefined;
+    const routes: unknown[] = [];
+    channel.handleMessage = async input => { if (typeof input !== "string") routes.push(input.imRoute); };
+    const effective_user = { id: 42 };
+    const message = { chat_id: 123, chat: { type: "group" }, text: "/new@memmy_bot" };
+    await channel.processMessageUpdate({ effective_user, message }, {});
+    await channel.processMessageUpdate({ effective_user, message: { ...message,
+      entities: [{ type: "bot_command", offset: 0, length: message.text.length }] } }, {});
+    await channel.processMessageUpdate({ effective_user, message: { chat_id: 42, location: {} } }, {});
+    await channel.onCallbackQuery({ effective_user, callback_query: { message, data: "ok" } }, {});
+    expect(routes).toEqual([null, expect.objectContaining({ chatId: "123" }), null, null]);
   });
 
   it("includes reply context in incoming message content", async () => {

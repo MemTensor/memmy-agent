@@ -2827,7 +2827,7 @@ export class AgentLoop {
   async stopExpectedTurn(
     sessionKey: string,
     expectedTurnId: string,
-    requiredSource: TurnSource["kind"] = "tui",
+    requiredSource: TurnSource["kind"] | null = "tui",
   ): Promise<StopExpectedTurnResult> {
     const result = await this.queueMutationLockFor(sessionKey).runExclusive(async () => {
       const slot = (this.turnSlots.get(sessionKey) ?? []).find((candidate) => (
@@ -2835,7 +2835,8 @@ export class AgentLoop {
         && (candidate.state === "running" || candidate.state === "settling")
       ));
       if (!slot) return { outcome: "already_finished" as const, task: null };
-      if (sharedTurnSource(slot.root)?.kind !== requiredSource) {
+      const source = sharedTurnSource(slot.root)?.kind ?? null;
+      if (source !== requiredSource || (source === null && !slot.root.metadata.scheduleRunId)) {
         return { outcome: "not_owned" as const, task: null };
       }
       return { outcome: "stopped" as const, task: slot.dispatchTask };
@@ -2855,7 +2856,7 @@ export class AgentLoop {
     if (!slot) return 0;
     let stopped = 0;
     const cancelCurrent = async (): Promise<number> => {
-      const source = sharedTurnSource(slot.root)?.kind ?? "gui";
+      const source = sharedTurnSource(slot.root)?.kind ?? null;
       stopped = await this.stopExpectedTurn(sessionKey, slot.turnId, source) === "stopped" ? 1 : 0;
       return stopped;
     };

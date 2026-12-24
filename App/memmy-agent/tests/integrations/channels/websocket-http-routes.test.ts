@@ -348,6 +348,23 @@ describe("WebSocket HTTP route helpers", () => {
     expect(admin.dingtalkLogin).toHaveBeenCalledWith("poll", "ding");
   });
 
+  it("protects and routes all Feishu office actions separately from messaging", async () => {
+    const channel = makeChannel();
+    const headers = withApiToken(channel);
+    const admin = { feishuOffice: vi.fn(async () => ({ provider: "feishu", status: "ready", cliName: "lark-cli" })) };
+    channel.setChannelAdmin(admin as any);
+    const path = "/api/channels/feishu/office/start";
+    expect((await channel.dispatchHttp(localConnection, { path, method: "POST", headers: {}, body: "{}" }))?.status).toBe(401);
+    expect((await channel.dispatchHttp(localConnection, { path, method: "GET", headers }))?.status).toBe(405);
+    expect((await channel.dispatchHttp(localConnection, { path, method: "POST", headers, body: "[]" }))?.status).toBe(400);
+    for (const action of ["state", "start", "cancel", "disable"]) {
+      const result = await channel.dispatchHttp(localConnection, { path: `/api/channels/feishu/office/${action}`, method: "POST", headers, body: "{}" });
+      expect(responseJson(result!)).toMatchObject({ provider: "feishu", status: "ready" });
+      expect(admin.feishuOffice).toHaveBeenLastCalledWith(action, {});
+    }
+    expect(admin.feishuOffice).toHaveBeenCalledTimes(4);
+  });
+
   it("protects and routes all WeCom office actions separately from messaging", async () => {
     const channel = makeChannel();
     const headers = withApiToken(channel);
