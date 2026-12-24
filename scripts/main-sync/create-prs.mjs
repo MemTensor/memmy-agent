@@ -2,21 +2,13 @@ import fs from 'node:fs';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { spawnSync } from 'node:child_process';
+import { assertVersionTag, isNewerDevelopmentBranch, normalizeConfig, requireValue } from './core.mjs';
 
 const root = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '../..');
 const repository = 'MemTensor/memmy-agent';
 
-function requireValue(condition, message) {
-  if (!condition) throw new Error(message);
-}
-
 function sha(value, name) {
   requireValue(typeof value === 'string' && /^[a-f0-9]{40}$/.test(value), `Invalid ${name}`);
-  return value;
-}
-
-function targetRef(value) {
-  requireValue(typeof value === 'string' && /^v(?:0|[1-9][0-9]*)\.(?:0|[1-9][0-9]*)\.(?:0|[1-9][0-9]*)$/.test(value), 'Invalid target branch');
   return value;
 }
 
@@ -49,9 +41,7 @@ function runGh(args, input) {
 
 function readConfig() {
   const config = JSON.parse(fs.readFileSync(path.join(root, '.github/main-sync.json'), 'utf8'));
-  requireValue(config?.schemaVersion === 1 && config.repository === repository, 'Unexpected main-sync configuration');
-  requireValue(Array.isArray(config.targets) && config.targets.length > 0, 'No main-sync targets configured');
-  return config;
+  return normalizeConfig(config);
 }
 
 function readRequest() {
@@ -59,7 +49,6 @@ function readRequest() {
   requireValue(requestPath && path.isAbsolute(requestPath), 'MAIN_SYNC_REQUEST_PATH is required');
   const request = JSON.parse(fs.readFileSync(requestPath, 'utf8'));
   requireValue(request?.kind === 'memmy.main-sync-request' && request.repository === repository, 'Invalid main-sync request');
-  requireValue(/^v\d+\.\d+\.\d+$/.test(request.tag), 'Invalid release tag in request');
   requireValue(Number.isSafeInteger(request.releaseId) && request.releaseId > 0, 'Invalid release id in request');
   sha(request.sourceSha, 'request source SHA');
   return request;
@@ -67,6 +56,11 @@ function readRequest() {
 
 function ref(apiPath) {
   return runGh(['api', `repos/${repository}${apiPath}`]);
+}
+
+function listBranches() {
+  const pages = runGh(['api', '--paginate', '--slurp', `repos/${repository}/git/matching-refs/heads/v`]);
+  return pages.flat().map(({ ref }) => ref.replace(/^refs\/heads\//, ''));
 }
 
 function refOrNull(apiPath) {
@@ -105,14 +99,18 @@ function createPull(branch, target, sourceSha, releaseId) {
     '-f', `title=${title}`, '-f', `head=${branch}`, '-f', `base=${target}`, '-f', `body=${body}`, '-F', 'draft=true']);
 }
 
-export function createSyncPullRequests({ api = { ref, refOrNull, createRef, openPulls, createPull }, config = readConfig(), request = readRequest(), log = console.log } = {}) {
+export function createSyncPullRequests({ api = { ref, refOrNull, listBranches, createRef, openPulls, createPull }, config = readConfig(), request = readRequest(), log = console.log } = {}) {
+  const requestedTag = assertVersionTag(request.tag);
   const sourceSha = sha(api.ref('/git/ref/heads/main').object?.sha, 'current main SHA');
-  const releaseTag = targetRef(request.tag);
+  // A recovery run may refer to an older release while syncing today's main.
+  const latest = api.refOrNull('/releases/latest');
+  const latestTag = latest && assertVersionTag(latest.tag_name);
+  const releaseTag = isNewerDevelopmentBranch(latestTag, requestedTag) ? latestTag : requestedTag;
+  const targets = config.targets ?? api.listBranches();
   const results = [];
-  for (const rawTarget of config.targets) {
-    const target = targetRef(rawTarget);
-    if (target === releaseTag) {
-      results.push({ target, action: 'skipped', reason: 'released_target' });
+  for (const target of new Set(targets)) {
+    if (!isNewerDevelopmentBranch(target, releaseTag)) {
+      results.push({ target, action: 'skipped', reason: target === releaseTag ? 'released_target' : 'not_newer_development_branch' });
       continue;
     }
     const targetBranch = api.refOrNull(`/git/ref/heads/${encodeURIComponent(target)}`);
@@ -124,6 +122,13 @@ export function createSyncPullRequests({ api = { ref, refOrNull, createRef, open
     const pulls = api.openPulls(branch, target);
     if (pulls.length > 0) {
       results.push({ target, branch, action: 'reused_pr', prNumber: pulls[0].number });
+      continue;
+    }
+    const targetSha = sha(targetBranch.object?.sha, 'target SHA');
+    const mergeBase = targetSha === sourceSha ? sourceSha
+      : sha(api.ref(`/compare/${sourceSha}...${targetSha}?per_page=1`).merge_base_commit?.sha, 'merge base SHA');
+    if (mergeBase === sourceSha) {
+      results.push({ target, action: 'skipped', reason: 'already_up_to_date' });
       continue;
     }
     const existingBranch = api.refOrNull(`/git/ref/heads/${encodeURIComponent(branch)}`);

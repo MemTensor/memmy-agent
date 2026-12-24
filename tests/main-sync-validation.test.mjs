@@ -21,8 +21,16 @@ function fixture(){
   }};
   return {api,pr,ref,comparison,calls};
 }
-const verify=f=>verifyCandidate({api:f.api,config,env});
+const verify=f=>verifyCandidate({api:f.api,config,env,releaseTag:'v1.2.4'});
 describe('authoritative validation source',()=>{
+  it('only validates newer development branches under the repository policy',()=>{
+    const policy=normalizeConfig(JSON.parse(readFileSync(new URL('../.github/main-sync.json',import.meta.url),'utf8')));
+    const {api}=fixture();
+    const validate=releaseTag=>verifyCandidate({api,config:policy,env,releaseTag});
+    expect(validate('v1.2.4').baseSha).toBe(B);
+    expect(()=>validate('v1.2.5')).toThrow(/scope/);
+    expect(()=>validate('v1.2.6')).toThrow(/scope/);
+  });
   it('binds current H/B and the actual fork repository',()=>{
     const f=fixture();expect(verify(f)).toEqual({headSha:H,baseSha:B,prNumber:71,validationKey:key,headRepository:'Fixture/memmy-agent'});
     expect(f.calls).toHaveLength(3);
