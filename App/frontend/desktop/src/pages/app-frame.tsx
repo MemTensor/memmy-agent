@@ -2685,7 +2685,7 @@ export function AppFrame(props: AppFrameProps) {
             onNicknameChanged={(nickname) => {
               // The nickname is already updated in the cloud; sync it into local Redux state so the sidebar and title
               // bar show the new name immediately.
-              dispatch(appActions.accountUpdated({ nickname }));
+              dispatch(appActions.accountUpdated({ nickname, hasCloudNickname: true }));
             }}
             onJoined={(project) => {
               setInviteLinkCode(null);

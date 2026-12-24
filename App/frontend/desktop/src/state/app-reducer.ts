@@ -64,6 +64,7 @@ export interface AccountState {
   email: string;
   phoneNumber: string | null;
   nickname: string;
+  hasCloudNickname?: boolean;
   registeredAt: string | null;
 }
 
@@ -572,19 +573,21 @@ export function appReducer(state: AppState, action: AppAction): AppState {
         ...state,
         navigation: { ...state.navigation, preferredMode: action.preferredMode }
       };
-    case "account/updated":
+    case "account/updated": {
+      const accountChanged = action.userId !== undefined && action.userId !== state.account.userId;
       return {
         ...state,
-        agentSources: action.userId !== undefined && action.userId !== state.account.userId
-          ? resetAccountSources(state.agentSources) : state.agentSources,
+        agentSources: accountChanged ? resetAccountSources(state.agentSources) : state.agentSources,
         account: {
           userId: action.userId ?? state.account.userId,
           email: action.email ?? state.account.email,
           phoneNumber: Object.prototype.hasOwnProperty.call(action, "phoneNumber") ? (action.phoneNumber ?? null) : state.account.phoneNumber,
           nickname: action.nickname ?? state.account.nickname,
+          hasCloudNickname: action.hasCloudNickname ?? (accountChanged ? undefined : state.account.hasCloudNickname),
           registeredAt: Object.prototype.hasOwnProperty.call(action, "registeredAt") ? (action.registeredAt ?? null) : state.account.registeredAt
         }
       };
+    }
     case "account/cleared":
       return {
         ...state,

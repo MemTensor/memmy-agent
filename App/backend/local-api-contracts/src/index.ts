@@ -1427,6 +1427,7 @@ export const AccountProfileViewSchema = z.object({
     email: z.string().email().nullable(),
     phoneNumber: z.string().min(3).nullable(),
     nickname: z.string().min(1),
+    hasCloudNickname: z.boolean().optional(),
     avatarUrl: z.string().nullable(),
     planType: z.string().nullable(),
     hasFinishedGuide: z.boolean().nullable(),

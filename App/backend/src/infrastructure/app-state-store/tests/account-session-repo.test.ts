@@ -15,6 +15,38 @@ afterEach(() => {
 });
 
 describe("account session repository", () => {
+  it("distinguishes saved names from identical display fallbacks on login, restore and update", () => {
+    tempDir = mkdtempSync(join(tmpdir(), "memmy-account-nickname-"));
+    const store = createAppStateStore({ databasePath: join(tempDir, "app.sqlite") });
+    const repo = store.repositories.accountSession;
+    const profile = {
+      userId: "user-a", email: null, phoneNumber: null, avatarUrl: null,
+      planType: "free", hasFinishedGuide: false, region: null, registeredAt: null
+    };
+    try {
+      for (const [rawProfile, nickname, hasCloudNickname] of [
+        [{}, "Memmy User", false],
+        [{ userName: "   " }, "Memmy User", false],
+        [{ userName: null, email: "alice@example.com" }, "alice", false],
+        [{ userName: "Memmy User" }, "Memmy User", true],
+        [{ userName: null }, "Memmy User", false]
+      ] as const) {
+        const session = repo.upsert({
+          uuid: "account-a", cloudUuid: "credential-a", profile: { ...profile, nickname, rawProfile }
+        });
+        expect(session.profile).toMatchObject({ nickname, hasCloudNickname });
+        expect(repo.get().profile).toMatchObject({ nickname, hasCloudNickname });
+      }
+      const saved = { ...profile, nickname: "小明", rawProfile: { userName: "小明" } };
+      expect(repo.upsert({ profile: saved, rawProfileMode: "merge" }).profile?.hasCloudNickname).toBe(true);
+      const refreshed = repo.upsert({ profile: { ...saved, rawProfile: {} }, rawProfileMode: "merge" });
+      expect(refreshed.profile?.hasCloudNickname).toBe(true);
+      expect(repo.get().profile).toMatchObject({ nickname: "小明", hasCloudNickname: true });
+    } finally {
+      store.close();
+    }
+  });
+
   it("isolates grants by account identity even when nicknames match or change", () => {
     tempDir = mkdtempSync(join(tmpdir(), "memmy-account-identity-"));
     const store = createAppStateStore({ databasePath: join(tempDir, "app.sqlite") });

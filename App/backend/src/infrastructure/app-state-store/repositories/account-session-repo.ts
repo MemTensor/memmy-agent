@@ -156,6 +156,13 @@ export function createAccountSessionRepository(db: DatabaseSync, secretStore: Se
       const isNewUser = input.isNewUser ?? (!previous?.user_id || previous.user_id !== input.profile.userId);
       const now = new Date().toISOString();
       const registeredAt = resolveRegisteredAt(previous, input.profile, now);
+      const rawProfile = buildPersistedRawProfile(
+        previous,
+        input.rawProfileMode === "merge" && previous?.user_id === input.profile.userId
+          ? { ...parseRawProfile(previous.raw_profile_json ?? "{}"), ...input.profile.rawProfile }
+          : input.profile.rawProfile,
+        input.authChannel
+      );
 
       db.prepare(
         `INSERT INTO cloud_accounts (
@@ -200,13 +207,7 @@ export function createAccountSessionRepository(db: DatabaseSync, secretStore: Se
         toNullableInteger(input.profile.hasFinishedGuide),
         input.profile.region,
         registeredAt,
-        JSON.stringify(buildPersistedRawProfile(
-          previous,
-          input.rawProfileMode === "merge" && previous?.user_id === input.profile.userId
-            ? { ...parseRawProfile(previous.raw_profile_json ?? "{}"), ...input.profile.rawProfile }
-            : input.profile.rawProfile,
-          input.authChannel
-        )),
+        JSON.stringify(rawProfile),
         previous?.cloud_uuid_ref ?? null,
         now,
         now,
@@ -253,6 +254,7 @@ export function createAccountSessionRepository(db: DatabaseSync, secretStore: Se
           email: input.profile.email,
           phoneNumber: input.profile.phoneNumber,
           nickname: input.profile.nickname,
+          hasCloudNickname: Boolean(readRawProfileString(rawProfile.userName)),
           avatarUrl: input.profile.avatarUrl,
           planType: input.profile.planType,
           hasFinishedGuide: input.profile.hasFinishedGuide,
@@ -499,12 +501,14 @@ function readRawProfileString(value: unknown): string | null {
  * @returns an account profile view without the cloud uuid.
  */
 function toProfileView(row: AccountSessionRow): AccountProfileView {
+  const rawProfile = parseRawProfile(row.raw_profile_json ?? "{}");
   return AccountProfileViewSchema.parse({
-    ...CreditAccountStateSchema.parse(row.raw_profile_json ? parseRawProfile(row.raw_profile_json) ?? {} : {}),
+    ...CreditAccountStateSchema.parse(rawProfile ?? {}),
     userId: row.user_id,
     email: row.email,
     phoneNumber: row.phone,
     nickname: row.nickname,
+    hasCloudNickname: Boolean(readRawProfileString(rawProfile?.userName)),
     avatarUrl: row.avatar,
     planType: row.plan_type,
     hasFinishedGuide: row.has_finished_guide === null ? null : row.has_finished_guide === 1,
