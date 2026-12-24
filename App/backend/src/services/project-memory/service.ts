@@ -1,5 +1,6 @@
 import { createHash } from "node:crypto";
 import type { DatabaseSync } from "node:sqlite";
+import { redactSecrets } from "@memmy/agent-source-core";
 import { isStructuredProjectMemoryId } from "@memmy/local-api-contracts";
 import type { CloudClient } from "../../adapters/outbound/cloud-client/types.js";
 import { ProjectMemoryScope } from "./scope.js";
@@ -17,6 +18,8 @@ type LinkedSessionAccess = (project: string, credential: string,
 const error = (code: string, message: string) => Object.assign(new Error(message), { code });
 const codeOf = (e: unknown) => e instanceof Error && "code" in e ? String(e.code) : "memory_layer_unavailable";
 const hash = (value: unknown) => createHash("sha256").update(JSON.stringify(value)).digest("hex");
+const linkedSubmission = (session: Session, turn: string, project: string) =>
+  hash([session.source, session.conversation_id, `linked:${turn}`, project]);
 const rows = (value: unknown) => records.parse(value ?? []);
 const PROJECT_GROUPS = ["topics", "decisions", "experiences", "timelines", "episodes", "messages"] as const;
 export const conversationId = (s: Session) => s.conversation_id.startsWith(s.source + ":") ? s.conversation_id : s.source + ":" + s.conversation_id;
@@ -86,11 +89,34 @@ function linkedMessages(turn: LinkedMemoryTurn, start: string | undefined) {
   });
 }
 
+// Codex and Cursor use the same native turn ID in the hook and the reader.
+// Normalize the hook payload before it enters the shared ordered queue.
+function liveLinkedTurn(s: ProjectAdd, times: { started: string; completed: string }): LinkedMemoryTurn {
+  const images: string[] = [];
+  const messages = s.messages.map(m => {
+    const content = cleanContent(m.content);
+    const text = typeof content === "string" ? content : content.flatMap(part => {
+      if (part.type === "text") return [part.text];
+      images.push(part.image_url.url);
+      return [];
+    }).join("\n");
+    return {
+      ...m, content: redactSecrets(text),
+      chat_time: m.chat_time ?? (m.role === "user" ? times.started : times.completed),
+      tool_calls: m.tool_calls?.map(call => ({ ...call, function: {
+        name: redactSecrets(call.function.name), arguments: redactSecrets(call.function.arguments)
+      } }))
+    };
+  });
+  return { id: s.submission_id, messages, images };
+}
+
 export class ProjectMemoryService {
   readonly scope: ProjectMemoryScope;
   private readonly pending = new Map<string, Promise<Data>>();
   private readonly recallLookups = new Map<string, Promise<Data[]>>();
   private linkedSessionAccess?: LinkedSessionAccess;
+  private readLinkedTurns?: (session: Session) => Promise<LinkedMemoryTurn[]>;
   private readonly ready = new Map<string, Due>();
   private readonly workers = new Set<Promise<void>>();
   private taskAccess?: (project: string, credential: string, session: Session) => Promise<boolean>;
@@ -105,6 +131,10 @@ export class ProjectMemoryService {
 
   setLinkedSessionAccess(check: LinkedSessionAccess) {
     this.linkedSessionAccess = check;
+  }
+
+  setLinkedTurnReader(read: (session: Session) => Promise<LinkedMemoryTurn[]>) {
+    this.readLinkedTurns = read;
   }
 
   account() {
@@ -128,12 +158,12 @@ export class ProjectMemoryService {
 
   async index(a: Account, s: Session, size: number, turn?: string) {
     this.scope.open(a.id, s);
-    const projects = this.scope.projects(a.id, s, turn);
-    const result = await this.readBatches(a, s, projects, "index", { size }, ["projects"], turn);
+    const projects = () => this.scope.projects(a.id, s, turn);
+    const result = await this.readBatches(a, await projects(), "index", { size }, ["projects"], projects);
     return { projects: result.lists.projects!, degraded: result.degraded };
   }
 
-  private async readBatches(a: Account, s: Session, ids: string[], path: string, body: Data, fields: readonly string[], turn?: string) {
+  private async readBatches(a: Account, ids: string[], path: string, body: Data, fields: readonly string[], currentProjects?: () => Promise<string[]>) {
     const batches: string[][] = [];
     for (let i = 0; i < ids.length; i += 20) batches.push(ids.slice(i, i + 20));
     type Result = { lists: Record<string, Data[]>; degraded: unknown[] };
@@ -156,7 +186,7 @@ export class ProjectMemoryService {
       }
     };
     const results = await Promise.all(batches.map(read));
-    const current = this.scope.projects(a.id, s, turn);
+    const current = ids.length && currentProjects ? await currentProjects() : ids;
     if (this.current()?.id !== a.id) return { lists: merge([]), degraded: ["account_changed"] };
     const lists = merge(results);
     for (const field of fields) lists[field] = lists[field]!.filter(row => current.includes(String(row.project_id)));
@@ -171,9 +201,9 @@ export class ProjectMemoryService {
     // Check the original binding IDs, including after the remote membership check.
     // One minimal index read per batch covers all retained turns. No semantic search.
     const turns = [...new Set(s.turn_ids)];
-    const projects = (turn: string) => this.scope.projects(a.id, s, turn);
-    const ids = [...new Set(turns.flatMap(projects))];
-    const read = () => this.readBatches(a, s, ids, "index", { size: 1 }, ["projects"]);
+    const { projects } = await this.scope.resolve(a.id, s);
+    const ids = [...new Set(turns.flatMap(turn => projects(turn)))];
+    const read = () => this.readBatches(a, ids, "index", { size: 1 }, ["projects"]);
     let result = await read();
     if (result.degraded.length && result.degraded.every(item =>
       record.safeParse(item).data?.code === "memory_layer_unavailable")) {
@@ -182,8 +212,9 @@ export class ProjectMemoryService {
       result = await read();
     }
     const visible = new Set(result.lists.projects!.map(row => String(row.project_id)));
+    const checked = await this.scope.resolve(a.id, s);
     return { scopes: turns.flatMap(turn => {
-      const current = projects(turn);
+      const current = checked.projects(turn);
       return current.length && current.every(id => visible.has(id))
         ? [this.recallScope(a, s, turn, current)] : [];
     }) };
@@ -191,15 +222,18 @@ export class ProjectMemoryService {
 
   async search(a: Account, s: ProjectSearch) {
     this.scope.open(a.id, s, true);
-    const ids = this.scope.projects(a.id, s, s.turn_id, true);
+    const scope = await this.scope.resolve(a.id, s);
+    const ids = scope.projects(s.turn_id, true);
     const wantIndex = s.include_index && this.scope.needsIndex(a.id, s);
+    // Search and index share one snapshot and a single current membership
+    // check after both reads. Never rescan the agent's stores for each hit.
     const [found, index] = await Promise.all([
-      this.readBatches(a, s, ids, "search", { conversation_id: conversationId(s), query: s.query,
-        limit: s.limit }, PROJECT_GROUPS, s.turn_id),
-      wantIndex ? this.index(a, s, 8, s.turn_id) : { projects: [], degraded: [] }
+      this.readBatches(a, ids, "search", { conversation_id: conversationId(ids.some(id => scope.links.has(id)) ? scope.native : s),
+        query: s.query, limit: s.limit }, PROJECT_GROUPS),
+      wantIndex ? this.readBatches(a, ids, "index", { size: 8 }, ["projects"]) : { lists: { projects: [] }, degraded: [] }
     ]);
-    if (wantIndex && ids.length && !index.degraded.length) this.scope.markIndex(a.id, s, false);
-    const current = this.scope.projects(a.id, s, s.turn_id);
+    const current = ids.length ? await this.scope.projects(a.id, s, s.turn_id) : [];
+    if (wantIndex && current.length && !index.degraded.length) this.scope.markIndex(a.id, s, false);
     const visible = (list: Data[]) => list.filter(item => this.current()?.id === a.id && current.includes(String(item.project_id)));
     const projectMemory = Object.fromEntries(PROJECT_GROUPS.map(group => [
       group, visible(found.lists[group]!).slice(0, s.limit)
@@ -218,7 +252,7 @@ export class ProjectMemoryService {
         saveReference(item.project_id, item.id ?? item.topic_id, "item");
       }
     }
-    const indexedProjects = visible(index.projects);
+    const indexedProjects = visible(index.lists.projects!);
     for (const project of indexedProjects) for (const topic of rows(project.topics)) {
       saveReference(project.project_id, topic.id ?? topic.topic_id, "item");
     }
@@ -247,7 +281,7 @@ export class ProjectMemoryService {
     } finally { encoder.free(); }
     this.scope.open(a.id, s);
     const turn_id = "import:" + s.submission_id;
-    this.scope.projects(a.id, s, turn_id, true);
+    await this.scope.projects(a.id, s, turn_id, true);
     const submissions: Data[] = [];
     for (const [i, messages] of batches.entries()) {
       const result = await this.add(a, { ...s, messages, turn_id, submission_id: hash([s.submission_id, i]) }, s.project_ids);
@@ -256,26 +290,60 @@ export class ProjectMemoryService {
     return { submissions };
   }
 
-  async add(a: Account, s: ProjectAdd, selected?: string[]) {
+  async add(a: Account, s: ProjectAdd, selected?: string[] | "manual") {
     // A completion cannot acquire projects bound since this turn started.
-    const ids = this.scope.projects(a.id, s, s.turn_id).filter(id => !selected || selected.includes(id));
+    const scope = await this.scope.resolve(a.id, s);
+    const ids = scope.projects(s.turn_id).filter(id => !Array.isArray(selected) || selected.includes(id));
     if (!ids.length) return { submissions: [] };
     const key = [a.id, s.source, s.conversation_id, s.turn_id];
     const times = this.db.prepare("UPDATE project_memory_turns SET completed=coalesce(completed,?) WHERE account=? AND source=? AND conversation=? AND turn=? RETURNING started,completed")
       .get(new Date().toISOString(), ...key)!;
-    const messages = projectMessages(s, s.messages.map(m => ({ ...m, content: cleanContent(m.content) })),
-      { started: String(times.started), completed: String(times.completed) });
-    if (!messages.length) return { submissions: [] };
+    const timestamps = { started: String(times.started), completed: String(times.completed) };
+    const hooks = !selected && ids.some(id => scope.links.has(id));
+    // Only forward a native completion for the thread whose prompt opened
+    // this scope. The hook's recall turn ID may differ from the native ID.
+    if (hooks && s.native_conversation_id && s.native_conversation_id !== scope.native.conversation_id) return { submissions: [] };
+    // Claude's prompt and transcript message IDs can differ. Its transcript
+    // provides the same IDs as the scanner, without guessing by text.
+    const linkedTurns = !hooks ? [] : s.source === "codex" || s.source === "cursor"
+      ? [liveLinkedTurn(s, timestamps)] : await this.readLinkedTurns?.(scope.native) ?? [];
+    const messages = !hooks || ids.some(id => !scope.links.get(id))
+      ? projectMessages(s, s.messages.map(m => ({ ...m, content: cleanContent(m.content) })), timestamps) : [];
     const submissions = await Promise.all(ids.map(async project_id => {
       if (!await this.canSubmitTask(a, project_id, s)) return null;
+      const link = scope.links.get(project_id);
+      if (link && hooks) {
+        const start = s.messages.find(m => m.role === "user")?.chat_time;
+        const turn = linkedTurns.find(t => t.id === s.submission_id)
+          ?? (start && linkedTurns.find(t => linkedTurnStart(t) === start));
+        if (!turn || !await this.queueLinkedTurns(project_id, a.credential, scope.native, [turn], link.groupId, "live")) return null;
+        return this.deliverLinkedTurn(a, project_id, scope.native, turn.id);
+      }
+      if (!messages.length) return null;
       return this.submit(a, s, project_id, {
         project_ids: [project_id], submission_id: hash([s.source, s.conversation_id, s.submission_id, project_id]),
         source: s.source, conversation_id: conversationId(s), messages, domains: s.domains
       });
     }));
     if (this.current()?.id !== a.id) throw error("unauthorized", "Account changed");
-    const visible = this.scope.projects(a.id, s, s.turn_id);
+    const visible = await this.scope.projects(a.id, s, s.turn_id);
     return { submissions: submissions.filter((row): row is Data => row !== null && visible.includes(String(row.project_id))) };
+  }
+
+  private async deliverLinkedTurn(a: Account, project: string, session: Session, turn: string): Promise<Data | null> {
+    const submission = linkedSubmission(session, turn, project);
+    const receipt = this.db.prepare("SELECT result FROM project_memory_submissions WHERE account=? AND project=? AND submission=?");
+    const head = this.db.prepare(`SELECT submission,retry_at FROM project_memory_submissions
+      WHERE account=? AND project=? AND linked_conversation=? AND request IS NOT NULL ORDER BY rowid LIMIT 1`)
+      .get(a.id, project, conversationId(session));
+    // Only dispatch the head of this thread. Don't make a hook wait for
+    // unrelated imports or bypass the queue's backoff and receipt checks.
+    const firstPart = hash([submission, "part", 0]);
+    if (head?.retry_at != null && (head.submission === submission || head.submission === firstPart) && Number(head.retry_at) <= Date.now()) {
+      return this.sendSubmission(a, project, head.submission);
+    }
+    const result = receipt.get(a.id, project, submission) ?? receipt.get(a.id, project, firstPart);
+    return result ? JSON.parse(String(result.result)) as Data : null;
   }
 
   private canSubmitTask(account: Account, project: string, session: Session) {
@@ -293,16 +361,16 @@ export class ProjectMemoryService {
     const scope = this.scope.hasLocation(a.id, session) ? session
       : { source: input.source, conversation_id: turn_id, cwd: input.cwd };
     this.scope.open(a.id, scope);
-    this.scope.projects(a.id, scope, turn_id, true);
+    await this.scope.projects(a.id, scope, turn_id, true);
     return this.add(a, {
       ...scope, turn_id, submission_id: turn_id,
       messages: [{ role: "user", content: input.content, chat_time: input.chat_time }]
-    });
+    }, "manual");
   }
 
   /** Persist the whole snapshot in chat order before the first request can reach MemOS. */
   async queueLinkedTurns(project: string, credential: string, session: Session, turns: readonly LinkedMemoryTurn[],
-    groupId: string | null, rejectedOnly = false): Promise<boolean> {
+    groupId: string | null, mode: "scan" | "live" | "rejected" = "scan"): Promise<boolean> {
     const account = this.account();
     if (account.credential !== credential || this.localOnly()) return false;
     const link = { groupId };
@@ -314,6 +382,13 @@ export class ProjectMemoryService {
     ordered.sort((left, right) => (left.start ? Date.parse(left.start) : Infinity)
       - (right.start ? Date.parse(right.start) : Infinity));
     const conversation = conversationId(session);
+    // A folder-bound hook may have written this turn before the user linked
+    // the group. Its old submission key used the Memory runtime session ID.
+    const aliases = new Set([session.conversation_id, session.source + "-memory-" + session.conversation_id]);
+    for (const row of this.db.prepare(`SELECT conversation FROM project_memory_sessions
+      WHERE account=? AND source=? AND native_conversation=?`).all(account.id, session.source, session.conversation_id)) {
+      aliases.add(String(row.conversation));
+    }
     const existing = this.db.prepare(`SELECT request IS NOT NULL AS pending,result,digest FROM project_memory_submissions
       WHERE account=? AND submission=? AND project=?`);
     this.db.exec("BEGIN IMMEDIATE");
@@ -323,7 +398,7 @@ export class ProjectMemoryService {
         if (final?.role !== "assistant" || !final.content.trim() || final.tool_calls) continue;
         const s = { ...session, turn_id: `linked:${turn.id}` };
         const envelope = {
-          project_ids: [project], submission_id: hash([s.source, s.conversation_id, s.turn_id, project]),
+          project_ids: [project], submission_id: linkedSubmission(session, turn.id, project),
           source: s.source, conversation_id: conversation
         };
         // A previous version may already have submitted the entire turn.
@@ -331,6 +406,12 @@ export class ProjectMemoryService {
         const original = existing.get(account.id, envelope.submission_id, project);
         const receipt = original && JSON.parse(String(original.result));
         if (original?.pending || stopDelivery(receipt)) continue;
+        if (!original && [...aliases].some(alias => {
+          const old = existing.get(account.id, hash([session.source, alias, turn.id, project]), project);
+          if (!old) return false;
+          const result = JSON.parse(String(old.result));
+          return old.pending || accepted(result) || result.status === "acceptance_unknown";
+        })) continue;
         const messages = projectMessages(s, linkedMessages(turn, start));
         const reply = messages.at(-1);
         if (!messages.some(message => message.role === "user") || reply?.role !== "assistant"
@@ -353,12 +434,12 @@ export class ProjectMemoryService {
             // file reference or multimodal payload needs a fresh idempotency key.
             body.submission_id = hash([envelope.submission_id, "corrected", hash(body)]);
           }
-          this.queueSubmission(account, project, { session: s, link, body }, rejectedOnly || receipt?.retry_rejected === 1);
+          this.queueSubmission(account, project, { session: s, link, body }, mode === "rejected" || receipt?.retry_rejected === 1);
         }
       }
       // If the turn disappeared or its payload changed we cannot prove which
       // content this receipt covers. Keep it for review without a recurring scan.
-      this.db.prepare(`UPDATE project_memory_submissions
+      if (mode !== "live") this.db.prepare(`UPDATE project_memory_submissions
         SET result=json_set(json_remove(result, '$.retry_rejected'), '$.requires_review', json('true'))
         WHERE account=? AND project=? AND linked_conversation=?
           AND json_valid(result) AND json_extract(result, '$.retry_rejected')=1`).run(account.id, project, conversation);
@@ -503,7 +584,7 @@ export class ProjectMemoryService {
       if (!link) {
         // Queued submissions may predate a mode change (or the introduction of sharing modes).
         if ((taskChecked || await this.canSubmitTask(a, project, session))
-          && this.scope.projects(a.id, session, session.turn_id).includes(project)) {
+          && (await this.scope.projects(a.id, session, session.turn_id)).includes(project)) {
           taskChecked = false;
           return true;
         }
@@ -597,14 +678,14 @@ export class ProjectMemoryService {
     if (session && s.turn_id) {
       return this.readTurnItem(a, { ...session, turn_id: s.turn_id, memory_id: s.memory_id, project_id: s.project_id });
     }
-    const allowed = () => this.scope.workspaceProjects(a.id, s.cwd, session)
+    const allowed = async () => (await this.scope.workspaceProjects(a.id, s.cwd, session))
       .filter(project => !s.project_id || project === s.project_id);
-    const item = await this.findScopedItem(a, s.memory_id, allowed(), allowed);
+    const item = await this.findScopedItem(a, s.memory_id, await allowed(), allowed);
     if (!item) throw error("not_found", "Project memory is unavailable in this workspace");
     return item;
   }
 
-  private async findScopedItem(a: Account, id: string, projects: string[], allowed: () => string[]) {
+  private async findScopedItem(a: Account, id: string, projects: string[], allowed: () => Promise<string[]>) {
     const matches = await Promise.all(projects.map(async project => {
       try {
         return await this.item(a, project, id);
@@ -613,7 +694,7 @@ export class ProjectMemoryService {
         return undefined;
       }
     }));
-    const current = allowed();
+    const current = await allowed();
     const visible = matches.filter(item => item && current.includes(String(item.project_id)));
     if (visible.length > 1) throw error("conflict", "Ambiguous project memory ID");
     return visible[0];
@@ -621,7 +702,7 @@ export class ProjectMemoryService {
 
   async readTurnItem(a: Account, s: TurnRead) {
     const allowed = () => this.scope.projects(a.id, s, s.turn_id);
-    const scopedProjects = allowed().filter(project => !s.project_id || project === s.project_id);
+    const scopedProjects = (await allowed()).filter(project => !s.project_id || project === s.project_id);
     if (!scopedProjects.length) throw error("not_found", "Item outside this turn's projects");
     const refs = this.db.prepare(`SELECT project,origin,kind FROM project_memory_references
       WHERE account=? AND source=? AND conversation=? AND turn=? AND memory=?`)
@@ -639,11 +720,11 @@ export class ProjectMemoryService {
     const kind = ref && ref.kind !== "item" ? String(ref.kind) : undefined;
     if (s.source_read && kind !== "window" && kind !== "message") throw error("not_found", "Source unavailable in this turn");
     if (!s.source_read) {
-      const item = await this.item(a, project, s.memory_id, origin, kind).catch(cause => {
-        if (codeOf(cause) !== "not_found" || kind !== "message" || !origin || !s.recall_query || !allowed().includes(project)) throw cause;
+      const item = await this.item(a, project, s.memory_id, origin, kind).catch(async cause => {
+        if (codeOf(cause) !== "not_found" || kind !== "message" || !origin || !s.recall_query || !(await allowed()).includes(project)) throw cause;
         return this.recallMessage(a, s, project, origin, s.recall_query);
       });
-      if (allowed().includes(project)) return item;
+      if ((await allowed()).includes(project)) return item;
       throw error("not_found", "Item outside this turn's projects");
     }
     const source = s.source_read;
@@ -660,7 +741,7 @@ export class ProjectMemoryService {
       project_id: project, conversation_key: origin, ...source
     });
     const returned = record.parse(content.source_ref);
-    if (!allowed().includes(project) || content.conversation_key !== origin || returned.message_id !== source.message_id ||
+    if (!(await allowed()).includes(project) || content.conversation_key !== origin || returned.message_id !== source.message_id ||
         returned.source_path !== source.source_path || returned.start !== source.start) {
       throw error("not_found", "Project source mismatch");
     }

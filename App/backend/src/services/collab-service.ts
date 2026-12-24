@@ -6,14 +6,15 @@
  * Collaboration tasks are kept in the cloud only: this computer keeps no copy of the body, so reading, linking
  * and searching all go to the cloud and none of them work offline.
  */
+import type { Stats } from "node:fs";
 import { mkdir, readdir, readFile, rename, rm, stat, writeFile } from "node:fs/promises";
 import { homedir } from "node:os";
 import { dirname, join, posix, win32 } from "node:path";
 import { loadCollabAgents, submittedConversationId } from "./collab-added-agents.js";
-import { locateRecordFile, readRecordFile, type RecordBinding } from "./collab-record-file.js";
+import { locateRecordFile, readCoversSubmitted, readRecordFile, type RecordBinding, type RecordedTurn } from "./collab-record-file.js";
 import type { ApiErrorCode } from "./error-envelope.js";
 import { CLAUDE_CODE_SOURCE_ID } from "../adapters/outbound/agent-source/session-reference/claude-session-file.js";
-import { ARCHIVED_SESSION_TEXT, LocalSessionReadError, type LocalSessionReader } from "../adapters/outbound/agent-source/session-reference/local-session-reader.js";
+import { ARCHIVED_SESSION_TEXT, currentSessionGroup, LocalSessionReadError, type LocalSessionReader } from "../adapters/outbound/agent-source/session-reference/local-session-reader.js";
 import {
   formatAdded,
   formatAlready,
@@ -918,6 +919,17 @@ export interface TaskSharing {
   synced: boolean;
 }
 
+/** Restrict background indexing to agents with an actual saved selection. */
+export function linkedSourceIds(selections: readonly CollabLinks[], disabled: readonly string[]): string[] {
+  const ids = new Set<string>();
+  for (const selection of selections) {
+    for (const { sourceId } of [...selection.groups, ...selection.sessions]) {
+      if (sourceId !== MEMMY_SOURCE_ID && !disabled.includes(sourceId)) ids.add(sourceId);
+    }
+  }
+  return [...ids];
+}
+
 /** Identifies a local session across agents. */
 export function sessionKey(session: { sourceId: string; conversationId: string }): string {
   return `${session.sourceId}\u0000${session.conversationId}`;
@@ -1245,6 +1257,16 @@ export function createCollabService(options: CollabServiceOptions): CollabServic
     return { sessions, refreshing: data.refreshing };
   }
 
+  const hasLinkedIndex = Boolean(options.localSessions?.linkedSessions);
+
+  async function listForSync(selections: readonly CollabLinks[]): Promise<LocalAgentSession[]> {
+    const reader = options.localSessions;
+    if (!reader?.linkedSessions) return (await listLocalSessions({ limit: MAX_LOCAL_SESSIONS })).sessions;
+    const access = await requireAgentAccess();
+    const ids = linkedSourceIds(selections, access.disabledAgents);
+    return ids.length ? reader.linkedSessions(ids) : [];
+  }
+
   /** Upload progress per project, kept in memory: the board polls it while sessions arrive. */
   const syncProgress = new Map<string, CollabSyncProgress>();
 
@@ -1506,9 +1528,7 @@ export function createCollabService(options: CollabServiceOptions): CollabServic
 
   async function runUpload(projectId: string, accountId: string, known: readonly LocalAgentSession[] = []): Promise<void> {
     const stored = await readLinks(projectId, accountId);
-    const { sessions: local } = await listLocalSessions({ limit: MAX_LOCAL_SESSIONS })
-      .then((listing) => listing)
-      .catch(() => ({ sessions: [] as LocalAgentSession[] }));
+    const local = await listForSync([stored]).catch(() => []);
     const candidates = [...withKnownSessions(local, known), ...await projectTaskSessions(stored)];
     const pending = sessionsToUpload(stored, candidates);
     syncProgress.set(projectId, { running: true, total: pending.length, completed: 0, failed: 0 });
@@ -1583,7 +1603,7 @@ export function createCollabService(options: CollabServiceOptions): CollabServic
       if (!chunk) return null;
       let load = loads.get(chunk);
       if (!load) {
-        load = readLocal((reader) => reader.readMany({ sourceId: session.sourceId, conversationIds: chunk }))
+        load = readLocal((reader) => reader.readMany({ sourceId: session.sourceId, conversationIds: chunk, linked: true }))
           .then((data) => {
             const byId = new Map<string, PreloadedSession>(data.sessions.map((raw) => [raw.conversationId, record(raw)] as const));
             // An implementation without the unreadable field (the cloud memory service) reports nothing unreadable
@@ -1614,6 +1634,7 @@ export function createCollabService(options: CollabServiceOptions): CollabServic
     if (session.sourceId === MEMMY_SOURCE_ID) {
       // Memmy's own tasks are not an external agent source; their turns live in this agent's session files.
       const task = await readMemmyTask(session.conversationId);
+      if (!stored.localProjectId || task.projectId !== stored.localProjectId || task.conversationId !== session.conversationId) return null;
       return putCloudSession(projectId, MEMMY_SOURCE_ID, session.conversationId, task.title, task.updatedAt, task.turns);
     }
     if (preloaded === "missing") {
@@ -1623,13 +1644,19 @@ export function createCollabService(options: CollabServiceOptions): CollabServic
       throw new CollabError("toolkit_unsupported", ARCHIVED_SESSION_TEXT);
     }
     const local = preloaded
-      ?? record(await readLocal((reader) => reader.read({ sourceId: session.sourceId, conversationId: session.conversationId })));
-    // A move can happen while preloading the transcript. Explicit links follow the thread.
-    if (session.sourceId === "codex" && !sessionInProject(stored, { ...session, groupId: null })) {
-      if (local.group !== undefined && !sessionInProject(stored, { ...session, groupId: toGroup(local.group)?.id ?? null })) return null;
-      const current = await options.localSessions?.indexedCodexSessions?.();
-      if (current && !sessionInProject(stored, { ...session, groupId: current.get(session.conversationId)?.group?.id ?? null })) return null;
+      ?? record(await readLocal((reader) => reader.read({ sourceId: session.sourceId, conversationId: session.conversationId, linked: true })));
+    // A move or a change in selection can happen while preloading a batch. Independent picks follow the thread.
+    if ((local.sourceId && local.sourceId !== session.sourceId)
+      || (local.conversationId && local.conversationId !== session.conversationId)) return null;
+    if ((await requireAgentAccess()).disabledAgents.includes(session.sourceId)) return null;
+    const latest = await readLinks(projectId, stored.accountId);
+    if (!sessionInProject(latest, { ...session, groupId: null })) {
+      const observed = toGroup(local.group)?.id ?? null;
+      if (local.group !== undefined && !sessionInProject(latest, { ...session, groupId: observed })) return null;
+      const groupId = await currentAgentGroup(session, local);
+      if (!sessionInProject(latest, { ...session, groupId })) return null;
     }
+    if (requireAccount().accountId !== stored.accountId) return null;
     const turns = list(local.turns).slice(-MAX_UPLOAD_TURNS).map(toUploadTurn);
     return putCloudSession(projectId, session.sourceId, session.conversationId, text(local.title), isoOrNull(local.updatedAt), turns);
   }
@@ -1689,12 +1716,12 @@ export function createCollabService(options: CollabServiceOptions): CollabServic
     return { archived, titles };
   }
 
-  async function readMemmyTask(conversationId: string): Promise<{ title: string; updatedAt: string; turns: CollabSessionTurn[] }> {
+  async function readMemmyTask(conversationId: string): Promise<MemmySessionRecords> {
     const records = await readSessionRecords(join(agentSessionsDir, `websocket_${conversationId}.jsonl`));
     if (!records) {
       throw new CollabError("not_found", "无法读取该 Memmy 任务");
     }
-    return { title: records.title, updatedAt: records.updatedAt, turns: records.turns.slice(-MAX_UPLOAD_TURNS).map(toUploadTurn) };
+    return { ...records, turns: records.turns.slice(-MAX_UPLOAD_TURNS).map(toUploadTurn) };
   }
 
   async function putCloudSession(
@@ -2169,13 +2196,30 @@ export function createCollabService(options: CollabServiceOptions): CollabServic
         updatedAt: full.updatedAt,
         turnCount: full.turns.length
       };
-      if (!options.needGroup || session.group || (sourceId === "codex" && full.group === null)) return session;
+      if (!options.needGroup || full.group !== undefined) return session;
     } catch (error) {
       if (!(error instanceof CollabError && error.code === "not_found")) throw error;
+      if (options.needGroup) return null;
     }
     const listed = await readLocal((reader) => reader.available({ sourceIds: [sourceId], limit: ADD_CANDIDATE_LIMIT, fresh: true }));
     return listed.sessions.map(toLocalSession)
       .find((session) => session.sourceId === sourceId && session.conversationId === conversationId) ?? null;
+  }
+
+  async function currentAgentGroup(
+    session: { sourceId: string; conversationId: string }, preloaded?: Record<string, unknown>
+  ): Promise<string | null> {
+    const { sourceId, conversationId } = session;
+    const reader = options.localSessions;
+    if (!reader) return null;
+    if (reader.groupForSession || (sourceId === "codex" && (reader.codexAssignment || reader.indexedCodexSessions))) {
+      return await currentSessionGroup(reader, session) ?? null;
+    }
+    // Older readers return the current group on read, or only on the listing.
+    if (!preloaded) return (await sessionByIdentity(sourceId, conversationId, { needGroup: true }))?.group?.id ?? null;
+    if (preloaded.group !== undefined) return toGroup(preloaded.group)?.id ?? null;
+    const listing = await reader.available({ sourceIds: [sourceId], limit: MAX_LOCAL_SESSIONS, fresh: true });
+    return listing.sessions.find(s => sessionKey(s) === sessionKey(session))?.group?.id ?? null;
   }
 
   /**
@@ -2265,7 +2309,7 @@ export function createCollabService(options: CollabServiceOptions): CollabServic
         ...(submission.sourcePath?.trim() ? { sourcePath: submission.sourcePath.trim() } : {})
       })
       : null;
-    const bound = located ? await bindRecordFile(matched.project.id, account.accountId, key, located, title) : false;
+    const bound = located ? await bindRecordFile(matched.project.id, account.accountId, key, located, title, turns) : false;
     if (!located) {
       void locateWithinDeadline({
         skillDirectory: known?.skillDirectory ?? "",
@@ -2273,7 +2317,7 @@ export function createCollabService(options: CollabServiceOptions): CollabServic
         ...(submission.sourcePath?.trim() ? { sourcePath: submission.sourcePath.trim() } : {})
       }).then(async (late) => {
         if (!late) return;
-        await bindRecordFile(matched.project.id, account.accountId, key, late, title).catch(() => undefined);
+        await bindRecordFile(matched.project.id, account.accountId, key, late, title, turns).catch(() => undefined);
       }).catch(() => undefined);
     }
     const count = String(turns.length);
@@ -2308,11 +2352,19 @@ export function createCollabService(options: CollabServiceOptions): CollabServic
     accountId: string,
     key: string,
     binding: RecordBinding,
-    title: string
+    title: string,
+    submitted: RecordedTurn[]
   ): Promise<boolean> {
+    const info = await stat(binding.path).catch(() => null);
+    if (!info?.isFile()) return false;
     const fileTurns = await readRecordFile(binding.path, binding.reader).catch(() => []);
-    if (!fileTurns.length) return false;
+    if (!fileTurns.length || !readCoversSubmitted(fileTurns, submitted)) return false;
+    const after = await stat(binding.path).catch(() => null);
+    if (!after || !sameRecordFile(info, after)) return false;
+    binding.identity = recordIdentity(info, fileTurns);
     const { sourceId, conversationId } = parseSessionKey(key);
+    const latest = await readLinks(projectId, accountId);
+    if (!latest.sessions.some(s => sessionKey(s) === key) || options.getAccount()?.accountId !== accountId) return false;
     try {
       const cloudSessionId = await putCloudSession(
         projectId,
@@ -2343,6 +2395,15 @@ export function createCollabService(options: CollabServiceOptions): CollabServic
     }
   }
 
+  function sameRecordFile(before: Stats, after: Stats): boolean {
+    return before.dev === after.dev && before.ino === after.ino && before.ctimeMs === after.ctimeMs && before.size === after.size;
+  }
+
+  function recordIdentity(info: Stats, turns: RecordedTurn[]): string {
+    // A path can be reused, and a log can be overwritten in place. Keep only a digest of the first question.
+    return submittedConversationId([info.dev, info.ino, info.birthtimeMs].join("/"), turns.find(t => t.question)?.question ?? "");
+  }
+
   /**
    * Tasks with a bound record: when the file changes it is re-read with the bound reading mode and uploaded
    * again; when the file is gone, syncing stops and the content stays in the project. The title stays the one
@@ -2353,23 +2414,40 @@ export function createCollabService(options: CollabServiceOptions): CollabServic
     if (!Object.values(stored.synced).some((entry) => entry.source)) return { uploaded: 0, failed: 0 };
     let uploaded = 0;
     let failed = 0;
-    let changed = false;
+    const changed = new Map<string, string>();
     for (const [key, synced] of Object.entries(stored.synced)) {
       const binding = synced.source;
-      if (!binding) continue;
+      if (!binding || !stored.sessions.some(s => sessionKey(s) === key)) continue;
+      const original = JSON.stringify(synced);
       // An agent turned off in settings no longer has its record file read: tasks already in the project are kept and
       // only updates pause.
       if (skipSourceIds.includes(parseSessionKey(key).sourceId)) continue;
       const info = await stat(binding.path).catch(() => null);
       if (!info?.isFile()) {
         delete synced.source;
-        changed = true;
+        changed.set(key, original);
         continue;
       }
-      if (info.mtimeMs === binding.mtimeMs) continue;
+      if (binding.identity && info.mtimeMs === binding.mtimeMs) continue;
       const turns = await readRecordFile(binding.path, binding.reader).catch(() => []);
       if (!turns.length) continue;
       const { sourceId, conversationId } = parseSessionKey(key);
+      const after = await stat(binding.path).catch(() => null);
+      if (!after || !sameRecordFile(info, after)) continue;
+      const identity = recordIdentity(info, turns);
+      if (!binding.identity) {
+        // Legacy records used the agent name and original question as the session identity.
+        if (binding.mtimeMs && Math.floor(info.birthtimeMs) > Math.floor(binding.mtimeMs)) continue;
+        const agent = (await loadCollabAgents()).find(item => item.sourceId === sourceId);
+        if (!agent || !turns.some(t => submittedConversationId(agent.displayName, t.question) === conversationId)) continue;
+        binding.identity = identity;
+        changed.set(key, original);
+        if (info.mtimeMs === binding.mtimeMs) continue;
+      }
+      if (binding.identity !== identity) continue;
+      const latest = await readLinks(projectId, accountId);
+      if (!latest.sessions.some(s => sessionKey(s) === key) || options.getAccount()?.accountId !== accountId
+        || JSON.stringify(latest.synced[key]) !== original) continue;
       try {
         synced.cloudSessionId = await putCloudSession(
           stored.projectId,
@@ -2387,12 +2465,19 @@ export function createCollabService(options: CollabServiceOptions): CollabServic
         synced.updatedAt = new Date().toISOString();
         binding.mtimeMs = info.mtimeMs;
         uploaded += 1;
-        changed = true;
+        changed.set(key, original);
       } catch {
         failed += 1;
       }
     }
-    if (changed) await exclusive(() => writeLinks(stored));
+    if (changed.size) await exclusive(async () => {
+      // A slow upload must not undo an unlink or a new selection saved while it ran.
+      const latest = await readLinks(projectId, accountId);
+      for (const [key, original] of changed) {
+        if (JSON.stringify(latest.synced[key]) === original) latest.synced[key] = stored.synced[key]!;
+      }
+      await writeLinks(latest);
+    });
     return { uploaded, failed };
   }
 
@@ -2555,21 +2640,13 @@ export function createCollabService(options: CollabServiceOptions): CollabServic
       const account = requireAccount();
       // A command started by an agent checks the authorization first: without it the components are usually not even
       // installed, but those installed before an upgrade still call in.
-      await requireAgentAccess();
+      if ((await requireAgentAccess()).disabledAgents.includes(sourceId)) return [];
       const projects = list((await cloud("/projects")).projects).map(toProject);
       const records = await Promise.all(projects.map(async (project) => ({ project, links: await readLinks(project.id, account.accountId) })));
-      const key = sessionKey({ sourceId, conversationId });
-      // Prefer the current group for group links; uploaded records can resolve a session not in the local scan.
+      // A previous successful upload says nothing about the current location of a moved or ungrouped session.
       const needsGroup = records.some(({ links }) => links.groups.some((group) => group.sourceId === sourceId));
-      const index = needsGroup && sourceId === "codex" ? await options.localSessions?.indexedCodexSessions?.() : null;
-      const session = index ? index.get(conversationId)
-        : needsGroup ? await sessionByIdentity(sourceId, conversationId, { needGroup: true }) : null;
-      return records.filter(({ links }) => {
-        // A Codex thread moved out of a project must not inherit its last uploaded group.
-        const groupId = sourceId === "codex" ? session?.group?.id ?? null
-          : session?.group?.id ?? links.synced[key]?.groupId ?? null;
-        return sessionInProject(links, { sourceId, conversationId, groupId });
-      }).map(({ project }) => project);
+      const groupId = needsGroup ? await currentAgentGroup({ sourceId, conversationId }) : null;
+      return records.filter(({ links }) => sessionInProject(links, { sourceId, conversationId, groupId })).map(({ project }) => project);
     },
 
     listSessions,
@@ -2649,7 +2726,8 @@ export function createCollabService(options: CollabServiceOptions): CollabServic
         // The selection is saved before any upload, so closing the board or the app never loses it.
         const pending = sessionsToUpload(stored, [...local, ...tasks]);
         await writeLinks(stored);
-        if (!pending.length) {
+        // Old members of a group may be absent from the picker. Discover them off the save path.
+        if (!pending.length && !(stored.groups.length && hasLinkedIndex)) {
           syncProgress.delete(projectId);
           return { uploaded: 0, removed, failed: 0 };
         }
@@ -2668,7 +2746,14 @@ export function createCollabService(options: CollabServiceOptions): CollabServic
       const account = requireAccount();
       // A fast first turn may complete while its draft is still saving the sharing choice.
       const stored = await exclusive(() => readLinks(projectId, account.accountId));
-      return taskSharingOf(stored, conversationId);
+      const sharing = taskSharingOf(stored, conversationId);
+      if (sharing.shared || sharing.shareMode === "project_info") {
+        const current = await readSessionRecords(join(agentSessionsDir, `websocket_${conversationId}.jsonl`));
+        if (current && (current.projectId !== stored.localProjectId || current.conversationId !== conversationId)) {
+          return { shared: false, synced: false };
+        }
+      }
+      return sharing;
     },
 
     setTaskSharing(projectId, conversationId, shared, shareMode) {
@@ -2962,13 +3047,8 @@ export function createCollabService(options: CollabServiceOptions): CollabServic
         if (!access.granted) return total;
         const projects = await stillJoined(await readAllLinks(account.accountId), account.accountId);
         if (!projects.length) return total;
-        // The Memory service only holds the other agents' sessions; Memmy's own tasks must still sync without it.
-        // A cached list is enough here: forcing a rescan every minute would re-walk every agent's history.
-        // The reader now checks each store's digest before reading it, so this call costs a few stat calls and only
-        // reads the stores that actually changed.
-        const local = await listLocalSessions({ limit: MAX_LOCAL_SESSIONS })
-          .then((listing) => listing.sessions)
-          .catch(() => []);
+        // Discover before applying the board's per-member quota, so activity in unrelated groups cannot hide a move.
+        const local = await listForSync(projects).catch(() => []);
         for (const { projectId } of projects) {
           await writeProjectSessions(projectId, async () => {
             const bound = await syncBoundRecords(projectId, account.accountId, access.disabledAgents);
@@ -3421,11 +3501,12 @@ function oneLine(value: string, maxChars: number): string {
  */
 function linkCandidates(stored: StoredLinks, local: readonly LocalAgentSession[]): LinkCandidate[] {
   const candidates = new Map<string, LinkCandidate>();
-  for (const [key, synced] of Object.entries(stored.synced)) {
-    candidates.set(key, { ...parseSessionKey(key), groupId: synced.groupId });
-  }
+  // Resolve changes in listing order, independent of the order concurrent uploads finished in.
   for (const session of local) {
     candidates.set(sessionKey(session), { sourceId: session.sourceId, conversationId: session.conversationId, groupId: session.group?.id ?? null });
+  }
+  for (const [key, synced] of Object.entries(stored.synced)) {
+    if (!candidates.has(key)) candidates.set(key, { ...parseSessionKey(key), groupId: synced.groupId });
   }
   return [...candidates.values()];
 }
@@ -3625,6 +3706,7 @@ function parseStoredLinks(content: string): StoredLinks | null {
             source: {
               path: sourcePath,
               reader: text(source.reader) as RecordBinding["reader"],
+              ...(text(source.identity) ? { identity: text(source.identity) } : {}),
               mtimeMs: typeof source.mtimeMs === "number" ? source.mtimeMs : 0
             }
           }

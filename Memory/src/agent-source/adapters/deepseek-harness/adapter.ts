@@ -37,6 +37,7 @@ export function createDeepseekHarnessSourceAdapter(
 
   return {
     descriptor,
+    historyPaths: sessionsRoots,
     async detect() {
       for (const directory of sessionsRoots) {
         try { await access(directory); return true; }

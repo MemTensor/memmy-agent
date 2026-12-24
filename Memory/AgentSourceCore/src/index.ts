@@ -62,6 +62,8 @@ export interface ScanOptions {
   signal?: AbortSignal;
   /** Production scanners set this to bypass legacy whole-window buffering. */
   fullHistory?: boolean;
+  /** Optional exact session filter for readers with an index. Callers must still filter the results. */
+  conversationIds?: ReadonlySet<string>;
   /** Only linked-session reads may retain image data, scoped to the requested conversations. */
   projectMemoryConversationIds?: ReadonlySet<string>;
   onProgress?: (progress: ScanProgress) => void;
@@ -69,6 +71,8 @@ export interface ScanOptions {
 
 export interface SourceAdapter {
   readonly descriptor: SourceDescriptor;
+  /** All history locations to validate when an adapter combines independent stores. */
+  readonly historyPaths?: readonly string[];
   detect(): Promise<boolean>;
   scan(options: ScanOptions): AsyncIterable<ConversationMessage>;
 }

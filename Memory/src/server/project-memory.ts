@@ -59,6 +59,18 @@ export class DesktopProjectMemory {
     return { source: request.source ?? request.namespace?.source, conversation_id: sessionId };
   }
 
+  // Hook v2 uses an opaque Memory session id, legacy hooks use the host key
+  // directly. A missing thread id falls back to cwd in the hook, never use it
+  // as evidence that a particular thread was selected.
+  private nativeConversation(request: RequestEnvelope, sessionId: string) {
+    const source = request.source ?? request.namespace?.source;
+    const key = request.namespace?.sessionKey || sessionId;
+    const prefix = source + "-memory-";
+    if (!source || !key.startsWith(prefix)) return {};
+    const id = key.slice(prefix.length);
+    return id && id !== "default" && !isAbsolute(id) && id.length <= 1024 ? { native_conversation_id: id } : {};
+  }
+
   open(request: SessionOpenRequest, sessionId: string) {
     const meta = request.meta ?? {};
     const roots = Array.isArray(meta.workspaceRoots)
@@ -72,7 +84,8 @@ export class DesktopProjectMemory {
       }
     }
     return this.call("sessions/open", {
-      ...this.session(request, sessionId), cwd: isAbsolute(cwd) ? cwd : undefined,
+      ...this.session(request, sessionId), ...this.nativeConversation(request, sessionId),
+      cwd: isAbsolute(cwd) ? cwd : undefined,
       workspace_roots: roots,
       workspace_id: meta.launchWorkspaceId ?? request.workspaceId ?? request.namespace?.workspaceId
     });
@@ -81,6 +94,7 @@ export class DesktopProjectMemory {
   capture(request: TurnCompleteRequest, turnId: string, native?: SourceTurnIdentity) {
     return this.call("add", {
       ...this.session(request, request.sessionId), turn_id: turnId, submission_id: native?.turnId ?? turnId,
+      ...(native ? { native_conversation_id: native.conversationId } : {}),
       messages: [
         { role: "user", content: projectUserContent(request.query, request.projectImages), chat_time: native?.startedAt },
         ...projectToolMessages(request.toolCalls, request.toolResults, native),
@@ -128,7 +142,8 @@ export class DesktopProjectMemory {
   searchTurn(request: TurnStartRequest, turnId: string, limit: number) {
     const cwd = string(request.contextHints?.workspaceDir);
     return this.call("search", {
-      ...this.session(request, request.sessionId), turn_id: turnId, query: request.query,
+      ...this.session(request, request.sessionId), ...this.nativeConversation(request, request.sessionId),
+      turn_id: turnId, query: request.query,
       cwd: isAbsolute(cwd) ? cwd : undefined, include_index: true,
       // Fetch a wider pool in the same call. Ranking and injection still
       // use the caller's limit. Keep explicit evidence lookups unchanged.

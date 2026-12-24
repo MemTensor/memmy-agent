@@ -42,7 +42,7 @@ export function createAntigravitySourceAdapter(dataPath = antigravityAppDirector
       const files: TranscriptFile[] = [];
       for (const entry of await readDirectoryIfExists(brain)) {
         options.signal?.throwIfAborted();
-        if (!entry.isDirectory()) continue;
+        if (!entry.isDirectory() || (options.conversationIds && !options.conversationIds.has(entry.name))) continue;
         const file = await findAntigravityTranscript(join(brain, entry.name, ".system_generated", "logs"));
         if (file) files.push({ conversationId: entry.name, ...file });
       }

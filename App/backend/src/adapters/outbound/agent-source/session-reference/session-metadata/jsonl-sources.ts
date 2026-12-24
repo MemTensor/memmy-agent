@@ -35,7 +35,7 @@ export interface JsonlMetadataPlan {
  */
 export async function planJsonlSessions(
   adapter: SourceAdapter,
-  window: number,
+  window: number | undefined,
   titles?: FileTitleCache
 ): Promise<JsonlMetadataPlan | null> {
   switch (adapter.descriptor.sourceId) {
@@ -54,7 +54,7 @@ export async function planJsonlSessions(
 const CLAUDE_METADATA_TYPE = /"type"\s*:\s*"(?:user|assistant|custom-title|ai-title|agent-name)"/u;
 const CLAUDE_QUEUED_TYPE = /"type"\s*:\s*"queued_command"/u;
 
-async function planClaudeCode(adapter: SourceAdapter, window: number): Promise<JsonlMetadataPlan> {
+async function planClaudeCode(adapter: SourceAdapter, window: number | undefined): Promise<JsonlMetadataPlan> {
   const sessions = await discoverClaudeSessionFiles(adapter.descriptor.dataPath, window);
   return {
     source: {
@@ -66,7 +66,7 @@ async function planClaudeCode(adapter: SourceAdapter, window: number): Promise<J
   };
 }
 
-async function planWorkbuddy(adapter: SourceAdapter, window: number, titles?: FileTitleCache): Promise<JsonlMetadataPlan> {
+async function planWorkbuddy(adapter: SourceAdapter, window: number | undefined, titles?: FileTitleCache): Promise<JsonlMetadataPlan> {
   const sessions = await discoverWorkbuddySessions({
     projectsRoot: adapter.descriptor.dataPath,
     order: "recent_first",
@@ -74,11 +74,14 @@ async function planWorkbuddy(adapter: SourceAdapter, window: number, titles?: Fi
   });
   // WorkBuddy rewrites its name as the work changes and the last one is the name a person sees. That row can sit a
   // few megabytes before the end, so it is searched for by its marker instead of being looked for in a window.
-  const files = await Promise.all(sessions.map(async (session) => ({
-    sessionFilePath: session.sessionFilePath,
-    workspacePath: session.workspacePath,
-    title: await readWorkbuddyTitleCached(session.sessionFilePath, titles)
-  })));
+  const files: JsonlSessionFile[] = [];
+  for (let i = 0; i < sessions.length; i += 32) {
+    files.push(...await Promise.all(sessions.slice(i, i + 32).map(async (session) => ({
+      sessionFilePath: session.sessionFilePath,
+      workspacePath: session.workspacePath,
+      title: await readWorkbuddyTitleCached(session.sessionFilePath, titles)
+    }))));
+  }
   return {
     source: {
       sourceId: WORKBUDDY_SOURCE_ID,
@@ -127,7 +130,7 @@ async function readWorkbuddyTitle(filePath: string): Promise<string> {
   })) ?? "";
 }
 
-async function planCodex(adapter: SourceAdapter, window: number): Promise<JsonlMetadataPlan> {
+async function planCodex(adapter: SourceAdapter, window: number | undefined): Promise<JsonlMetadataPlan> {
   const sessions = await discoverCodexSessions({
     root: adapter.descriptor.dataPath,
     order: "recent_first",

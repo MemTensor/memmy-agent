@@ -1,4 +1,4 @@
-import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, renameSync, rmSync, utimesSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { afterEach, describe, expect, it, vi } from "vitest";
@@ -349,7 +349,7 @@ describe("collab service", () => {
     // The selection is saved at once and the two sessions upload in the background.
     expect(saved).toEqual({ uploaded: 0, removed: 0, failed: 0, started: 2 });
     await waitForUploads(svc, "p-1");
-    expect(uploadedIds(calls)).toEqual(["a1", "c1"]);
+    expect(uploadedIds(calls).sort()).toEqual(["a1", "c1"]);
     expect(await svc.getLinks("p-1")).toEqual({
       groups: [{ sourceId: "claude_code", groupId: "/repo", excluded: ["a2"] }],
       sessions: [{ sourceId: "codex", conversationId: "c1" }]
@@ -362,6 +362,27 @@ describe("collab service", () => {
     expect(uploadedIds(calls).sort()).toEqual(["a1", "a3"]);
     // A cached list is enough: forcing a rescan every minute re-walks every agent's history.
     expect(calls.find((call) => call.url.endsWith("/agent-sessions/available"))?.body).not.toMatchObject({ fresh: true });
+  });
+
+  it("finds only an old session moved into a linked group even if the picker stays empty", async () => {
+    const at = "2022-10-22T01:00:00.000Z";
+    const sessions = ["moving", "staying", "private"].map(id => localSession("pi", id, id === "private" ? "B" : "A", at));
+    const { fetcher, calls } = linkFetch([]);
+    const linkedSessions = vi.fn(async () => sessions);
+    const svc = service(fetcher, { localSessions: {
+      ...readersOf.get(fetcher)!, linkedSessions,
+      groupForSession: async (_, id) => sessions.find(s => s.conversationId === id)?.group?.id
+    } });
+    await svc.saveLinks("p-1", { groups: [{ sourceId: "pi", groupId: "B", excluded: ["private"] }], sessions: [] });
+    await waitForUploads(svc, "p-1");
+    expect(linkedSessions).toHaveBeenCalledWith(["pi"]);
+    expect(uploadedIds(calls)).toEqual([]);
+    sessions[0] = localSession("pi", "moving", "B", at);
+    await svc.syncLinkedSessions();
+    await svc.syncLinkedSessions();
+    expect(uploadedIds(calls)).toEqual(["moving"]);
+    expect(calls.filter(c => c.url.endsWith("/read-many")).map(c => c.body))
+      .toEqual([{ sourceId: "pi", conversationIds: ["moving"], linked: true }]);
   });
 
   it("checks Codex membership again before uploading a group and keeps independent links across moves", async () => {
@@ -979,6 +1000,11 @@ describe("collab service", () => {
     expect(uploadedIds(calls)).toEqual(["task-1"]);
     expect(await svc.getTaskSharing("p-9", "task-1")).toEqual({ shared: true, synced: true });
 
+    writeMemmyTask(agentSessions, "task-1", "other-project", "已移走的任务", [
+      { role: "user", content: "不再同步", timestamp: "2026-10-22T05:01:00.000Z" }
+    ]);
+    expect(await svc.getTaskSharing("p-9", "task-1")).toEqual({ shared: false, synced: false });
+    await svc.syncLinkedSessions();
     sessionListing.afterRead = () => writeMemmyTask(agentSessions, "task-2", "other-project", "其他项目的任务", []);
     await expect(svc.setTaskSharing("p-9", "task-2", true)).rejects.toMatchObject({ code: "not_found" });
     expect(sessionListing.afterRead).toBeNull();
@@ -1846,37 +1872,44 @@ describe("collab service", () => {
     expect(await svc.projectsForAgentSession("codex", "c1")).toEqual([]);
   });
 
-  it("does not use a previously synced Codex project after a thread becomes ungrouped", async () => {
-    const local = [localSession("codex", "c1", "website", "2026-10-22T04:00:00.000Z")];
+  it.each(["codex", "cursor", "claude_code"])("does not reuse a synced %s group when a session becomes ungrouped or disappears", async sourceId => {
+    const local = [localSession(sourceId, "c1", "website", "2026-10-22T04:00:00.000Z")];
     const { fetcher, calls } = addFetch(local);
     const svc = service(fetcher);
-    await svc.saveLinks("p-1", { groups: [{ sourceId: "codex", groupId: "website", excluded: [] }], sessions: [] });
+    await svc.saveLinks("p-1", { groups: [{ sourceId, groupId: "website", excluded: [] }], sessions: [] });
     await waitForUploads(svc, "p-1");
     expect(uploadedIds(calls)).toEqual(["c1"]);
     local[0]!.group = null;
-    expect(await svc.projectsForAgentSession("codex", "c1")).toEqual([]);
+    expect(await svc.projectsForAgentSession(sourceId, "c1")).toEqual([]);
+    local.length = 0;
+    expect(await svc.projectsForAgentSession(sourceId, "c1")).toEqual([]);
   });
 
-  it("checks Codex membership again when the transcript is read, preserving individual links", async () => {
-    const local = ["moved", "picked", "stayed"].map(id => localSession("codex", id, "web", "2026-10-22T04:00:00.000Z"));
-    const { fetcher, calls } = fakeFetch({
-      "POST /api/v1/agent-sessions/available": () => ({ sessions: local, refreshing: false }),
-      "POST /api/v1/agent-sessions/read-many": () => ({
-        sessions: local.map(session => ({
-          ...session, group: session.conversationId === "stayed" ? session.group : { id: "memory" },
-          turns: [{ question: "问", reply: "答", steps: [], startedAt: "" }]
-        })), missing: []
-      }),
-      "PUT /api/collab/projects/p-1/sessions": () => ({ code: 0, data: { sessions: [{ id: "ok" }] } })
+  it.each(["codex", "cursor", "claude_code", "antigravity", "hermes", "opencode", "workbuddy", "deepseek_harness", "pi", "qwenwork"])(
+    "checks %s membership after preloading, preserving individual links", async sourceId => {
+      const local = ["moved", "late", "unknown", "picked", "stayed"].map(id => localSession(sourceId, id, "web", "2026-10-22T04:00:00.000Z"));
+      const { fetcher, calls } = fakeFetch({
+        "POST /api/v1/agent-sessions/available": () => ({ sessions: local, refreshing: false }),
+        "POST /api/v1/agent-sessions/read-many": () => ({
+          sessions: local.map(session => ({
+            ...session, group: ["moved", "picked"].includes(session.conversationId) ? { id: "memory" } : session.group,
+            turns: [{ question: "问", reply: "答", steps: [], startedAt: "" }]
+          })), missing: []
+        }),
+        "PUT /api/collab/projects/p-1/sessions": () => ({ code: 0, data: { sessions: [{ id: "ok" }] } })
+      });
+      const svc = service(fetcher, { localSessions: {
+        ...readersOf.get(fetcher)!,
+        // "moved" already changed while reading. "late" moved after the batch was loaded.
+        groupForSession: async (_, id) => id === "unknown" ? undefined : id === "late" ? "memory" : "web"
+      } });
+      await svc.saveLinks("p-1", {
+        groups: [{ sourceId, groupId: "web", excluded: [] }],
+        sessions: [{ sourceId, conversationId: "picked" }]
+      });
+      await waitForUploads(svc, "p-1");
+      expect(uploadedIds(calls).sort()).toEqual(["picked", "stayed"]);
     });
-    const svc = service(fetcher);
-    await svc.saveLinks("p-1", {
-      groups: [{ sourceId: "codex", groupId: "web", excluded: [] }],
-      sessions: [{ sourceId: "codex", conversationId: "picked" }]
-    });
-    await waitForUploads(svc, "p-1");
-    expect(uploadedIds(calls).sort()).toEqual(["picked", "stayed"]);
-  });
 
   it("adds the current task alone, and keeps tasks already linked", async () => {
     const local = [
@@ -2118,6 +2151,14 @@ describe("collab service", () => {
       const links = JSON.parse(readFileSync(join(projectsDir, "p-1", "links.json"), "utf8"));
       expect(Object.values(links.synced)).toEqual([expect.objectContaining({ source: expect.objectContaining({ path: record, reader: "pi" }) })]);
 
+      // An older binding has no file identity yet. Verify the original session and upgrade without an upload.
+      const entry = Object.values(links.synced)[0] as { source: { identity?: string } };
+      expect(entry.source.identity).toBeTruthy();
+      delete entry.source.identity;
+      writeFileSync(join(projectsDir, "p-1", "links.json"), JSON.stringify(links));
+      expect(await svc.syncLinkedSessions()).toMatchObject({ uploaded: 0 });
+      expect(readFileSync(join(projectsDir, "p-1", "links.json"), "utf8")).toContain('"identity"');
+
       // A round was appended to the file: the next sync picks it up and the title stays the one from submission.
       writeFileSync(record, piRecord([{ question: "重试几次", reply: "两次" }, { question: "超时呢", reply: "30 秒" }]));
       calls.length = 0;
@@ -2126,6 +2167,14 @@ describe("collab service", () => {
       const uploaded = calls.filter((call) => call.method === "PUT").map((call) => call.body as { sessions: Array<{ title: string; turns: Array<{ question: string }> }> });
       expect(uploaded.at(-1)?.sessions[0]?.title).toBe("重试策略");
       expect(uploaded.at(-1)?.sessions[0]?.turns.map((turn) => turn.question)).toEqual(["重试几次", "超时呢"]);
+
+      // A new session reuses the same filename and opening question while the original is elsewhere.
+      renameSync(record, join(home, "moved.jsonl"));
+      writeFileSync(record, piRecord([{ question: "重试几次", reply: "另一条会话的私密回复" }]).replace("s-1", "s-2"));
+      utimesSync(record, 1800000000, 1800000000);
+      calls.length = 0;
+      expect(await svc.syncLinkedSessions()).toMatchObject({ uploaded: 0 });
+      expect(uploadedIds(calls)).toEqual([]);
 
       // The record file was moved away: following stops, the project keeps its content, and the binding is cleared.
       rmSync(record);
