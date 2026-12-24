@@ -1,4 +1,5 @@
 import { NativeSession } from "./native-session.js";
+import { MemoryDebug } from "./memory-debug.js";
 import { evidencePicture } from "./evidence-picture.js";
 import {
   app,
@@ -54,6 +55,7 @@ import { loadMacMenuBarIcon } from "../menu-bar-tray.js";
 
 type Options = Pick<PanelOptions, "readControlPermissions" | "manageControlPermissions"> & {
   memory?(): PanelOptions["memory"];
+  realtimeMemory?(): import("./realtime-memory.js").RealtimeMemoryPort | undefined;
   userData: string;
   binary: string;
   hostWindow?(): string | undefined;
@@ -131,6 +133,8 @@ export class SideDiveHost {
   private watchdog?: NodeJS.Timeout;
   private version = 0;
   private opening?: Promise<void>;
+  private memoryMode = false;
+  private memoryDebug?: MemoryDebug;
   private draftText = "";
   private menuOpen = false;
   private composing = false;
@@ -160,7 +164,7 @@ export class SideDiveHost {
     });
     ipcMain.handle(SIDE_DIVE_IPC.open, (event, hint: unknown) => {
       this.authorize(event);
-      return this.open().then(() => {
+      return this.open(hint === "memory").then(() => {
         if (hint === "first-use") this.windows?.signal("input-hint");
       });
     });
@@ -316,8 +320,18 @@ export class SideDiveHost {
       return false;
     }
   }
-  private async open() {
+  private async open(memoryMode = false) {
     if (this.disposed) return;
+    if (memoryMode !== !!this.memoryMode) {
+      const state = this.runner?.state;
+      if (this.opening || this.draftText || this.editorBlocked || state?.busy || state?.listening ||
+          state?.partial || state?.canResume || state?.reviewId != null || this.canvases?.hasOpenCanvas())
+        throw Error("side_dive_switch_busy");
+      // Minimize can retain the canvas book and voice settings. Never carry
+      // those, or an idle native peer, into the other experiment.
+      if (this.windows || this.book || this.nextVoice) this.hide();
+      this.memoryMode = memoryMode;
+    }
     if (this.opening) return this.opening;
     if (this.windows) {
       const { windows, watch, desktop, runner } = this;
@@ -339,6 +353,7 @@ export class SideDiveHost {
         }
       }
       if (this.windows === windows) windows.focus();
+      if (this.windows === windows && memoryMode) this.memoryDebug?.show();
       if (this.captureStatus === "unavailable") throw Error("Desktop unavailable");
       return;
     }
@@ -349,6 +364,7 @@ export class SideDiveHost {
       await opening;
     } catch (error) {
       sideDiveDiagnostic("panel.open_failed", { generation, ...sideDiveErrorFields(error) });
+      if (generation === this.version) this.memoryDebug?.openFailed();
       if (generation === this.version) this.hide();
       throw Error("SideDive could not start");
     } finally {
@@ -372,10 +388,14 @@ export class SideDiveHost {
     if (!existsSync(o.binary) || !current()) throw Error("Desktop operation unavailable");
     const access = { config: id.config, agentId: id.agent.id, tickets: o.speech, current };
     const { chat, realtime, native } = sideDiveModel(access);
-    const memory = o.memory?.();
+    const realtimeMemory = this.memoryMode ? o.realtimeMemory?.() : undefined;
+    if (this.memoryMode && (!native?.negotiate || !realtimeMemory))
+      throw Error("SideDive realtime memory unavailable");
+    const memory = this.memoryMode ? undefined : o.memory?.();
     memory?.preload();
     const duplex = this.settings.realtimeAudio ? sideDiveDuplexVoice(access) : undefined;
     const session = randomUUID();
+    if (realtimeMemory) this.memoryDebug = new MemoryDebug(realtimeMemory, o.userData, session);
     sideDiveDiagnostic("panel.open", { generation, panelSession: session, realtime: !!realtime || !!native, native: !!native, duplex: !!duplex,
       microphone: this.settings.realtimeAudio === true });
     const next = this.nextVoice;
@@ -429,7 +449,7 @@ export class SideDiveHost {
     }));
     const transport = realtime ? { ...realtime, current, jpeg: realtimeJPEG,
       evidenceSheet: (frames: readonly string[]) => evidencePicture(nativeImage, frames) } : undefined;
-    const media = native && new NativeSession(native, desktop.sample, undefined, memory);
+    const media = native && new NativeSession(native, desktop.sample, undefined, memory, this.memoryDebug?.port);
     const models = createPanelInference({
       current, preferences: () => this.settings, voiceAllowed: () => this.voiceAllowed(),
       duplexVoice: !!duplex,
@@ -572,6 +592,7 @@ export class SideDiveHost {
       return;
     }
     this.recordVisiblePanel(feed, windows, current, en, session);
+    this.memoryDebug?.show();
     if (!prepared || !next || this.nextVoice !== next || this.draftText || this.editorBlocked ||
         !this.voiceAllowed() || !windows.offerVoice(next.mode)) this.nextVoice = undefined;
     else warmVoice();
@@ -681,7 +702,7 @@ export class SideDiveHost {
   // disk or carry it across login changes, lock or app quit.
   private minimize(returnFocus = true) {
     if (returnFocus) this.windows?.returnFocus();
-    const draft = this.draftText,
+    const memoryMode = this.memoryMode, draft = this.draftText,
       book = this.book, s = this.runner?.state;
     const remember = returnFocus && !this.opening && !this.editorBlocked && !draft && s?.listening &&
       !s.busy && !s.partial && !s.canResume && s.reviewId == null &&
@@ -693,9 +714,13 @@ export class SideDiveHost {
       mode: editor ? "voiceWithEditor" : "voice", loginGeneration: book.loginGeneration,
     };
     this.draftText = draft;
+    this.memoryMode = memoryMode;
     this.book = book;
   }
   hide = () => {
+    this.memoryMode = false;
+    this.memoryDebug?.close();
+    this.memoryDebug = undefined;
     const watch = this.watch;
     const finish = this.finishDeveloperRecording(watch);
     this.nextVoice = undefined;

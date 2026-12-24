@@ -382,7 +382,7 @@ it("attaches an explicit confirmation to the following input and withdraws it on
 
 describe("continuous native speech and desktop observation", () => {
   function directTest(rejections: Record<number, { code: string; message?: string; type?: string }> = {},
-                      preferences = defaults) {
+                      preferences = defaults, memory?: import("../src/main/side-dive/realtime-memory.js").RealtimeMemoryPort) {
     const offers: NativeBootstrap[] = [];
     function createPeer(n: number) {
       const events: (object | string)[] = [];
@@ -397,6 +397,7 @@ describe("continuous native speech and desktop observation", () => {
             return;
           }
           events.push({ type: "session.created", session: { id: "peer-" + n, history: offer.history,
+            tools: offer.realtimeMemory ? ["open_app", "recall_memory"] : ["open_app"],
             state_revision: offer.state_snapshot.revision } });
         },
         poll: async () => ({ failed: peer.failed,
@@ -419,7 +420,7 @@ describe("continuous native speech and desktop observation", () => {
       },
     };
     const sample = vi.fn(async () => ({ ...frame, layout: { ...frame.layout, captureTime: performance.now() } }));
-    const session = new NativeSession(connection, sample, make);
+    const session = new NativeSession(connection, sample, make, undefined, memory);
     const execute = vi.fn(async () => ({ dispatch: "not_sent" as const }));
     const panel = new SideDiveSession({
       current: () => true, nativeSession: session, en: true, draw() {}, changed() {},
@@ -892,6 +893,89 @@ describe("continuous native speech and desktop observation", () => {
       await open();
       expect(offers[1].state_snapshot).toMatchObject({ revision: 1, tasks: [task], last_update_id: "kept" });
       expect(peers[1].audio).not.toHaveBeenCalled();
+    } finally { control.abort(); panel.close(); session.close(); }
+  });
+
+  it("rejects late memory calls after a quiet task stop and admits the next speech on the same peer", async () => {
+    const recall = vi.fn(async () => ["answer"]);
+    const trace = vi.fn();
+    const { session, panel, control, peers, open } = directTest({}, defaults, { lifetime: new AbortController().signal, recall, trace });
+    const call = (id: string) => ({ type: "tool.call", name: "recall_memory", call_id: id, arguments: { query: "project" } });
+    try {
+      const mic = (await open())!;
+      mic.push(Buffer.alloc(2560, 8));
+      for (let i = 0; i < 20; i++) mic.push(Buffer.alloc(1280));
+      const peer = peers[0];
+      await vi.waitFor(() => expect(peer.audio).toHaveBeenCalledTimes(21));
+      peer.events.push(call("current"));
+      await vi.waitFor(() => expect(recall).toHaveBeenCalledOnce());
+      peer.events.push(batch(1, ready("stop", { type: "computer.stop" })));
+      await vi.waitFor(() => expect(trace).toHaveBeenCalledWith(expect.objectContaining({ stage: "task_finished" })));
+      for (let i = 0; i < 9; i++) peer.events.push(call("late-" + i));
+      await vi.waitFor(() => expect(trace.mock.calls.filter(([e]) => e.reason === "before_input")).toHaveLength(9));
+      expect(recall).toHaveBeenCalledOnce();
+      mic.push(Buffer.alloc(2560, 8));
+      await vi.waitFor(() => expect(peer.audio).toHaveBeenCalledTimes(22));
+      peer.events.push(call("next"));
+      await vi.waitFor(() => expect(recall).toHaveBeenCalledTimes(2));
+    } finally { control.abort(); panel.close(); session.close(); }
+  });
+
+  it("drops a pending voice lookup when the user starts speaking again on the same peer", async () => {
+    let finish!: (value: string[]) => void;
+    const pending = new Promise<string[]>(resolve => { finish = resolve; });
+    const recall = vi.fn(async (query: string, _signal: AbortSignal) => query === "first" ? pending : ["updated"]);
+    const { session, panel, control, peers, offers, open, execute } = directTest({}, defaults, { lifetime: new AbortController().signal, recall });
+    const call = (query: string) => ({ type: "tool.call", name: "recall_memory", call_id: query, arguments: { query } });
+    try {
+      const mic = (await open())!;
+      mic.push(Buffer.alloc(2560, 8));
+      for (let i = 0; i < 15; i++) mic.push(Buffer.alloc(1280));
+      const peer = peers[0];
+      await vi.waitFor(() => expect(peer.audio).toHaveBeenCalledTimes(16));
+      peer.events.push(call("first"));
+      await vi.waitFor(() => expect(recall).toHaveBeenCalledOnce());
+      const first = recall.mock.calls[0]![1];
+      expect(first.aborted).toBe(false);
+      mic.push(Buffer.alloc(2560, 8));
+      await vi.waitFor(() => expect(first.aborted).toBe(true));
+      finish(["stale"]);
+      peer.events.push(call("second"));
+      await vi.waitFor(() => expect(peer.send).toHaveBeenCalledWith(expect.objectContaining({
+        call_id: "second", output: JSON.stringify({ historicalReference: "updated" }),
+      })));
+      expect(peer.send).toHaveBeenCalledWith(expect.objectContaining({
+        call_id: "first", output: JSON.stringify({ historicalReference: null }),
+      }));
+      expect(JSON.stringify(peer.send.mock.calls)).not.toContain("stale");
+      expect(offers).toHaveLength(1);
+      expect(execute).not.toHaveBeenCalled();
+    } finally { control.abort(); panel.close(); session.close(); }
+  });
+
+  it("recalls twice on a shared peer, rejects unsolicited calls and never dispatches recall as a gesture", async () => {
+    const recall = vi.fn(async (query: string) => [query === "兰亭" ? "first" : "second"]);
+    const { session, panel, control, peers, offers, open, execute } = directTest({}, defaults, { lifetime: new AbortController().signal, recall });
+    const call = (id: string, query: string) => ({ type: "tool.call", name: "recall_memory", call_id: id, arguments: { query } });
+    try {
+      const opening = open(), typed = panel.submit("查项目代号");
+      await opening;
+      const peer = peers[0];
+      peer.events.push(call("early", "兰亭"));
+      await vi.waitFor(() => expect(peer.send).toHaveBeenCalledWith(expect.objectContaining({ type: "input.text.append" })), { timeout: 2500 });
+      const event = peer.send.mock.calls.find(([value]) => "text" in value)![0] as { event_id: string };
+      peer.events.push({ type: "input.accepted", client_event_id: event.event_id }, call("bad", " "), call("a", "兰亭"),
+        call("a", "兰亭"), call("b", "河谷"));
+      await vi.waitFor(() => expect(peer.send).toHaveBeenCalledWith(expect.objectContaining({
+        call_id: "b", output: JSON.stringify({ historicalReference: "second" }),
+      })));
+      expect(peer.send).toHaveBeenCalledWith(expect.objectContaining({ call_id: "a", output: JSON.stringify({ historicalReference: "first" }) }));
+      for (const id of ["early", "bad"]) expect(peer.send).toHaveBeenCalledWith(expect.objectContaining({ call_id: id, status: "failed" }));
+      expect(recall).toHaveBeenCalledTimes(2);
+      expect(offers).toHaveLength(1);
+      expect(execute).not.toHaveBeenCalled();
+      peer.events.push(batch(1, ready("end", { type: "computer.stop" })));
+      await typed;
     } finally { control.abort(); panel.close(); session.close(); }
   });
 

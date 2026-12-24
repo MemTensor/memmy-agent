@@ -1,0 +1,287 @@
+import { afterEach, describe, expect, it, vi } from "vitest";
+import { readFileSync, readdirSync, statSync, writeFileSync } from "node:fs";
+import { join } from "node:path";
+import { DEFAULT_MEMMY_CONFIG } from "../src/config/index.js";
+import { createMemoryHttpServer, closeMemoryHttpServer } from "../src/server/http.js";
+import * as model from "../src/model/embedder.js";
+import { buildRecallIndexBatch } from "../src/storage/recall-index.js";
+import { MemoryRepository, Repositories } from "../src/storage/repositories.js";
+import { MemoryDb } from "../src/storage/db.js";
+import { passages, referenceWindow, referenceLimit } from "../src/service/retrieval/side-dive-passages.js";
+import { createMemoryServiceFixture, createBatchReflectionLlm, settleCaptureWork } from "./fixtures/memory-service-fixture.js";
+
+const fixture = createMemoryServiceFixture();
+afterEach(async () => {
+  await fixture.cleanup();
+  vi.restoreAllMocks();
+});
+
+describe("SideDive realtime references", () => {
+  it("returns the complete request after an attachment header and only emits locations as metadata", async () => {
+    const { service } = fixture.createTestService({ llm: createBatchReflectionLlm([]) });
+    vi.spyOn(model, "embedSideDiveQuery").mockResolvedValue(undefined);
+    const heading = "# Files mentioned by the user: ## 1224.txt: /Users/example/Downloads/1224.txt ## My request: ";
+    const request = "唐波的调研方向。" + "这是早期记录。".repeat(80) + "最后验证向量检索的目标是 10ms。";
+    const row = service.addMemory({ content: "## user\n" + heading + request, source: "codex", layer: "L1" });
+    await settleCaptureWork(service);
+    const { references, metrics } = await service.sideDiveRecall("唐波 调研方向 向量检索");
+    expect(references).toEqual([request]);
+    expect(metrics).toMatchObject({ hit1Id: row.id, hit1Start: heading.length, hit1End: heading.length + request.length });
+    expect(JSON.stringify(metrics)).not.toContain("早期记录");
+  });
+
+  it("scores the tail, restores all passages, invalidates a tail edit and keeps a bounded keyword fallback", async () => {
+    const { service, root, db } = fixture.createTestService({ llm: createBatchReflectionLlm([]) });
+    const directory = join(root, "side-dive");
+    const q = [1, ...Array(383).fill(0)] as number[];
+    const vector = vi.spyOn(model, "embedSideDiveQuery").mockResolvedValue(q);
+    const encode = vi.spyOn(model, "embedSideDivePassages").mockImplementation(async texts =>
+      texts.map(text => Float32Array.from(text.includes("最终版") ? q : q.map((_, i) => Number(i === 1)))));
+    const text = "兰亭 会议安排。" + "前期事项。".repeat(350) + "最终版 会议安排 改在周五。";
+    const original = service.addMemory({ content: "## user\n" + text, source: "codex", layer: "L1" });
+    await settleCaptureWork(service);
+    service.startSideDiveIndex(directory);
+    await vi.waitFor(() => expect(service.prepareSideDive().state).toBe("ready"));
+    expect(encode.mock.calls.flatMap(([texts]) => texts).at(-1)).toContain("最终版");
+    const result = await service.sideDiveRecall("兰亭 会议安排");
+    expect(result.metrics).toMatchObject({ dense: 1, local: 1, hit1End: text.length });
+    expect(result.references[0]).toContain("周五");
+    expect(result.references[0]!.length).toBeLessThanOrEqual(referenceLimit);
+    await service.stop();
+    const reopen = async (restored: number) => {
+      const next = fixture.createTestMemoryService({ db: new MemoryDb({ path: db.db.name }), mode: "dev" });
+      next.startSideDiveIndex(directory);
+      await vi.waitFor(() => expect(next.prepareSideDive()).toMatchObject({ state: "ready", restored }));
+      return next;
+    };
+    encode.mockClear();
+    const restored = await reopen(1);
+    expect((await restored.sideDiveRecall("兰亭 会议安排")).references[0]).toContain("最终版");
+    expect(encode).not.toHaveBeenCalled();
+    await restored.stop();
+    const repo = new Repositories(db.db).memories;
+    const row = repo.get(original.id)!;
+    row.properties = JSON.parse(JSON.stringify(row.properties).replaceAll("周五", "周六"));
+    repo.update(row);
+    const changed = await reopen(0);
+    expect(encode).toHaveBeenCalled();
+    vector.mockResolvedValue(undefined);
+    expect((await changed.sideDiveRecall("兰亭 最终版 会议安排")).references[0]).toContain("周六");
+  });
+
+  it("overlaps passages without splitting surrogate pairs, even at the response boundary", () => {
+    expect(passages("")).toEqual([]);
+    const text = "文".repeat(319) + "🎈" + "档".repeat(700) + "🎈" + "档".repeat(400);
+    const spans = passages(text);
+    expect(spans[1]!.start).toBeLessThan(spans[0]!.end);
+    expect(spans.at(-1)!.end).toBe(text.length);
+    for (const { start, end } of spans) expect(text.slice(start, end)).not.toMatch(/[\uD800-\uDFFF]/u);
+    expect(referenceWindow(text, ["文"]).text).not.toMatch(/[\uD800-\uDFFF]/u);
+  });
+  it("reads device history across agents, rejects unrelated projects and reflects deletions", async () => {
+    const { service } = fixture.createTestService({ llm: createBatchReflectionLlm([]) });
+    const search = vi.spyOn(service, "search");
+    vi.spyOn(model, "embedSideDiveQuery").mockRejectedValue(new Error("local model unavailable"));
+    const first = service.addMemory({ content: "## user\n兰亭周报标题代号用 P5A73", source: "codex", layer: "L1" });
+    service.addMemory({ content: "## user\n河谷周报标题代号用 R14D9", source: "cursor", layer: "L1" });
+    expect((await service.sideDiveRecall("兰亭 周报 标题 代号")).references).toEqual([]);
+    await settleCaptureWork(service);
+    expect((await service.sideDiveRecall("兰亭 周报 标题 代号")).references).toEqual(["兰亭周报标题代号用 P5A73"]);
+    expect((await service.sideDiveRecall("河谷周报标题代号")).references).toEqual(["河谷周报标题代号用 R14D9"]);
+    expect((await service.sideDiveRecall("星航 周报 标题 代号")).references).toEqual([]);
+    expect((await service.sideDiveRecall("星航 周报 标题")).references).toEqual([]);
+    expect((await service.sideDiveRecall("星航周报标题")).references).toEqual([]);
+    expect((await service.sideDiveRecall("星航项目的周报标题")).references).toEqual([]);
+    service.deleteMemory(first.id);
+    expect((await service.sideDiveRecall("兰亭 周报 标题 代号")).references).toEqual([]);
+    expect(search).not.toHaveBeenCalled();
+  });
+
+  it("keeps an older named project among many recent matches and tolerates missing vectors", async () => {
+    const { service, db } = fixture.createTestService({ llm: createBatchReflectionLlm([]) });
+    vi.spyOn(model, "embedSideDiveQuery").mockResolvedValue([1, 0]);
+    const rank = vi.spyOn(MemoryRepository.prototype, "rerankSideDiveTraces");
+    const nearest = vi.spyOn(MemoryRepository.prototype, "searchVectorIds");
+    const older = service.addMemory({ content: "## user\n青松项目投标文件编号用 Q7", source: "cursor", layer: "L1" });
+    for (let i = 0; i < 35; i++) {
+      service.addMemory({ content: "## user\n其他项目投标文件编号用 R" + i, source: "codex", layer: "L1" });
+    }
+    await settleCaptureWork(service);
+    expect(buildRecallIndexBatch(db.db)).toBe(true);
+    const query = "青松 投标 文件 编号";
+    expect((await service.sideDiveRecall(query)).references).toEqual(["青松项目投标文件编号用 Q7"]);
+    expect(rank).toHaveBeenCalledWith(expect.arrayContaining([older.id]), [1, 0], model.sideDiveEmbedding);
+    expect(nearest).toHaveBeenCalledWith([1, 0], "vec", expect.objectContaining({ memoryLayer: "L2" }),
+      expect.any(Number), { identity: model.sideDiveEmbedding });
+    rank.mockImplementationOnce(() => { throw new Error("unavailable"); });
+    expect((await service.sideDiveRecall(query)).references).toEqual(["青松项目投标文件编号用 Q7"]);
+    expect((await service.sideDiveRecall("蓝山 投标 文件 编号")).references).toEqual([]);
+  });
+
+  it("prepares a separate MiniLM index over incompatible history without changing stored embeddings", async () => {
+    const { service, db } = fixture.createTestService({ llm: createBatchReflectionLlm([]) });
+    const vector = [1, ...Array(383).fill(0)] as number[];
+    vi.spyOn(model, "embedSideDiveQuery").mockResolvedValue(vector);
+    const encode = vi.spyOn(model, "embedSideDivePassages").mockImplementation(async rows => rows.map(() => Float32Array.from(vector)));
+    const entry = service.addMemory({ content: "## user\n兰亭周报标题用绿色", source: "cursor", layer: "L1" });
+    await settleCaptureWork(service);
+    const stored = () => db.db.prepare("SELECT * FROM memory_vector_entries").all();
+    const before = stored();
+    expect(before.length).toBeGreaterThan(0);
+    expect(service.prepareSideDive().state).toBe("loading");
+    await vi.waitFor(() => expect(service.prepareSideDive()).toMatchObject({ state: "ready", total: 1, indexed: 1 }));
+    const found = await service.sideDiveRecall("兰亭 周报 标题");
+    expect(found.references).toEqual(["兰亭周报标题用绿色"]);
+    expect(found.metrics).toMatchObject({ dim: 384, local: 1, scored: 1, stored: 0 });
+    expect(encode).toHaveBeenCalledOnce();
+    expect(stored()).toEqual(before);
+    service.deleteMemory(entry.id);
+    expect((await service.sideDiveRecall("兰亭 周报 标题")).references).toEqual([]);
+  });
+
+  it("reranks on demand, reports a missing model and retains keyword fallback", async () => {
+    const { service } = fixture.createTestService({ llm: createBatchReflectionLlm([]) });
+    service.addMemory({ content: "## user\n竹林项目的排期在周三", source: "codex", layer: "L1" });
+    await settleCaptureWork(service);
+    const vector = [1, ...Array(383).fill(0)] as number[];
+    vi.spyOn(model, "embedSideDiveQuery").mockResolvedValueOnce(vector).mockResolvedValue(undefined);
+    vi.spyOn(model, "embedSideDivePassages").mockResolvedValue([Float32Array.from(vector)]);
+    const result = await service.sideDiveRecall("竹林 排期");
+    expect(result.metrics).toMatchObject({ dim: 384, local: 1, scored: 1 });
+    expect(result.references).toHaveLength(1);
+    const fallback = await service.sideDiveRecall("竹林 排期");
+    expect(fallback.references).toEqual(result.references);
+    expect(fallback.metrics).toMatchObject({ fallback: "model_missing", scored: 0 });
+  });
+
+  it("starts without a panel, restores only matching passages, and clears derived data on deletion", async () => {
+    const { service, db, root } = fixture.createTestService({ llm: createBatchReflectionLlm([]) });
+    const directory = join(root, "side-dive");
+    const vector = [1, ...Array(383).fill(0)] as number[];
+    vi.spyOn(model, "embedSideDiveQuery").mockResolvedValue(vector);
+    const encode = vi.spyOn(model, "embedSideDivePassages").mockImplementation(async rows => rows.map(() => Float32Array.from(vector)));
+    const first = service.addMemory({ content: "## user\n兰亭周报使用代号 XQ643", source: "codex", layer: "L1" });
+    service.addMemory({ content: "## user\n山茶会议安排在周五", source: "cursor", layer: "L1" });
+    await settleCaptureWork(service);
+    const source = () => db.db.prepare("SELECT * FROM memory_vector_entries").all();
+    const before = source();
+    service.startSideDiveIndex(directory);
+    service.startSideDiveIndex(directory);
+    await vi.waitFor(() => expect(encode).toHaveBeenCalledOnce());
+    expect(service.prepareSideDive()).toMatchObject({ state: "ready", persistent: true, indexed: 2, restored: 0 });
+    expect(source()).toEqual(before);
+    expect(db.db.prepare("SELECT name FROM sqlite_schema WHERE name='vectors'").get()).toBeUndefined();
+    const now = Date.now();
+    const clock = vi.spyOn(Date, "now").mockImplementation(() => now + 31000);
+    expect(service.prepareSideDive()).toMatchObject({ state: "ready", indexed: 2, restored: 0 });
+    clock.mockRestore();
+    await service.stop();
+    const path = join(directory, readdirSync(directory).find(name => name.endsWith(".sqlite"))!);
+    expect(statSync(path).mode & 0o777).toBe(0o600);
+    expect(readFileSync(path).includes("XQ643")).toBe(false);
+    const resume = async (expected: number, restored: number) => {
+      const next = fixture.createTestMemoryService({ db: new MemoryDb({ path: db.db.name }), mode: "dev" });
+      next.startSideDiveIndex(directory);
+      await vi.waitFor(() => expect(next.prepareSideDive()).toMatchObject({ state: "ready", persistent: true, indexed: expected, restored }));
+      return next;
+    };
+    const again = await resume(2, 2);
+    expect(encode).toHaveBeenCalledOnce();
+    await again.stop();
+    const repo = new Repositories(db.db).memories;
+    const row = repo.get(first.id)!;
+    row.properties = JSON.parse(JSON.stringify(row.properties).replaceAll("XQ643", "Z693X"));
+    repo.update(row);
+    const updated = await resume(2, 1);
+    expect(encode).toHaveBeenCalledTimes(2);
+    repo.update(repo.get(first.id)!);
+    const later = Date.now() + 32000;
+    const moment = vi.spyOn(Date, "now").mockReturnValue(later);
+    expect(updated.prepareSideDive().state).toBe("loading");
+    moment.mockRestore();
+    await vi.waitFor(() => expect(updated.prepareSideDive()).toMatchObject({ state: "ready", indexed: 2, restored: 2 }));
+    updated.deleteMemory(first.id);
+    expect((await updated.sideDiveRecall("兰亭 周报 使用代号")).references).toEqual([]);
+    await updated.stop();
+    const last = await resume(1, 1);
+    last.clearAllData();
+    await last.stop();
+    await resume(0, 0);
+  });
+
+  it("can restart after an interrupted batch, discard a corrupt cache and serve on an unwritable path", async () => {
+    const { root, service, db } = fixture.createTestService({ llm: createBatchReflectionLlm([]) });
+    const directory = join(root, "side-dive");
+    const vector = [1, ...Array(383).fill(0)] as number[];
+    vi.spyOn(model, "embedSideDiveQuery").mockResolvedValue(vector);
+    const embed = async (rows: string[]) => rows.map(() => Float32Array.from(vector));
+    const encode = vi.spyOn(model, "embedSideDivePassages").mockImplementation(embed)
+      .mockImplementationOnce(embed).mockRejectedValueOnce(new Error("interrupted"));
+    for (let i = 0; i < 6; i++) {
+      service.addMemory({ content: "## user\n白鹭项目记录编号 QZ" + i, source: "codex", layer: "L1" });
+    }
+    await settleCaptureWork(service);
+    service.startSideDiveIndex(directory);
+    await vi.waitFor(() => expect(service.prepareSideDive()).toMatchObject({ state: "unavailable", indexed: 4 }));
+    await service.stop();
+    const reopen = async (path: string, restored: number, persistent: boolean) => {
+      const next = fixture.createTestMemoryService({ db: new MemoryDb({ path: db.db.name }), mode: "dev" });
+      next.startSideDiveIndex(path);
+      await vi.waitFor(() => expect(next.prepareSideDive()).toMatchObject({ state: "ready", indexed: 6, restored, persistent }));
+      await next.stop();
+    };
+    await reopen(directory, 4, true);
+    expect(encode.mock.calls[2]![0]).toHaveLength(2);
+    const path = join(directory, readdirSync(directory).find(name => name.endsWith(".sqlite"))!);
+    writeFileSync(path, "damaged cache");
+    await reopen(directory, 0, true);
+    await reopen(path, 0, false);
+  });
+
+  it("does not query a model on cancellation or disabled search", async () => {
+    const encode = vi.spyOn(model, "embedSideDiveQuery");
+    const { service, root } = fixture.createTestService({ config: { ...DEFAULT_MEMMY_CONFIG,
+      algorithm: { ...DEFAULT_MEMMY_CONFIG.algorithm, enableMemorySearch: false } } });
+    service.startSideDiveIndex(join(root, "side-dive"));
+    expect(await service.sideDiveRecall("项目名称")).toEqual({ references: [] });
+    expect(service.prepareSideDive().state).toBe("disabled");
+    expect(await fixture.createTestService().service.sideDiveRecall("项目名称", AbortSignal.abort())).toEqual({ references: [] });
+    expect(encode).not.toHaveBeenCalled();
+  });
+
+  it("limits the response to bounded references and omits sensitive data and assistant text", async () => {
+    vi.spyOn(model, "embedSideDiveQuery").mockResolvedValue(undefined);
+    const { service } = fixture.createTestService({ llm: createBatchReflectionLlm([]) });
+    for (const suffix of ["密码：private", "第一份", "第二份", "第三份"]) {
+      service.addMemory({ source: "codex", layer: "L1", content: "## user\n兰亭周报" + suffix + "\n## assistant\nsecret-answer" });
+    }
+    await settleCaptureWork(service);
+    const { references } = await service.sideDiveRecall("兰亭周报");
+    expect(references).toHaveLength(2);
+    expect(references.join()).not.toMatch(/private|secret-answer/);
+    expect(references.every(text => text.length <= referenceLimit)).toBe(true);
+  });
+
+  it("requires the local service credential and accepts only a bounded query", async () => {
+    const { service } = fixture.createTestService({ llm: createBatchReflectionLlm([]) });
+    const read = vi.spyOn(service, "sideDiveRecall").mockResolvedValue({ references: ["note"] });
+    const server = createMemoryHttpServer({ service, auth: { localServiceToken: "local-test",
+      scopedApiKeys: { other: { namespace: { source: "other", profileId: "test" }, scopes: ["memory:read"] } } } });
+    try {
+      await new Promise<void>(resolve => server.listen(0, "127.0.0.1", resolve));
+      const addr = server.address();
+      if (!addr || typeof addr === "string") throw Error("no address");
+      const post = (body: unknown, token: string) => fetch("http://127.0.0.1:" + addr.port + "/api/v1/memory/side-dive/recall", {
+        method: "POST", body: JSON.stringify(body),
+        headers: { "content-type": "application/json", authorization: "Bearer " + token },
+      });
+      expect((await post({ query: "test" }, "other")).status).toBe(403);
+      for (const body of [{ query: " " }, { query: "x".repeat(257) }, { query: "test", userId: "else" }])
+        expect((await post(body, "local-test")).status).toBe(400);
+      expect(await (await post({ query: "test" }, "local-test")).json()).toEqual({ references: ["note"] });
+      expect(read).toHaveBeenCalledOnce();
+    } finally {
+      await closeMemoryHttpServer(server);
+    }
+  });
+});

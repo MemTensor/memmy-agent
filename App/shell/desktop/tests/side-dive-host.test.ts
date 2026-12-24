@@ -8,6 +8,28 @@ import { defaults } from "../src/main/side-dive/contract.js";
 import type { SideDiveHost as Host } from "../src/main/side-dive/host.js";
 
 describe("SideDive settings bridge", () => {
+  it("requires a stopped panel before changing mode and discards the previous session", async () => {
+    vi.doMock("electron", () => ({}));
+    try {
+      const { SideDiveHost } = await import("../src/main/side-dive/host.js");
+      const host = Object.assign(Object.create(SideDiveHost.prototype), {
+        version: 0, memoryMode: false, windows: { focus: vi.fn() }, runner: { state: { busy: true } },
+        start: vi.fn(async () => {}), hide: vi.fn(() => { host.windows = undefined; host.memoryMode = false; }),
+      });
+      await expect(host.open(true)).rejects.toThrow("side_dive_switch_busy");
+      expect(host.hide).not.toHaveBeenCalled();
+      expect(host.start).not.toHaveBeenCalled();
+      host.runner.state = {};
+      await host.open(true);
+      expect(host.hide).toHaveBeenCalledOnce();
+      expect(host.memoryMode).toBe(true);
+      host.windows = { focus: vi.fn() };
+      await host.open();
+      expect(host.hide).toHaveBeenCalledTimes(2);
+      expect(host.memoryMode).toBe(false);
+      expect(host.start).toHaveBeenCalledTimes(2);
+    } finally { vi.doUnmock("electron"); vi.resetModules(); }
+  });
   it("rechecks an interrupted live reader without replacing the panel or interrupting active work", async () => {
     vi.doMock("electron", () => ({}));
     try {

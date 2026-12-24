@@ -101,6 +101,8 @@ export interface MemoryClient {
   freezeScanSessions(source: string, sessionIds: string[], context?: MemoryRequestContext): Promise<{ batches: number }>;
 
   search(input: SearchInput, context?: MemoryRequestContext): Promise<SearchOutput>;
+  sideDiveRecall?(query: string, signal: AbortSignal): Promise<{ references: string[]; metrics?: Record<string, string | number> }>;
+  sideDivePrepare?(signal: AbortSignal): Promise<{ state: string; total: number; indexed: number; skipped: number; warmMs: number; restored?: number; persistent?: boolean }>;
   embeddingInference?(input: EmbeddingInferenceInput, options?: { signal?: AbortSignal }): Promise<EmbeddingInferenceOutput>;
   addMemory(input: AddMemoryInput, context?: MemoryRequestContext): Promise<AddMemoryOutput>;
   reconcileAgentSkills(input: AgentSkillReconcileInput, context?: MemoryRequestContext): Promise<AgentSkillReconcileOutput>;

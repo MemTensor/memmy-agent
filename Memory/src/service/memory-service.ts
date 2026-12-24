@@ -69,6 +69,9 @@ import {
 } from "../config/index.js";
 import { createMemoryLogger, memoryErrorFields } from "../logging/logger.js";
 import { createEmbedder } from "../model/embedder.js";
+import { recallSideDive, sideDiveText, type SideDiveMetrics } from "./retrieval/side-dive-recall.js";
+import { SideDiveIndex } from "./retrieval/side-dive-index.js";
+import { clearSideDiveCache, sideDiveCachePath } from "../storage/side-dive-vector-cache.js";
 import { createLlmClient } from "../model/llm.js";
 import {
   MemoryModelTaskRouter,
@@ -1061,6 +1064,7 @@ export class MemoryService {
 
   async stop(): Promise<void> {
     this.modelTasks.assertCanStop();
+    this.resetSideDiveIndex();
     const stopped = this.workerRunner.stop();
     if (this.stopping) return this.stopping;
     this.closing = true;
@@ -1560,6 +1564,10 @@ export class MemoryService {
     const l3FieldWasActive = this.l3FieldActive();
 
     this.config = nextConfig;
+    if (changed) {
+      this.resetSideDiveIndex();
+      if (this.sideDivePath && !requiresRestart) this.prepareSideDive();
+    }
     Atomics.store(this.maintenanceWriteEnabled, 0, Number(this.memoryAddEnabled()));
     if (!previousConfig.algorithm.enableMemoryAdd && this.memoryAddEnabled()) {
       this.startLegacyCaptureMigration();
@@ -2154,6 +2162,66 @@ export class MemoryService {
     sourceMemoryIds: string[];
   }> {
     return this.withModelTaskContext(() => this.sessionTurns.repairSuggestion(this.withTimeZone(input)), input.sessionId);
+  }
+
+  private sideDiveIndex?: SideDiveIndex;
+  private sideDivePath?: string;
+
+  startSideDiveIndex(directory: string) {
+    if (this.closing || this.repos.db.name === ":memory:") return;
+    const path = sideDiveCachePath(directory, this.repos.db.name, DEVICE_MEMORY_OWNER);
+    if (this.sideDivePath !== path) this.resetSideDiveIndex();
+    this.sideDivePath = path;
+    this.prepareSideDive();
+  }
+
+  private localSideDiveIndex() {
+    return this.sideDiveIndex ??= new SideDiveIndex(this.repos.memories, DEVICE_MEMORY_OWNER,
+      row => sideDiveText(row, DEVICE_MEMORY_OWNER, item => this.isMemoryReadyForRetrieval(item)), this.sideDivePath);
+  }
+
+  private resetSideDiveIndex() {
+    this.sideDiveIndex?.close();
+    this.sideDiveIndex = undefined;
+  }
+
+  private invalidateSideDive(id?: string) {
+    // Discard in-flight encodes and lookups before removing the derived vector.
+    this.resetSideDiveIndex();
+    if (!this.sideDivePath) return;
+    try {
+      clearSideDiveCache(this.sideDivePath, id);
+    } catch (error) {
+      serviceLogger.warn("index.clear_failed", { code: (error as NodeJS.ErrnoException).code });
+    }
+    this.prepareSideDive();
+  }
+
+  prepareSideDive() {
+    if (this.closing || !this.memorySearchEnabled()) return { state: "disabled", total: 0, indexed: 0, skipped: 0, warmMs: 0 };
+    return this.localSideDiveIndex().prepare();
+  }
+
+  async sideDiveRecall(query: string, signal?: AbortSignal): Promise<{ references: string[]; metrics?: SideDiveMetrics }> {
+    if (!this.memorySearchEnabled() || signal?.aborted) return { references: [] };
+    const config = this.config;
+    const start = performance.now();
+    const metrics: SideDiveMetrics = {};
+    const index = this.localSideDiveIndex();
+    return this.withForegroundRetrieval(async () => {
+      const references = await recallSideDive(query, {
+        index, metrics,
+        repos: this.repos,
+        userId: DEVICE_MEMORY_OWNER,
+        includeUserMemory: config.algorithm.enableUserMemoryRecall === true,
+        ready: row => this.isMemoryReadyForRetrieval(row),
+        signal,
+      });
+      metrics.totalMs = Math.round(performance.now() - start);
+      if (signal?.aborted || this.config !== config || this.sideDiveIndex !== index || !this.memorySearchEnabled())
+        return { references: [] };
+      return { references, metrics };
+    });
   }
 
   async search(request: InternalMemorySearchRequest): Promise<{
@@ -3169,6 +3237,7 @@ export class MemoryService {
     this.assertMemoryAddEnabled();
     const clearedAt = nowIso();
     const cleared = this.repos.clearAllMemoryData();
+    this.invalidateSideDive();
     this.panelBrowse?.clear();
     this.panelStats?.stop(); this.panelStats=undefined;
     this.panelOverviewStats?.stop(); this.panelOverviewStats=undefined;
@@ -3395,6 +3464,7 @@ export class MemoryService {
         () => this.deviceUserMemoryMatchesNamespace(userMemory, request.namespace!));
       const deleted = this.repos.userMemories.softDelete(userMemory.id, nowIso());
       if (!deleted) throw new MemoryServiceError("not_found", `user memory not found: ${id}`);
+      this.invalidateSideDive(id);
       const changeSeq = this.repos.runtime.appendChange({
         memoryId: deleted.id,
         kind: "user_memory",
@@ -3472,6 +3542,7 @@ export class MemoryService {
       if (!deleted) {
         throw new MemoryServiceError("not_found", `memory not found: ${id}`);
       }
+      this.invalidateSideDive(id);
       if (kind === "observed_activity") {
         this.retractExternalEvidenceSkills(deleted.id, at);
         const origin = memory.properties.internal_info.external_evidence;

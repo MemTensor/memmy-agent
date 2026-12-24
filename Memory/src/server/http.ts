@@ -94,6 +94,8 @@ export const API_ROUTES = [
   "POST /api/v1/turns/:turnId/complete",
   "POST /api/v1/source-turns/complete",
   "POST /api/v1/memory/search",
+  "POST /api/v1/memory/side-dive/recall",
+  "POST /api/v1/memory/side-dive/prepare",
   "POST /api/v1/models/embedding/infer",
   "GET /api/v1/memory/recalls/:queryId",
   "POST /api/v1/memory/add",
@@ -172,6 +174,8 @@ interface AuthPrincipal {
 }
 
 interface AutoWorkerDrain {
+  reserveSideDive(): void;
+  backgroundDelayMs(): number;
   start(): void;
   afterHealthCheck(): void;
   schedule(): void;
@@ -200,6 +204,7 @@ export function createMemoryHttpServer(options: MemoryHttpServerOptions): Server
   });
   const agentSources = options.agentSourceExecutor ?? createAgentSourceExecutor({
     service: options.service,
+    backgroundDelayMs: autoWorker.backgroundDelayMs,
     configPath: options.configPath,
     legacyDatabasePath: process.env.MEMMY_APP_DATABASE,
     scheduleWorker: autoWorker.schedule,
@@ -436,6 +441,10 @@ function createAutoWorkerDrain(
   const maxCycles = 40;
   const workerBatchSize = 4;
   const admissionAbort = new AbortController();
+  // Only the opt-in panel polls /prepare (every 2s). A renewable deadline
+  // survives a missed heartbeat and expires even if Desktop crashes.
+  let sideDiveUntil = 0;
+  const backgroundDelayMs = () => Math.max(0, Math.ceil(sideDiveUntil - performance.now()));
 
   // Manual runs, scan handoffs and the automatic worker must all see the same
   // recovery result before any of them can claim a lease from this database.
@@ -474,9 +483,13 @@ function createAutoWorkerDrain(
       do {
         requested = false;
         for (let cycle = 0; cycle < maxCycles && !disposed; cycle += 1) {
+          if (backgroundDelayMs()) {
+            continueSoon = true;
+            break;
+          }
           const result = await service.runWorkerOnce(workerBatchSize, {
             priorityCohortOnly: true
-          }, { continuous: true, signal: admissionAbort.signal, onYieldToPendingRequests: () => {
+          }, { continuous: true, signal: admissionAbort.signal, shouldYield: () => backgroundDelayMs() > 0, onYieldToPendingRequests: () => {
             // Keep an automatic continuation behind the accepted manual work.
             // Awaiting the shared scheduler provides the wake-up; polling zero
             // results would either lose the tail or spin while manual work runs.
@@ -500,11 +513,14 @@ function createAutoWorkerDrain(
         return;
       }
       if (requested || continueSoon) {
+        if (scheduledTimer) clearTimeout(scheduledTimer);
+        scheduled = true;
         scheduledTimer = setTimeout(() => {
           scheduledTimer = undefined;
+          scheduled = false;
           requested = true;
           void drain();
-        }, 0);
+        }, backgroundDelayMs());
       } else {
         scheduleNextDueJob();
       }
@@ -578,6 +594,11 @@ function createAutoWorkerDrain(
   });
 
   return {
+    backgroundDelayMs,
+    reserveSideDive() {
+      if (!backgroundDelayMs()) workerLogger.info("side_dive.background_deferred", { graceMs: 8000 });
+      sideDiveUntil = performance.now() + 8000;
+    },
     start(): void {
       if (disposed || startupReleased || startupTimer) {
         return;
@@ -940,6 +961,23 @@ async function routeRequest(
     );
     scheduleAutoWorkerForEvolution(result, autoWorker);
     return publicCompleteTurnResponse(result);
+  }
+
+  if (method === "POST" && (path === "/api/v1/memory/side-dive/recall" || path === "/api/v1/memory/side-dive/prepare")) {
+    requireMemoryRead(principal);
+    if (principal.kind !== "local") throw new MemoryServiceError("forbidden", "SideDive requires the local service token");
+    if (path.endsWith("/prepare")) {
+      const status = service.prepareSideDive();
+      if (status.state !== "disabled") autoWorker.reserveSideDive();
+      return status;
+    }
+    if (!body || typeof body !== "object" || !("query" in body) || typeof body.query !== "string" ||
+        Object.keys(body).length !== 1 || body.query.trim().length < 2 || body.query.length > 256 ||
+        /[\u0000-\u001f]/.test(body.query)) {
+      throw new MemoryServiceError("invalid_argument", "Expected one short SideDive query");
+    }
+    autoWorker.reserveSideDive();
+    return service.sideDiveRecall(body.query.trim(), signal);
   }
 
   if (method === "POST" && path === "/api/v1/memory/search") {

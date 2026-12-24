@@ -34,6 +34,7 @@ export function SideDivePage({ bridge }: { bridge: MemmySideDiveBridge }) {
   const [pending, setPending] = useState<SideDiveSelection["source"]>();
   const [issue, setIssue] = useState<SideDiveSetupError>();
   const [requested, setRequested] = useState<Permission>();
+  const [memoryOpen, setMemoryOpen] = useState(false);
   const version = useRef(0);
   const cloud = useRef(pendingSideDiveCloud());
   const settingsReady = useCallback(() => {
@@ -140,6 +141,7 @@ export function SideDivePage({ bridge }: { bridge: MemmySideDiveBridge }) {
   }, [bridge, load]);
 
   const switchModel = () => {
+    setMemoryOpen(false);
     setIssue(undefined);
     setRequested(undefined);
     go("model");
@@ -158,7 +160,8 @@ export function SideDivePage({ bridge }: { bridge: MemmySideDiveBridge }) {
           bridge={bridge}
           setup={setup}
           switchModel={switchModel}
-          permissions={(key) => {
+          permissions={(key, memory = false) => {
+            setMemoryOpen(memory);
             setRequested(key);
             go("permissions");
           }}
@@ -210,6 +213,7 @@ export function SideDivePage({ bridge }: { bridge: MemmySideDiveBridge }) {
         <PermissionDialog
           bridge={bridge}
           requested={requested}
+          memoryOpen={memoryOpen && setup.source === "codex"}
           firstOpen={!hasVisitedSideDive(state.account.userId)}
           done={() => {
             settingsReady();

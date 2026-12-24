@@ -3,6 +3,31 @@ import type { MemoryClient } from "../../adapters/outbound/memory-client/index.j
 import { createSideDiveMemory, withMemoryInvalidation } from "../side-dive-memory.js";
 
 const lifetime = () => new AbortController().signal;
+it("forwards preparation and local metrics separately from tool results", async () => {
+  const client = api();
+  const status = { state: "ready", total: 3, indexed: 3, skipped: 0, warmMs: 40 };
+  const sideDivePrepare = vi.fn(async () => status);
+  const sideDiveRecall = vi.fn(async () => ({ references: ["note"], metrics: { scored: 2 } }));
+  const { port } = createSideDiveMemory({ ...client, sideDivePrepare, sideDiveRecall });
+  const report = vi.fn();
+  await expect(port.realtime!.prepare!(lifetime())).resolves.toEqual(status);
+  await expect(port.realtime!.recall("demo", lifetime(), report)).resolves.toEqual(["note"]);
+  expect(report).toHaveBeenCalledWith({ scored: 2 });
+  expect(client.search).not.toHaveBeenCalled();
+});
+it("uses only the realtime reader and drops a result invalidated during a lookup", async () => {
+  const client = api();
+  const sideDiveRecall = vi.fn(async () => ({ references: ["test reference"] }));
+  const { port, invalidate } = createSideDiveMemory({ ...client, sideDiveRecall });
+  await expect(port.realtime!.recall("  ", lifetime())).resolves.toEqual([]);
+  await expect(port.realtime!.recall("兰亭", lifetime())).resolves.toEqual(["test reference"]);
+  const stale = port.realtime!.recall("河谷", lifetime());
+  invalidate();
+  await expect(stale).resolves.toEqual([]);
+  expect(sideDiveRecall).toHaveBeenCalledTimes(2);
+  expect(client.search).not.toHaveBeenCalled();
+  expect(client.addMemory).not.toHaveBeenCalled();
+});
 type Hit = { id: string; memoryLayer: string; kind: string; snippet: string; status?: string; tags?: string[] };
 function api(hits: Hit[] = [], selected: string[] = []) {
   const search = vi.fn(async () => ({

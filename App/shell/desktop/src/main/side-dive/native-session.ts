@@ -15,6 +15,7 @@ import { sameVideoDesktop } from "./desktop-picture.js";
 import { NativeCommands, oldestCaptureAgeMs } from "./native-commands.js";
 import { NativeContext, type NativeContextStream } from "./native-context.js";
 import { NativePeer } from "./native-peer.js";
+import { RealtimeMemory, recallQuery, type RealtimeMemoryPort } from "./realtime-memory.js";
 import { NativeVoiceWork } from "./native-work.js";
 import { VoiceLink, type SpeechBreak } from "./voice-link.js";
 import { shortEndpointMs } from "./voice-buffer.js";
@@ -110,6 +111,8 @@ class NativeChannel {
   private socket?: WebSocket;
   private ready = false;
   private openApp = false;
+  private readonly recall?: RealtimeMemory;
+  private recallEnabled = false;
   private disconnected = false;
   private admitted = false;
   private continuing = false;
@@ -151,8 +154,10 @@ class NativeChannel {
       failed(error: unknown, interrupted?: SpeechBreak): void;
       renew(): void;
     },
+    memory?: RealtimeMemoryPort,
   ) {
     this.peer = make();
+    if (memory && connection.negotiate) this.recall = new RealtimeMemory(memory, this.life.signal);
   }
   private check() {
     if (this.failure) throw this.failure;
@@ -188,6 +193,7 @@ class NativeChannel {
   }
   close(error?: unknown) {
     if (this.life.signal.aborted) return;
+    this.recall?.trace(error ? "peer_error" : "peer_closed");
     // Pending computer actions say nothing about lost speech. The new
     // peer restores the committed conversation and can ask for context
     // itself. Prompt locally only when microphone audio was cut off.
@@ -231,7 +237,11 @@ class NativeChannel {
           await this.peer.history(packet);
         } else await this.peer.send(packet);
       }, error => this.close(error));
-      if (readMemory) stream.offer.readMemory = readMemory;
+      if (this.recall) {
+        stream.offer.realtimeMemory = true;
+        this.recall.trace("registering");
+      }
+      else if (readMemory) stream.offer.readMemory = readMemory;
       const answer = await this.connection.negotiate(sdp, signal, stream.offer);
       this.check();
       this.sessionID = answer.sessionID;
@@ -301,6 +311,8 @@ class NativeChannel {
   async append(request: Request, signal: AbortSignal) {
     this.check();
     if (!this.ready || this.paused || this.pendingText) throw new ModelError("connection");
+    this.recall?.reset();
+    this.recall?.trace("typing");
     this.active = true;
     this.betweenTurns = false;
     // Publish actual pixels before asking for coordinates. The channel
@@ -318,6 +330,7 @@ class NativeChannel {
       submission_id: request.submissionID,
       text: instructions ? instructions + "\n" + request.instruction : request.instruction,
     });
+    this.recall?.trace("input_sent");
   }
   // The background sampler and the action loop share a video track.
   // Never let an older JPEG finish decoding over a more recent picture.
@@ -369,7 +382,12 @@ class NativeChannel {
     if (this.paused || !this.voice || !pcm.length || pcm.length % 2) return;
     // false leaves this packet on the lease, before any onset processing.
     if (this.pendingAudioBytes + pcm.length > audioBudgetBytes) return false;
+    const speaking = this.onset.active;
     this.onset.sample(pcm, false);
+    if (!speaking && this.onset.active) {
+      this.recall?.reset();
+      this.recall?.trace("voice");
+    }
     if (this.onset.quiet >= shortEndpointMs) {
       this.onset.reset();
       if (this.takeover) this.takeover = "quiet";
@@ -433,7 +451,9 @@ class NativeChannel {
             }
           }
           this.openApp = Array.isArray(packet.session.tools) && packet.session.tools.includes("open_app");
-          sideDiveDiagnostic("native.capabilities", { openApp: this.openApp });
+          this.recallEnabled = !!this.recall && Array.isArray(packet.session.tools) && packet.session.tools.includes("recall_memory");
+          this.recall?.trace(this.recallEnabled ? "registered" : "tool_unavailable");
+          sideDiveDiagnostic("native.capabilities", { openApp: this.openApp, recall: this.recallEnabled });
           this.ready = true;
           break;
         case "memory.update":
@@ -468,12 +488,33 @@ class NativeChannel {
           throw new ModelError("connection");
         case "input.accepted":
           if (this.pendingText && packet.client_event_id === this.pendingText) {
+            this.recall?.trace("input_accepted");
             this.admitted = true;
             this.pendingText = undefined;
           }
           break;
         case "tool.call": {
           if (!this.ready || !this.last) throw new ModelError("format");
+          if (packet.name === "recall_memory" && this.recallEnabled && this.recall) {
+            const reason = this.commands!.reserveTool(packet.call_id,
+              this.inputAllowed && !this.betweenTurns && !this.pendingText && !this.paused);
+            if (reason === "duplicate") { this.recall.trace("duplicate", { call: packet.call_id }); break; }
+            const query = recallQuery(packet.arguments);
+            if (reason || !query) {
+              this.recall.trace("rejected", { call: packet.call_id, reason: reason ?? "invalid_arguments" });
+              await this.toolResult(packet.call_id, false, reason ?? "invalid_arguments");
+              break;
+            }
+            // Leave the media pump free to observe corrections and disconnects.
+            void this.recall.lookup(query, async historicalReference => {
+              if (!this.connected || !this.connection.current() || this.voice?.current() === false) return false as const;
+              await this.peer.send({
+                type: "tool.result.submit", event_id: randomUUID(), call_id: packet.call_id,
+                status: "succeeded", output: JSON.stringify({ historicalReference }),
+              });
+            }, packet.call_id).catch(error => this.close(error));
+            break;
+          }
           const reason = this.commands!.acceptTool(packet, this.last, this.inputAllowed, this.openApp);
           if (reason) {
             if (reason !== "duplicate") await this.toolResult(packet.call_id, false, reason);
@@ -493,6 +534,7 @@ class NativeChannel {
             sideDiveDiagnostic("native.before_input", { count: ids.length, batch: packet.batch_seq });
             break;
           }
+          this.recall?.trace("first_action");
           let declined: ReturnType<NativeCommands["accept"]>, finished: string | undefined;
           try {
             const finishTask = this.voice && !this.offered ? (id: string) => { finished = id; } : undefined;
@@ -513,7 +555,11 @@ class NativeChannel {
             // The service can finish one task after it already received
             // speech for the next. A task boundary is not microphone revocation.
             await this.results([finished], true);
-            if (!this.onset.active && !this.onset.rising) this.betweenTurns = true;
+            this.recall?.trace("task_finished");
+            if (!this.onset.active && !this.onset.rising) {
+              this.betweenTurns = true;
+              this.recall?.reset();
+            }
             // A typed submission can share the listening peer. Its only
             // response may be a stop, without a command to wake next().
             if (this.active && !this.notifying) this.received++;
@@ -639,6 +685,7 @@ class NativeChannel {
     return this.commands!.discardFollowing(entry, fresh);
   }
   private revokeInput() {
+    this.recall?.reset();
     this.continuing = false;
     this.voice?.work.clear();
     this.admitted = false;
@@ -829,6 +876,7 @@ export class NativeSession {
     private sample: Sample,
     private make: () => Peer = () => new NativePeer(),
     private memory?: import("./memory.js").SideDiveMemory,
+    private realtimeMemory?: RealtimeMemoryPort,
   ) {
     this.context = new NativeContext(memory);
   }
@@ -896,7 +944,7 @@ export class NativeSession {
                 renew();
               }),
               dispatch: life => runner.acceptNativeCommands(this, life),
-            });
+            }, this.realtimeMemory);
             await channel.start(view);
           },
           push: chunk => channel?.audio(chunk),
@@ -951,7 +999,7 @@ export class NativeSession {
       } else {
         // A drained or retired microphone never becomes a typed request.
         if (!request.instruction.trim()) throw new ModelError("format");
-        const channel = (this.active = new NativeChannel(this.connection, this.sample, this.make, this.context));
+        const channel = (this.active = new NativeChannel(this.connection, this.sample, this.make, this.context, undefined, this.realtimeMemory));
         const abort = () => channel.close();
         signal.addEventListener("abort", abort, { once: true });
         try {

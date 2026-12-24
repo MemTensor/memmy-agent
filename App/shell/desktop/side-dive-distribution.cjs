@@ -14,6 +14,12 @@ const required = [
   "main/permission-guide/marker.js",
   "main/permission-guide/memmy.png",
   "main/side-dive/native-session.js",
+  "main/side-dive/memory-debug.js",
+  "main/side-dive/memory-trace.js",
+  "main/side-dive/rotating-log-file.js",
+  "main/side-dive/realtime-memory.js",
+  "main/side-dive-memory.html",
+  "preload/side-dive-memory.cjs",
   "main/side-dive-memmy/codex.js",
   "main/side-dive-memmy/models.js",
   "main/side-dive-memmy/speech.js",
@@ -54,7 +60,6 @@ function verify(entries, read) {
   }
   for (const path of [
     "dist/main/side-dive/dev-microphone.js",
-    "dist/main/side-dive/rotating-log-file.js",
     "dist/.sidedive.tsbuildinfo",
   ]) {
     if (entries(path)) throw Error("Unexpected SideDive development file " + path);
@@ -69,9 +74,8 @@ async function stripSideDive({ packager }) {
   for (const [key, lines] of Object.entries(replacements)) {
     writeFileSync(join(dist, "main", key + ".js"), lines.join("\n") + "\n");
   }
-  for (const key of ["dev-microphone", "rotating-log-file"]) {
-    rmSync(join(dist, "main/side-dive/" + key + ".js"), { force: true });
-  }
+  // Memory diagnostics use the bounded writer. Voice diagnostics and developer recording stay stripped.
+  rmSync(join(dist, "main/side-dive/dev-microphone.js"), { force: true });
   rmSync(join(dist, ".sidedive.tsbuildinfo"), { force: true });
   verify(
     (file) => existsSync(join(appDir, file)),

@@ -19,6 +19,8 @@ type Parts = { id: string; count: number; size: number; buffers: Buffer[] };
 type Write = (packet: Message | Buffer) => Promise<void>;
 
 export type NativeBootstrap = {
+  /** Opt-in for this connection only. Never persisted in history. */
+  realtimeMemory?: boolean;
   /** Read once at offer serialization. Never persisted in a state snapshot. */
   readMemory?(): string | undefined;
   history: {

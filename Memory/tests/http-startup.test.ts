@@ -17,6 +17,34 @@ afterEach(async () => {
 });
 
 describe("Memory HTTP startup", () => {
+  it("defers automatic worker claims across SideDive heartbeats and resumes after the last one expires", async () => {
+    const service = stubService(() => undefined);
+    service.prepareSideDive = () => ({ state: "ready", total: 0, indexed: 0, skipped: 0, warmMs: 0, restored: 0, persistent: true });
+    const run = vi.spyOn(service, "runWorkerOnce");
+    const capture = vi.spyOn(service, "setCapturePendingListener");
+    const server = createMemoryHttpServer({ service, auth: { localServiceToken: "test" }, workerStartupFallbackMs: 60000 });
+    const base = await listen(server);
+    const pulse = async () => {
+      const reply = await fetch(base + "/api/v1/memory/side-dive/prepare",
+        { method: "POST", headers: { authorization: "Bearer test", "content-type": "application/json" }, body: "{}" });
+      expect(await reply.json()).toMatchObject({ state: "ready" });
+    };
+    vi.useFakeTimers({ toFake: ["setTimeout", "clearTimeout", "performance"] });
+    try {
+      await pulse();
+      capture.mock.calls[0]![0]!();
+      await vi.advanceTimersByTimeAsync(5000);
+      await pulse();
+      await vi.advanceTimersByTimeAsync(7999);
+      expect(run).not.toHaveBeenCalled();
+      await vi.advanceTimersByTimeAsync(1);
+      expect(run).toHaveBeenCalledOnce();
+    } finally {
+      vi.useRealTimers();
+      await closeMemoryHttpServer(server);
+    }
+  });
+
   it("waits for an active worker and Agent source cleanup before completing shutdown", async () => {
     let finishWorker!: () => void;
     let finishSources!: () => void;

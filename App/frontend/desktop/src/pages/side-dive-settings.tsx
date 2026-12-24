@@ -1,6 +1,6 @@
 import { useTranslation } from "../i18n/use-translation.js";
 import { useEffect, useState, type KeyboardEvent, type ReactNode } from "react";
-import { Box, Check, NotebookPen, Shield, SlidersHorizontal, X, type LucideIcon } from "lucide-react";
+import { Box, Brain, Check, NotebookPen, Shield, SlidersHorizontal, X, type LucideIcon } from "lucide-react";
 import {
   hasRequiredSideDivePermissions,
   type MemmySideDiveBridge,
@@ -71,7 +71,7 @@ export function SideDiveSettingsView({
   bridge: MemmySideDiveBridge;
   setup: SideDiveSetup;
   switchModel: () => void;
-  permissions: (key?: Permission) => void;
+  permissions: (key?: Permission, memory?: boolean) => void;
   missing: () => void;
   active: boolean;
   onReady: () => void;
@@ -172,7 +172,7 @@ export function SideDiveSettingsView({
       setManagingControl(false);
     }
   }
-  async function open() {
+  async function open(memory = false) {
     if (pending) return;
     setPending(true);
     feedback("");
@@ -180,16 +180,21 @@ export function SideDiveSettingsView({
       const status = await bridge.permissions();
       setGrants(status);
       if (!hasRequiredSideDivePermissions(status)) {
-        permissions();
+        permissions(undefined, memory);
         return;
       }
       try {
-        await bridge.open();
-      } catch {
+        if (memory) await bridge.open("memory");
+        else await bridge.open();
+      } catch (error) {
+        if (error instanceof Error && error.message.includes("side_dive_switch_busy")) {
+          feedback(t("sideDive.settings.switchBusy"));
+          return;
+        }
         const latest = await bridge.permissions();
         setGrants(latest);
         if (!hasRequiredSideDivePermissions(latest) || latest.captureStatus === "unavailable") {
-          permissions();
+          permissions(undefined, memory);
           return;
         }
         feedback(t("sideDive.settings.openError"));
@@ -237,9 +242,18 @@ export function SideDiveSettingsView({
           </h1>
           <p>{t("sideDive.settings.intro")}</p>
         </div>
-        <Button variant="primary" size="sm" disabled={pending || !value} onClick={() => void open()}>
-          {t("sideDive.settings.open")}
-        </Button>
+        <div className="sd-launch">
+          <Button variant="primary" size="sm" disabled={pending || !value} onClick={() => void open()}>
+            {t("sideDive.settings.open")}
+          </Button>
+          {setup.source === "codex" && (
+            <Button variant="secondary" size="sm" className="sd-memory-launch" disabled={pending || !value}
+              title={t("sideDive.settings.memoryHint")} onClick={() => void open(true)}>
+              <Brain size={14} aria-hidden />
+              {t("sideDive.settings.openMemory")}
+            </Button>
+          )}
+        </div>
       </div>
       {message && (
         <p role="alert" className="sd-error">

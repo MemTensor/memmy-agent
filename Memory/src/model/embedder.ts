@@ -42,7 +42,7 @@ interface CohereEmbeddingResponse {
   };
 }
 
-type FeatureExtractor = (text: string, options?: Record<string, unknown>) => Promise<{ data?: ArrayLike<number> | Iterable<number> }>;
+type FeatureExtractor = (text: string | string[], options?: Record<string, unknown>) => Promise<{ data?: ArrayLike<number> | Iterable<number> }>;
 type PipelineFn = (task: string, model: string, options?: Record<string, unknown>) => Promise<unknown>;
 interface TransformersModule {
   env: {
@@ -56,6 +56,27 @@ interface TransformersModule {
 
 const DEFAULT_LOCAL_EMBEDDING_MODEL = "Xenova/all-MiniLM-L6-v2";
 const EMBEDDED_EMBEDDING_MODEL_ROOT = "embedding-models";
+
+// SideDive must never fall through to a BYOK endpoint or download a model
+// on the live path. Share the bundled extractor, not the general query cache.
+export const sideDiveEmbedding = { provider: "local", model: DEFAULT_LOCAL_EMBEDDING_MODEL } as const;
+
+export async function embedSideDiveQuery(text: string): Promise<number[] | undefined> {
+  if (!resolveEmbeddedEmbeddingModelRoot(sideDiveEmbedding.model)) return;
+  const extract = await ensureLocalExtractor(sideDiveEmbedding.model);
+  const result = await extract(text, { pooling: "mean", normalize: true });
+  if (result.data) return Array.from(result.data);
+}
+
+/** Only use the bundled Q8 model. Keep these vectors out of the user's configured embedding space. */
+export async function embedSideDivePassages(texts: string[]): Promise<Float32Array[]> {
+  if (!texts.length || !resolveEmbeddedEmbeddingModelRoot(sideDiveEmbedding.model)) return [];
+  const extract = await ensureLocalExtractor(sideDiveEmbedding.model);
+  const result = await extract(texts, { pooling: "mean", normalize: true });
+  const values = result.data && Float32Array.from(Array.from(result.data));
+  if (!values || values.length !== texts.length * 384 || !values.every(Number.isFinite)) return [];
+  return texts.map((_, i) => values.slice(i * 384, (i + 1) * 384));
+}
 
 let localExtractorPromise: Promise<FeatureExtractor> | null = null;
 let localExtractorModel: string | null = null;

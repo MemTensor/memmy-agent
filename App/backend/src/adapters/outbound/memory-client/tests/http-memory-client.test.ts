@@ -110,6 +110,21 @@ describe("HttpMemoryClient", () => {
       requestId: expect.stringMatching(/^[0-9a-f-]{36}$/), adapterId: "agent-source:codex", source: "codex", sessionIds: ["s-1", "s-2"]
     });
   });
+  it("uses the dedicated SideDive endpoint and rejects oversized references without retries", async () => {
+    const calls: string[] = [];
+    const client = createHttpMemoryClient({ baseUrl: "http://memory.test", token: "fixture-token", timeoutMs: 500, maxRetries: 2 }, {
+      fetchImpl: (async (url, init) => {
+        calls.push(String(url));
+        expect(init?.method).toBe("POST");
+        expect(JSON.parse(String(init?.body))).toEqual({ query: "project" });
+        return Response.json({ references: ["x".repeat(calls.length === 1 ? 1024 : 1025)] });
+      }) as typeof fetch
+    });
+    const signal = new AbortController().signal;
+    expect(await client.sideDiveRecall!("project", signal)).toEqual({ references: ["x".repeat(1024)] });
+    await expect(client.sideDiveRecall!("project", signal)).rejects.toThrow();
+    expect(calls).toEqual(Array(2).fill("http://memory.test/api/v1/memory/side-dive/recall"));
+  });
   it("only defines path templates for the final memory HTTP APIs", () => {
     expect(Object.values(MEMORY_LAYER_PATHS)).toEqual([
       "/api/v1/agent-sources/:sourceId/connection-state",
@@ -131,6 +146,8 @@ describe("HttpMemoryClient", () => {
       "/api/v1/source-turns/complete",
       "/api/v1/l3/scan-sessions/freeze",
       "/api/v1/memory/search",
+      "/api/v1/memory/side-dive/recall",
+      "/api/v1/memory/side-dive/prepare",
       "/api/v1/models/embedding/infer",
       "/api/v1/memory/add",
       "/api/v1/agent-skills/reconcile",

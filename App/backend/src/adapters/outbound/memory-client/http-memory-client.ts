@@ -284,6 +284,21 @@ export function createHttpMemoryClient(
       return request("POST", "search", SearchOutputSchema, { body: input, context });
     },
 
+    async sideDiveRecall(query, signal) {
+      return request("POST", "sideDiveRecall", z.object({
+        references: z.array(z.string().trim().min(1).max(1024)).max(2),
+        metrics: z.record(z.string(), z.union([z.number(), z.string().max(64)])).optional()
+      }), { body: { query }, signal, timeoutMs: 450, maxRetries: 0 });
+    },
+
+    async sideDivePrepare(signal) {
+      return request("POST", "sideDivePrepare", z.object({
+        state: z.enum(["loading", "indexing", "ready", "disabled", "unavailable"]),
+        total: z.number(), indexed: z.number(), skipped: z.number(), warmMs: z.number(),
+        restored: z.number().optional(), persistent: z.boolean().optional()
+      }), { body: {}, signal, timeoutMs: 1400, maxRetries: 0 });
+    },
+
     async embeddingInference(input, options) {
       return request("POST", "embeddingInference", EmbeddingInferenceOutputSchema, {
         body: input,

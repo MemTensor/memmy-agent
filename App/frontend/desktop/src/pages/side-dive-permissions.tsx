@@ -112,6 +112,7 @@ export function PermissionDialog({
   switchModel,
   requested,
   firstOpen = false,
+  memoryOpen = false,
   review = false,
 }: {
   bridge: MemmySideDiveBridge;
@@ -119,6 +120,7 @@ export function PermissionDialog({
   done: () => void;
   switchModel: () => void;
   firstOpen?: boolean;
+  memoryOpen?: boolean;
   review?: boolean;
   requested?: Permission;
 }) {
@@ -169,7 +171,7 @@ export function PermissionDialog({
       if (generation !== version.current) return;
       if (result.ok) {
         failure = "open";
-        await bridge.open(firstOpen ? "first-use" : undefined);
+        await bridge.open(memoryOpen ? "memory" : firstOpen ? "first-use" : undefined);
         if (generation !== version.current) return;
         finished.current = true;
         rememberSideDiveRestart();
@@ -196,7 +198,7 @@ export function PermissionDialog({
         setChecking(false);
       }
     }
-  }, [bridge, firstOpen]);
+  }, [bridge, firstOpen, memoryOpen]);
 
   useEffect(() => {
     void check();

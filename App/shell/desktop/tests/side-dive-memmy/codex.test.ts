@@ -116,6 +116,21 @@ done
     }, request, offer);
     expect(request).toHaveBeenCalledTimes(2);
   });
+  it("advertises recall only on opted-in peers, without serializing legacy context or the flag", async () => {
+    for (const realtimeMemory of [false, true]) {
+      const { offer } = new NativeContext().open(async () => {}, vi.fn());
+      offer.realtimeMemory = realtimeMemory;
+      offer.readMemory = () => "legacy";
+      await exchange(sdp, grant, signal(), async (_, init) => {
+        const { session } = JSON.parse(String(init?.body));
+        expect(session.tools.map((tool: { name: string }) => tool.name)).toEqual(
+          realtimeMemory ? ["open_app", "recall_memory"] : ["open_app"]);
+        expect(session.context).toBe(realtimeMemory ? undefined : "legacy");
+        expect(session).not.toHaveProperty("realtimeMemory");
+        return Response.json({ transport: { type: "webrtc", sdp }, session: { id: "peer" } });
+      }, offer);
+    }
+  });
   it("renews once only on unauthorized and stops on account changes", async () => {
     const request = vi
       .fn()

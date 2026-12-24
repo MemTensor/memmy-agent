@@ -2051,6 +2051,51 @@ export class MemoryRepository {
     return this.searchLikeIds(terms, filter, limit, true, "pattern", false, excludeImportedSkills, useIndex, grams, values);
   }
 
+  sideDiveIndexRows(owner: string) {
+    return recallSnapshot(this.db, () => this.db.prepare(`SELECT memories.id,version,updated_at FROM memories
+      WHERE user_id=? AND status='activated' AND deleted_at IS NULL AND visibility!='session'
+        AND memory_layer IN ('L1','L2')${recallExclusions(this.db)}
+      ORDER BY updated_at DESC,id LIMIT 52000`).all(owner) as { id: string; version: number; updated_at: string }[]);
+  }
+
+  // A single recency limit on an OR query lets a common word crowd out
+  // every older project name. Bound each posting list independently.
+  searchSideDiveGrams(terms: string[], filter: MemoryFilter, limit: number): MemorySearchIdHit[] {
+    const indexed = supportsSlimFilter(filter) ? indexedGramRead(this.db, undefined, table => {
+      if (!table) return;
+      const read = this.db.prepare(`SELECT rowid FROM ${table} WHERE ${table} MATCH ? ORDER BY rowid DESC LIMIT 64`).pluck();
+      const scores = new Map<number, number>();
+      for (const term of terms.slice(0, 48)) {
+        const match = bigramMatch([term], table);
+        if (!match) return;
+        const ids = read.all(match) as number[];
+        const weight = 1 / Math.sqrt(1 + ids.length);
+        for (const id of ids) scores.set(id, (scores.get(id) ?? 0) + weight);
+      }
+      const ranked = [...scores.keys()].sort((a, b) => scores.get(b)! - scores.get(a)! || b - a);
+      if (!ranked.length) return [];
+      const built = buildMemoryWhere(filter, this.db, true);
+      const rows = this.db.prepare(`SELECT memories.id, memories.docid
+        FROM json_each(?) AS hits CROSS JOIN recall_meta_v1 AS memories ON memories.docid = hits.value
+        WHERE ${built.where}${recallExclusions(this.db, "memories.id", true)}
+        ORDER BY hits.key LIMIT ?`).all(JSON.stringify(ranked), ...built.params, limit) as { id: string; docid: number }[];
+      return rows.map(row => ({ id: row.id, score: scores.get(row.docid)!, channel: "pattern" as const }));
+    }) : undefined;
+    return indexed ?? this.searchPatternIds(terms, filter, limit).map(hit => ({ ...hit, score: 0 }));
+  }
+
+  // Seek by the shortlisted memory IDs. A recency-ordered scan with an IN
+  // filter can walk the entire vector table to find a single old record.
+  rerankSideDiveTraces(ids: string[], query: number[], identity: EmbeddingIdentity): MemorySearchIdHit[] {
+    return recallSnapshot(this.db, () => {
+      const candidates = this.db.prepare(`SELECT v.id, v.memory_id AS memoryId, v.embedding_dim AS embeddingDim
+        FROM json_each(?) AS shortlist CROSS JOIN memory_vector_entries AS v ON v.memory_id = shortlist.value
+        WHERE v.vector_field = 'vec_summary' AND v.embedding_dim = ? AND v.embedding_provider = ? AND v.embedding_model = ?`)
+        .all(JSON.stringify(ids), query.length, identity.provider, identity.model) as VectorSearchCandidate[];
+      return this.vectors.search(query, candidates, ids.length).map(hit => ({ ...hit, channel: "vec_summary" }));
+    });
+  }
+
   searchImportedSkillBodyIds(terms: string[], filter: MemoryFilter = {}, limit = 20): MemorySearchIdHit[] {
     return this.searchLikeIds(terms, { ...filter, memoryLayer: "Skill" }, limit, false, "pattern", true);
   }

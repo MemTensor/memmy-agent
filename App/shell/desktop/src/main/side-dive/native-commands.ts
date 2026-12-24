@@ -236,16 +236,20 @@ export class NativeCommands {
     }
     this.fragment = this.complete ? undefined : origin;
   }
-  // Function calls have their own IDs and no batch_seq. They share the
-  // same delivery queue and input boundary as the operator's gestures.
-  acceptTool(packet: { call_id: string; name: unknown; arguments: unknown; input_video_capture_ntp_ms?: unknown },
-    view: DesktopObservation, admitted: boolean, openApp: boolean) {
-    const id = packet.call_id;
+  // Read-only calls and desktop actions share a call ID space, but only
+  // actions belong in the ordered gesture queue.
+  reserveTool(id: unknown, admitted: boolean) {
     if (typeof id !== "string" || !id || id.length > 256) throw new ModelError("format");
     if (this.calls.has(id)) return "duplicate";
     if (this.calls.size >= 8192 || this.pending.length >= 256) throw new ModelError("size");
     this.calls.add(id);
     if (!admitted) return "before_input";
+  }
+  acceptTool(packet: { call_id: string; name: unknown; arguments: unknown; input_video_capture_ntp_ms?: unknown },
+    view: DesktopObservation, admitted: boolean, openApp: boolean) {
+    const id = packet.call_id;
+    const reason = this.reserveTool(id, admitted);
+    if (reason) return reason;
     if (!openApp || packet.name !== "open_app") return "unsupported_tool";
     if (this.ended || !this.complete) return "unfinished_gesture";
     const now = Date.now();

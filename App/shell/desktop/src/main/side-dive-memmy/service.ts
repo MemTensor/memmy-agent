@@ -137,6 +137,7 @@ export class MemmySideDive {
     });
     this.host = new SideDiveHost({
       memory: () => this.memory,
+      realtimeMemory: () => this.active?.source === "codex" ? this.options.backend.memory?.realtime : undefined,
       userData: options.userData,
       binary: options.binary ?? "",
       hostWindow: options.hostWindow,
