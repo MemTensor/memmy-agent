@@ -1,6 +1,7 @@
 import type { DesktopSpeechService, SpeechClientEvent } from "../speech-session.js";
 import type { DuplexAudioInput, DuplexFailure, ListeningFailure, SpeechInput } from "./live-input.js";
 import type { SideDiveSession } from "./session.js";
+import type { CloudMicrophone } from "./cloud-microphone.js";
 import { VoiceActivity } from "../model-platform/voice-energy.js";
 import { sideDiveDiagnostic } from "./diagnostics.js";
 import { bytesPerMs, pendingVoiceExpired, shortEndpointMs } from "./voice-buffer.js";
@@ -12,10 +13,20 @@ type VoiceStream = Pick<
 type VoiceSession = Pick<
   SideDiveSession,
   "prime" | "listening" | "voiceBegan" | "partial" | "stop" | "submit"
-> & Partial<Pick<SideDiveSession, "holdVoiceInput" | "timing" | "voiceTransport">>;
+> & Partial<Pick<SideDiveSession, "holdVoiceInput" | "canDeferVoiceInterruption" | "hasChatVoiceTask" | "timing" | "voiceTransport">>;
 type OpenDuplexAudio = (signal: AbortSignal, failed: (reason?: DuplexFailure) => void) => Promise<DuplexAudioInput | undefined>;
 
 const prolongedQuiet = 1100;
+// A fresh ASR packet during measured silence is a better endpoint candidate
+// than a prefix from the middle of the utterance. Allow a lagging recognizer
+// to publish that packet before considering its last unchanged hypothesis.
+const quietReadMs = 320;
+
+// Per recognizer, independent of the microphone session. Keep a confirmed
+// phrase distinct from an explicitly empty final and from a socket close.
+function recognitionState() {
+  return { hasFinal: false, emptyFinal: false, revised: false, finished: false };
+}
 
 // The employee ASR has no phrase ID. Compare words for ownership only.
 // The submitted text always comes verbatim from the provider's final.
@@ -32,6 +43,12 @@ function lexicalKey(text: string) {
 }
 
 function updatedPhrase(previous: string, partial: string, final: string) {
+  // ASR may capitalize a sentence only at the endpoint. Compare all
+  // three readings consistently: a case change alone is never new speech.
+  // Submission and reuse still require the recognizer's exact final.
+  previous = previous.toLowerCase();
+  partial = partial.toLowerCase();
+  final = final.toLowerCase();
   const spoken = (s: string) => s.trim().replace(/[\p{P}\s]+$/u, "");
   const draft = words(partial), confirmed = words(final);
   const old = words(previous).join(""), current = draft.join(""), result = confirmed.join("");
@@ -62,9 +79,11 @@ export class LiveVoice {
   private on = false;
   private committed = "";
   private partial = "";
+  private quietAfterPartialMs = 0;
   private trailingVoiceMs = 0;
   private stalePrefix?: string;
   private setHypothesis(next: string, boundary = false) {
+    if (!next || next !== this.partial) this.quietAfterPartialMs = 0;
     // A repeated partial or punctuation alone cannot account for extra
     // speech. This comparison may only withhold, never approve, an input.
     if (!next || !this.partial || (next !== this.partial &&
@@ -76,14 +95,15 @@ export class LiveVoice {
   private overdue?: () => void;
   // A second confirmed onset before the first endpoint. Once its old
   // final is retained, a blank withdrawal cannot release that prefix.
-  private resumed?: { previous?: string; quiet?: boolean };
+  private resumed?: { previous?: string; quiet?: boolean; extendedInQuiet?: boolean };
   private rise?: {
     first: boolean;
     previous?: string;
     release?: (retire: boolean) => void;
     timeout: NodeJS.Timeout;
   };
-  private buffered?: { release(retire: boolean): void; timeout?: NodeJS.Timeout };
+  private buffered?: { release(retire: boolean): void; timeout?: NodeJS.Timeout; awaitingOnset?: boolean };
+  private unconfirmed?: { release(retire: boolean): void; quietDraft?: string };
   private detach?: () => void;
   private releaseInvalidation: () => void;
   private starting = false;
@@ -91,7 +111,10 @@ export class LiveVoice {
   private editing = false;
   private resumeDraft?: () => boolean;
   private replacing = false;
-  private receivedFinal = false;
+  private recognition = recognitionState();
+  // The energy detector can disarm before the first words arrive. Keep
+  // that onset until its phrase ends, not just while the level is high.
+  private phraseVoiced = false;
   private withdrawn = false;
   private agentId = "";
   private reconnectTimer?: NodeJS.Timeout;
@@ -129,8 +152,10 @@ export class LiveVoice {
     // A blank final from the draining socket can only withdraw its own
     // segment. Preserve even a single unconfirmed onset packet.
     if (this.rotating && this.nextRecognizerStarted) return;
-    this.input?.discard();
-    this.input = undefined;
+    if (!this.input?.ownsDelivery) {
+      this.input?.discard();
+      this.input = undefined;
+    }
     if (!this.rotating || !this.rise) this.clearOnset();
   }
 
@@ -142,6 +167,7 @@ export class LiveVoice {
     private readonly openTranscript?: () => SpeechInput | undefined,
     private readonly openDuplex?: OpenDuplexAudio,
     private readonly capture?: (pcm: Buffer, at: number) => void,
+    private readonly cloudMic?: CloudMicrophone,
   ) {
     if (!openDuplex) this.attach();
     this.releaseInvalidation = speech.onSessionInvalidated(() => {
@@ -190,7 +216,7 @@ export class LiveVoice {
     if (!this.on || this.editing || this.disposed || this.openDuplex) return;
     const retrying = this.reconnecting;
     const repeat = retrying ? this.repeatAfterGap :
-      !!(this.committed || this.partial || this.rise || this.activity.active || this.activity.rising);
+      !!(this.committed || this.partial || this.rise || this.unconfirmed || this.activity.active || this.activity.rising);
     const now = performance.now();
     const streak = this.connectedAt != null && now - this.connectedAt >= 10_000 ? 0 : this.retryCount;
     if (retrying) {
@@ -202,7 +228,6 @@ export class LiveVoice {
       this.reset(true);
     }
     this.retire(true);
-    this.receivedFinal = false;
     this.rotating = this.reconnecting = true;
     this.repeatAfterGap = repeat;
     this.retryCount = streak + 1;
@@ -234,6 +259,7 @@ export class LiveVoice {
     this.queued.push(chunk);
   }
   private dropBufferedAudio() {
+    this.cloudMic?.reset();
     const interrupted = this.activity.active || this.activity.rising || !!this.partial;
     const durationMs = this.queuedBytes / bytesPerMs;
     for (const packet of this.queued) packet.fill(0);
@@ -241,6 +267,7 @@ export class LiveVoice {
     this.queued.length = this.queuedBytes = 0;
     this.discardingTail = interrupted && this.activity.quiet < shortEndpointMs;
     this.repeatAfterGap ||= interrupted;
+    this.phraseVoiced = false;
     if (!this.discardingTail) this.activity.reset();
     if (this.reconnecting) {
       this.abandonInput();
@@ -314,7 +341,8 @@ export class LiveVoice {
       this.repeatAfterGap = false;
     }
     const first = this.starting;
-    this.starting = this.rotating = this.nextRecognizerStarted = this.receivedFinal = false;
+    this.recognition = recognitionState();
+    this.starting = this.rotating = this.nextRecognizerStarted = false;
     this.on = true;
     if (first) {
       this.awaitBufferedAudio();
@@ -336,6 +364,37 @@ export class LiveVoice {
     if (!rise) return;
     clearTimeout(rise.timeout);
     rise.release?.(retire);
+  }
+  private holdUntilTranscript(quietDraft?: string) {
+    if (this.unconfirmed) {
+      if (this.rotating) this.nextRecognizerStarted = true;
+      else if (this.unconfirmed.quietDraft) {
+        // A real onset now backs the draft. Losing its final must pause
+        // the run, even if the recognizer never revises the words.
+        this.setHypothesis(this.unconfirmed.quietDraft);
+        delete this.unconfirmed.quietDraft;
+      }
+      return true;
+    }
+    if (this.rotating || this.buffered || this.input || this.committed || this.partial || this.resumed ||
+        !this.session.canDeferVoiceInterruption) return false;
+    const release = this.rise?.release ?? this.session.holdVoiceInput?.();
+    if (!release) return false;
+    if (this.rise) this.rise.release = undefined;
+    this.unconfirmed = { release, quietDraft };
+    if (quietDraft) this.quietAfterPartialMs = 0;
+    sideDiveDiagnostic("voice.asr.hold", { source: quietDraft ? "quiet_partial" : "onset" });
+    return true;
+  }
+  private settleTranscript(result: "words" | "empty" | "interrupted") {
+    const hold = this.unconfirmed;
+    if (!hold) return;
+    this.unconfirmed = undefined;
+    sideDiveDiagnostic("voice.asr.release", { result });
+    // Audio queued during stop() belongs to the next recognizer. Even
+    // its first packet must keep the original action behind the barrier.
+    if (result === "empty" && this.rise && !this.rise.release) this.rise.release = hold.release;
+    else hold.release(result === "interrupted");
   }
   // A renderer can flag queued speech while the recognizer is starting.
   // The hint can only block input. Await the actual audio in its original order.
@@ -369,6 +428,15 @@ export class LiveVoice {
       this.resumed.quiet = true;
       this.activity.reset();
     }
+  }
+  // A hesitation can leave a pending prefix even after the recognizer
+  // has reported the continuation. A newer hypothesis may start a read,
+  // but cannot clear that prefix or change the endpoint veto.
+  private prepareRead(text: string, quiet: boolean) {
+    if (!this.input?.prepareTranscript || this.nextRecognizerStarted || this.rise || this.buffered) return;
+    const extended = (!this.resumed || (this.resumed.previous && this.resumed.previous !== this.partial)) &&
+      (!this.stalePrefix || !this.stalePrefix.startsWith(lexicalKey(this.partial)));
+    this.input.prepareTranscript(text, quiet && extended ? "quiet" : "update");
   }
   push(data: unknown, lastBuffered = false, capturedAt?: number) {
     if (
@@ -416,8 +484,26 @@ export class LiveVoice {
       } catch { this.end("speech"); }
       return;
     }
+    if (!this.cloudMic) return this.pushSpeech(chunk, lastBuffered, now);
+    const frames = this.cloudMic.process(chunk);
+    // Reuse the startup hold for the first possible onset. Never let a
+    // pending correction race a write while awaiting its second packet.
+    if (this.cloudMic.pending && (!this.buffered || lastBuffered)) {
+      this.bufferedSpeech();
+      if (this.buffered) this.buffered.awaitingOnset = true;
+    }
+    const finish = !this.cloudMic.pending && (lastBuffered || !!this.buffered?.awaitingOnset);
+    if (finish && !frames.length) this.finishBuffered(false);
+    const generation = this.epoch;
+    for (const [index, frame] of frames.entries()) {
+      if (generation !== this.epoch) break;
+      this.pushSpeech(frame, finish && index === frames.length - 1, now);
+    }
+  }
+  private pushSpeech(chunk: Buffer, lastBuffered: boolean, now: number) {
     const speaking = this.activity.active;
     const restart = this.activity.sample(chunk, (!this.rotating && !!this.partial) || !!this.input?.ended?.());
+    if (this.resumed && this.activity.voicedPacket) this.resumed.extendedInQuiet = false;
     // A partial can stay unchanged while the speaker continues without
     // any pause. Require a whole endpoint interval of contiguous voiced
     // PCM on this same recognizer. Silence and elapsed time do not count.
@@ -452,10 +538,12 @@ export class LiveVoice {
       };
     }
     if ((!speaking || restart) && this.activity.active) {
+      this.phraseVoiced = true;
       this.session.timing?.({ kind: "speech_rise" });
       const previous = restart ? this.partial : this.rise?.previous;
       const continuing = !this.resumed?.quiet && !!this.input &&
-        !!(previous || this.partial || this.committed || this.resumed || this.rotating || this.input.ended?.());
+        !!(previous || this.partial || this.committed || this.resumed || this.rotating ||
+          this.input.ownsDelivery || this.input.ended?.());
       if (this.resumed?.quiet) {
         // Fresh, corroborated speech after a held endpoint is a new request.
         this.resumed = undefined;
@@ -465,8 +553,12 @@ export class LiveVoice {
       } else if (previous) this.resumed = { previous: this.partial ? previous : undefined };
       this.withdrawn = false;
       this.cancelFlush();
-      this.session.voiceBegan();
-      if (this.openInput) {
+      // Hand the temporary hold to the confirmed rise. Only a transcript
+      // may turn a possible interruption into a change of task.
+      if (this.cloudMic && this.buffered) this.finishBuffered(false);
+      const deferred = this.holdUntilTranscript();
+      if (!deferred) this.session.voiceBegan();
+      if (!deferred && this.openInput) {
         this.retireSubmitted();
         const newRecognizer = this.rotating && !this.nextRecognizerStarted;
         if (newRecognizer) this.nextRecognizerStarted = true;
@@ -512,9 +604,36 @@ export class LiveVoice {
       return;
     }
     this.speech.pushAudio(chunk);
+    // Wait for actual quiet PCM, not a gap in ASR events. The provider
+    // can still rewrite or retract this text and owns the endpoint.
+    if (this.partial && this.activity.active && !lastBuffered && this.input?.prepareTranscript) {
+      const threshold = this.resumed && !(this.input.preparingSequence && this.resumed.extendedInQuiet)
+        ? shortEndpointMs + quietReadMs : shortEndpointMs;
+      if (this.activity.quiet >= threshold && this.activity.quiet - chunk.length / bytesPerMs < threshold)
+        this.prepareRead((this.committed + this.partial).trim(), true);
+    }
     // A quiet interval can request a final transcript. The ASR service
     // owns the words and the model decides what the utterance means.
-    if (this.activity.active && this.activity.quiet >= shortEndpointMs && this.partial && !this.resumed)
+    // A pause followed by speech normally leaves the endpoint in the
+    // recognizer's hands. A fresh extension *after* the last burst
+    // lets us request a final after the longer quiet interval. The
+    // partial still cannot seal, and a late prefix still cannot submit.
+    // An in-task correction can arrive below the local energy threshold,
+    // or span several bursts on one ASR stream. Don't borrow quiet from
+    // before the latest hypothesis. Ask for the provider's final even
+    // when the usual single-burst endpoint never armed.
+    const chat = this.session.hasChatVoiceTask ?? this.session.canDeferVoiceInterruption;
+    const quietDraft = this.unconfirmed?.quietDraft;
+    this.quietAfterPartialMs = (quietDraft || (this.partial && chat)) &&
+      !this.rise && !this.buffered && !lastBuffered && !this.activity.voicedPacket
+      ? this.quietAfterPartialMs + chunk.length / bytesPerMs : 0;
+    if (this.quietAfterPartialMs >= prolongedQuiet ||
+        (this.unconfirmed && !quietDraft && !this.buffered && !lastBuffered && this.activity.quiet >= shortEndpointMs))
+      void this.finalize();
+    else if (this.activity.active && this.partial && this.activity.quiet >= shortEndpointMs &&
+        (!this.resumed || (this.resumed.extendedInQuiet && this.input?.preparingSequence &&
+          this.activity.quiet >= shortEndpointMs + quietReadMs && !this.buffered && !lastBuffered &&
+          !this.stalePrefix?.startsWith(lexicalKey(this.partial)))))
       void this.finalize();
     else if (this.activity.active && this.activity.quiet > prolongedQuiet && !this.partial) {
       this.activity.reset(!this.withdrawn && !this.resumed);
@@ -530,10 +649,19 @@ export class LiveVoice {
   }
   private async finalize() {
     const generation = this.epoch;
+    const pending = this.unconfirmed;
+    // Audio arriving during stop() belongs to the next recognizer. A
+    // draining final cannot clear that next phrase's onset evidence.
+    const voiced = this.phraseVoiced;
+    this.phraseVoiced = false;
+    const started = performance.now();
     this.rotating = true;
     this.activity.reset();
     const done = await this.speech.stop().catch(() => ({ ok: false }));
     if (this.epoch !== generation || !this.on) return;
+    sideDiveDiagnostic("voice.asr.endpoint", { elapsedMs: Math.round(performance.now() - started),
+      bufferedMs: this.queuedBytes / bytesPerMs, hasPartial: !!this.partial, ok: done.ok,
+      voiced, quietDraft: !!this.unconfirmed?.quietDraft, ...this.recognition });
     // Do not promote a partial transcript, even if the transport also
     // returned it in a best-effort aggregate after disconnecting.
     if (done.ok && this.partial) {
@@ -544,6 +672,13 @@ export class LiveVoice {
       this.end("speech");
       return;
     }
+    if (pending && this.unconfirmed === pending) {
+      // stop() may also resolve after a socket close or a timeout. Only
+      // the provider's terminal frame confirms a genuinely empty turn.
+      if (!this.recognition.finished) return this.reconnectSpeech("incomplete_endpoint");
+      if (this.nextRecognizerStarted) this.unconfirmed = { release: pending.release };
+      else this.settleTranscript("empty");
+    }
     this.retire(false);
     await this.open();
   }
@@ -552,12 +687,13 @@ export class LiveVoice {
     if (event.type === "finished" && this.rotating) {
       // Several WebSocket frames may arrive before stop() resumes.
       // Only hypotheses received before the terminal frame belong here.
+      this.recognition.finished = true;
       this.retire(false);
       return;
     }
-    if (event.type === "finished" && this.receivedFinal && !this.partial) {
-      // A clean provider endpoint may follow the last final before the
-      // sentence timer fires. Keep that timer across the socket change.
+    if (event.type === "finished" && this.recognition.hasFinal && !this.partial && !this.unconfirmed) {
+      // Keep the sentence timer across a clean socket change. A previous
+      // final cannot account for the start of a subsequent utterance.
       this.rotating = true;
       this.retire(true);
       void this.open();
@@ -577,15 +713,40 @@ export class LiveVoice {
     // A standalone punctuation packet is not the missing continuation.
     const text = this.resumed && event.type === "final" && !words(event.text).length ? "" : event.text;
     this.session.timing?.({ kind: event.type });
-    // A provisional transcript is not an instruction. Wait for the
-    // provider to settle the active phrase before submitting any text.
+    // Only the provider's settled phrase can submit a task. A live
+    // reading can authorize one navigation on its own revision.
     if (this.resumed?.quiet && this.rise) return;
+    // An isolated draft without a matching onset is provisional even
+    // just after a final or a rotation. Measure quiet AFTER this draft
+    // before requesting a clean endpoint, never before reserving input.
+    // Block input now, but do not interrupt the plan or expose this as a
+    // new utterance. A revision or a final takes the regular speech path.
+    // A timeout or disconnect can never count as a clean empty endpoint.
+    if (event.type === "partial" && text.trim()) {
+      const draft = text.trim();
+      const previous = this.unconfirmed?.quietDraft ?? this.partial;
+      if (previous && previous !== draft) this.recognition.revised = true;
+      if (this.unconfirmed?.quietDraft === draft) return;
+      if (!this.unconfirmed && !this.rise && !this.activity.active && !this.phraseVoiced &&
+          !this.withdrawn && this.holdUntilTranscript(draft)) return;
+    }
+    const confirmed = !!this.unconfirmed && !!text.trim();
+    if (confirmed) {
+      this.session.voiceBegan();
+      this.retireSubmitted();
+      this.settleTranscript("words");
+    }
     if (event.type === "partial") {
       const next = text.trim();
       if (!next && !this.partial) return;
       if (!next) this.retractInput();
       const pending = this.activity.active || !!this.rise?.previous || !!this.resumed;
       this.withdrawn = !next && pending;
+      if (this.input?.liveTranscript && this.resumed?.previous && next !== this.partial) {
+        const before = lexicalKey(this.resumed.previous), heard = lexicalKey(next);
+        this.resumed.extendedInQuiet = !this.rotating && !this.rise && !this.buffered && this.activity.quiet > 0 &&
+          !!before && heard.length > before.length && heard.startsWith(before) && heard !== lexicalKey(this.partial);
+      }
       this.setHypothesis(next);
       if (this.partial) this.cancelFlush();
       else if (!pending) {
@@ -598,8 +759,10 @@ export class LiveVoice {
       // Only bind the transcript. Never reopen or replay partial PCM.
       if (!this.input && this.openTranscript && next && !this.rotating && !this.resumed &&
           !this.rise) {
-        this.retireSubmitted();
-        this.session.voiceBegan();
+        if (!confirmed) {
+          this.retireSubmitted();
+          this.session.voiceBegan();
+        }
         try {
           const source = this.openTranscript();
           if (source?.transcriptOnly) this.input = source;
@@ -610,11 +773,20 @@ export class LiveVoice {
       // cannot supply the new segment's planning intent.
       this.input?.awaitingTranscript?.((this.rotating && this.nextRecognizerStarted) ||
         (!!this.resumed?.previous && next === this.resumed.previous));
+      if (next && this.input?.liveTranscript) {
+        const source = this.input, revision = this.activity.revision;
+        source.liveTranscript?.(hypothesis, () => this.input === source && this.on && !this.disposed &&
+          !this.editing && !this.rotating && !this.buffered && !this.rise && !this.discardingTail &&
+          this.activity.active && this.activity.quiet < quietReadMs && this.activity.revision === revision &&
+          this.partial === next && !this.withdrawn && !this.stalePrefix?.startsWith(lexicalKey(next)));
+      }
+      if (next) this.prepareRead(hypothesis, this.rotating || this.activity.active && this.activity.quiet >= quietReadMs);
       // A recognizer can retract a prefix while the speaker continues.
       if (!hypothesis && pending) this.session.partial("", true);
       else this.session.partial(hypothesis);
       return;
     }
+    if (!text.trim()) this.recognition.emptyFinal = true;
     if (!text.trim() && !this.partial && !this.withdrawn) return;
     if (!text.trim()) this.retractInput();
     this.withdrawn = false;
@@ -630,7 +802,8 @@ export class LiveVoice {
     this.resumed = unresolved ? {} : undefined;
     this.setHypothesis("", true);
     // A segment boundary must not truncate or finalize a partial instruction.
-    if (text.trim()) this.receivedFinal = true;
+    if (text.trim()) this.recognition.hasFinal = true;
+    if (!this.rotating && !unresolved) this.phraseVoiced = false;
     this.committed += text;
     this.retainQuietBoundary();
     const nextSpeech = unresolved || (this.rotating && this.activity.active);
@@ -651,6 +824,8 @@ export class LiveVoice {
   private schedule() {
     const generation = this.epoch;
     this.cancelFlush();
+    if (!this.rise && !this.buffered && !this.activity.active && this.committed.trim())
+      this.input?.prepareTranscript?.(this.committed.trim(), "final");
     const send = () => {
       if (generation !== this.epoch || !this.on || this.editing || this.partial || this.activity.active) return;
       // Keep the original deadline. A single noise packet must not restart
@@ -663,10 +838,15 @@ export class LiveVoice {
       this.committed = "";
       const origin = request ? this.input?.windowAtOnset?.() : undefined;
       const id = request ? this.input?.seal(request) : undefined;
+      const orphan = !id && this.input?.ownsDelivery;
       if (!id) this.abandonInput();
       const input = this.input;
       this.input = undefined;
       this.clearOnset();
+      if (orphan) {
+        this.session.partial("", "replaced");
+        return;
+      }
       if (!request) return;
       if (id) this.submitted = input;
       // A failed seal retires the media, not the foreground constraint.
@@ -680,6 +860,7 @@ export class LiveVoice {
     this.flush = setTimeout(send, 160);
   }
   private reset(discardTail = false) {
+    this.cloudMic?.reset();
     this.resumeDraft = undefined;
     clearTimeout(this.reconnectTimer);
     if (this.reconnecting) this.session.voiceTransport?.(false, false);
@@ -694,9 +875,11 @@ export class LiveVoice {
     this.abandonInput();
     this.retireSubmitted();
     this.nextRecognizerStarted = false;
+    this.phraseVoiced = false;
     this.epoch++;
     this.cancelFlush();
     this.settleRise(true);
+    this.settleTranscript("interrupted");
     this.finishBuffered(true);
     this.resumed = undefined;
     this.committed = "";
@@ -744,9 +927,10 @@ export class LiveVoice {
   }
   captureInterrupted() {
     if (this.disposed || !this.on || this.editing) return;
+    this.cloudMic?.reset(true);
     // Missing audio cannot serve as a sentence boundary. Only retire a
     // recognizer that could join two fragments into one instruction.
-    if (this.buffered || this.rise || this.partial || this.committed || this.activity.active || this.activity.rising) {
+    if (this.buffered || this.rise || this.unconfirmed || this.partial || this.committed || this.activity.active || this.activity.rising) {
       // A device gap can split the very first 40 ms from the rest of
       // speech. A deliberate Stop still permits immediate new speech.
       this.discardingTail ||= this.activity.rising;
@@ -781,12 +965,13 @@ export class LiveVoice {
     const captured = this.epoch, stream = this.duplex;
     return () => {
       if (this.epoch !== captured || this.duplex !== stream || !this.on || this.disposed || this.editing ||
-          this.buffered || this.rise || this.partial || this.committed || this.activity.active) return;
+          this.buffered || this.rise || this.unconfirmed || this.partial || this.committed || this.activity.active) return;
       this.end();
     };
   }
   end(reason?: ListeningFailure, cancel = true) {
     this.reset();
+    this.cloudMic?.reset(true);
     this.on = this.starting = this.rotating = this.editing = false;
     this.agentId = "";
     this.retire(cancel);

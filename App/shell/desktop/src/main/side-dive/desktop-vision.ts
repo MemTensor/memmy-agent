@@ -4,6 +4,7 @@ import { setTimeout as wait } from "node:timers/promises";
 import { controlHintsInPixels, desktopDisplayAt, desktopPicture, keyboardFocusPixels, launcherPixels, titlePixels, type LauncherItem, type DesktopPictureLayout } from "./desktop-picture.js";
 import type { ScreenFeed, ShortcutHint, VisibleLine } from "./watch.js";
 import { sideDiveDiagnostic } from "./diagnostics.js";
+import { samplePixels, type Sample } from "./screen-changes.js";
 
 const regularAttempts = 6;
 
@@ -24,6 +25,9 @@ export type DesktopObservation = {
   boundary?: { inputRevision?: number; buttonsDown?: boolean; keysDown?: boolean };
   layout: DesktopPictureLayout;
   current(): boolean;
+  /** Optional low-priority, read-only observations while the operator is thinking. */
+  sampleDuringDecision?(signal: AbortSignal): Promise<DesktopObservation | undefined>;
+  smallPicture?(): Sample | undefined;
   unchanged?(other: DesktopObservation, points: readonly (readonly [number, number])[],
     options?: { compareResolutions: true }): boolean;
   currentLayout(): DesktopPictureLayout | undefined;
@@ -70,10 +74,12 @@ export function desktopVision(feed: ScreenFeed, active: () => boolean, pointer: 
     pending = undefined;
   }
 
-  function sample(trace?: string, inspect = false, expectedTitle?: string, afterMs?: number): Promise<DesktopObservation | undefined> {
-    if (!active() || !feed.desktopFrame) return Promise.resolve(undefined);
+  function sample(trace?: string, inspect = false, expectedTitle?: string, afterMs?: number,
+      background?: AbortSignal): Promise<DesktopObservation | undefined> {
+    if (!active() || !feed.desktopFrame || background?.aborted) return Promise.resolve(undefined);
     const started = generation;
     if (pending) {
+      if (background) return Promise.resolve(undefined);
       if (pending.inspect === inspect && pending.expectedTitle === expectedTitle &&
           (afterMs == null || pending.afterMs === afterMs)) return pending.result;
       return pending.result.then(() => started === generation ? sample(trace, inspect, expectedTitle, afterMs) : undefined);
@@ -85,14 +91,14 @@ export function desktopVision(feed: ScreenFeed, active: () => boolean, pointer: 
         ? await feed.desktopFrame?.(requested, undefined, trace, inspect, expectedTitle, afterMs)
         : inspect && expectedTitle
           ? await feed.desktopFrame?.(requested, undefined, trace, true, expectedTitle)
-          : await feed.desktopFrame?.(requested, undefined, trace, inspect);
-      if (!active() || started !== generation) return;
+          : await feed.desktopFrame?.(requested, background, trace, inspect);
+      if (!active() || started !== generation || background?.aborted) return;
       // A native inspection can fall back to an ordinary, fresh frame.
       // Keep that frame explicitly ordinary. Never substitute an inspection
       // for a regular voice sample or for normal-resolution preflight.
       if (!frame || (frame.inspection && !inspect) ||
           (requested != null && frame.activeDisplayID !== requested)) {
-        layout = undefined;
+        if (!background) layout = undefined;
         return;
       }
       // Only the active display's capture clock can satisfy the input
@@ -122,7 +128,7 @@ export function desktopVision(feed: ScreenFeed, active: () => boolean, pointer: 
           }
         },
       });
-      layout = picture?.layout;
+      if (picture || !background) layout = picture?.layout;
       if (!picture) return;
       const observed = picture.layout;
       if (reportedGeneration !== observed.generation) {
@@ -163,6 +169,33 @@ export function desktopVision(feed: ScreenFeed, active: () => boolean, pointer: 
         launcherItems: launcherPixels(observed, frame.launcherItems),
         keyboardFocus: keyboardFocusPixels(observed, frame.keyboardFocus),
         controlHints: controlHintsInPixels(observed, frame.controlHints),
+        async sampleDuringDecision(signal) {
+          if (!currentLayout() || pending || signal.aborted) return;
+          const read = sample(trace, false, undefined, undefined, signal);
+          // Do not let a slow optional sampling request serialize the
+          // mandatory foreground check before input.
+          const detach = () => { if (pending?.result === read) pending = undefined; };
+          signal.addEventListener("abort", detach, { once: true });
+          try { return await read; } finally { signal.removeEventListener("abort", detach); }
+        },
+        smallPicture() {
+          const tile = observed.displays[0];
+          if (!main || tile?.role !== "main" || !tile.available || tile.displayID !== observed.activeDisplayID) return;
+          const [, , width, height] = tile.imageRect;
+          const pixels = samplePixels(main, width, height);
+          if (!pixels) return;
+          const bitmap = main;
+          return { pixels, preview() {
+            const image = nativeImage.createFromBitmap(bitmap, { width, height, scaleFactor: 1 });
+            if (image.isEmpty()) return;
+            const scale = Math.min(1, 624 / Math.max(width, height));
+            const small = scale === 1 ? image : image.resize({
+              width: Math.max(1, Math.round(width * scale)), height: Math.max(1, Math.round(height * scale)), quality: "good",
+            });
+            const jpeg = small.toJPEG(67);
+            if (jpeg.length && jpeg.length <= 80000) return "data:image/jpeg;base64," + jpeg.toString("base64");
+          } };
+        },
         textColours(boxes) {
           const tile = observed.displays[0];
           return main && tile.role === "main" && tile.available
@@ -236,7 +269,7 @@ export function desktopVision(feed: ScreenFeed, active: () => boolean, pointer: 
     })().finally(() => {
       if (pending?.result !== run) return;
       pending = undefined;
-      if (!inspect && afterMs == null && active())
+      if (!background && !inspect && afterMs == null && active())
         missedFrames = delivered ? 0 : (missedFrames ?? 0) + 1;
     });
     pending = { inspect, expectedTitle, afterMs, result: run };

@@ -1,22 +1,27 @@
 import { addDisplayMarks, displayMarks } from "./display-marks.js";
 import { sameVideoDesktop } from "./desktop-picture.js";
+import { ScreenChanges } from "./screen-changes.js";
 import { nextBatchInput, type PendingBatch } from "./display-batch.js";
 import { transcriptInput, type ListeningFailure, type SpokenWindow } from "./live-input.js";
 import { Changed } from "./live-session.js";
 import { randomUUID } from "node:crypto";
 import { waitForTranscripts, type VoiceDraft, type VoiceItem } from "../model-platform/qwen-live.js";
 import type { desktopInterpretation, SpokenRequest } from "./voice-interpretation.js";
-import { SpeechGate, type ReadSteering, type Steering } from "./voice-steering.js";
+import { chatSteering, SpeechGate, type ReadSteering, type Steering } from "./voice-steering.js";
 import { TaskBrief, prepareScope, type ScopePreview, type ScopeReader } from "./task-brief.js";
 import { SpeechPicture } from "./speech-picture.js";
+import { ChatSpeech, type SpeechChatConnection } from "./chat-speech.js";
+import { dialogueLimit } from "./preferences.js";
 import { SpeechLead, gestureWords } from "./speech-lead.js";
 import { setTimeout as delay } from "node:timers/promises";
 import { scrollPanePixels } from "./desktop-picture.js";
 import type { DesktopObservation } from "./desktop-vision.js";
 import { dialoguePage, priorDialogue } from "./display-context.js";
+import { hasInputBoundary, inputHeld } from "./input-boundary.js";
 import { DisplayJournal, type RecalledFrame } from "./display-journal.js";
 import { reviewSource, nativeStep, type NativeStep, type ScrollPane, displayObservation, displayProof, displayConfirmation, mapDisplayInput,
-  commandScreen, pointSource, wheelDirection, wheelFeedback, commandGrid, type DisplayCommand, type DisplayHistory } from "./display-command.js";
+  commandScreen, pointSource, wheelDirection, wheelFeedback, commandGrid, referencesObservation, observedTargetPresent,
+  type DisplayCommand, type DisplayHistory } from "./display-command.js";
 import type { DisplayPort, DisplayResult, EditorMark, ReceiverIdentity } from "./display-input.js";
 import { InterruptedDisplayRead, ModelError, type Request, type StreamItem } from "./model-protocol.js";
 import type { FrameNotice } from "./watch.js";
@@ -27,6 +32,7 @@ import { Halt, pauseTime, PanelSession, type PanelOptions, type PanelOwner, type
 export interface SessionOptions extends PanelOptions {
   display: DisplayPort;
   submitted?(id: string, text: string): void;
+  speechChat?(): SpeechChatConnection | undefined;
   steerSpeech?: ReadSteering;
   scopeReader?: ScopeReader;
   locateScene?: import("./speech-picture.js").PreparePicture;
@@ -81,8 +87,111 @@ export class SideDiveSession extends PanelSession<SessionOptions, PanelOwner> {
 
   private arrival?: Arrival;
   private picture?: SpeechPicture;
+  private chatSpeech?: ChatSpeech;
+  private readonly guidance = new WeakMap<Run, { controller: AbortController; spoken: string }>();
+  private readonly pausedReads = new WeakMap<Run, AbortController>();
+
+  // An existing chat task can still receive a correction or a question
+  // while paused. Finishing recognition must not authorize dispatch.
+  get hasChatVoiceTask() {
+    const r = this.run;
+    return !!r && this.activeSpeech.has(r) && !this.o.steerSpeech &&
+      !r.draft && !this.editingMenu && !this.review;
+  }
+
+  // Until the recognizer has words, hold input without invalidating the
+  // current plan or a pending interpretation of earlier speech.
+  get canDeferVoiceInterruption() {
+    const r = this.run;
+    return !!r && this.hasChatVoiceTask && !r.pending && (!r.speech || this.guidance.has(r));
+  }
+
+  protected override pauseForSpeech(r: Run) {
+    // Both an onset and a transcript can be the first evidence of new
+    // speech. A final can arrive alone. Keep the prior sealed words for
+    // the next read, but revoke its decision before the submission delay.
+    this.guidance.get(r)?.controller.abort();
+    const gate = this.activeSpeech.get(r);
+    if (gate?.recognizing) return;
+    // Keep an ordinary read in flight until we know if the user is
+    // changing the task. Reserved and admitted operations, reviews and
+    // real-time sessions retain their original interruption boundaries.
+    if (gate && this.canDeferVoiceInterruption && !r.speech && !r.dirty && !r.actionScope &&
+        !r.countdown && !r.canvas && !r.live.awaitingAuthorization) {
+      gate.recognize(true);
+      sideDiveDiagnostic("session.speech_hold", {}, r.submissionID);
+      return;
+    }
+    super.pauseForSpeech(r);
+  }
+
+  protected override pauseUntilResumed(r: Run) {
+    // A lost microphone hold or a manual pause invalidates any earlier
+    // decision that could resume or replace this run.
+    this.guidance.get(r)?.controller.abort();
+    super.pauseUntilResumed(r);
+  }
+
+  private retireGuidance(withdrawn = false, keepPausedReads = false) {
+    const r = this.run;
+    if (!r) return;
+    if (!keepPausedReads) {
+      this.pausedReads.get(r)?.abort();
+      this.pausedReads.delete(r);
+    }
+    const pending = this.guidance.get(r);
+    const gate = this.activeSpeech.get(r);
+    if (gate?.recognizing) {
+      // Only a true withdrawal with no earlier unclassified words can
+      // release the plan. A lost recognizer or takeover stays paused.
+      if (!withdrawn || pending) this.pauseUntilResumed(r);
+      gate.recognize(false);
+    }
+    if (!pending) return;
+    this.guidance.delete(r);
+    pending.controller.abort();
+    if (r.speech === "recognizing") super.partial("", "replaced");
+  }
+
+  override partial(text: string, state: boolean | "replaced" | "unclear" = false) {
+    // An abandoned continuation must not release an unclassified correction.
+    const ended = !text.trim() && state !== true;
+    const r = this.run;
+    const sealed = ended && state !== "replaced" && r ? this.guidance.get(r) : undefined;
+    if (ended) this.retireGuidance(state === false, state !== "replaced");
+    super.partial(text, state);
+    // A later burst can invalidate a read without ever supplying a new
+    // final. Keep the pause. Classify only the earlier sealed words once
+    // against the paused task, without replaying any audio or submission.
+    if (!sealed || !r || r !== this.run || r.speech !== "manual" ||
+        !this.hasChatVoiceTask || !this.panel.listening || this.closed) return;
+    const gate = this.activeSpeech.get(r)!;
+    // Another noisy segment cannot cancel this read or join the old
+    // words to a later, independent resume. Takeover still retires both.
+    const controller = this.pausedReads.get(r) ?? new AbortController();
+    this.pausedReads.set(r, controller);
+    const signal = AbortSignal.any([r.controller.signal, controller.signal]);
+    void gate.route(() => this.steer(r, gate, { instruction: sealed.spoken }, signal, undefined, true));
+  }
+
+  override resume(discardUnfinishedSpeech?: () => void) {
+    if (this.run && !this.editingMenu && !this.run.draft && !this.panel.partial &&
+        this.activeSpeech.get(this.run)?.recognizing) this.retireGuidance();
+    super.resume(() => {
+      this.retireGuidance();
+      discardUnfinishedSpeech?.();
+    });
+  }
+
+  override draft(hasText: boolean, text = "") {
+    if (hasText) this.retireGuidance();
+    super.draft(hasText, text);
+  }
 
   private discardSpeechRead() {
+    this.retireGuidance();
+    this.chatSpeech?.discard();
+    this.chatSpeech = undefined;
     clearTimeout(this.intentTimer);
     this.picture?.stop();
     this.picture = undefined;
@@ -98,6 +207,18 @@ export class SideDiveSession extends PanelSession<SessionOptions, PanelOwner> {
       this.discardSpeechRead();
     }
     super.menu(open);
+  }
+
+  override input(kind: keyof typeof pauseTime, notice = this.o.feed.input) {
+    // A confirmed utterance is independent of the speculative picture.
+    // Keep only its meaning across plain movement. The normal input
+    // barrier still sees every event and invalidates stale actions.
+    if (kind !== "motion" || notice?.kind !== kind || !hasInputBoundary(notice) ||
+        notice.motionAt == null || notice.motionAt !== notice.inputAt || inputHeld(notice))
+      this.retireGuidance();
+    this.chatSpeech?.discard();
+    this.chatSpeech = undefined;
+    super.input(kind, notice);
   }
 
   override listening(enabled: boolean, reason?: ListeningFailure) {
@@ -225,28 +346,71 @@ export class SideDiveSession extends PanelSession<SessionOptions, PanelOwner> {
   private readonly activeSpeech = new WeakMap<Run, SpeechGate>();
   get ownsVoiceTask() { return !!this.o.steerSpeech; }
 
-  private async steer(r: Run, gate: SpeechGate, spoken: SpokenRequest, signal: AbortSignal, microphone?: VoiceItem) {
+  override voiceStatus(attention = false, source?: "task_question") {
+    const r = this.run;
+    const gate = !attention && r && this.activeSpeech.get(r);
+    if (gate) {
+      const progress = gate.progress(this.o.en);
+      if (this.voiceReply(progress, source) === "during_task") {
+        sideDiveDiagnostic("voice.status", { activeTask: true, outcome: "running",
+          nativeReceipts: r.displayReceipts }, r.submissionID);
+        return progress;
+      }
+    }
+    return super.voiceStatus(attention);
+  }
+
+  private async steer(r: Run, gate: SpeechGate, spoken: SpokenRequest, signal: AbortSignal, microphone?: VoiceItem,
+      rechecking = false) {
     const current = () => this.run === r && !signal.aborted && !microphone?.withdrawn && !this.closed &&
       this.panel.listening && this.o.current?.() !== false;
-    if (!current() || !this.o.steerSpeech) return;
+    if (!current()) return;
     const start = performance.now();
     let mode: Steering = "unclear";
+    let reply: string | undefined;
     try {
-      mode = await this.o.steerSpeech({
-        active: r.instruction, spoken: spoken.instruction, alternative: spoken.audioReading, ...gate.evidence(),
-        paused: !!r.speech || this.panel.phase === "paused", provisional: false,
+      const decision = await gate.read({
+        ...gate.taskContext(this.o.steerSpeech ? r.instruction : undefined),
+        ...(!this.o.steerSpeech && { recent: [] }),
+        spoken: spoken.instruction, alternative: spoken.audioReading, ...gate.evidence(),
+        paused: !(this.guidance.has(r) && r.speech === "recognizing") && (!!r.speech || this.panel.phase === "paused"),
+        provisional: false,
       }, signal);
+      mode = typeof decision === "string" ? decision : decision.mode;
+      if (typeof decision !== "string") reply = decision.answer;
     } catch (error) {
       if (current()) sideDiveDiagnostic("session.guidance_unavailable", sideDiveErrorFields(error), r.submissionID);
     }
+    // Resuming or changing owners could bypass a second utterance's
+    // input barrier. New words revoke the read, an empty endpoint releases it.
+    if (!rechecking && (mode === "resume" || mode === "replace") && this.guidance.has(r) && r.voiceInput)
+      await gate.waitForInput(signal);
     if (!current()) return;
+    // A transcript temporarily paused the operator. The gate still owns
+    // dispatch while we apply this decision. Never release a manual pause.
+    if (!rechecking && this.guidance.delete(r)) {
+      gate.recognize(false);
+      if (r.speech === "recognizing") {
+        super.partial("");
+        if (mode === "progress" || mode === "attention" || mode === "encouragement")
+          this.update({ phase: "looking", caption: this.words.lookingAtScreen, canResume: false });
+      }
+    }
     sideDiveDiagnostic("session.guidance", {
       mode, elapsedMs: Math.round(performance.now() - start), nativeReceipts: r.displayReceipts,
+      ...(rechecking && { rechecking: true }),
+      ...(reply && { hasAnswer: true }),
     }, r.submissionID);
+    // A read recovered from before an interruption can answer a question
+    // or preserve an edit. It cannot authorize a new task or lift the pause.
+    if (rechecking && mode !== "progress" && mode !== "attention" && mode !== "amend") return;
     switch (mode) {
       case "replace": return "replace" as const;
       case "background": return;
-      case "progress": this.voiceStatus(); return;
+      case "progress":
+        if (!reply) this.voiceStatus(false, "task_question");
+        else if (this.voiceReply(reply, "task_question") === "during_task") gate.answered(spoken.instruction, reply);
+        return;
       case "attention": this.voiceStatus(true); return;
       case "encouragement":
         if (r.speech || this.panel.phase === "paused") {
@@ -467,13 +631,35 @@ export class SideDiveSession extends PanelSession<SessionOptions, PanelOwner> {
     if (this.closed || !this.panel.listening || this.o.current?.() === false ||
         this.editingMenu || this.review || this.run?.draft || this.run?.speech === "manual") return;
     const prefs = this.o.preferences();
+    if (prefs.connection === "chat" && this.o.speechChat && !this.o.nativeSession && !this.run) {
+      this.chatSpeech?.discard();
+      const available = () => !this.run && !this.closed && this.panel.listening &&
+        !this.panel.canResume && !this.review && !this.editingMenu && this.o.current?.() !== false &&
+        this.o.preferences().connection === "chat" && !this.o.canvases?.state?.()?.selected?.visible;
+      if (this.runtime.pendingReceipt) return;
+      return this.chatSpeech = new ChatSpeech({
+        navigation: source === "microphone" && this.o.reviewDisplayResult ? {
+          display: this.o.display, acquire: id => available() ? this.runtime.acquireNavigation(id) : undefined,
+        } : undefined,
+        connection: () => available() ? this.o.speechChat?.() : undefined,
+        next: (signal, id) => this.o.display.next(signal, id),
+        context: (instruction, desktop) => ({
+          instruction, voiceTranscript: instruction, fromVoice: true, desktop,
+          conversation: priorDialogue(this.history).slice(1 - dialogueLimit),
+          preferences: this.o.preferences(), en: this.o.en, guideOnly: false,
+          taskID: this.tasks.nextTaskID, displayHistory: [], displayBatch: true,
+          displayReceipts: {}, displayNotes: { current: [] }, directReview: this.o.reviewDisplayResult,
+          displayCanvas: !!this.o.canvases, canvasState: this.o.canvases?.state?.(),
+          readMemory: this.o.memory?.readyPreferences, ...this.journal.previewTask(),
+        }),
+      });
+    }
     return source === "microphone" && prefs.connection === "realtime" && prefs.realtimeAudio
       ? this.runtime.openSpeech() : transcriptInput();
   }
 
-  private activateDisplay(input?: { instruction: string; fromVoice: boolean; speechID?: string }) {
+  private activateDisplay(input?: { instruction: string; fromVoice: boolean; speechID?: string }, submissionID: string = randomUUID()) {
     this.suspended = undefined;
-    const submissionID = randomUUID();
     return this.runtime.activate({
       controller: new AbortController(), submissionID, taskID: input && this.tasks.submit(submissionID),
       instruction: input?.instruction ?? "", fromVoice: input?.fromVoice ?? true, speechID: input?.speechID,
@@ -503,7 +689,7 @@ export class SideDiveSession extends PanelSession<SessionOptions, PanelOwner> {
   }
 
   async submit(raw: string, fromVoice = false, speechID?: string, _origin?: SpokenWindow, requestSignal?: AbortSignal) {
-    const text = raw.trim();
+    let text = raw.trim();
     const voiceFields = fromVoice && requestSignal ? voiceRequestTrace.get(requestSignal) : undefined;
     if (!text || this.closed || requestSignal?.aborted) {
       sideDiveDiagnostic("session.submission_blocked", {
@@ -517,7 +703,7 @@ export class SideDiveSession extends PanelSession<SessionOptions, PanelOwner> {
     const voice = fromVoice && requestSignal ? voiceEvidence.get(requestSignal) : undefined;
     // LiveVoice submits the final recognizer text directly on the chat
     // path. Only duplex delegates have a separate voiceEvidence object.
-    const asrTranscript = fromVoice && !voice && this.o.preferences().connection === "chat" ? text : undefined;
+    const asrTranscript = fromVoice && !voice && this.o.preferences().connection === "chat";
     // Only a withdrawal of this request invalidates both the prepared
     // proposal and ordinary planning. A new VAD segment is not a veto.
     const microphone = voice?.items?.at(-1);
@@ -530,7 +716,7 @@ export class SideDiveSession extends PanelSession<SessionOptions, PanelOwner> {
     // proposal and review. Only the model resolves corrections and scope.
     const spokenRequest = () => {
       const precedingSpeech = voice?.preceding;
-      const voiceTranscript = voice?.transcript ?? asrTranscript;
+      const voiceTranscript = voice?.transcript ?? (asrTranscript ? text : undefined);
       if (!precedingSpeech?.length) return voiceTranscript && voiceTranscript !== text
         ? { instruction: voiceTranscript, audioReading: text } : { instruction: text, voiceTranscript };
       // Audio understanding often restores syllables clipped at a VAD
@@ -542,9 +728,22 @@ export class SideDiveSession extends PanelSession<SessionOptions, PanelOwner> {
     };
     const owner = this.run;
     const active = owner && this.activeSpeech.get(owner);
-    if (owner && active && fromVoice && voice && requestSignal) {
-      const signal = AbortSignal.any([requestSignal, owner.controller.signal]);
-      const pending = voice.items && waitForTranscripts(voice.items, signal);
+    const transcript = asrTranscript && this.o.speechChat && this.panel.listening && !this.review &&
+      !this.editingMenu && !owner?.draft && !!(owner?.speech || active?.recognizing);
+    if (owner && active && fromVoice && ((voice && requestSignal) || transcript)) {
+      const guidance = transcript ? new AbortController() : undefined;
+      if (guidance) {
+        const previous = this.guidance.get(owner);
+        if (previous) {
+          previous.controller.abort();
+          text = previous.spoken + "\n" + text;
+        }
+        this.guidance.set(owner, { controller: guidance, spoken: text });
+        this.partial("", true);
+      }
+      const signal = AbortSignal.any([owner.controller.signal, ...(requestSignal ? [requestSignal] : []),
+        ...(guidance ? [guidance.signal] : [])]);
+      const pending = voice?.items && waitForTranscripts(voice.items, signal);
       const replacing = await active.route(async () => {
         // Reserve the input barrier immediately. Read the live getters only
         // after any missing ASR finals, then classify this utterance once.
@@ -553,14 +752,14 @@ export class SideDiveSession extends PanelSession<SessionOptions, PanelOwner> {
           await pending;
         }
         const decision = await this.steer(owner, active, spokenRequest(), signal, microphone);
-        if (decision !== "replace" || microphone?.withdrawn || this.run !== owner || requestSignal.aborted || this.closed ||
+        if (decision !== "replace" || microphone?.withdrawn || this.run !== owner || signal.aborted || this.closed ||
             ingress !== this.ingress) return false;
         // Retire the previous owner BEFORE releasing the speech barrier.
         // Otherwise its suspended proposal can win the following microtask.
         this.cancel(true, false, "replaced");
         return true;
       });
-      if (!replacing || this.run || requestSignal.aborted || this.closed || ingress !== this.ingress) return;
+      if (!replacing || this.run || requestSignal?.aborted || guidance?.signal.aborted || this.closed || ingress !== this.ingress) return;
     }
     const prepared: NativeStep[] = [];
     for (const item of voice?.items ?? []) {
@@ -573,23 +772,40 @@ export class SideDiveSession extends PanelSession<SessionOptions, PanelOwner> {
       prepared.push(...lead.steps);
     }
     if (microphone?.withdrawn) return;
+    const partial = !owner && asrTranscript && this.chatSpeech?.owns(speechID) ? this.chatSpeech : undefined;
+    const lead = partial?.lead;
+    if (lead?.settling) {
+      await lead.settling;
+      if (ingress !== this.ingress || this.closed || requestSignal?.aborted || partial !== this.chatSpeech ||
+          !partial?.owns(speechID)) return;
+      if (lead.step) prepared.push(lead.step);
+    }
     this.voiceOutcome = undefined;
     const display = this.o.display;
     const prior = this.run;
     if (prior || !active) this.cancel(true, false, "replaced");
-    const r = this.activateDisplay({ instruction: spokenRequest().instruction, fromVoice, speechID });
+    const chat = this.chatSpeech;
+    this.chatSpeech = undefined;
+    const read = !owner && !prior && asrTranscript && chat?.owns(speechID) ? chat : undefined;
+    if (!read) chat?.discard();
+    const r = this.activateDisplay({ instruction: spokenRequest().instruction, fromVoice, speechID }, read?.id);
     const { submissionID } = r;
     this.o.submitted?.(submissionID, text);
     sideDiveDiagnostic("session.submission_ingested", {
       fromVoice, ...voiceFields, route: "display", interrupted: !!prior || !!owner, guideOnly: false,
     }, submissionID);
-    const gate = this.o.steerSpeech && new SpeechGate(r, this.o.steerSpeech);
+    const reader = this.o.steerSpeech ?? (this.o.speechChat && !this.o.nativeSession &&
+      this.o.preferences().connection === "chat"
+      ? chatSteering(this.o.speechChat, r.submissionID, priorDialogue(this.history).slice(1 - dialogueLimit))
+      : undefined);
+    const gate = reader && new SpeechGate(r, reader);
     if (gate) this.activeSpeech.set(r, gate);
     const liveRequest = () => {
       const base = spokenRequest();
       const edits = gate?.amendments;
       return gate && edits?.length
         ? { instruction: gate.context(base.instruction), taskGuidance: edits, originalRequest: base.instruction,
+          ...(asrTranscript && { voiceTranscript: base.voiceTranscript }),
           ...(base.audioReading && { audioReading: base.audioReading }),
           amendmentReadings: gate.amendmentReadings } : base;
     };
@@ -617,15 +833,16 @@ export class SideDiveSession extends PanelSession<SessionOptions, PanelOwner> {
         early.item.withdrawn || early.item.transcript !== text) preview?.start();
     try {
       return await this.runSubmission(r, requestSignal, () => false,
-        () => this.executeDisplay(r, display, prepared, liveRequest, microphone, preview, first, early));
-    } finally { early?.stop(); if (preview?.waiting) preview.cancel(); }
+        () => this.executeDisplay(r, display, prepared, liveRequest, microphone, preview, first, early, read));
+    } finally { read?.discard(); early?.stop(); if (preview?.waiting) preview.cancel(); }
   }
 
   // An image is the coordinate authority for exactly one proposal. A native
   // receipt describes delivery only. Each subsequent proposal (including
   // completion) is based on a new desktop capture after that receipt.
   private async executeDisplay(r: Run, display: DisplayPort, prepared: readonly NativeStep[],
-    spokenRequest: () => SpokenRequest, liveSpeech: Readonly<VoiceItem> | undefined, preview?: ScopePreview, first?: Arrival, early?: SpeechPicture) {
+    spokenRequest: () => SpokenRequest, liveSpeech: Readonly<VoiceItem> | undefined, preview?: ScopePreview, first?: Arrival, early?: SpeechPicture,
+    chat?: ChatSpeech) {
     const memory = this.o.memory;
     const memoryLife = memory?.lifetime;
     const native = this.o.nativeSession;
@@ -695,6 +912,10 @@ export class SideDiveSession extends PanelSession<SessionOptions, PanelOwner> {
     // this task. Never store or reuse a key, a receiver or an authorization.
     const matchedNames = new Set<string>();
     let openRequirements: string[] | undefined;
+    let speechPicture: Request["speechPicture"];
+    const changes = new ScreenChanges();
+    let omitOptionalImages = false;
+    let reviewedQuestion: { image: string; request: SpokenRequest; revision: number; history: number } | undefined;
     const blocked = (progress: boolean) => gate ? gate.blocked(progress) : !!r.voiceInput;
     const awaitVoice = async (revision: number, progress: boolean) => {
       if (gate) return gate.wait(progress, () => this.barrier(r, revision));
@@ -718,7 +939,7 @@ export class SideDiveSession extends PanelSession<SessionOptions, PanelOwner> {
         row.receipt = ++r.displayReceipts;
         receiptsByOp[row.command.op] = (receiptsByOp[row.command.op] ?? 0) + 1;
         journal.observe(turn, step.before);
-        journal.sent(turn, row);
+        journal.sent(turn, row, step.before);
       }
       history.push(row);
       gate?.record(row);
@@ -728,7 +949,10 @@ export class SideDiveSession extends PanelSession<SessionOptions, PanelOwner> {
         "Verify the effect against the current picture and the full request.";
       // Verify an already delivered gesture on a later frame before any
       // further proposal. Never convert the receipt itself into success.
-      if (this.o.reviewDisplayResult && prepared.some(({ row }) => row.result === "sent" &&
+      if (chat?.lead?.step) {
+        feedback = "speechTarget quotes a provisional first clause. Follow the final request, including corrections and " +
+          "cancellation. Check actual receipts and the new picture. Do not repeat delivered work. Batch remaining independent inputs.";
+      } else if (this.o.reviewDisplayResult && prepared.some(({ row }) => row.result === "sent" &&
           (row.command.op === "drag" || row.command.op === "click"))) {
         review = { op: "verify" };
         freshVisual = true;
@@ -760,6 +984,9 @@ export class SideDiveSession extends PanelSession<SessionOptions, PanelOwner> {
         pendingInspection = false;
         feedback = "User took control. Recheck the desktop and preserve manual changes. Do not replay.";
         openRequirements = undefined;
+        speechPicture = undefined;
+        changes.clear();
+        reviewedQuestion = undefined;
         if (guided) {
           brief?.update(spokenRequest());
           applied = gate!.amendments.length;
@@ -776,6 +1003,7 @@ export class SideDiveSession extends PanelSession<SessionOptions, PanelOwner> {
         this.update({ phase: "looking", caption: this.words.lookingAtScreen, canResume: false });
         if (waiting) {
           const timer = waiting;
+          changes.watch(signal, true);
           while (timer.remaining > 0) {
             const start = performance.now();
             try {
@@ -790,13 +1018,14 @@ export class SideDiveSession extends PanelSession<SessionOptions, PanelOwner> {
             }
             this.barrier(r, revision);
           }
+          changes.suspend();
           if (this.o.nativeSession) await this.o.nativeSession.receipt(timer.command, true);
           history.push({ command: timer.command, result: "elapsed", displayID: timer.displayID });
           waiting = undefined;
         }
         // A read-only capture and proposal can run while the speaker is
         // talking. Revalidate the instruction and hold again at dispatch.
-        if (!gate && r.voiceInput) await awaitVoice(revision, false);
+        if (!this.o.steerSpeech && blocked(false)) await awaitVoice(revision, false);
         const started = performance.now();
         // Start the independent evidence decision alongside the first capture.
         // It sees earlier requests and actual receivers, never suggestions
@@ -958,6 +1187,9 @@ export class SideDiveSession extends PanelSession<SessionOptions, PanelOwner> {
         const request = spokenRequest();
         lookup(request);
         brief?.update(request);
+        let extraPictures = false;
+        const snapshot = readMemory;
+        let sampled = false, included: string | undefined;
         try {
           if (interpretation && request.precedingSpeech?.length &&
               (reading?.source !== request.instruction || reading.audio !== request.audioReading)) {
@@ -1010,7 +1242,13 @@ export class SideDiveSession extends PanelSession<SessionOptions, PanelOwner> {
           // Overlap the optional text observation with other readers.
           // On fresh editor/inspection frames the pixel scale commonly
           // changes and old positions are particularly misleading.
-          const boxes = !review && !recall && (guided || desktop.inspection || prior?.result === "not_sent")
+          const firstChat = chat && !prepared.length && calls === 1 && !resumed && !guided ? chat : undefined;
+          const preparedChat = firstChat?.offer(desktop);
+          // An invalidated preview can describe a different arrangement of
+          // the same controls. Give the new frame's existing read the usual
+          // bounded window. An intact preview never waits for recognition.
+          const reread = firstChat && !preparedChat && desktop.controlHints?.length;
+          const boxes = !review && !recall && (guided || desktop.inspection || prior?.result === "not_sent" || reread)
             ? journal.currentText(desktop, signal).catch(() => undefined) : undefined;
           // Independent readers, focus checks and menu queries can all
           // outlast the foreground recognition budget. Collect completed
@@ -1039,10 +1277,25 @@ export class SideDiveSession extends PanelSession<SessionOptions, PanelOwner> {
           }
           const deliveredText = written();
           turn.request = request.instruction;
+          const controlWords = !review && !recall ? firstChat?.controlWords(desktop) ?? journal.controlWords(desktop) : undefined;
+          if (firstChat && !recall && evidenceSource !== "history")
+            speechPicture = firstChat.takePicture(desktop);
+          const observe = !omitOptionalImages && !this.o.nativeSession && this.o.preferences().connection === "chat" &&
+            !queued && !recall && evidenceSource !== "history" && !desktop.inspection &&
+            !r.draft && !r.speech && !r.voiceInput && !this.editingMenu && !this.review;
+          const screenChanges = observe ? changes.take(desktop) : undefined;
+          if (!observe) changes.clear();
+          if (screenChanges) sideDiveDiagnostic("session.screen_changes", {
+            modelTurn: calls, samples: screenChanges.length, oldestMs: screenChanges[0].beforeMs, review: !!review,
+          }, r.submissionID);
           const query: Request = {
-            ...(readMemory && { readMemory }),
-            ...request, visibleText, shortcuts, editorContinuity,
-            controlWords: !review && !recall ? journal.controlWords(desktop) : undefined,
+            ...(preparedChat && { preparedChat }),
+            ...(snapshot && { readMemory: () => {
+              sampled = true;
+              return included = snapshot();
+            } }),
+            ...request, visibleText, shortcuts, editorContinuity, screenChanges,
+            controlWords, speechPicture: !recall && evidenceSource !== "history" ? speechPicture : undefined,
             // Preserve the same audio evidence on a fallback to ordinary
             // planning. Never transfer a hint across a revision or review.
             ...(!review && !recall && !history.length && !gate?.amendments.length &&
@@ -1051,7 +1304,7 @@ export class SideDiveSession extends PanelSession<SessionOptions, PanelOwner> {
               request.voiceTranscript === request.instruction &&
               { voiceInterpretation: { singleInput: liveSpeech.singleInput } }),
             ...(!recall && deliveredText.length && { writtenThisTask: deliveredText }),
-            ...(!review && !recall && { openRequirements }),
+            ...(!recall && review?.op !== "history" && { openRequirements }),
             speechSpans: !review && request.precedingSpeech?.length ? reading?.spans : undefined,
             submissionID: r.submissionID, taskID: r.taskID,
             conversation: this.history.slice(), fromVoice: r.fromVoice,
@@ -1093,6 +1346,14 @@ export class SideDiveSession extends PanelSession<SessionOptions, PanelOwner> {
             this.barrier(r, revision);
             if (!desktop.current() || !sameSpeech(request)) continue;
           }
+          // Start after confirmation only. Simple first actions need no
+          // extra captures. A wait can use the same source on the next cycle.
+          if (observe && !ready) {
+            changes.begin(desktop);
+            const priorOp = history.at(-1)?.command.op;
+            if (priorOp || review) changes.watch(signal, priorOp === "observe" || priorOp === "wait");
+          }
+          extraPictures = !ready && (!!query.screenChanges?.length || !!query.speechPicture);
           for await (const item of ready ? [ready] : this.o.plan(query, signal)) {
             this.barrier(r, revision);
             if (this.o.nativeSession && item.nativeIdle) {
@@ -1118,19 +1379,31 @@ export class SideDiveSession extends PanelSession<SessionOptions, PanelOwner> {
             command = item.displayCommand;
             remainder = item.displayRemainder;
           }
+          changes.suspend();
           reconnects = 0;
           // A model continuation acknowledges one provider proposal. The
           // next real request after a batch always gets a full checkpoint.
           freshVisual = continuingBatch || remainder?.length ? true : undefined;
         } catch (error) {
+          changes.clear();
+          // Only an explicit rejection before any action may drop optional
+          // image context. Keep the same model, receipts and current view
+          // requirements. Never retry a single-picture size failure here.
+          const reduce = extraPictures && !omitOptionalImages && error instanceof ModelError && error.reason === "size";
           // Recreate a read-only decision only. A device action, unconfirmed
           // receipt or ambiguous response can never be retried by this loop.
           if (!(error instanceof ModelError) ||
-              (error.reason !== "invalid_request" && error.reason !== "throttled" &&
+              (!reduce && error.reason !== "invalid_request" && error.reason !== "throttled" &&
                !(error.reason === "connection" && error.notStarted) && !(error instanceof InterruptedDisplayRead)) ||
               command || signal.aborted || r.pending || r.live.pendingReceipt || this.o.current?.() === false) throw error;
           this.barrier(r, revision);
           freshVisual = true;
+          if (reduce) {
+            omitOptionalImages = true;
+            speechPicture = undefined;
+            feedback = [feedback, "Earlier optional images exceeded the model's context. Use the available evidence only."]
+              .filter(Boolean).join(" ");
+          }
           const throttled = error.reason === "throttled";
           const delayMs = throttled ? Math.min(8000, 1000 * 2 ** Math.min(3, reconnects))
             : reconnects ? Math.min(8000, 250 * 2 ** Math.min(5, reconnects - 1)) : 0;
@@ -1220,8 +1493,21 @@ export class SideDiveSession extends PanelSession<SessionOptions, PanelOwner> {
             freshVisual = true;
             continue;
           }
-          if (this.o.reviewDisplayResult && !review && !recall &&
-              (command.op === "done" || turn.delivered.length || previous.some(item => item.delivered.length))) {
+          // A reviewer can send a question back for more work. If the
+          // operator still needs the user on the identical observation,
+          // surface its new question. A new step, correction, picture
+          // or completion claim always gets its own review.
+          const needsUser = command.op === "ask" && reviewedQuestion &&
+            reviewedQuestion.history === history.length && reviewedQuestion.revision === revision &&
+            reviewedQuestion.image === desktop.image && sameSpeech(reviewedQuestion.request);
+          // A read that was unavailable when the request went on the wire
+          // can resolve a clarification. No wait, timer or action replay.
+          // The independent reviewer decides whether the new hit is useful.
+          const additional = command.op === "ask" && sampled && !review && !recall && !needsUser &&
+            !memoryLife?.aborted && this.o.reviewDisplayResult && !native ? snapshot?.() : undefined;
+          const newEvidence = !!additional && additional !== included;
+          if (this.o.reviewDisplayResult && !review && !recall && !needsUser &&
+              (command.op === "done" || newEvidence || turn.delivered.length || previous.some(item => item.delivered.length))) {
             // Review the full user request and actual observations on a
             // clean visual context. No local classification of either text.
             review = command;
@@ -1229,6 +1515,7 @@ export class SideDiveSession extends PanelSession<SessionOptions, PanelOwner> {
             this.o.prepareReview?.(r.submissionID, reviewSource(this.history, r.submissionID));
             sideDiveDiagnostic("session.display_review", {
               modelTurn: calls, nativeReceipts: r.displayReceipts, priorTurns: previous.length,
+              ...(newEvidence && { newMemory: true }),
             }, r.submissionID);
             continue;
           }
@@ -1284,12 +1571,19 @@ export class SideDiveSession extends PanelSession<SessionOptions, PanelOwner> {
           continue;
         }
         if (review) {
-          if (command.op === "observe" && note) openRequirements = [note];
+          // A reviewer's unfinished outcomes are hypotheses, not observations.
+          // Keep the list in one place so a correction can retire it in full.
+          if (command.remaining) openRequirements = command.remaining;
+          else if (command.op === "observe" && note) openRequirements = [note];
+          reviewedQuestion = review.op === "ask" && command.op === "observe"
+            ? { image: desktop.image, request, revision, history: history.length + 1 } : undefined;
           review = undefined;
           freshVisual = true;
           if (evidenceSource === "history") evidenceSource = "live";
-          feedback = "Result review requested more work. Continue from the current desktop using the evidence and notes. No review action was sent.";
-          history.push({ command, result: "review only", displayID });
+          feedback = command.remaining
+            ? "Check openRequirements against the user's request, receipts and current view. The review did not send any input."
+            : "Result review requested more work. Continue from the current desktop using the evidence and notes. No review action was sent.";
+          history.push({ command: command.remaining ? { op: "observe" } : command, result: "review only", displayID });
           continue;
         }
         if (recall) {
@@ -1465,6 +1759,13 @@ export class SideDiveSession extends PanelSession<SessionOptions, PanelOwner> {
         // Receiver roles describe what was observed. The proposal itself
         // specifies literal input or a chord. Native dispatch rechecks focus.
         if (fromPreview) mapped.fromPreview = true;
+        // Batch continuations already checked the target on the frame
+        // following the last receipt. The native peer owns its own fence.
+        if (!this.o.nativeSession && !continuingBatch && mapped.input.displayID === displayID &&
+            desktop.unchanged && referencesObservation(command)) {
+          const proposed = command;
+          mapped.targetPresent = fresh => observedTargetPresent(proposed, fresh);
+        }
         if (reached && (command.op === "click" || command.op === "drag")) {
           mapped.expectedReceiver = reached;
           mapped.sampledPointer = desktop.layout.cursorPosition;
@@ -1556,14 +1857,14 @@ export class SideDiveSession extends PanelSession<SessionOptions, PanelOwner> {
               await this.o.nativeSession.receipt(command, false, reason)) {
             r.pending = false;
             history.push(row);
-            journal.sent(turn, row);
+            journal.sent(turn, row, desktop);
             continue;
           }
           throw new Halt(this.words.pending);
         }
         if (dispatch === "sent") row.receipt = r.displayReceipts;
         history.push(row);
-        journal.sent(turn, row);
+        journal.sent(turn, row, desktop);
         if (this.o.nativeSession && dispatch === "sent") {
           if (command.op === "open_app" && result.foregroundDisplayID != null)
             await this.o.nativeSession.receipt(command, true, undefined, result.foregroundDisplayID);
@@ -1640,6 +1941,11 @@ export class SideDiveSession extends PanelSession<SessionOptions, PanelOwner> {
           feedback = "No input delivered. No receiver at that point. Locate the intended control in the new image before acting.";
           continue;
         }
+        if (dispatch === "not_sent" && reason === "observation_changed") {
+          freshVisual = true;
+          feedback = "No input delivered. The referenced control or text changed during planning. Locate it again on the new picture.";
+          continue;
+        }
         if (dispatch === "not_sent" && reason === "point_title_mismatch") {
           freshVisual = true;
           inspection = { displayID, generation: desktop.layout.generation,
@@ -1650,7 +1956,7 @@ export class SideDiveSession extends PanelSession<SessionOptions, PanelOwner> {
           continue;
         }
         if (dispatch === "not_sent") {
-          if (command.op === "click") freshVisual = true;
+          freshVisual = true;
           feedback = "No input delivered. The last " + command.op + " never occurred. " +
             "Do not assume any target, focus or selection changed. Native result: " + (reason ?? "changed") +
             ". Reassess the current picture, the user's instruction and the actual receiver.";
@@ -1670,6 +1976,7 @@ export class SideDiveSession extends PanelSession<SessionOptions, PanelOwner> {
         if (this.run === r && r.dirty && !r.controller.signal.aborted && !r.pending) continue;
         throw error;
       } finally {
+        changes.suspend();
         releaseControl?.();
       }
     }

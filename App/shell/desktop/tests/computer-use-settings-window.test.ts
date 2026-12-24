@@ -64,3 +64,16 @@ it('keeps the add button and the full-height system confirmation sheet clear', (
   const narrow = permissionPanelBounds({ ...frame, x: 142 }, { ...area, width: 1024 }, 365, true);
   expect(narrow.x).toBeGreaterThan(512 + 270);
 });
+
+it('keeps the interactive card away from a review button that would sit under its edge', () => {
+  const frame = { x: 142, y: 32, width: 740, height: 886 };
+  const area = { x: 0, y: 32, width: 1024, height: 920 };
+  const target = { x: 790, y: 230, width: 46, height: 22 };
+  const preferred = permissionPanelBounds(frame, area, 410, true);
+  expect(preferred.x).toBeLessThan(target.x + target.width + 10);
+  expect(preferred.x + preferred.width).toBeGreaterThan(target.x);
+  const placed = permissionPanelBounds(frame, area, 410, true, target);
+  expect(placed.x + placed.width).toBeLessThanOrEqual(target.x - 10);
+  const clear = { ...target, x: 590 };
+  expect(permissionPanelBounds(frame, area, 410, true, clear)).toEqual(preferred);
+});

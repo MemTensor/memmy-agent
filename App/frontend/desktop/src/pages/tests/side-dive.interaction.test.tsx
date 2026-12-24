@@ -224,13 +224,56 @@ describe("SideDive setup", () => {
     expect(body()).toContain(en ? "model permissions" : "模型使用权限");
     expect(body()).not.toMatch(/sd-fast/i);
   });
-  it("checks Codex only after selection and gives a login recovery without switching models", async () => {
+  it.each(["本机 Codex", "使用本机 Codex 额度"])("checks Codex once and shows login recovery via %s", async choice => {
     vi.mocked(bridge.select).mockResolvedValue({ ok: false, error: "codexLogin" });
     await render(<SideDivePage bridge={bridge} />);
-    await click("使用本机 Codex 额度");
+    await click(choice);
     expect(bridge.select).toHaveBeenCalledExactlyOnceWith({ source: "codex" });
     expect(body()).toContain("请打开 Codex");
     expect(bridge.permissions).not.toHaveBeenCalled();
+  });
+  it("opens Omni from its card without carrying over errors or visiting the protocol picker", async () => {
+    vi.mocked(bridge.setup).mockResolvedValue({ ready: false, signedIn: false, issue: "codexLogin" });
+    await render(<SideDivePage bridge={bridge} />);
+    expect(document.querySelector('[role="alert"]')).not.toBeNull();
+    await click("千问 Omni");
+    expect(document.querySelector(".sd-dialog h2")?.textContent).toBe("配置千问 Omni");
+    expect(document.querySelector(".sd-protocol, #sd-model fieldset, [role=alert]")).toBeNull();
+    expect(document.querySelectorAll('#sd-model input[type="password"][required]')).toHaveLength(1);
+    expect(bridge.select).not.toHaveBeenCalled();
+    await click("返回");
+    expect(document.querySelectorAll(".sd-model-card button")).toHaveLength(3);
+    expect(bridge.permissions).not.toHaveBeenCalled();
+  });
+  it("reuses the saved Omni configuration from the card when switching models", async () => {
+    mockReadySetup();
+    const model = { model: "saved-omni", url: "wss://example.test/realtime" };
+    vi.mocked(bridge.setup).mockResolvedValue({
+      ready: true, signedIn: true, source: "codex", saved: { source: "omni", model },
+    });
+    await render(<SideDivePage bridge={bridge} />);
+    await click("切换模型");
+    await click("千问 Omni");
+    expect(document.querySelector<HTMLInputElement>('#sd-model input[type="password"]')?.required).toBe(false);
+    expect(bridge.select).not.toHaveBeenCalled();
+    mockReadySetup("omni");
+    // happy-dom rejects wss:// in URL fields even though Chromium accepts it.
+    document.querySelector<HTMLFormElement>("#sd-model")!.noValidate = true;
+    await click("保存并继续");
+    expect(bridge.select).toHaveBeenCalledExactlyOnceWith({ source: "omni", model });
+    expect(document.querySelector(".sd-dialog")).toBeNull();
+  });
+  it.each([true, false])("uses the cloud card with signedIn=%s", async signedIn => {
+    vi.mocked(bridge.setup).mockResolvedValue({ ready: false, signedIn });
+    await render(<SideDivePage bridge={bridge} />);
+    await click("Memmy 云服务或自定义模型");
+    if (signedIn) {
+      expect(bridge.select).toHaveBeenCalledExactlyOnceWith({ source: "cloud" });
+      expect(mock.dispatch).not.toHaveBeenCalled();
+    } else {
+      expect(mock.dispatch).toHaveBeenCalledWith({ type: "navigation/changed", path: "/login" });
+      expect(bridge.select).not.toHaveBeenCalled();
+    }
   });
   it("requires a separate ASR key only for Chat Completions", async () => {
     await render(<SideDivePage bridge={bridge} />);
@@ -245,6 +288,8 @@ describe("SideDive setup", () => {
     await click("返回");
     await act(async () => protocol("千问").click());
     expect(document.querySelectorAll('input[type="password"][required]')).toHaveLength(1);
+    await click("返回");
+    expect(document.querySelectorAll(".sd-protocol")).toHaveLength(2);
     expect(bridge.select).not.toHaveBeenCalled();
   });
   it.each(["account", "byok"])("returns once after a SideDive cloud sign-in (prior mode %s)", async (mode) => {
@@ -367,7 +412,7 @@ describe("SideDive setup", () => {
     expect(document.querySelector(".sd-heading h1")?.textContent).toContain("SideDive");
     expect(document.querySelectorAll(".sd-heading .sd-mark rect")).toHaveLength(5);
     const labels = [...document.querySelectorAll('.sd-settings [role="combobox"]')].map(el => el.getAttribute("aria-label"));
-    expect(labels).toEqual(["操作速度", "悬浮栏位置"]);
+    expect(labels).toEqual(source === "cloud" ? ["操作速度", "悬浮栏位置", "麦克风灵敏度"] : ["操作速度", "悬浮栏位置"]);
     expect(body()).not.toContain("macOS 系统快捷键偏好");
     const thinking = document.querySelector('.sd-settings [role="switch"][aria-label="开启思维链"]');
     expect(!!thinking).toBe(source === "cloud" || source === "openai");
@@ -382,7 +427,7 @@ describe("SideDive setup", () => {
     expect(body()).toContain("唤起快捷键");
     expect(body()).toContain("系统权限");
     expect(body()).not.toContain("这些权限与 Memmy 共用");
-    expect(findButton("切换模型")?.previousElementSibling?.textContent).toBe("模型");
+    expect(findButton("切换模型")?.previousElementSibling?.textContent).toBe(source === "cloud" ? "模型与语音" : "模型");
     expect(findButton("重新检测")?.previousElementSibling?.textContent).toBe("系统权限");
     for (const name of ["切换模型", "重新检测"]) {
       const action = findButton(name);
@@ -392,6 +437,60 @@ describe("SideDive setup", () => {
     expect(findButton("管理权限")).toBeUndefined();
     const statuses = [...document.querySelectorAll(".sd-permissions .sd-row > .sd-granted:last-child")];
     expect(statuses.map(el => el.textContent)).toEqual(["已允许", "已允许", "已允许"]);
+    expect(bridge.configure).not.toHaveBeenCalled();
+  });
+  it.each(["zh-CN", "en-US"])("defaults to standard and restores the cloud microphone choice in %s", async language => {
+    const en = language === "en-US";
+    const label = en ? "Microphone sensitivity" : "麦克风灵敏度";
+    const options = en ? ["Sensitive", "Standard", "Noise resistant"] : ["灵敏", "标准", "抗干扰"];
+    const control = () => document.querySelector<HTMLButtonElement>(`[role="combobox"][aria-label="${label}"]`)!;
+    mockReadySetup("cloud");
+    let settings = await bridge.status();
+    vi.mocked(bridge.status).mockImplementation(async () => settings);
+    vi.mocked(bridge.configure).mockImplementation(async patch => {
+      settings = { ...settings, preferences: { ...settings.preferences, ...patch } };
+      return settings;
+    });
+    await render(<SideDivePage bridge={bridge} />, language);
+    expect(control().textContent).toBe(options[1]);
+    expect(bridge.configure).not.toHaveBeenCalled();
+    for (const [index, value] of [[0, "sensitive"], [1, "standard"], [2, "noise_resistant"]] as const) {
+      await act(async () => control().click());
+      expect([...document.querySelectorAll(".sd-settings [role=option]")].map(item => item.textContent)).toEqual(options);
+      await click(options[index]!);
+      expect(bridge.configure).toHaveBeenLastCalledWith({ cloudMicSensitivity: value });
+      expect(control().textContent).toBe(options[index]);
+      expect(control().getAttribute("aria-expanded")).toBe("false");
+    }
+    await render(null);
+    await render(<SideDivePage bridge={bridge} />, language);
+    expect(control().textContent).toBe(options[2]);
+    vi.mocked(bridge.configure).mockRejectedValueOnce(Error("storage"));
+    await act(async () => control().click());
+    await click(options[1]!);
+    expect(document.querySelector('[role="alert"]')?.textContent).toContain(en ? "Cannot read or save" : "无法读取或保存");
+    expect(control().textContent).toBe(options[2]);
+    expect(bridge.open).not.toHaveBeenCalled();
+    expect(bridge.select).not.toHaveBeenCalled();
+  });
+  it("removes the cloud microphone setting on a model switch, even with reused cloud ASR", async () => {
+    mockReadySetup("cloud");
+    await render(<SideDivePage bridge={bridge} />);
+    expect(body()).toContain("麦克风灵敏度");
+    await click("切换模型");
+    mockReadySetup("codex");
+    await click("使用本机 Codex 额度");
+    expect(body()).not.toContain("麦克风灵敏度");
+    await render(null);
+    mockReadySetup("openai");
+    vi.mocked(bridge.setup).mockResolvedValue({
+      ready: true, signedIn: true, source: "openai",
+      saved: { source: "openai", model: { model: "chat", url: "https://example.invalid" }, speech: "memmy" },
+      reuse: { model: "Cloud ASR", url: "wss://example.invalid" },
+    });
+    await render(<SideDivePage bridge={bridge} />);
+    expect(body()).toContain("Cloud ASR");
+    expect(body()).not.toContain("麦克风灵敏度");
     expect(bridge.configure).not.toHaveBeenCalled();
   });
   it.each(["cloud", "openai"] as const)("saves thinking separately from action speed for %s", async source => {

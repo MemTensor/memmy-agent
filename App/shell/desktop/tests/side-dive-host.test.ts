@@ -161,6 +161,7 @@ describe("SideDive settings bridge", () => {
       for (const connection of ["qwen", "codex", "realtime", "chat"])
         expect(() => configure(trusted, { connection })).toThrow("Invalid");
       expect(() => configure(trusted, { realtimeAudio: true })).toThrow("unavailable");
+      expect(() => configure(trusted, { cloudMicSensitivity: "standard" })).toThrow("unavailable");
       expect(() => configure(trusted, { ticket: "unexpected" })).toThrow("Invalid");
       expect(() => configure(trusted, { shortcut: "Control+F7" })).toThrow("unavailable");
       expect(shortcuts).toEqual(new Set([defaults.shortcut]));

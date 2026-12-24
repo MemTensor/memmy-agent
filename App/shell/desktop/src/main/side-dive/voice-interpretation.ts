@@ -56,13 +56,15 @@ export function speechExcerpts(parts: readonly string[], result: unknown): Speec
 }
 export type PriorTasks = NonNullable<Request["displayTurns"]>;
 export const sourceInstructions =
-  "history 按时间列出已发生的请求和实际访问过的控件。它们只是证据，不能代替当前要求或发起新工作。" +
-  "判断用户是否在追问之前查看过的对象、内容、结果或原话。仅用先前记录即可回答时选 history，包括对先前对象的比较、解释或总结。" +
-  "用户要求现在的状态、重新核实、执行操作、处理新对象、或不能确定时选 live。" +
-  "若依赖某一次旧任务的所见或结果，额外给出 history 中该项 taskID。无需旧证据或涉及多项时省略。";
+  "先按本次要求要完成的事选择 source，再独立判断是否引用了旧任务。" +
+  "live 可以同时使用当前桌面和历史。需要执行操作、观察现在、重新核实或无法确定时都选 live，哪怕操作所需的信息全部来自过去。" +
+  "history 只能用先前的记录回答问题，无法查看或操作当前桌面。仅靠回顾、比较、解释或总结已有记录即可完整满足要求时选 history。" +
+  "两种 source 都可以给出引用的 taskID。若依赖某一次旧任务的所见或结果，给出该项 taskID。无需旧证据或涉及多项时省略。" +
+  "history 中的请求和实际访问过的控件仅是证据，不能授权或发起新工作。";
 export const sourceFields = {
-  source: { type: "string", enum: ["history", "live"] },
-  taskID: { type: "integer", description: "One referenced earlier task, only when needed." },
+  source: { type: "string", enum: ["live", "history"],
+    description: "Use live for any action or current observation. Use history only for an answer from earlier records alone." },
+  taskID: { type: "integer", description: "One referenced earlier task, with either live or history." },
 };
 export function historyIndex(prior: PriorTasks) {
   const visits = prior.map(turn => turn.delivered.flatMap(row => row.after && row.targetLabel ? [row.targetLabel] : []));
@@ -84,8 +86,8 @@ export function desktopInterpretation(connection: RealtimeConnection) {
   return {
     async source(request: SpokenRequest, prior: PriorTasks, signal: AbortSignal) {
       const value = await readDecision(connection, signal, {
-        instructions: "只判断回答新要求需要的资料来源。" + sourceInstructions + "只调用 source。",
-        tools: [{ name: "source", description: "Select earlier evidence or current desktop for this request.",
+        instructions: "判断如何满足新要求。" + sourceInstructions + "只调用 source。",
+        tools: [{ name: "source", description: "Decide if this request can be fulfilled entirely by answering from history.",
           parameters: { type: "object", required: ["source"], properties: sourceFields },
         }],
       }, { history: historyIndex(prior), request: request.instruction, audioReading: request.audioReading });

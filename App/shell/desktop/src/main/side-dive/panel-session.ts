@@ -509,7 +509,7 @@ export abstract class PanelSession<Options extends PanelOptions, Owner extends P
     this.update({ connecting: undefined, reconnecting: reconnecting || undefined,
       ...(repeat && !reconnecting && { partial: "", repeatSpeech: true as const }) });
   }
-  // Hold only dispatch while an initial PCM packet could still be noise.
+  // Hold only dispatch while microphone input could still be noise.
   // The release belongs to this run and must never resume a replacement.
   holdVoiceInput(starting = false) {
     const r = this.run;
@@ -521,10 +521,7 @@ export abstract class PanelSession<Options extends PanelOptions, Owner extends P
       if (r.voiceInput !== hold) return;
       r.voiceInput = undefined;
       release();
-      if (retire && this.run === r && !this.closed) {
-        r.speech = "manual";
-        this.interrupt(r, this.words.pause);
-      }
+      if (retire && this.run === r && !this.closed) this.pauseUntilResumed(r);
     };
   }
   voiceBegan() {
@@ -955,9 +952,14 @@ export abstract class PanelSession<Options extends PanelOptions, Owner extends P
   }
   // Only submit/finish can complete a task. Plain voice text goes to the
   // reply overlay, never into a task receipt or the next planner's evidence.
-  voiceReply(text: string) {
+  voiceReply(text: string, source?: "task_question") {
     if (this.closed || !this.panel.listening || !text.trim()) return "inactive";
-    if (this.review || this.editingMenu || this.panel.partial || this.panel.phase === "paused") return "busy";
+    // A confirmed question about this run may be answered while it waits
+    // for explicit resume. Unsolicited replies must not cover the pause.
+    const pausedQuestion = source === "task_question" && this.run?.speech === "manual" &&
+      !this.run.draft && this.panel.canResume;
+    if (this.review || this.editingMenu || this.panel.partial ||
+        (this.panel.phase === "paused" && !pausedQuestion)) return "busy";
     const reply = { text, voiceTurn: ++this.voiceTurn };
     if (this.run) {
       this.update({ reply });

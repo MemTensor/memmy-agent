@@ -41,6 +41,9 @@ export class SessionTasks {
   private readonly submissions = new Map<string, number>();
   private readonly items = new Map<number, Task>();
 
+  // Read-only forecast. Only submit() allocates an ID.
+  get nextTaskID() { return this.nextID; }
+
   submit(submissionID: string, continuation?: number): number {
     if (!submissionID.trim()) throw Error("Expected a submission ID");
     const registered = this.submissions.get(submissionID);

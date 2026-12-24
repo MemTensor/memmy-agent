@@ -32,7 +32,7 @@ export type PictureReading = {
 // Keep text that shares a single observed control together. Use only
 // the geometry for this frame, never labels or task-specific heuristics.
 // Overlapping controls are not evidence of a common container.
-function byControl(view: DesktopObservation, lines: readonly VisibleLine[]) {
+export function byControl(view: DesktopObservation, lines: readonly VisibleLine[]) {
   if (!view.controlHints?.length) return;
   const main = view.layout.displays.find(tile => tile.available && tile.role === "main");
   if (!main || main.displayID !== view.layout.activeDisplayID) return;
@@ -157,6 +157,7 @@ type Evidence = {
   aimedAt?: string;
   targetLabel?: string;
   position?: { display: number; leftPercent: number; topPercent: number };
+  visibleBefore?: readonly string[];
   pointerAfter?: {
     display: number; leftPercent: number; topPercent: number;
     inside?: string[]; visible?: string[]; withinPercent?: [number, number];
@@ -375,6 +376,15 @@ export class DisplayJournal {
     } catch { return; } finally { timer.abort(); }
   }
 
+  // Forecast the first request without registering any new task or frame.
+  previewTask() {
+    return {
+      displayTurns: [...this.turns.values()].slice(1 - retainedTasks),
+      displayObservations: { before: this.seq + 1, delivered: [] },
+      displayReadings: this.readings(),
+    };
+  }
+
   // Dialogue has an independent message limit. Corrections and status
   // answers in a single task should not evict unrelated tasks one by one.
   beginTask(request: string, submissionID: string, taskID: number, limit = retainedTasks) {
@@ -415,7 +425,23 @@ export class DisplayJournal {
     this.pictureBytes = 0;
   }
 
-  sent(turn: DisplayTurn, row: DisplayHistory) {
+  // This is OCR of the exact pre-input frame, never a receiver identity,
+  // reusable handle or claim about the postcondition. Do not wait for OCR.
+  private wordsAt(view: DesktopObservation, x: number, y: number) {
+    const lines = this.completed.get(view);
+    if (!lines || !view.controlHints?.length) return;
+    let owner: number | undefined;
+    for (const [i, [kind, cx, cy, width, height]] of view.controlHints.entries()) {
+      if (2 * Math.abs(x - cx) >= width || 2 * Math.abs(y - cy) >= height) continue;
+      if (kind === "editor" || owner != null) return;
+      owner = i;
+    }
+    if (owner == null) return;
+    const labels = byControl(view, lines)?.get(owner);
+    if (labels?.length && Buffer.byteLength(JSON.stringify(labels)) <= 256) return labels;
+  }
+
+  sent(turn: DisplayTurn, row: DisplayHistory, before?: DesktopObservation) {
     if (turn !== this.active || row.result !== "sent") return;
     const { command, receipt } = row;
     const aimedAt = command.op === "click" ? command.expectedTitle :
@@ -429,10 +455,12 @@ export class DisplayJournal {
       method: command.lineBreak ?? "literal",
       ...(turn.delivered.at(-1)?.op === "type" && { followsText: true as const }),
     };
-    // Preserve where a named receiver was observed relative to the old
-    // picture. A toolbar button and a list row may both open a new view.
-    // Rounded context for the model only, never a source of input pixels.
-    if (command.op === "click" && row.targetLabel && row.imageSize) {
+    // A confirmed point exists even if the OS could not name the receiver.
+    // It identifies the posted gesture in its original picture, not a hit
+    // on a particular control, an app outcome or a reusable live target.
+    if (command.op === "click" && row.imageSize) {
+      const labels = before && this.wordsAt(before, command.x, command.y);
+      if (labels) item.visibleBefore = labels;
       const [width, height] = row.imageSize;
       if (width > 0 && height > 0) item.position = {
         display: row.displayID, leftPercent: Math.round(100 * command.x / width),
@@ -472,7 +500,8 @@ export class DisplayJournal {
     // The requested coordinate is not evidence that the pointer arrived.
     // The system may also hide its cursor in the screenshot. Record the
     // observed position on the actual post-input frame, without handles.
-    const pointer = event?.op === "move" || event?.op === "drag" ? pointerObservation(view) : undefined;
+    const pointer = event?.op === "move" || event?.op === "drag" || event?.op === "click"
+      ? pointerObservation(view) : undefined;
     const inside = pointer?.inside;
     if (event && pointer) {
       const [width, height] = view.layout.size;

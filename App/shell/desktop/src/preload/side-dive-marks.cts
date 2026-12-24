@@ -123,8 +123,14 @@ export function setupMarks(root: HTMLElement, reply?: HTMLElement) {
     pointer = [e.clientX, e.clientY];
     hit(...pointer);
   }
+  function refreshHit() {
+    if (pointer) hit(...pointer);
+    else hit(-Infinity, -Infinity);
+  }
   window.addEventListener("mousemove", trackPointer);
   window.addEventListener("pointerdown", trackPointer);
+  window.addEventListener("pointerup", trackPointer);
+  window.addEventListener("lostpointercapture", refreshHit);
   function leave() {
     pointer = undefined;
     hit(-Infinity, -Infinity);
@@ -136,6 +142,8 @@ export function setupMarks(root: HTMLElement, reply?: HTMLElement) {
     for (const view of replies.values()) view.clear();
     window.removeEventListener("mousemove", trackPointer);
     window.removeEventListener("pointerdown", trackPointer);
+    window.removeEventListener("pointerup", trackPointer);
+    window.removeEventListener("lostpointercapture", refreshHit);
     document.removeEventListener("mouseleave", leave);
   });
   function closeReply(version: number, ...slots: number[]) {
@@ -423,11 +431,6 @@ export function setupMarks(root: HTMLElement, reply?: HTMLElement) {
             view = existing ?? new ReplyView(label);
             replies.set(id, view);
             previousReplies.delete(id);
-            view.show({ id, text: m.label, en }, () => {
-              const slot = m.slot ?? index;
-              if (backdrop == null) closeReply(version, slot);
-              else closeReply(version, slot, backdrop);
-            });
           } else if (standalone) {
             // Window drawings and explicit ink text retain their own paint.
             if (m.textStyle) label.dataset.style = m.textStyle;
@@ -449,6 +452,11 @@ export function setupMarks(root: HTMLElement, reply?: HTMLElement) {
           }
           if (!view) label.textContent = m.label;
           container.append(label);
+          view?.show({ id, text: m.label, en }, () => {
+            const slot = m.slot ?? index;
+            if (backdrop == null) closeReply(version, slot);
+            else closeReply(version, slot, backdrop);
+          });
           const size = label.getBoundingClientRect();
           const { width: labelWidth, height: labelHeight } = size;
           if (surface && priorPaint && isReplyBackdrop(marks[index - 1], m, size)) {
@@ -456,7 +464,6 @@ export function setupMarks(root: HTMLElement, reply?: HTMLElement) {
             priorPaint.style.visibility = "hidden";
             hits.pop()?.close.remove();
           }
-          if (view) view.message.style.pointerEvents = view.message.scrollHeight > view.message.clientHeight ? "auto" : "";
           const margin = surface ? 12 : standalone ? 0 : 6;
           const left = clamp(margin, standalone ? cx : cx - labelWidth / 2, innerWidth - labelWidth - margin);
           const top = clamp(

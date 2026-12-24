@@ -24,7 +24,9 @@ import { PermissionDialog, type Permission } from "./side-dive-permissions.js";
 import { SideDiveSettingsView } from "./side-dive-settings.js";
 import "./side-dive.css";
 
-type Step = "loading" | "model" | "protocol" | "openai" | "omni" | "connecting" | "permissions" | "settings";
+type Step =
+  | "loading" | "model" | "protocol" | "connecting" | "permissions" | "settings"
+  | { source: "openai" | "omni"; back: "model" | "protocol" };
 
 export function SideDivePage({ bridge }: { bridge: MemmySideDiveBridge }) {
   const { state, dispatch } = useAppState();
@@ -144,6 +146,14 @@ export function SideDivePage({ bridge }: { bridge: MemmySideDiveBridge }) {
     setRequested(undefined);
     go("model");
   };
+  const showProtocols = () => {
+    setIssue(undefined);
+    go("protocol");
+  };
+  const configure = (source: "openai" | "omni") => {
+    setIssue(undefined);
+    go({ source, back: step === "protocol" ? "protocol" : "model" });
+  };
   const cancel = () => {
     version.current++;
     void bridge.cancelSelection();
@@ -181,29 +191,24 @@ export function SideDivePage({ bridge }: { bridge: MemmySideDiveBridge }) {
       {step === "model" && (
         <ChooseModel
           choose={(value) => void choose(value)}
-          custom={() => {
-            setIssue(undefined);
-            go("protocol");
-          }}
+          custom={showProtocols}
+          omni={() => configure("omni")}
           exit={back}
           issue={issue}
           switching={setup.ready}
         />
       )}
       {step === "connecting" && <Connecting codex={pending === "codex"} close={cancel} />}
-      {step === "protocol" && <ChooseProtocol choose={go} back={switchModel} />}
-      {(step === "openai" || step === "omni") && (
+      {step === "protocol" && <ChooseProtocol choose={configure} back={switchModel} />}
+      {typeof step === "object" && (
         <ConfigureModel
-          key={step}
+          key={step.source}
           setup={setup}
-          source={step}
+          source={step.source}
           saving={!!pending}
           issue={issue}
           submit={(value) => void choose(value)}
-          back={() => {
-            setIssue(undefined);
-            go("protocol");
-          }}
+          back={step.back === "model" ? switchModel : showProtocols}
         />
       )}
       {step === "permissions" && (

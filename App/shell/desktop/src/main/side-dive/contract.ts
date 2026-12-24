@@ -16,6 +16,7 @@ export const settingsPatch = z
     shortcut: z.string().max(64).refine(isShortcut),
     speed: z.enum(["deliberate", "balanced", "fast"]),
     realtimeAudio: z.boolean(),
+    cloudMicSensitivity: z.enum(["sensitive", "standard", "noise_resistant"]),
     instructions: z.string().trim().max(2000),
     position: z.enum(["left", "center", "right"]),
     thinkingEnabled: z.boolean(),

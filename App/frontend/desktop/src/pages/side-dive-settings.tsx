@@ -15,12 +15,14 @@ import { SideDiveMark } from "./side-dive-mark.js";
 
 function Option({
   label,
+  help,
   value,
   values,
   change,
   disabled,
 }: {
   label: string;
+  help?: string;
   value: string;
   values: [string, string][];
   change: (key: string) => void;
@@ -28,7 +30,10 @@ function Option({
 }) {
   return (
     <div className="sd-row">
-      <span className="sd-description">{label}</span>
+      <span className="sd-description">
+        {label}
+        {help && <small>{help}</small>}
+      </span>
       <Select
         ariaLabel={label}
         disabled={disabled}
@@ -325,7 +330,7 @@ export function SideDiveSettingsView({
           </Group>
           <Group
             icon={Box}
-            title={speech ? t("sideDive.settings.models") : t("sideDive.settings.model")}
+            title={setup.source === "cloud" || speech ? t("sideDive.settings.models") : t("sideDive.settings.model")}
             action={
               <button type="button" className="sd-text-action" disabled={pending} onClick={switchModel}>
                 {t("sideDive.switchModel")}
@@ -343,6 +348,20 @@ export function SideDiveSettingsView({
                 <span className="sd-description">{t("sideDive.settings.speech")}</span>
                 <small className="sd-speech-model">{speech.model}</small>
               </div>
+            )}
+            {setup.source === "cloud" && (
+              <Option
+                label={t("sideDive.settings.micSensitivity")}
+                help={t("sideDive.settings.micSensitivityHelp")}
+                value={pref.cloudMicSensitivity ?? "standard"}
+                disabled={pending}
+                values={[
+                  ["sensitive", t("sideDive.settings.micSensitive")],
+                  ["standard", t("sideDive.settings.micStandard")],
+                  ["noise_resistant", t("sideDive.settings.micNoiseResistant")],
+                ]}
+                change={(choice) => void save({ cloudMicSensitivity: choice as SideDivePreferences["cloudMicSensitivity"] })}
+              />
             )}
             {setup.supportsThinking && !value.model?.realtime && (
               <div className="sd-row">

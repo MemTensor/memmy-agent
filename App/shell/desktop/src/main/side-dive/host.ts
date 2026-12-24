@@ -29,6 +29,7 @@ import { SideDivePreferencesStore } from "./preferences.js";
 import { UnsentInstruction, type RecoveryAction } from "./unsent.js";
 import { LiveWindows } from "./windows.js";
 import { FinishedMarks } from "./finished-marks.js";
+import { CloudMicrophone } from "./cloud-microphone.js";
 import { LiveVoice } from "./voice.js";
 import { RealtimeToolModel } from "./realtime.js";
 import { displayPlanner } from "./display-planner.js";
@@ -60,6 +61,7 @@ type Options = Pick<PanelOptions, "readControlPermissions" | "manageControlPermi
   captureChanged?(status: SideDivePermissions["captureStatus"]): void;
   controls: NativeControlsService;
   speech: DesktopSpeechServiceOptions;
+  usesCloudSpeech?(): boolean;
   owner(): EmployeeLocalOwner | null;
   config(employee: EmployeeLocalOwner): EmployeeWorkstationConfig | null;
   trusted(event: IpcMainInvokeEvent): boolean;
@@ -280,6 +282,8 @@ export class SideDiveHost {
     if (id?.model === null) throw Error("Assigned model unavailable");
     const patch = settingsPatch.safeParse(raw);
     if (!patch.success) throw Error("Invalid SideDive preference");
+    if ("cloudMicSensitivity" in patch.data && !this.o.usesCloudSpeech?.())
+      throw Error("SideDive preference unavailable for this model");
     if (id?.config.transport && ("realtimeAudio" in patch.data ||
         (id.model?.protocol === NATIVE_REALTIME_PROTOCOL && "instructions" in patch.data)))
       throw Error("SideDive preference unavailable for this model");
@@ -460,6 +464,9 @@ export class SideDiveHost {
       readControlPermissions: o.readControlPermissions,
       manageControlPermissions: o.manageControlPermissions,
       submitted: chat?.submitted,
+      speechChat: chat && !duplex
+        ? () => current() && this.voiceAllowed() && !this.editorBlocked && !this.draftText ? chat : undefined
+        : undefined,
       reviewDisplayResult: !media,
       interpretDesktop: transport?.protocol === "qwen-omni-realtime" ? desktopInterpretation(transport) : undefined,
       scopeReader: transport?.protocol === "qwen-omni-realtime" ? createScopeReader(transport) : undefined,
@@ -549,7 +556,9 @@ export class SideDiveHost {
         const active = this.developerRecording;
         if (active?.feed !== feed || !current() || !windows.isVisible()) return;
         active.recording.audio(pcm, at);
-      });
+      }, this.o.usesCloudSpeech?.()
+        ? new CloudMicrophone(() => this.settings.cloudMicSensitivity ?? "standard")
+        : undefined);
     this.watchdog = setInterval(() => {
       if (!current()) {
         this.hide();

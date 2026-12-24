@@ -67,6 +67,18 @@ describe("SideDive desktop picture", () => {
     expect(Math.abs(height - h / 2)).toBeLessThanOrEqual(1);
     expect(controlHintsInPixels(layout, [])).toBeUndefined();
   });
+  it("orders live handles by picture position even when the native tree keeps its old order", () => {
+    const { layout } = desktopPicture(frame(), raster())!;
+    const hints = controlHintsInPixels(layout, [
+      { kind: "button", bounds: [-620, 120, 120, 40] },
+      { kind: "button", bounds: [-380, 0, 120, 40] },
+      { kind: "editor", bounds: [-620, 0, 120, 40] },
+    ])!;
+    expect(hints.map(row => row[0])).toEqual(["editor", "button", "button"]);
+    expect(hints[0][1]).toBeLessThan(hints[1][1]);
+    expect(hints[1][2]).toBeLessThan(hints[2][2]);
+    expect(hints[2][1]).toBe(hints[0][1]);
+  });
   it("projects exact title candidates onto the main tile, preserving duplicates and excluding thumbnails", () => {
     const { layout } = desktopPicture(frame(), raster())!;
     const [l, t, w, h] = layout.displays[0].imageRect;

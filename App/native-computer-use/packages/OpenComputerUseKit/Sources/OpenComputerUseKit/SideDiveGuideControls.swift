@@ -52,9 +52,18 @@ package struct SideDiveGuideControl: Sendable {
         ["系统与app保护覆盖", "system&appprotectionoverride", "systemandappprotectionoverride"].contains(normalize(title))
     }
 
-    package static func visibleControls(_ labels: [Self], isPane: Bool) -> SideDiveGuideHint? {
+    /// Highlight the leading part of the list row, including its icon and status.
+    package static func existingRow(name: CGRect, row: CGRect? = nil, in pane: CGRect) -> SideDiveGuideHint {
+        // Vision sees the name but not the enclosing row. On the 27.3 pane its
+        // title is inset by about 40 points and starts above the status line.
+        let row = row ?? CGRect(x: name.minX - 38, y: name.minY - 12, width: 280, height: 49)
+        let leading = CGRect(x: row.minX, y: row.minY, width: min(row.width, 280), height: row.height)
+        return SideDiveGuideHint(step: "existing", frame: leading.intersection(pane))
+    }
+
+    package static func visibleControls(_ labels: [Self], isPane: Bool, bounds: CGRect) -> SideDiveGuideHint? {
         let named = labels.contains { isRequest($0.label) }
-        if let result = sheet(labels, requester: named) { return result }
+        if let result = sheet(labels, requester: named, textOnly: true) { return result }
         let names = labels.filter(\.isMemmy)
         let choose = labels.filter { ["选取app","chooseapp","chooseapps"].contains($0.label) }
         if choose.count == 1, !named,
@@ -65,7 +74,7 @@ package struct SideDiveGuideControl: Sendable {
         guard isPane, !named, choose.isEmpty, names.count == 1,
               labels.contains(where: { isControlPane($0.label) }),
               !labels.contains(where: { $0.label == "取消" || $0.label == "cancel" }) else { return nil }
-        return SideDiveGuideHint(step: "existing", frame: names[0].frame)
+        return existingRow(name: names[0].frame, in: bounds)
     }
 
     private var acknowledgement: Bool? {
@@ -74,7 +83,7 @@ package struct SideDiveGuideControl: Sendable {
         return nil
     }
 
-    package static func sheet(_ controls: [Self], requester: Bool) -> SideDiveGuideHint? {
+    package static func sheet(_ controls: [Self], requester: Bool, textOnly: Bool = false) -> SideDiveGuideHint? {
         guard requester else { return nil }
         let allowLabels = ["允许系统与app保护覆盖","allowsystemandappprotectionoverride","allowsystem&appprotectionoverride"]
         let allow = controls.filter { allowLabels.contains($0.label) }
@@ -89,7 +98,12 @@ package struct SideDiveGuideControl: Sendable {
             let next = checked.firstIndex(of: false)
             if let enabled = button.enabled, enabled != (next == nil) { return incomplete }
             let target = next.map { rows[$0] } ?? button
-            return SideDiveGuideHint(step: "review", frame: target.enabled == false ? nil : target.frame, checked: checked)
+            var frame = target.frame
+            if textOnly, next != nil {
+                // The OCR rectangle measures the word inside the system button.
+                frame = frame.insetBy(dx: -max(0, 46 - frame.width) / 2, dy: -max(0, 22 - frame.height) / 2)
+            }
+            return SideDiveGuideHint(step: "review", frame: target.enabled == false ? nil : frame, checked: checked)
         }
         let scope = controls.filter { ["覆盖系统保护","overridesystemprotection"].contains($0.label) }
         guard scope.count == 1, let override = scope.first, override.enabled != false,

@@ -146,6 +146,7 @@ export class MemmySideDive {
       controls: this.controls,
       owner,
       config: () => this.active?.config ?? null,
+      usesCloudSpeech: () => this.active?.source === "cloud",
       trusted: options.trusted,
       language: options.language,
       revision: () => this.revision,

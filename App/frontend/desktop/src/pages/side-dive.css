@@ -444,6 +444,7 @@
 /* Share row heights across cards without stretching text or fixing line counts. */
 .sd-model-card {
   --sd-card-inset: 22px;
+  position: relative;
   display: grid;
   grid-row: span 4;
   grid-template-rows: subgrid;
@@ -454,10 +455,38 @@
   text-align: start;
   letter-spacing: normal;
   line-break: strict;
+  transition: border-color 140ms, box-shadow 140ms;
 }
 .sd-model-codex {
   border-color: #98d7c4;
   box-shadow: 0 2px 5px #0f916a0a;
+}
+.sd-model-card:hover {
+  border-color: #108873;
+  box-shadow: 0 3px 12px #1088731a;
+}
+.sd-model-card:has(button:focus-visible) {
+  outline: 2px solid #108873;
+  outline-offset: 2px;
+}
+.sd-model-card h3 button {
+  padding: 0;
+  border: 0;
+  background: transparent;
+  color: inherit;
+  font: inherit;
+  text-align: inherit;
+  cursor: pointer;
+  outline: none;
+}
+/* Extend the heading button over the illustration and both paragraphs. */
+.sd-model-card h3 button::after {
+  content: "";
+  position: absolute;
+  inset: 0;
+}
+.sd-model-card h3 button:active::after {
+  background: #1088730a;
 }
 .sd-model-art {
   position: relative;

@@ -21,8 +21,8 @@ const required = [
   "main/side-dive.html",
   "main/side-dive-canvas.html",
   "main/side-dive-pcm.js",
-  "preload/side-dive-preload.cjs",
-  "preload/side-dive-canvas.cjs",
+  "preload/side-dive-preload.bundle.cjs",
+  "preload/side-dive-canvas.bundle.cjs",
   "native/side-dive-glass.node",
 ];
 // Voice metadata is part of the interaction itself. Keep its original

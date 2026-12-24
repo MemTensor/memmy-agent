@@ -19,13 +19,15 @@
 ```bash
 git clone --single-branch --branch sidedive-experimental https://github.com/MemTensor/memmy-agent.git memmy-sidedive
 cd memmy-sidedive
-sed 's/^MEMMY_APP_EDITION=intl$/MEMMY_APP_EDITION=cn/' .env.example > .env
+cp .env.example .env
 npm ci
 npm ci --prefix App/memmy-agent
 node scripts/internal/mac/side-dive-local.mjs --build
 ```
 
-下次可以直接双击仓库里的 **启动 Memmy SideDive.command**。这个入口使用独立的开发数据目录。上面的命令选择国内版。要用邮箱登录，把 `.env` 中的 `MEMMY_APP_EDITION` 改为 `intl` 后，重新执行最后一条命令。[开发指南](docs/sidedive-mac.md)列出了目录位置、其他启动方式和常见问题。
+从源码启动时默认使用**国际版**，可以用邮箱登录，也可以直接配置自定义模型。下次双击仓库里的 **启动 Memmy SideDive.command** 即可。开发版使用独立的数据目录。
+
+如果之前按旧版说明配置过国内版，请先退出账号和开发版，将项目根目录 `.env` 中的 `MEMMY_APP_EDITION` 改为 `intl`，再执行最后一条命令。其他启动选项见[开发指南](docs/sidedive-mac.md)。
 
 ### 试试第一条指令
 

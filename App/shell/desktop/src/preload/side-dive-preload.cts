@@ -33,6 +33,7 @@ const labels = (en: boolean) =>
         adjust: "Drag to reposition",
         listening: "Listening…",
         repeatSpeech: "Please repeat the full request",
+        repeatWhilePaused: "Task paused. Repeat the last part or select Resume",
         starting: "Connecting…",
         placeholder: "Control computer",
         usage: "tokens this session",
@@ -59,6 +60,7 @@ const labels = (en: boolean) =>
         adjust: "拖动调整位置",
         listening: "正在听…",
         repeatSpeech: "请重新说一遍完整指令",
+        repeatWhilePaused: "原任务已暂停，请重说刚才那句或点「继续」",
         starting: "连接中…",
         placeholder: "操控电脑",
         usage: "个 Token 已使用",
@@ -287,6 +289,7 @@ function panel() {
     clear.title = l.clearHint;
     reserveAction();
     const repeat = state.listening && state.repeatSpeech && !state.reviewId && !pending;
+    const repeatPrompt = state.busy && state.phase === "paused" && state.canResume ? l.repeatWhilePaused : l.repeatSpeech;
     // The microphone remains open during work. Its idle label must
     // not replace a running task's actual phase between ASR revisions.
     const working = state.listening && state.busy && !state.canResume && state.reviewId == null &&
@@ -300,7 +303,7 @@ function panel() {
         (recovering && !state.reviewId ? (state.en ? "Waiting for microphone…" : "正在等待麦克风恢复") : "") ||
         (reconnecting ? (state.en ? "Reconnecting microphone…" : "语音正在重连…") : "") ||
         (showConnecting ? l.starting : "") ||
-        state.partial || (!state.reviewId && state.listening && state.heard) || (repeat ? l.repeatSpeech : hiddenCaption ? "" : state.caption) ||
+        state.partial || (!state.reviewId && state.listening && state.heard) || (repeat ? repeatPrompt : hiddenCaption ? "" : state.caption) ||
         (working ? (state.en ? "Working…" : "正在处理…") : state.listening ? l.listening : "");
     answer.hidden = !content && !voice && !state.canResume && state.reviewId == null;
     if (!visible || state.phase !== "ready" || state.listening || state.busy || state.hasMarks ||

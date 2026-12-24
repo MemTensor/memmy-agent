@@ -44,6 +44,7 @@ type InvalidScroll = { op: "scroll"; x: number; y: number; dy: number; modifiers
 type ModelReply = DisplayCommand | { op: "batch"; steps: unknown[]; verify?: boolean } | InvalidScroll | { op: "click"; labelRef: string } | { op: "answers" } | { op: "assess"; remaining: string[]; basis?: string[]; text?: string } | { op: "click"; at: "pointer" } | { op: "scroll"; x: number; y: number; direction: "up" | "down" | "left" | "right"; pixels?: number } | { type: "computer.hotkey"; name: "spotlight" } | { type: "computer.inspect" } | { type: "computer.click"; button: "left" } | ((request: Request) => DisplayCommand);
 type Options = {
   memory?: SideDiveMemory;
+  afterEncoding?(order: number): Promise<void>;
   screenRecordingDenied?: boolean;
   readControlPermissions?(): Promise<SideDivePermissions>;
   manageControlPermissions?(): Promise<unknown>;
@@ -73,7 +74,7 @@ type FixtureObservation = DesktopObservation & {
   unchanged(fresh: DesktopObservation, points: readonly (readonly [number, number])[]): boolean;
 };
 
-function fixture(replies: ModelReply[], options: Options = {}) {
+function fixture(replies: (ModelReply | ((request: Request) => { op: "click"; at: string }))[], options: Options = {}) {
   let selected: keyof typeof screenBounds = 1;
   let generation = 3;
   let revision = 0;
@@ -173,6 +174,7 @@ function fixture(replies: ModelReply[], options: Options = {}) {
   const model = displayPlanner(async () => ({
     async *stream(messages) {
       wireMessages.push(options.memory ? JSON.parse(JSON.stringify(messages)) : messages);
+      if (options.afterEncoding) await options.afterEncoding(wireMessages.length);
       const reply = replies.shift();
       if (!reply) throw Error("Unexpected model turn");
       const command = typeof reply === "function" ? reply(requests.at(-1)!) : reply;
@@ -219,6 +221,38 @@ function fixture(replies: ModelReply[], options: Options = {}) {
 }
 
 describe("SideDive live speech through the display ledger", () => {
+  it.each(["late", "unavailable", "expired", "known"] as const)(
+    "checks a clarification only if the request missed new evidence (%s)", async when => {
+      const life = new AbortController();
+      const search = vi.fn(async () => when === "unavailable" ? [] : ["reference 4459"]);
+      const memory = new SideDiveMemory({ lifetime: life.signal, search, add: vi.fn(async () => {}) });
+      if (when === "known") {
+        memory.preload();
+        await new Promise<void>(resolve => setImmediate(resolve));
+      }
+      const ui = fixture([{ op: "ask", text: "Which code?" },
+        { op: "assess", remaining: [], text: "The reference is 4459.", basis: ["view"] }], {
+          memory, reviewDisplayResult: true,
+          async afterEncoding(n) {
+            if (n !== 1) return;
+            await new Promise<void>(resolve => setImmediate(resolve));
+            if (when === "expired") life.abort();
+          },
+        });
+      await ui.panel.submit("What was my code?");
+      expect(ui.inputs).toEqual([]);
+      if (when === "late") {
+        expect(ui.requests.map(r => r.displayReview?.proposal.op)).toEqual([undefined, "ask"]);
+        expect(JSON.stringify(ui.wireMessages[0])).not.toContain("4459");
+        expect(JSON.stringify(ui.wireMessages[1])).toContain("4459");
+        expect(ui.panel.state.phase).toBe("done");
+      } else {
+        expect(ui.requests).toHaveLength(1);
+        expect(ui.panel.state.phase).toBe("waiting");
+      }
+      memory.dispose();
+    });
+
   it("uses late recall on the next normal observation without replaying an input", async () => {
     const add = vi.fn(async () => {});
     const search = vi.fn(async () => ["historical code 4012"]);
@@ -2853,6 +2887,38 @@ describe("SideDive display execution", () => {
     expect(ui.panel.taskReceipt).toBeUndefined();
   });
 
+  it.each(["changed pixels", "moved control", "unrelated repaint", "takeover"] as const)(
+    "rechecks the referenced control before a single delivery on %s", async change => {
+      const options: Options = { controlHints: [["button", 76, 54, 80, 30]], currentDesktopInput: () => true };
+      const moved = change === "moved control" || change === "changed pixels";
+      const finished = { op: "done", basis: ["click"], text: "Chosen." } as const;
+      const ui = fixture([request => {
+        const messages = ui.wireMessages[0] as { content: { text: string }[] }[];
+        const at: string = JSON.parse(messages[1].content[0].text).controlHints[0][5];
+        if (change === "moved control") options.controlHints = [["button", 140, 54, 80, 30]];
+        if (change === "takeover") ui.userInput();
+        if (change === "changed pixels" || change === "unrelated repaint") ui.repaint("Different layout");
+        if (change === "unrelated repaint") request.desktop!.unchanged = vi.fn(() => true);
+        return { op: "click" as const, at };
+      }, ...(moved ? [{ op: "click" as const, x: 140, y: 54 }] : []),
+      change === "takeover" ? { op: "ask", text: "Continue?" } : { ...finished, basis: ["click"] }], options);
+      await ui.panel.submit("Select the control.");
+      if (change === "takeover") {
+        expect(ui.inputs).toHaveLength(0);
+        expect(ui.requests[1].displayHistory?.[0]?.reason).toBe("user_input_changed");
+        return;
+      }
+      expect(ui.inputs.map(i => i.x)).toEqual([moved ? 280 : 152]);
+      if (moved) {
+        expect(ui.requests[1].displayHistory?.[0]).toMatchObject({ result: "not_sent", reason: "observation_changed" });
+        expect(ui.requests[1].displayReceipts).toEqual({});
+        expect(ui.requests[1].freshVisual).toBe(true);
+        const packet = ui.wireMessages[1] as { content: { text: string }[] }[];
+        expect(JSON.parse(packet[1].content[0].text).previous[0].command).toEqual({ op: "click" });
+      }
+      expect(ui.panel.state.phase).toBe("done");
+    });
+
   it("keeps a current coordinate on an animated receiver with no accessibility label", async () => {
     const currentDesktopInput = vi.fn(() => true);
     const ui = fixture([request => {
@@ -3039,6 +3105,47 @@ describe("SideDive display execution", () => {
     expect(JSON.stringify(ui.wireMessages[0])).not.toContain("imageRect");
   });
 
+  it.each(["unique", "overlap", "editor", "outside"] as const)(
+    "shares only unambiguous pre-input control words with the reviewer (%s)", async kind => {
+      const hints: NonNullable<DesktopObservation["controlHints"]> = [
+        [kind === "editor" ? "editor" : "button", kind === "outside" ? 210 : 100, 50, 100, 40],
+        ...(kind === "overlap" ? [["button", 104, 52, 80, 40] as const] : []),
+      ];
+      let read = 0;
+      const ui = fixture([
+        { ...click, verify: true },
+        { op: "assess", remaining: [], basis: ["click"], text: "Sent." },
+      ], {
+        controlHints: hints, reviewDisplayResult: true,
+        readVisible: async () => [{ text: ++read === 1 ? "Before" : "After", box: [0.2, 0.14, 0.1, 0.05] }],
+      });
+      await ui.panel.submit("Click once.");
+      const packet = ui.wireMessages[1] as { content: { text: string }[] }[];
+      const [event] = JSON.parse(packet[1].content[0].text).thisTurn.delivered;
+      expect(event.visibleBefore).toEqual(kind === "unique" ? ["Before"] : undefined);
+      expect(event.targetLabel).toBeUndefined();
+      expect(ui.inputs).toHaveLength(1);
+    });
+
+  it("separates the posted point from a later pointer sample when no receiver name is available", async () => {
+    const ui = fixture([
+      { ...click, verify: true },
+      { op: "assess", remaining: [], basis: ["click"], text: "The click was sent." },
+    ], { cursorPosition: [400, 300], reviewDisplayResult: true });
+    await ui.panel.submit("Click once.");
+    expect(ui.inputs).toHaveLength(1);
+    expect(ui.requests[1].displayReview?.proposal.op).toBe("verify");
+    const packet = ui.wireMessages[1] as { content: { text: string }[] }[];
+    const body = JSON.parse(packet[1].content[0].text);
+    expect(body.thisTurn.delivered).toMatchObject([{
+      op: "click", receipt: 1, after: 2,
+      position: { display: 1, leftPercent: 20, topPercent: 17 },
+      pointerAfter: { display: 1, leftPercent: 41, topPercent: 50 },
+    }]);
+    expect(body.thisTurn.delivered[0]).not.toHaveProperty("targetLabel");
+    expect(body.thisTurn.delivered[0]).not.toHaveProperty("effect");
+  });
+
   it.each([false, true])("passes the receipt and first fresh picture without judging the click (repaint=%s)", async repaint => {
     const ui = fixture([click, click, { op: "done", basis: ["click"], text: "Clicked twice." }],
       { currentDesktopInput: () => true });
@@ -3055,6 +3162,10 @@ describe("SideDive display execution", () => {
       const packet = ui.wireMessages[i] as { content: { text: string; image_url?: { url: string } }[] }[];
       const message = JSON.parse(packet[1].content[0].text);
       expect(message.previous.at(-1)).toMatchObject({ result: "sent", receipt: i, command: { op: "click" } });
+      expect(message.thisTurn.delivered.at(-1)).toMatchObject({
+        receipt: i, position: { display: 1, leftPercent: 20, topPercent: 17 },
+      });
+      expect(message.thisTurn.delivered.at(-1)).not.toHaveProperty("pointerAfter");
       expect(message.previous.at(-1)).not.toHaveProperty("effect");
       expect(message).not.toHaveProperty("recovery");
       expect(message).not.toHaveProperty("surfaceChanges");
@@ -3189,6 +3300,34 @@ describe("SideDive display execution", () => {
     expect(ui.requests[10].displayHistory?.at(-1)?.command.op).toBe("inspect");
   });
 
+  it.each(["question", "screen", "step", "completion"] as const)(
+    "avoids a clarification loop without bypassing review of fresh evidence or success (%s)", async mode => {
+      const ask = { op: "ask" as const, text: "Which workspace?" };
+      const result = { op: "ask" as const, text: "Which destination?" };
+      const done: DisplayCommand = { op: "done", basis: ["view"], text: "Draft claim" };
+      const ui = fixture([click, { ...ask, text: "Earlier draft" },
+        { op: "assess", remaining: ["Select a workspace"] },
+        request => {
+          if (mode === "screen") {
+            ui.repaint("A new list");
+            request.desktop!.image = "changed";
+          }
+          return mode === "completion" ? done : mode === "step" ? click : ask;
+        },
+        ...(mode === "step" ? [ask] : []), ...(mode === "question" ? [] : [result]),
+      ], { reviewDisplayResult: true });
+      await ui.panel.submit("Choose a workspace for the draft.");
+      expect(ui.panel.state.phase).toBe("waiting");
+      expect(ui.panel.state.reply?.text).toBe(mode === "question" ? ask.text : result.text);
+      expect(ui.inputs.length).toBe(mode === "step" ? 2 : 1);
+      expect(ui.requests.filter(r => r.displayReview)).toHaveLength(mode === "question" ? 1 : 2);
+      expect(JSON.stringify(ui.wireMessages[2])).not.toContain("Earlier draft");
+      if (mode === "screen" || mode === "step") {
+        const wire = ui.wireMessages.at(-1) as { content: { text: string }[] }[];
+        expect(JSON.parse(wire[1].content[0].text).earlierUnmet).toEqual(["Select a workspace"]);
+      }
+    });
+
   it("reviews the actual post-input evidence directly, and reopens unfinished work", async () => {
     const prepareReview = vi.fn();
     const ui = fixture([{ ...click, verify: true }, { op: "observe", note: "Still missing" },
@@ -3202,6 +3341,9 @@ describe("SideDive display execution", () => {
     expect(ui.requests[1].freshVisual).toBe(true);
     expect(ui.requests[1].displayReceipts).toEqual({ click: 1 });
     expect(ui.requests[3].displayObservations?.delivered.at(-1)?.after).toEqual(expect.any(Number));
+    expect(ui.requests[3].openRequirements).toEqual(["Still missing"]);
+    const wire = ui.wireMessages[3] as { content: { text: string }[] }[];
+    expect(JSON.parse(wire[1].content[0].text).earlierUnmet).toEqual(["Still missing"]);
     expect(ui.inputs.map(i => i.action)).toEqual(["click", "type"]);
     expect(ui.inputs[1].text).toBe("One\nTwo");
     expect(ui.panel.state.phase).toBe("done");
@@ -3395,7 +3537,10 @@ describe("SideDive display execution", () => {
     expect(rules).toContain("computer.hotkey");
     expect(rules).not.toContain("prefers to avoid macOS system shortcuts");
     expect(rules).toContain('"verify":true');
-    expect(rules).toContain("intermediate actions");
+    expect(rules).toContain('"verify":false');
+    const live = displayMessages(first, "Current permission boundary", false, undefined, true);
+    expect(live[0].content).toContain("intermediate actions");
+    expect(live[0].content).not.toContain('"verify":false');
     expect(rules).not.toContain("already came forward");
     expect(packet(first, true)[0].content).toContain("invalid command");
     for (const r of [{ ...first, feedback: "No input sent" }, { ...first, taskGuidance: ["changed"] },
@@ -3403,6 +3548,43 @@ describe("SideDive display execution", () => {
       expect(packet(r)[1]).not.toEqual(opening[1]);
     }
   });
+  it("separates stateless decision phases using only delivered operations from this task", async () => {
+    const ui = fixture([click, { op: "done", text: "Operator draft", basis: ["click"] },
+      { op: "assess", remaining: [], text: "Checked", basis: ["view", "click"] },
+      { op: "done", text: "Read-only draft", basis: ["view"] },
+      { op: "assess", remaining: [], text: "Read-only", basis: ["view"] }], { reviewDisplayResult: true });
+    await ui.panel.submit("Select the field");
+    await ui.panel.submit("What is visible now?");
+    function packet(request: Request, realtime = false) {
+      const messages = displayMessages(request, "Boundary", false, undefined, realtime);
+      const parts = messages[1].content as { text: string }[];
+      return JSON.parse(parts[0].text);
+    }
+    expect(ui.requests.map(r => packet(r).decision)).toEqual([
+      { phase: "before_input", basisOptions: ["view"] },
+      { phase: "after_input", basisOptions: ["view", "click"] },
+      { phase: "review", basisOptions: ["view", "click"] },
+      { phase: "before_input", basisOptions: ["view"] },
+      { phase: "review", basisOptions: ["view"] },
+    ]);
+    const rules = ui.requests.map(r => String(displayMessages(r, "Boundary", false)[0].content));
+    expect(rules[0]).toContain("尚无操作回执");
+    for (const operator of [rules[0], rules[1]]) {
+      expect(operator).toContain('{"op":"done","basis":["view"],"text":');
+      expect(operator).toContain('{"op":"ask","text":');
+    }
+    expect(rules[1]).not.toContain("尚无操作回执");
+    expect(rules[1]).toContain("不要为了复核重做");
+    expect(rules[2]).not.toContain("不要为了复核重做");
+    expect(rules[2]).toContain("Independent read-only review");
+    expect(packet({ ...ui.requests[1], displayReceipts: { click: 0 } }).decision)
+      .toEqual({ phase: "before_input", basisOptions: ["view"] });
+    expect(ui.requests.every(r => !packet(r, true).decision)).toBe(true);
+    expect(JSON.stringify(packet(ui.requests[2]))).not.toContain("Operator draft");
+    expect(ui.inputs.map(input => input.action)).toEqual(["click"]);
+    expect(ui.panel.state.reply?.text).toBe("Read-only");
+  });
+
   it("allows the native button command at the currently observed pointer without a preceding move", async () => {
     const cursor = { type: "computer.click", button: "left" } as const;
     const ui = fixture([cursor, { op: "move", x: 100, y: 50 }, cursor,
@@ -3607,7 +3789,9 @@ describe("model-directed desktop turns", () => {
     expect(criteria).not.toContain("last attempted input was NOT delivered");
     expect(evidence.notSent).toMatchObject([{ result: "not_sent", reason: "changed" }]);
     expect(JSON.stringify(evidence)).not.toContain("Claimed both");
-    expect(ui.requests[4].displayNotes?.current).toContain("Enable the first option");
+    expect(ui.requests[4].openRequirements).toEqual(["Enable the first option"]);
+    expect(ui.requests[4].displayNotes?.current).not.toContain("Enable the first option");
+    expect(JSON.stringify(ui.requests[4].displayHistory)).not.toContain("Enable the first option");
     expect(ui.requests[4].displayReview).toBeUndefined();
     expect(ui.panel.state.reply?.text).toBe("Both enabled");
   });
@@ -3658,6 +3842,29 @@ describe("model-directed desktop turns", () => {
     expect(ui.panel.state.reply?.text).toBe("Checked once");
     expect(ui.requests).toHaveLength(3);
     expect(ui.wireMessages).toHaveLength(6);
+  });
+
+  it("uses only remaining work from an unfinished review, keeping proof strict on completion", async () => {
+    const partial = { op: "assess", remaining: ["Check the result"], basis: ["unrecognized"], text: "Unused" } as const;
+    const decode = (extra: object, review = true) =>
+      decodeDisplayCommand(JSON.stringify({ ...partial, ...extra }), undefined, review);
+    expect(decode({})).toEqual({ op: "observe", remaining: ["Check the result"] });
+    expect(() => decode({ remaining: [] })).toThrow();
+    expect(() => decode({ remaining: [], basis: [] })).toThrow();
+    expect(() => decode({ remaining: [""] })).toThrow();
+    expect(() => decode({ steps: [click] })).toThrow();
+    expect(() => decode({ basis: [click] })).toThrow();
+    expect(() => decode({}, false)).toThrow();
+    const ui = fixture([{ ...click, verify: true },
+      { ...partial, remaining: [...partial.remaining], basis: [...partial.basis] },
+      { op: "done", basis: ["click"], text: "Confirmed" },
+      { op: "assess", remaining: [], basis: ["view", "click"], text: "Verified" }], { reviewDisplayResult: true });
+    await ui.panel.submit("Select the field and check it");
+    expect(ui.inputs.map(input => input.action)).toEqual(["click"]);
+    expect(ui.wireMessages).toHaveLength(4);
+    expect(ui.requests[2].displayReview).toBeUndefined();
+    expect(ui.requests[2].openRequirements).toContain("Check the result");
+    expect(ui.panel.state.reply?.text).toBe("Verified");
   });
 
   it("identifies a missing review answer on the very next request without another input", async () => {
@@ -3921,6 +4128,17 @@ describe("model-directed desktop turns", () => {
     ]) expect(journal.matchingReading({ ...view, ...mismatch })).toBeUndefined();
     journal.finish("completed");
     expect(journal.matchingReading(view)).toBeUndefined();
+  });
+
+  it("does not accept an HTTP response format label on the realtime stream", async () => {
+    const ui = fixture([
+      { ...click, type: "json_object" } as unknown as DisplayCommand,
+      { op: "ask", text: "Please confirm." },
+    ]);
+    await ui.panel.submit("Change the selection.");
+    expect(ui.inputs).toEqual([]);
+    expect(ui.wireMessages).toHaveLength(2);
+    expect(ui.panel.state.reply?.text).toBe("Please confirm.");
   });
 
   it("repairs invalid review records past the second failure without replaying a delivered action", async () => {
@@ -4607,6 +4825,41 @@ describe("ongoing desktop task and concurrent microphone input", () => {
     expect(ui.inputs).toHaveLength(0);
     return { release: release!, running };
   }
+  it("reports confirmed desktop input while a task is active without replaying it or reading the draft aloud", async () => {
+    let release: ReturnType<SideDiveSession["holdVoiceInput"]>;
+    const steerSpeech = vi.fn(async () => "progress" as const);
+    const ui = fixture([{ op: "type", text: "private draft" }, click, click, () => {
+      release = ui.panel.holdVoiceInput();
+      return done;
+    }], { steerSpeech });
+    ui.panel.listening(true);
+    const pending = submit(ui, "Enter private draft, then select the item.");
+    await vi.waitFor(() => expect(release).toBeTypeOf("function"));
+    const caption = ui.panel.state.caption;
+    const progress = ui.panel.voiceStatus();
+    expect(progress).toContain("click");
+    expect(progress).toContain("2");
+    expect(progress).toContain("unconfirmed");
+    expect(progress).not.toContain("private draft");
+    expect(ui.panel.state).toMatchObject({ busy: true, caption, reply: { text: progress } });
+    expect(ui.panel.taskReceipt).not.toBe(progress);
+    expect(steerSpeech).not.toHaveBeenCalled();
+    release!(false);
+    await pending;
+    expect(ui.inputs.map(i => i.action)).toEqual(["type", "click", "click"]);
+    expect(ui.panel.voiceStatus()).toBe("Finished");
+  });
+
+  it("never reports an unexecuted proposal as progress", async () => {
+    const ui = fixture([click, done], { steerSpeech: async () => "progress" });
+    const { release, running } = await hold(ui, () => submit(ui, "Click the button."));
+    expect(ui.panel.voiceStatus()).toContain("No desktop input");
+    expect(ui.panel.voiceStatus(true)).toContain("I hear you");
+    release(false);
+    await running;
+    expect(ui.inputs).toHaveLength(1);
+  });
+
   it.each(["amend", "stop"] as const)("interrupts a queued sequence between actual receipts, %s", async resolution => {
     const ui = fixture([{ op: "batch", steps: [click, { op: "move", x: 10, y: 70 }, click] }, done],
       { currentDesktopInput: () => true, steerSpeech: async () => resolution });
@@ -4924,6 +5177,18 @@ describe("Task independent desktop evidence", () => {
       expect(ui.requests.at(-1)?.displayHistory?.map(row => row.receipt)).toEqual([1, 2, 3]);
       expect(JSON.stringify(ui.wireMessages)).not.toMatch(/"recovery"|"repeatedControl"|"effect"/u);
     });
+  it("counts identical posts in the planner packet while preserving every approved input and receipt", async () => {
+    const ui = fixture([...Array.from({ length: 16 }, () => click), done]);
+    await ui.panel.submit("Press the same control sixteen times.");
+    expect(ui.inputs.map(input => input.action)).toEqual(Array(16).fill("click"));
+    const all = Array.from({ length: 16 }, (_, index) => index + 1);
+    expect(ui.requests.at(-1)?.displayObservations?.delivered.map(row => row.receipt)).toEqual(all);
+    expect(ui.requests.at(-1)?.displayHistory?.map(row => row.receipt)).toEqual(all);
+    const last = ui.wireMessages.at(-1) as { content: { text: string }[] }[];
+    expect(JSON.parse(last[1].content[0].text).previous).toMatchObject([
+      { result: "sent", receipt: 16, consecutivePosts: { firstReceipt: 1, count: 16 } },
+    ]);
+  });
   it("preserves an alternating sequence exactly as proposed", async () => {
     const pair = [click, { ...click, x: 200 }];
     const ui = fixture([...pair, ...pair, { ...click, x: 250 }, done]);

@@ -67,6 +67,49 @@ describe("resident voice steering", () => {
     }
   });
 
+  it("accepts a read-only answer about the running task in the same final steering decision", async () => {
+    const classify = vi.spyOn(interpretation, "readDecision");
+    try {
+      const read = voiceSteering({ current: () => true, protocol: "qwen-omni-realtime", model: "unit-test",
+        open: () => { throw Error("Unexpected connection"); } });
+      const signal = new AbortController().signal;
+      const input = { active: "Read three items.\nMake it two.", original: "Read three items.", changes: ["Make it two."],
+        lastExchange: { question: "How many now?", answer: "Two." }, spoken: "How many did I initially request?",
+        provisional: false, paused: false };
+      const answer = "You first requested three items.";
+      classify.mockResolvedValueOnce({ relation: "status_question", answer });
+      expect(await read(input, signal)).toEqual({ mode: "progress", answer });
+      expect(classify).toHaveBeenCalledOnce();
+      expect(classify.mock.calls[0][3]).toMatchObject({
+        active: input.original, changes: input.changes, lastExchange: input.lastExchange, spoken: input.spoken,
+      });
+      expect(classify.mock.calls[0][2].tools[0].parameters).toMatchObject({
+        properties: { answer: { type: "string" } },
+      });
+      for (const result of [{ relation: "change_steps", answer }, { relation: "status_question", answer, op: "click" }]) {
+        classify.mockResolvedValueOnce(result);
+        expect(await read(input, signal)).toBe("unclear");
+      }
+      classify.mockResolvedValueOnce({ relation: "status_question", answer });
+      expect(await read({ ...input, provisional: true }, signal)).toBe("unclear");
+    } finally { classify.mockRestore(); }
+  });
+
+  it("counts dispatched inputs beyond the evidence window and separates a miss from a delivery", () => {
+    const { gate } = task();
+    const row = { command: { op: "type", text: "private" }, displayID: 1, result: "sent" } as const;
+    for (let n = 0; n < 7; ++n) gate.record(row);
+    expect(gate.evidence().recent).toHaveLength(4);
+    expect(gate.progress(false)).toContain("7 次操作都是输入文字");
+    expect(gate.progress(false)).not.toContain("private");
+    gate.record({ ...row, result: "not_sent" });
+    expect(gate.progress(false)).toContain("没有发出");
+    gate.record(row);
+    expect(gate.progress(true)).toContain("a text entry");
+    gate.record({ ...row, result: "uncertain" });
+    expect(gate.progress(false)).toContain("还不能确认");
+  });
+
   it("retains the user's words and ties only distinct audio alternatives to their revision", () => {
     const { gate } = task();
     expect(gate.evidence()).toEqual({});

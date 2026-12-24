@@ -1,7 +1,7 @@
 *{box-sizing:border-box}
 :root{--wood:#563a28;--paper:#fbf7ef;--art:url("memmy.png");color-scheme:light}
 html,body{margin:0;background:transparent;color:#312219;font:13px/1.65 -apple-system,BlinkMacSystemFont,sans-serif;-webkit-font-smoothing:antialiased}
-html{overflow:auto}body{padding:5px 6px 8px}
+html{overflow:auto;scrollbar-width:none}body{padding:5px 6px 8px}
 main{position:relative;background:var(--paper);border:2px solid transparent;border-radius:6px;padding:13px 17px 17px}
 main::before{content:"";position:absolute;inset:-2px;border-radius:inherit;
   box-shadow:inset 0 0 0 calc(4px / 3) #523b2b;pointer-events:none}

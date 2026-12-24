@@ -90,8 +90,12 @@ it("keeps a microphone generation separate from typed text, and stops only on tw
     expect(events.at(-1)).toBe("clear");
     state({ phase: "done", busy: false, hasMarks: false });
     expect(clear.hidden).toBe(true);
-    state({});
+    state({ busy: false, phase: "ready", canResume: false });
     expect(document.getElementById("caption")!.textContent).toBe(en ? "Please repeat the full request" : "请重新说一遍完整指令");
+    expect(document.getElementById("resume")!.hidden).toBe(true);
+    state({});
+    expect(document.getElementById("caption")!.textContent).toBe(en
+      ? "Task paused. Repeat the last part or select Resume" : "原任务已暂停，请重说刚才那句或点「继续」");
     expect(document.getElementById("answer")!.hidden).toBe(false);
     expect(document.getElementById("resume")!.hidden).toBe(false);
     state({ partial: "new request" });

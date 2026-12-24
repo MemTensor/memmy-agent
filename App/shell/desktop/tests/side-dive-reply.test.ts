@@ -57,6 +57,47 @@ it("reveals the close button over the reply and its overhang, then hides it on l
   expect(dismiss).toHaveBeenCalledOnce();
 });
 
+it("enables the rod only for scrolling and keeps the overlay interactive during a drag", () => {
+  const rod = view.host.querySelector<HTMLElement>(".reply-rod")!;
+  const track = rod.querySelector<HTMLElement>(".reply-rod-track")!;
+  const thumb = rod.querySelector<HTMLElement>(".reply-rod-thumb")!;
+  vi.spyOn(view.message, "clientHeight", "get").mockReturnValue(100);
+  vi.spyOn(view.message, "scrollHeight", "get").mockImplementation(() =>
+    view.message.textContent === short.text ? 60 : 300);
+  vi.spyOn(track, "clientHeight", "get").mockReturnValue(150);
+  vi.spyOn(thumb, "offsetHeight", "get").mockReturnValue(50);
+  rod.getBoundingClientRect = () => new DOMRect(262, 31, 24, 170);
+  track.getBoundingClientRect = () => new DOMRect(272, 41, 4, 150);
+  thumb.getBoundingClientRect = () => new DOMRect(270, 41, 8, 50);
+  let captured: number | undefined;
+  vi.spyOn(rod, "hasPointerCapture").mockImplementation((id) => captured === id);
+  vi.spyOn(rod, "setPointerCapture").mockImplementation((id) => { captured = id; });
+  vi.spyOn(rod, "releasePointerCapture").mockImplementation(() => { captured = undefined; });
+
+  view.show(short, dismiss);
+  expect(rod.hidden).toBe(true);
+  expect(view.host.classList.contains("reply-long")).toBe(false);
+  expect(view.hit(280, 60)).toBe(false);
+
+  view.show({ ...short, id: 2, text: "长回复。".repeat(90) }, dismiss);
+  expect(rod.hidden).toBe(false);
+  expect(view.host.classList.contains("reply-long")).toBe(true);
+  expect(rod.getAttribute("aria-controls")).toBe(view.message.id);
+  expect(view.hit(280, 60)).toBe(true);
+  rod.dispatchEvent(new PointerEvent("pointerdown", { pointerId: 1, clientY: 66 }));
+  expect(view.hit(300, 116)).toBe(true);
+  rod.dispatchEvent(new PointerEvent("pointermove", { pointerId: 1, clientY: 116 }));
+  expect(view.message.scrollTop).toBe(100);
+  expect(rod.getAttribute("aria-valuenow")).toBe("50");
+
+  view.show({ ...short, id: 3 }, dismiss);
+  expect(view.message.scrollTop).toBe(0);
+  expect(captured).toBeUndefined();
+  expect(rod.hidden).toBe(true);
+  expect(view.host.classList.contains("reply-long")).toBe(false);
+  expect(view.hit(300, 116)).toBe(false);
+});
+
 it("pauses on hover, resumes with grace, and extends time after scrolling", () => {
   for (const scroll of [false, true]) {
     dismiss.mockClear();

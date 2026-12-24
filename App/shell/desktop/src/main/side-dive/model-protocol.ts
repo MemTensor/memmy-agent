@@ -34,6 +34,8 @@ export interface Request {
   screenTransition?: import("./plan-evidence.js").ScreenTransition;
   liveVisual?: Readonly<{ surface: string; generation: number; after?: number }>;
   partialSpeech?: true;
+  // A possible boundary shared by successive live transcripts, never a grant.
+  speechPrefix?: string;
   // Identity-only capability for a just-confirmed in-flight utterance.
   // It is bound locally and never included in model input.
   speechTransfer?: Readonly<{ signal: AbortSignal }>;
@@ -73,6 +75,11 @@ export interface Request {
   target?: { app: string; name: string };
   view?: View;
   desktop?: DesktopObservation;
+  preparedChat?: import("./chat-speech.js").PreparedChat;
+  /** Read-only, first observed picture during this confirmed speech turn. */
+  speechPicture?: { readonly image: string };
+  /** Intermediate read-only states of the current desktop in chronological order. */
+  screenChanges?: readonly import("./screen-changes.js").ScreenChange[];
   voiceTranscript?: string;
   /** Fallible interpretation of this exact utterance by the live microphone model. */
   voiceInterpretation?: { singleInput: NonNullable<import("../model-platform/qwen-live.js").VoiceItem["singleInput"]> };
@@ -299,6 +306,7 @@ function answerCorrection(question: boolean) {
 export async function* commandStream<T>(options: {
   connect: Connect;
   signal: AbortSignal;
+  preparedChat?: Request["preparedChat"];
   messages(corrected: boolean, recovery?: "stateless"): unknown[];
   localTurn?: {
     guideOnly?: true;
@@ -315,7 +323,7 @@ export async function* commandStream<T>(options: {
     delivered?(model: LocalModel): void;
   };
   fast: boolean;
-  parse(record: string): { plan?: T; end: boolean };
+  parse(record: string, transport: "http" | "realtime"): { plan?: T; end: boolean };
   complete?(): boolean;
   allowCorrection?(): boolean;
   assistantText?(text: string): T;
@@ -408,7 +416,8 @@ export async function* commandStream<T>(options: {
         // batches. Other streams can contain prose or multiple objects.
         const format = options.localTurn?.displayPlanner && !options.assistantText ? "json_object" : undefined;
         httpRead = true;
-        const response = await (auth.forSubmission?.(trace) ?? auth).completions(payload, options.fast, active, format);
+        const pending = attempt === 1 && format ? options.preparedChat?.(auth, payload, options.fast, active) : undefined;
+        const response = await (pending ?? (auth.forSubmission?.(trace) ?? auth).completions(payload, options.fast, active, format));
         readingBody = response.ok;
         parts = chunks(response, active, (end) => {
           completed = true;
@@ -477,7 +486,7 @@ export async function* commandStream<T>(options: {
         try {
           for (const record of parser.push(part.text)) {
             parsing = true;
-            const { plan, end } = options.parse(record);
+            const { plan, end } = options.parse(record, transport);
             parsing = false;
             if (plan === undefined) continue;
             ended = end;
@@ -503,7 +512,7 @@ export async function* commandStream<T>(options: {
       }
       if (!ended && repair) {
         if (!answer) throw new ModelError("format");
-        const { plan, end } = options.parse(answer);
+        const { plan, end } = options.parse(answer, transport);
         if (!end || plan === undefined || options.complete?.() === false) throw new ModelError("format");
         yield responseID ? { plan, responseID } : { plan };
         return;

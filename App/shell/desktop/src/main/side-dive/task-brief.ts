@@ -74,7 +74,7 @@ export function createScopeReader(connection: RealtimeConnection): ScopeReader {
   const tool = brief.tools[0];
   const combined: RealtimeSettings = {
     instructions: brief.instructions + "只按本次请求判断 recipient、singleInput 和结果条件。" +
-      "另用 source 指出所需资料来源。" + sourceInstructions,
+      sourceInstructions,
     tools: [{ ...tool, parameters: { ...tool.parameters, required: ["recipient", "source"],
       properties: { ...tool.parameters.properties, ...sourceFields } } }],
   };

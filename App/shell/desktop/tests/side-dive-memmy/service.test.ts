@@ -318,8 +318,8 @@ describe("Mac SideDive setup and restoration", () => {
     expect(await send("setup")).toMatchObject({ ready: false, issue: "permissions" });
     expect(await send("permissions")).toMatchObject({ helperAvailable: false, screenRecording: "unknown" });
   });
-  it("only exposes thinking for the selected adapter, including after switching away from a saved model", async () => {
-    signedIn = account;
+  it.each(["cn", "intl"])("exposes thinking for the selected adapter after switching models (%s)", async region => {
+    signedIn = { ...account, region };
     const custom = (model: string) => ({
       source: "openai", model: { model, url: "https://chat.invalid", key: "dummy" },
       speech: { model: "speech", url: "wss://asr.invalid", key: "dummy" },
@@ -329,6 +329,16 @@ describe("Mac SideDive setup and restoration", () => {
     ] as const) {
       expect(await send("select", selection)).toEqual({ ok: true });
       expect(await send("setup")).toMatchObject({ source: selection.source, supportsThinking });
+    }
+  });
+  it("filters only the active Memmy Cloud microphone", async () => {
+    signedIn = account;
+    const { usesCloudSpeech } = fixtures.hostOptions.mock.lastCall![0];
+    expect(usesCloudSpeech()).toBe(false);
+    for (const selection of [cloud, omni, cloud]) {
+      expect(await send("select", selection)).toEqual({ ok: true });
+      expect(await send("activate")).toEqual({ ok: true });
+      expect(usesCloudSpeech()).toBe(selection.source === "cloud");
     }
   });
   it("stops a cloud session on sign-out or account changes without switching providers", async () => {

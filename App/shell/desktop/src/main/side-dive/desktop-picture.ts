@@ -318,6 +318,9 @@ export function controlHintsInPixels(layout: DesktopPictureLayout, hints?: reado
     const [l, t, r, b] = rect;
     return [[kind, Math.round((l + r) / 2), Math.round((t + b) / 2), r - l + 1, b - t + 1] as const];
   });
+  // A native tree can retain its traversal order after items move.
+  // Number the hints in picture order, keeping each original point intact.
+  result.sort((a, b) => a[2] - b[2] || a[1] - b[1]);
   return result.length ? result : undefined;
 }
 

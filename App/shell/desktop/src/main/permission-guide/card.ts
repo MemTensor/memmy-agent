@@ -39,8 +39,12 @@ let copyState: 'waiting' | 'done' | 'failed' = 'waiting';
 let copyId = 0;
 let lastRender = '';
 let lastDetected: Step | undefined;
+let screenHint: SettingsHint['step'] | undefined;
 let previousHint: SettingsHint['step'] | undefined;
 let located = false;
+
+const guideHint = () => state.requiredPermission === 'screenRecording' ? screenHint : state.hint?.step;
+const isPickerStep = () => step === 'search' || step === 'path';
 
 function controlInstructions(name: string): Page {
   const rows = confirmations.map(label => '<li>' + label + '</li>').join('');
@@ -129,7 +133,7 @@ function copyNotice(path: boolean) {
 function page(): Page {
   const control = state.requiredPermission === 'accessibility';
   const name = '<b class="name">' + escapeText(state.appName) + '</b>';
-  const found = state.hint?.step;
+  const found = guideHint();
   const picker = found === 'search' || found === 'open';
   const missing: Button = ['search', '列表里没有 ' + state.appName];
   const lead = (text: string) => '<span class="hint">' + text + '</span>';
@@ -176,10 +180,12 @@ function page(): Page {
 }
 
 function render() {
+  // Publish the screen picker instructions and clipboard result together.
+  if (state.requiredPermission === 'screenRecording' && isPickerStep() && copyState === 'waiting') return;
   // Passive polling must not collapse details, reset scroll or steal focus.
   const control = state.requiredPermission === 'accessibility' && step === 'list';
   const key = JSON.stringify([step, state.requiredPermission, state.appName, state.helperApp,
-    control ? null : state.hint?.step, step === 'error' ? state.message : '', copyState]);
+    control ? null : guideHint(), step === 'error' ? state.message : '', copyState]);
   const changed = key !== lastRender;
   if (changed) {
     lastRender = key;
@@ -211,8 +217,31 @@ async function copy() {
   render();
   const ok = await bridge.act(step === 'path' ? 'copyPath' : 'copyName').catch(() => false);
   if (copyId !== id) return;
-  copyState = ok === true ? 'done' : 'failed';
-  render();
+  const showResult = () => {
+    if (copyId !== id) return;
+    copyState = ok === true ? 'done' : 'failed';
+    render();
+  };
+  if (state.requiredPermission !== 'screenRecording' || !document.startViewTransition) {
+    showResult();
+    return;
+  }
+  // Keep the previous card visible until Electron has room for the new one.
+  const transition = document.startViewTransition(async () => {
+    showResult();
+    if (reportHeight() <= window.innerHeight) return;
+    await new Promise<void>(resolve => {
+      function done() {
+        clearTimeout(timeout);
+        window.removeEventListener('resize', done);
+        resolve();
+      }
+      // A small work area can cap the height without resizing the window.
+      const timeout = window.setTimeout(done, 120);
+      window.addEventListener('resize', done);
+    });
+  });
+  void transition.ready.then(() => transition.skipTransition(), () => undefined);
 }
 
 function go(next: Step, returning = false) {
@@ -244,7 +273,12 @@ document.addEventListener('click', event => {
 });
 $('close').addEventListener('click', () => bridge.close());
 document.addEventListener('keydown', event => { if (event.key === 'Escape') bridge.close(); });
-new ResizeObserver(() => bridge.resize(Math.ceil(document.body.getBoundingClientRect().height))).observe(document.body);
+function reportHeight() {
+  const height = Math.ceil(document.body.getBoundingClientRect().height);
+  bridge.resize(height);
+  return height;
+}
+new ResizeObserver(reportHeight).observe(document.body);
 
 function detected(value: State): Step | undefined {
   if (value.openFailed) return 'error';
@@ -263,12 +297,21 @@ function detected(value: State): Step | undefined {
 bridge.subscribe(next => {
   const prior = state;
   state = next;
+  const screenRecording = next.requiredPermission === 'screenRecording';
+  const permissionChanged = prior?.requiredPermission !== next.requiredPermission;
+  if (permissionChanged) screenHint = undefined;
+  const before = screenHint;
+  if (screenRecording && next.hint) screenHint = next.hint.step;
   const suggested = detected(next);
   // An unreadable sheet has no progress. Keep the current instructions,
   // but clear the live ticks and don't overwrite a manually chosen path.
-  const switched = suggested && (suggested !== lastDetected || prior?.requiredPermission !== next.requiredPermission ||
+  const switched = suggested && (suggested !== lastDetected || permissionChanged ||
     (suggested === 'list' && previousHint !== next.hint?.step));
-  if (suggested && switched && !(suggested === 'search' && step === 'path')) go(suggested);
+  // Refocusing Settings can expose the same list again before the user opens
+  // the picker. Return from the manual instructions only after seeing it open.
+  const stillOnScreenList = screenRecording && !permissionChanged && isPickerStep() && suggested === 'list' &&
+    before !== 'search' && before !== 'open';
+  if (suggested && switched && !stillOnScreenList && !(suggested === 'search' && step === 'path')) go(suggested);
   else if (!suggested && prior?.permissions.controlStatus && !next.permissions.controlStatus &&
     (step === 'repair' || step === 'blocked')) go('list');
   else render();

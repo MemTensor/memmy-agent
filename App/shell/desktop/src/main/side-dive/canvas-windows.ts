@@ -15,6 +15,7 @@ import {
 } from "./canvas.js";
 import { presentCanvas } from "./canvas-order.js";
 import { panelWindowId } from "./binding.js";
+import { loadSideDivePage } from "./load-page.js";
 import { applyDrawing, center, contains, projectDrawing } from "./canvas-projection.js";
 import type { Box, Mark } from "./contract.js";
 import type { MarkOwner, MarkSurface } from "./finished-marks.js";
@@ -24,7 +25,7 @@ import { canvasFrame, canvasStep, type CanvasStep, type CanvasResult, type Canva
 
 const file = join(import.meta.dirname, "../side-dive-canvas.html");
 const origin = pathToFileURL(file).href;
-const preload = join(import.meta.dirname, "../../preload/side-dive-canvas.cjs");
+const preload = join(import.meta.dirname, "../../preload/side-dive-canvas.bundle.cjs");
 const channel = "side-dive:canvas";
 type Entry = { win: BrowserWindow; page: CanvasPage; ready: Promise<void>; paper?: { width: number; height: number; rect: Box } };
 const minWidth = 442;
@@ -201,7 +202,7 @@ export class CanvasWindows implements CanvasPort {
     win.webContents.on("render-process-gone", () => {
       if (!win.isDestroyed()) win.destroy();
     });
-    const ready = win.loadFile(file);
+    const ready = loadSideDivePage(win, file);
     const entry: Entry = { page, win, ready };
     win.webContents.ipc.on(channel + ":paper", (event, body) => {
       if (event.senderFrame !== win.webContents.mainFrame || event.senderFrame.url !== origin ||

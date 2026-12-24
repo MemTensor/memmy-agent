@@ -76,17 +76,21 @@ export function SideDiveDialog({
 export function ChooseModel({
   choose,
   custom,
+  omni,
   exit,
   issue,
   switching,
 }: {
   choose: (value: SideDiveSelection) => void;
   custom: () => void;
+  omni: () => void;
   exit: () => void;
   issue?: SideDiveSetupError;
   switching: boolean;
 }) {
   const { t } = useTranslation();
+  const chooseCodex = () => choose({ source: "codex" });
+  const chooseCloud = () => choose({ source: "cloud" });
   const options = [
     {
       id: "codex",
@@ -94,6 +98,7 @@ export function ChooseModel({
       title: t("sideDive.model.codex"),
       description: t("sideDive.model.codexExperience"),
       setup: t("sideDive.model.codexSetup"),
+      action: chooseCodex,
     },
     {
       id: "omni",
@@ -101,6 +106,7 @@ export function ChooseModel({
       title: t("sideDive.model.omni"),
       description: t("sideDive.model.omniExperience"),
       setup: t("sideDive.model.omniSetup"),
+      action: omni,
     },
     {
       id: "compatible",
@@ -108,6 +114,7 @@ export function ChooseModel({
       title: t("sideDive.model.compatible"),
       description: t("sideDive.model.compatibleExperience"),
       setup: t("sideDive.model.compatibleSetup"),
+      action: chooseCloud,
     },
   ];
   return (
@@ -123,8 +130,8 @@ export function ChooseModel({
           </Button>
           <span className="sd-spacer" />
           <Button onClick={custom}>{t("sideDive.custom")}</Button>
-          <Button onClick={() => choose({ source: "cloud" })}>{t("sideDive.cloud")}</Button>
-          <Button variant="primary" onClick={() => choose({ source: "codex" })}>
+          <Button onClick={chooseCloud}>{t("sideDive.cloud")}</Button>
+          <Button variant="primary" onClick={chooseCodex}>
             {t("sideDive.codex")}
           </Button>
         </>
@@ -140,7 +147,7 @@ export function ChooseModel({
               <span>{String(index + 1).padStart(2, "0")}</span>
             </div>
             <h3>
-              {option.title}
+              <button type="button" onClick={option.action}>{option.title}</button>
               {option.id === "codex" && <span>{t("sideDive.recommended")}</span>}
             </h3>
             <p>{option.description}</p>

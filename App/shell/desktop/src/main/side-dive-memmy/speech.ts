@@ -59,6 +59,9 @@ export class SpeechStream extends EventEmitter implements SpeechSocket {
     this.emit("message", JSON.stringify({ type, text, code }), false);
   }
   private receive(data: Record<string, unknown>) {
+    // An explicit empty revision retracts text. A missing or malformed
+    // field cannot retract it or retire the ID of a later valid sentence.
+    if ((data.type === "partial" || data.type === "sentence") && typeof data.text !== "string") return;
     const text = typeof data.text === "string" ? data.text : "";
     if (data.type === "error" || data.type === "conversation.item.input_audio_transcription.failed") {
       this.event("error", undefined, "asr_unavailable");

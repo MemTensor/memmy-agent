@@ -114,7 +114,7 @@ export function watchSystemSettingsWindow(binary: string, onFrame: (frame: Windo
 export const permissionPanelInitialSize = { width: 560, height: 200 };
 
 export function permissionPanelBounds(settings: WindowFrame, workArea: WindowFrame,
-  contentHeight = permissionPanelInitialSize.height, appPicker = false): WindowFrame {
+  contentHeight = permissionPanelInitialSize.height, appPicker = false, reviewTarget?: WindowFrame): WindowFrame {
   if (appPicker) {
     // The 27.3 confirmation sheet occupies the center of Settings from top to
     // bottom. Prefer an outside edge and keep the sheet visible on small displays.
@@ -127,11 +127,22 @@ export function permissionPanelBounds(settings: WindowFrame, workArea: WindowFra
       ? outside - gap * 2 : Math.max(230, margin))));
     const height = Math.max(1, Math.min(Math.ceil(contentHeight), workArea.height - 12));
     const x = right >= left ? settings.x + settings.width + gap : settings.x - gap - width;
-    return {
+    const preferred = {
       x: Math.max(workArea.x + 6, Math.min(x, workArea.x + workArea.width - width - 6)),
       y: Math.max(workArea.y + 6, Math.min(settings.y + 48, workArea.y + workArea.height - height - 6)),
       width, height,
     };
+    if (!reviewTarget) return preferred;
+    // On narrower displays the interactive card can overlap the sheet after
+    // clamping. Keep the review button column clear even as the card grows.
+    const before = reviewTarget.x - gap;
+    const after = reviewTarget.x + reviewTarget.width + gap;
+    if (preferred.x >= after || preferred.x + width <= before) return preferred;
+    const leftRoom = before - workArea.x - 6;
+    const rightRoom = workArea.x + workArea.width - 6 - after;
+    const safeWidth = Math.min(width, Math.max(leftRoom, rightRoom));
+    if (safeWidth < 1) return preferred;
+    return { ...preferred, x: leftRoom >= rightRoom ? before - safeWidth : after, width: safeWidth };
   }
   const width = Math.max(1, Math.min(permissionPanelInitialSize.width, settings.width - 12, workArea.width - 12));
   const height = Math.max(1, Math.min(Math.ceil(contentHeight), workArea.height - 12));

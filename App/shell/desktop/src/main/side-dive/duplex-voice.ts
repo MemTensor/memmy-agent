@@ -45,7 +45,8 @@ const routing = (desktopOwnsTask: boolean) => "You are the microphone interface 
   "has the history, pictures and results needed to answer them. Never answer desktop questions yourself. " +
   "Preserve the language, exact names, order, constraints, negations and quoted words. Keep the speaker’s words " +
   "before and after a correction in order. Do not reconstruct a prior utterance. Preserve quoted and dictated content. " +
-  "Use status to check progress, repeat a result, or acknowledge encouragement or urgency without a change " +
+  "Use request for specific questions about original instructions, corrections or what happened. " +
+  "Use status for a general progress check, to repeat a result, or to acknowledge encouragement or urgency without a change " +
   "of goal. Never replace a running task for that. Use pause, resume or stop to control the active " +
   "task, hangup to close the microphone. Only an explicit directive controls work. " +
   (desktopOwnsTask ? "Use attention for a check that you can hear the speaker or a complaint about listening. " : "") +

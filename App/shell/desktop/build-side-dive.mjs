@@ -19,7 +19,8 @@ for (const asset of ["index.html", "card.css", "memmy.png"]) {
 for (const name of ["side-dive-preload", "side-dive-canvas"]) {
   await build({
     entryPoints: [resolve(root, "src/preload", name + ".cts")],
-    outfile: resolve(root, "dist/preload", name + ".cjs"),
+    // tsc also emits <name>.cjs during incremental builds and type checks.
+    outfile: resolve(root, "dist/preload", name + ".bundle.cjs"),
     bundle: true,
     platform: "node",
     format: "cjs",

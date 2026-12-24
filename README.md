@@ -25,7 +25,9 @@ npm ci --prefix App/memmy-agent
 node scripts/internal/mac/side-dive-local.mjs --build
 ```
 
-On subsequent runs, double-click **启动 Memmy SideDive.command** in the checkout. This launcher uses a separate development profile. The example above selects email sign-in. For phone sign-in, change `MEMMY_APP_EDITION` in `.env` to `cn` and rerun the last command.
+Source builds default to the **international edition**. Sign in with an email address or configure your own model. On subsequent runs, double-click **启动 Memmy SideDive.command** in the checkout. The development app uses a separate data directory.
+
+If your checkout is set to the China edition, sign out and quit the development app before switching. Set `MEMMY_APP_EDITION=intl` in the root `.env` and rerun the last command. See the [development guide](docs/sidedive-mac.en.md) for other options.
 
 ### Try it in a blank document
 

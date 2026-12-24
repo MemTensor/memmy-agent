@@ -1,5 +1,5 @@
 import { sideDiveProfile } from "../scripts/internal/mac/memmy-dev-app.mjs";
-import { localSideDiveEdition } from "../scripts/internal/mac/side-dive-edition.mjs";
+import { localSideDiveEdition, sourceBuildDefaults } from "../scripts/internal/mac/side-dive-edition.mjs";
 import { finished } from "node:stream/promises";
 import {
   existsSync,
@@ -807,7 +807,7 @@ async function createAsarFixture(
       "main/side-dive-memmy/models.js", "main/side-dive-memmy/speech.js", "main/side-dive-memmy/service.js",
       "main/side-dive/diagnostics.js", "main/side-dive/dev-recording.js", "main/side-dive/dev-microphone.js",
       "main/side-dive.html", "main/side-dive-canvas.html", "main/side-dive-pcm.js",
-      "preload/side-dive-preload.cjs", "preload/side-dive-canvas.cjs",
+      "preload/side-dive-preload.bundle.cjs", "preload/side-dive-canvas.bundle.cjs",
     ]) {
       const path = join(source, "dist", file);
       mkdirSync(dirname(path), { recursive: true });
@@ -978,11 +978,36 @@ describe("SideDive source edition", () => {
     }
   });
 
+  it("supplies only missing public origins for a source checkout", () => {
+    const dir = mkdtempSync(join(tmpdir(), "memmy-local-build-"));
+    try {
+      const file = join(dir, ".env");
+      expect(sourceBuildDefaults(file, {})).toEqual({
+        MEMMY_CLOUD_SERVICE: "https://api.memmy.cn",
+        MEMMY_LEGAL_CN_BASE_URL: "https://memmy.cn",
+        MEMMY_LEGAL_INTL_BASE_URL: "https://memmy.bot",
+      });
+      writeFileSync(file, "MEMMY_LEGAL_CN_BASE_URL=http://invalid.test\nOTHER=private\n");
+      expect(sourceBuildDefaults(file, { MEMMY_CLOUD_SERVICE: "https://example.test" })).toEqual({
+        MEMMY_LEGAL_INTL_BASE_URL: "https://memmy.bot",
+      });
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
   it("uses the edition from .env for both stages and never forwards unrelated entries", () => {
     const dir = mkdtempSync(join(tmpdir(), "memmy-local-edition-"));
     try {
       const file = join(dir, ".env");
+      const international = { MEMMY_APP_EDITION: "intl", MEMMY_ACCOUNT_CHANNEL: "email" };
+      expect(localSideDiveEdition(file, {})).toEqual(international);
+      expect(localSideDiveEdition(join(dirname(fileURLToPath(import.meta.url)), "../.env.example"), {})).toEqual(international);
+      writeFileSync(file, "MEMMY_APP_EDITION=  \nMEMMY_ACCOUNT_CHANNEL=phone\n");
+      expect(localSideDiveEdition(file, {})).toEqual(international);
+      writeFileSync(file, "MEMMY_APP_EDITION=cn\n");
       expect(localSideDiveEdition(file, {})).toEqual({ MEMMY_APP_EDITION: "cn", MEMMY_ACCOUNT_CHANNEL: "phone" });
+      expect(localSideDiveEdition(file, { MEMMY_APP_EDITION: "intl" })).toEqual(international);
       writeFileSync(file, 'MEMMY_APP_EDITION="intl" # for this checkout\nMEMMY_ACCOUNT_CHANNEL=phone\nOTHER=ignore\n');
       expect(localSideDiveEdition(file, {})).toEqual({ MEMMY_APP_EDITION: "intl", MEMMY_ACCOUNT_CHANNEL: "email" });
       expect(localSideDiveEdition(file, { MEMMY_APP_EDITION: "cn" })).toEqual({

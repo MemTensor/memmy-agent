@@ -8,7 +8,7 @@ Follow [Run from source](../README.md#run-from-source) on an unlocked Mac. Close
 
 - `node scripts/internal/mac/side-dive-local.mjs --build` compiles the workspaces, agent and Swift helper. Leave the terminal open while Memmy runs. Quit Memmy to return to the prompt.
 - For later runs, double-click **启动 Memmy SideDive.command**. You can close the terminal once it reports that Memmy has started. Quit the development app and rerun the command with `--build` after changing code, branch or edition.
-- Set `MEMMY_APP_EDITION=intl` in the root `.env` for email sign-in, or `cn` for phone sign-in. A shell export takes precedence. Both editions use the same development profile. Sign out before changing editions.
+- Source builds default to the international edition (email sign-in). The launcher reads `MEMMY_APP_EDITION` from the shell first, then the root `.env`, and uses `intl` if neither sets it. To use the China edition (phone sign-in), set `MEMMY_APP_EDITION=cn`. Both editions share a development profile. Sign out and quit the app before switching, then rebuild with `--build`.
 - Sign in or configure your own model during Memmy setup. Open **SideDive** in the sidebar to choose a model for computer control. Later, use the same page to change the shortcut, speed and panel position.
 
 ## Models and speech
