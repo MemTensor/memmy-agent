@@ -111,7 +111,7 @@ it('keeps the picker in one card and copies the app name or path only on entry',
   expect(text()).toContain('最近请求');
 });
 
-it('shows repair, blocked input, manual settings retry and separate screen recording', () => {
+it('shows repair, blocked input, manual settings retry and separate screen recording', async () => {
   render({ ...state, permissions: { ...state.permissions, controlStatus: 'reset' } });
   expect(text()).toContain('移除会清空');
   render({ ...state, permissions: { ...state.permissions, controlStatus: 'inputBlocked' } });
@@ -119,13 +119,36 @@ it('shows repair, blocked input, manual settings retry and separate screen recor
   render({ ...state, openFailed: true });
   click('settings');
   expect(act).toHaveBeenLastCalledWith('accessibility');
-  render({ ...state, requiredPermission: 'screenRecording', sideDiveControl: false, hint: { step: 'screen' } });
+  const screen = { ...state, requiredPermission: 'screenRecording', sideDiveControl: false } as const;
+  render({ ...screen, hint: { step: 'screen' } });
   expect(text()).not.toMatch(/设备控制|覆盖系统保护/);
+  act.mockClear();
+  let finishCopy!: (ok: boolean) => void;
+  act.mockReturnValueOnce(new Promise<boolean>(resolve => { finishCopy = resolve; }));
   click('search');
+  render(screen);
+  render({ ...screen, hint: { step: 'screen' } });
+  expect(text()).toContain('打开 Memmy 的屏幕录制');
+  finishCopy(true);
+  await vi.waitFor(() => expect(text()).toContain('已复制名称'));
+  render(screen);
+  render({ ...screen, hint: { step: 'screen' } });
+  expect(text()).toContain('添加 Memmy');
+  expect(text()).not.toContain('打开 Memmy 的屏幕录制');
   expect(text()).toContain('回到列表');
+  expect(act).toHaveBeenCalledExactlyOnceWith('copyName');
   click('path');
+  await vi.waitFor(() => expect(text()).toContain('已复制程序路径'));
   expect(text()).not.toContain('覆盖系统保护');
+  render({ ...screen, hint: { step: 'search' } });
+  render(screen);
+  expect(text()).toContain('按路径添加 Memmy');
+  render({ ...screen, hint: { step: 'screen' } });
+  expect(text()).toContain('打开 Memmy 的屏幕录制');
+  click('search');
+  await vi.waitFor(() => expect(text()).toContain('已复制名称'));
   click('back');
+  expect(text()).toContain('打开 Memmy 的屏幕录制');
   click('recheck');
   expect(act).toHaveBeenLastCalledWith('recheck');
   document.getElementById('close')!.click();

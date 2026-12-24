@@ -320,7 +320,9 @@ class LiveSpeech {
         this.socket.send(JSON.stringify({ type: "start", format: "pcm", sampleRate: 16000 }));
       });
       this.socket.on("message", (data, isBinary) => {
-        if (isBinary || this.#phase === "closed") return;
+        // A terminal frame ends this recognizer immediately, before the
+        // stop() continuation or the socket's close callback can run.
+        if (isBinary || this.#phase === "closed" || this.#terminal) return;
         const event = parseServerEvent(rawText(data));
         if (!event) return;
         if (event.type === "started") {
@@ -333,6 +335,8 @@ class LiveSpeech {
         if (event.type === "error") {
           clearTimeout(timer);
           finish(new SpeechFailure(event.code ?? "upstream_error", event.message ?? "Speech recognition failed"));
+        } else if (event.type === "finished" && this.#phase === "opening") {
+          finish(new SpeechFailure("upstream_error", "Speech recognition ended before it started"));
         }
       });
       this.socket.on("upgrade-failed", (status, body) => {
@@ -364,11 +368,12 @@ class LiveSpeech {
   }
 
   pushAudio(chunk: Buffer): void {
-    if (this.#phase !== "streaming" || chunk.length === 0) return;
+    if (!this.streaming || chunk.length === 0) return;
     this.socket.send(chunk);
   }
 
   async stop(): Promise<string> {
+    if (this.#terminal) this.close();
     if (this.#phase === "closed") return renderSpeechTranscript(this.#transcript);
     await new Promise<void>((resolve) => {
       const timer = setTimeout(resolve, STOP_TIMEOUT_MS);
@@ -401,6 +406,7 @@ function parseServerEvent(raw: string): (SpeechClientEvent | { type: "started" }
   try {
     const parsed = JSON.parse(raw) as { type?: unknown; text?: unknown; code?: unknown; message?: unknown };
     if (parsed.type === "started") return { type: "started" };
+    if ((parsed.type === "partial" || parsed.type === "final") && typeof parsed.text !== "string") return null;
     if (parsed.type === "partial" || parsed.type === "final" || parsed.type === "finished" || parsed.type === "error") {
       return {
         type: parsed.type,

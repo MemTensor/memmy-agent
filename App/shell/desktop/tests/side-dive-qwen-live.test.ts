@@ -652,6 +652,60 @@ describe("Qwen single-input delegation", () => {
       if (cause === "stop") expect(panel.state).toMatchObject({ listening: true, busy: false });
     });
 
+  it("sends a live receipt-based status without replacing the task or asking the planner", async () => {
+    const { speak, panel, read, provider, delegate, runner } = await duringTask();
+    runner.voiceStatus.mockImplementation(() => panel.voiceStatus());
+    speak("one", "How is it going?");
+    delegate({ question: "How is it going?", mode: "status" });
+    expect(panel.state.reply).toBeUndefined();
+    provider.packet("response.done", { response: { id: "a", status: "completed" } });
+    await vi.advanceTimersByTimeAsync(0);
+    expect(panel.state.busy).toBe(true);
+    expect(panel.state.reply?.text).toContain("No desktop input");
+    expect(provider.outputs()).toMatchObject([{ item: { call_id: "call-a", output: panel.state.reply!.text } }]);
+    expect(read).not.toHaveBeenCalled();
+    expect(runner.submit).not.toHaveBeenCalled();
+  });
+
+  it("does not display a late answer from a cancelled task", async () => {
+    const { speak, panel, read, delegate } = await duringTask();
+    const reply = Promise.withResolvers<{ mode: "progress"; answer: string }>();
+    read.mockImplementationOnce(() => reply.promise);
+    speak("one", "What did I ask for?");
+    delegate({ question: "What did I ask for?", mode: "request" });
+    await vi.advanceTimersByTimeAsync(0);
+    expect(read).toHaveBeenCalledOnce();
+    panel.voiceControl("stop");
+    reply.resolve({ mode: "progress", answer: "A stale answer" });
+    await vi.advanceTimersByTimeAsync(0);
+    expect(panel.state.busy).toBe(false);
+    expect(panel.state.reply?.text).not.toBe("A stale answer");
+  });
+
+  it("keeps the original task, amendments and the most recent spoken answer distinct across follow-ups", async () => {
+    const { speak, panel, read, provider } = await duringTask();
+    const change = "Limit it to two.", question = "What did I ask for first?", answer = "Your initial request was Original.";
+    read.mockResolvedValueOnce("amend").mockResolvedValueOnce({ mode: "progress", answer })
+      .mockResolvedValueOnce({ mode: "progress", answer: "You then asked for two." });
+    const say = async (id: string, text: string) => {
+      speak(id, text);
+      provider.created(id);
+      provider.done(id, text);
+      provider.packet("response.done", { response: { id, status: "completed" } });
+      await vi.advanceTimersByTimeAsync(0);
+    };
+    await say("one", change);
+    await say("two", question);
+    expect(panel.state).toMatchObject({ listening: true, busy: true, reply: { text: answer } });
+    await say("three", "And after that?");
+    expect(read).toHaveBeenCalledTimes(3);
+    expect(read.mock.calls[2][0]).toMatchObject({
+      active: "Original\n" + change, original: "Original", changes: [change],
+      lastExchange: { question, answer }, spoken: "And after that?", provisional: false,
+    });
+    expect(panel.state).toMatchObject({ busy: true, reply: { text: "You then asked for two." } });
+  });
+
   it("overlaps queued ASR waits and keeps two revisions in delegation order", async () => {
     const { speak, delegate, read, provider, final } = await duringTask();
     speak("one");

@@ -55,6 +55,38 @@ function vision(desktopFrame: NonNullable<ScreenFeed["desktopFrame"]>) {
 }
 
 describe("SideDive desktop observations", () => {
+  it("detaches an optional frame when the model returns and ignores its late result", async () => {
+    const slow = Promise.withResolvers<DesktopFrame>();
+    const controller = new AbortController();
+    let reads = 0;
+    const source = vision(async (_id, signal) => {
+      reads++;
+      if (reads === 2) {
+        expect(signal).toBe(controller.signal);
+        return slow.promise;
+      }
+      return frame(reads);
+    });
+    const view = (await source.sample())!;
+    expect(view.smallPicture!()!.preview()).toContain("data:image/jpeg;base64,");
+    const old = view.sampleDuringDecision!(controller.signal);
+    controller.abort();
+    const required = await source.next(new AbortController().signal, "dispatch");
+    expect(required?.layout.revision).toBe(3);
+    slow.resolve(frame(2));
+    expect(await old).toBeUndefined();
+    expect(required?.currentLayout()?.revision).toBe(3);
+  });
+
+  it("keeps the last valid layout and permission state if only background reads fail", async () => {
+    let reads = 0;
+    const source = vision(async () => ++reads === 1 ? frame(1) : undefined);
+    const view = (await source.sample())!;
+    for (let i = 0; i < 7; i++) expect(await view.sampleDuringDecision!(new AbortController().signal)).toBeUndefined();
+    expect(view.current()).toBe(true);
+    expect(source.captureStatus).toBe("verified");
+  });
+
   it("retires a successful permission check when the open panel stops receiving usable frames", async () => {
     let readable = true;
     const source = vision(async () => readable ? frame(1) : undefined);

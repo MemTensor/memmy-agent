@@ -68,6 +68,9 @@ export type MappedInput = {
   // A prediction made during speech is reusable only while its
   // observation is current. A miss returns to the normal live planner.
   fromPreview?: true;
+  // A frame-local control or text handle must still refer to the
+  // pictured target. This cannot rebind the input or grant permission.
+  targetPresent?(fresh: DesktopObservation): boolean;
   // Local evidence from an earlier pointer placement. Never a grant.
   expectedReceiver?: ReceiverIdentity;
   sampledPointer?: readonly [number, number];
@@ -129,7 +132,7 @@ export function displayPort(o: {
         return result.sameEditorState ? "unchanged" as const : "changed" as const;
       });
     },
-    async execute({input, points, sampledPointer, expectedReceiver, fromPreview}, observed, signal, trace, review, authorize) {
+    async execute({input, points, sampledPointer, expectedReceiver, fromPreview, targetPresent}, observed, signal, trace, review, authorize) {
       const stale = {dispatch: "not_sent" as const, reason: "changed"};
       const current = () => !signal.aborted && o.current() && observed.current();
       if (!current()) return stale;
@@ -179,7 +182,7 @@ export function displayPort(o: {
           // live receiver twice. A cursor-relative gesture or a UI reply
           // needs a new sample. An ordinary pixel repaint needs neither a
           // second JPEG nor a fixed color threshold for the action.
-          const serial = !approved && !fromPreview && !sampledPointer && !!o.feed.currentDesktopInput;
+          const serial = !approved && !fromPreview && !sampledPointer && !targetPresent && !!o.feed.currentDesktopInput;
           if (serial && !o.feed.currentDesktopInput!(input.inputRevision))
             return { dispatch: "not_sent", reason: "user_input_changed" };
           const fresh = serial ? observed : await o.next(signal, trace, undefined, points.length ? observed.inspection : false);
@@ -199,6 +202,8 @@ export function displayPort(o: {
           // re-hit the same receiver on the fresh image before admission.
           if (!approved && fresh.boundary.inputRevision !== input.inputRevision)
             return { dispatch: "not_sent", reason: "user_input_changed" };
+          if (targetPresent && (!targetPresent(fresh) || (!target.titleVerified && !observed.unchanged?.(fresh, points))))
+            return { dispatch: "not_sent", reason: "observation_changed" };
           if (approved) {
             input = { ...input, revision: fresh.layout.revision, inputRevision: fresh.boundary.inputRevision,
               ...(target.reviewStamp && { reviewStamp: target.reviewStamp }) };
@@ -213,7 +218,8 @@ export function displayPort(o: {
             // Passthrough may take a run-loop tick. Check revocation and
             // consume the single-use grant only at the dispatch boundary.
             if (!current() || !fresh.current() ||
-                (serial && !o.feed.currentDesktopInput!(input.inputRevision)) || !authorize()) return { ...stale, ok: false as const };
+                ((serial || targetPresent) && o.feed.currentDesktopInput?.(input.inputRevision) === false) ||
+                !authorize()) return { ...stale, ok: false as const };
             admitted = true;
             sideDiveDiagnostic("desktop.input_admitted", {
               targetMs: Math.round(targeted - started), accessMs: Math.round(authorized - targeted),

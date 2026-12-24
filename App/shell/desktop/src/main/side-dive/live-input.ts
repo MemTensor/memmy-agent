@@ -20,6 +20,16 @@ export interface DuplexAudioInput {
 export interface SpeechInput {
   windowAtOnset?(): SpokenWindow | undefined;
   readonly transcriptOnly?: true;
+  // A live microphone revision is distinct from an endpoint prediction.
+  // The callback vetoes input as soon as newer audio or a withdrawal arrives.
+  liveTranscript?(text: string, current: () => boolean): void;
+  // A delivered or pending native input must never become a new task
+  // without its receipt, even if a later transcript replaces the draft.
+  readonly ownsDelivery?: boolean;
+  // Only a read, never authorization. The recognizer still owns the final.
+  readonly preparingSequence?: boolean;
+  // May replace a pending read. Only seal() can bind it to a submission.
+  prepareTranscript?(text: string, phase: "quiet" | "final" | "update"): void;
   // The authorization is narrower than a panel lifetime, but can outlive
   // a particular JPEG. It can never make an old picture actionable.
   bindSurface?(authorized: () => boolean): void;

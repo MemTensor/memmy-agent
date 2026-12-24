@@ -121,17 +121,20 @@ enum SideDiveSettingsGuide {
             return choose.hint("browse")
         }
         guard !modal else { return nil }
-        if names.count == 1, let name = names.first {
+        // The row's information button can expose the same name as its title.
+        let titles = kind == "control" ? names.filter { $0.role == "AXStaticText" } : names
+        if titles.count == 1, let name = titles.first {
             if kind == "screen" {
                 let switches = items.filter { ["AXCheckBox","AXSwitch"].contains($0.role) && $0.toggle != true && abs(name.frame.midY - $0.frame.midY) < 24 }
                 return switches.count == 1 ? switches[0].hint("screen") : Hint(step: "screen")
             }
-            if items.contains(where: { $0.selected && $0.frame.contains(name.frame.centerPoint) }),
+            let row = items.first { $0.role == "AXRow" && $0.frame.contains(name.frame.centerPoint) }
+            if row?.selected == true,
                let remove = buttons.first(where: { $0.enabled && $0.matches("−","-","移除","remove") }) {
                 // macOS exposes the minus as a single 1 pt high stroke.
                 return Hint(step: "minus", frame: remove.frame.insetBy(dx: -3, dy: -max(0, (14 - remove.frame.height) / 2)))
             }
-            return name.hint("existing")
+            return Control.existingRow(name: name.frame, row: row?.frame, in: bounds)
         }
         guard names.isEmpty else { return nil }
         let add = buttons.filter { $0.matches("+","＋","添加","add","添加app","addapp") }

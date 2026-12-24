@@ -81,6 +81,20 @@ function service(options?: {
 }
 
 describe("desktop speech session", () => {
+  async function liveStream() {
+    const h = service();
+    h.speech.updateConfig(config("live"));
+    const receive = vi.fn();
+    h.speech.onEvent(receive);
+    const pending = h.speech.start({ agentId: "agt" });
+    await Promise.resolve();
+    const socket = h.socket();
+    socket.emit("open");
+    socket.message('{"type":"started"}');
+    await expect(pending).resolves.toEqual({ ok: true, ready: true });
+    return { h, socket, receive };
+  }
+
   it("sends pcm only after started and returns the committed sentence", async () => {
     const harness = service();
     harness.speech.updateConfig(config("live"));
@@ -103,6 +117,65 @@ describe("desktop speech session", () => {
     await expect(stopped).resolves.toEqual({ ok: true, text: "你好" });
     expect(socket.sent.some((frame) => Buffer.isBuffer(frame) && frame.equals(Buffer.from([9, 8])))).toBe(true);
     expect(socket.sent.some((frame) => frame === JSON.stringify({ type: "stop" }))).toBe(true);
+  });
+
+  it("only accepts explicit transcript text, including an explicit empty withdrawal", async () => {
+    const { h, socket, receive } = await liveStream();
+    socket.message('{"type":"partial","text":"first"}');
+    socket.message('{"type":"partial","text":null}');
+    socket.message('{"type":"final"}');
+    socket.message('{"type":"partial","text":""}');
+    socket.message('{"type":"final","text":"complete"}');
+    expect(receive.mock.calls).toEqual([
+      [{ type: "partial", text: "first" }], [{ type: "partial", text: "" }], [{ type: "final", text: "complete" }],
+    ]);
+    h.speech.cancel();
+  });
+
+  it.each(["finished", "error"])("ignores trailing frames in the same receive turn after %s", async terminal => {
+    const { h, socket, receive } = await liveStream();
+    socket.message('{"type":"final","text":"confirmed"}');
+    const stopped = h.speech.stop();
+    socket.message(JSON.stringify({ type: terminal }));
+    // A socket may deliver several frames before stop() resumes.
+    socket.message('{"type":"partial","text":"stale"}');
+    socket.message('{"type":"final","text":"stale"}');
+    socket.message('{"type":"error","code":"upstream_error"}');
+    socket.message('{"type":"finished"}');
+    expect(receive.mock.calls).toEqual([[{ type: "final", text: "confirmed" }], [{ type: terminal }]]);
+    await expect(stopped).resolves.toEqual({ ok: true, text: "confirmed" });
+  });
+
+  it("rejects a recognizer that ends before starting, even if a stale started frame follows", async () => {
+    const h = service();
+    h.speech.updateConfig(config("live"));
+    const pending = h.speech.start({ agentId: "agt" });
+    await Promise.resolve();
+    h.socket().emit("open");
+    h.socket().message('{"type":"finished"}');
+    h.socket().message('{"type":"started"}');
+    await expect(pending).resolves.toMatchObject({ ok: false, code: "upstream_error" });
+  });
+
+  it("does not send audio or wait for another endpoint after finished arrived first", async () => {
+    const { h, socket: old, receive } = await liveStream();
+    old.message('{"type":"final","text":"confirmed"}');
+    old.message('{"type":"finished"}');
+    h.speech.pushAudio(Buffer.from([1, 2]));
+    expect(old.sent).toHaveLength(1);
+    await expect(h.speech.stop()).resolves.toEqual({ ok: true, text: "confirmed" });
+    expect(old.sent).toHaveLength(1);
+    const next = h.replaceSocket();
+    const fresh = h.speech.start({ agentId: "agt" });
+    await Promise.resolve();
+    next.emit("open");
+    next.message('{"type":"started"}');
+    await expect(fresh).resolves.toEqual({ ok: true, ready: true });
+    receive.mockClear();
+    old.message('{"type":"final","text":"old"}');
+    next.message('{"type":"final","text":"new"}');
+    expect(receive.mock.calls).toEqual([[{ type: "final", text: "new" }]]);
+    h.speech.cancel();
   });
 
   it("does not open a socket when speech is not configured", async () => {

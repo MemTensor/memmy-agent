@@ -51,6 +51,7 @@ export interface DesktopAppInfo {
   arch: string;
   isPackaged: boolean;
   isWindowsStore: boolean;
+  sideDiveManualUpdates?: boolean;
   updateManifestUrl?: string;
 }
 

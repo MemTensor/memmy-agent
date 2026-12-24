@@ -7,7 +7,8 @@ import CoreML
 
 /// AX cannot read Settings before the first device-control grant. If screen
 /// recording is already allowed, inspect only the foreground permission pane.
-/// No display capture, audio, disk, model calls or permission requests.
+/// Capture is restricted to verified Settings windows. No audio, disk,
+/// model calls or permission requests.
 @MainActor
 final class SideDiveGuideVision {
     typealias Control = SideDiveGuideControl
@@ -63,17 +64,27 @@ final class SideDiveGuideVision {
             $0.frame.width >= 90 && $0.frame.height >= 24 && bounds.contains(CGPoint(x: $0.frame.midX, y: $0.frame.midY))
         }
         let window = front ?? pane
-        let rect = window.frame
-        guard rect.width <= 2400, rect.height <= 1800,
+        let frame = window.frame
+        guard frame.width <= 2400, frame.height <= 1800,
               front == nil || (window.title ?? "").isEmpty || Control.isControlPane(window.title ?? "") ||
                 Control.isRequest(Control.normalize(window.title ?? "")) else { return nil }
+        guard let display = content.displays.first(where: { $0.frame.contains(CGPoint(x: frame.midX, y: frame.midY)) }) else {
+            return nil
+        }
+        // Window-style capture can return the parent composition for a sheet
+        // even when SCWindow.frame describes just the sheet. Use a fixed crop
+        // in display coordinates and include only the verified Settings windows.
+        let rect = frame.intersection(display.frame)
+        guard !rect.isEmpty else { return nil }
+        let filter = SCContentFilter(display: display, including: front == nil ? [pane] : [pane, window])
+        let scale = CGFloat(filter.pointPixelScale)
         let config = SCStreamConfiguration()
-        config.width = Int(rect.width * 2)
-        config.height = Int(rect.height * 2)
-        config.ignoreShadowsSingleWindow = true
+        config.sourceRect = rect.offsetBy(dx: -display.frame.minX, dy: -display.frame.minY)
+        config.width = Int((rect.width * scale).rounded())
+        config.height = Int((rect.height * scale).rounded())
+        config.ignoreShadowsDisplay = true
         config.showsCursor = false
         config.capturesAudio = false
-        let filter = SCContentFilter(desktopIndependentWindow: window)
         let image = try await SCScreenshotManager.captureImage(contentFilter: filter, configuration: config)
         guard !Task.isCancelled, allowed(pid) else { return nil }
         let isPane = front == nil
@@ -105,7 +116,7 @@ final class SideDiveGuideVision {
                                width: box.width * rect.width, height: box.height * rect.height)
             return Control(text.string, frame.insetBy(dx: -3, dy: -2))
         }
-        if let hint = Control.visibleControls(labels, isPane: isPane) { return hint }
+        if let hint = Control.visibleControls(labels, isPane: isPane, bounds: rect) { return hint }
         guard isPane, labels.contains(where: { Control.isControlPane($0.label) }),
               !labels.contains(where: { $0.isMemmy || $0.label.contains("取消") || $0.label == "cancel" ||
                   $0.label.contains("允许系统") || $0.label.contains("覆盖系统保护") }) else { return nil }

@@ -493,9 +493,87 @@
         scrollbar-color: #c9b292 transparent;
         user-select: text;
       }
+      .memmy-reply.reply-long {
+        width: min(520px, 90%);
+        padding: 49px 26px 21px 22px;
+        font-size: 17px;
+        line-height: 28px;
+        letter-spacing: .01em;
+      }
+      .reply-long .reply-portrait {
+        top: 0;
+        right: 30px;
+        width: 57px;
+        transform: none;
+      }
+      .reply-long .reply-message {
+        padding-inline-end: 7px;
+        scrollbar-width: none;
+        text-wrap: wrap;
+      }
+      .reply-long .reply-message:focus-visible {
+        outline: 2px solid #926136;
+        outline-offset: 2px;
+        border-radius: 3px;
+      }
+      .reply-long .reply-close { z-index: 1; }
+      .reply-rod {
+        position: absolute;
+        inset: 11px -6px 3px auto;
+        width: 24px;
+        pointer-events: auto;
+        touch-action: none;
+        cursor: grab;
+      }
+      .reply-rod.dragging { cursor: grabbing; }
+      .reply-rod:focus-visible {
+        outline: 2px solid #926136;
+        outline-offset: -3px;
+        border-radius: 12px;
+      }
+      .reply-rod-track {
+        position: absolute;
+        inset: 10px auto 8px 50%;
+        width: 4px;
+        border-radius: 4px;
+        transform: translateX(-50%);
+        background: linear-gradient(90deg, #ae7f4e99, #c59c69b3 68%, #fae7be);
+        box-shadow: inset 1px 0 1px #84552b33;
+      }
+      .reply-rod-thumb {
+        position: absolute;
+        top: 0;
+        left: 50%;
+        width: 8px;
+        transform: translateX(-50%);
+        border: 1px solid #9a6839;
+        border-radius: 5px;
+        background: linear-gradient(90deg, #a87345, #d6ae77 55%, #c08b55);
+        box-shadow: inset 1px 0 #f6d8a47a, 0 1px 2px #70451942;
+      }
+      .reply-rod-thumb::after {
+        content: "";
+        position: absolute;
+        top: calc(50% - 3px);
+        inset-inline: 1px;
+        height: 6px;
+        background: repeating-linear-gradient(#795029a1 0 1px, transparent 1px 3px);
+      }
+      .reply-rod:hover .reply-rod-thumb, .reply-rod.dragging .reply-rod-thumb {
+        border-color: #784a25;
+        background: linear-gradient(90deg, #966033, #bf935d 55%, #aa753f);
+      }
+      @media (forced-colors: active) {
+        .reply-rod-track { border: 1px solid CanvasText; }
+        .reply-rod-thumb { forced-color-adjust: none; background: Highlight !important; border-color: HighlightText !important; }
+        .reply-rod:focus-visible { outline-color: Highlight; }
+      }
       @media (max-width: 410px) {
         .memmy-reply { padding-inline: 16px 92px; font-size: 17px; line-height: 26px; }
         .reply-portrait { width: 68px; }
+      }
+      @media (max-width: 480px) {
+        .memmy-reply.reply-long { padding-inline: 16px 21px; font-size: 16px; line-height: 26px; }
       }
       .reply-close svg {
         color: #673713;

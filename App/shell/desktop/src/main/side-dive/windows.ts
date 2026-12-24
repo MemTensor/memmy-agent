@@ -5,6 +5,7 @@ import type { DesktopInput } from "./display-input.js";
 import type { ModelPointer, WindowWatch } from "./watch.js";
 import type { InputNotice } from "./input-boundary.js";
 import { panelWindowId } from "./binding.js";
+import { loadSideDivePage } from "./load-page.js";
 import { BrowserWindow, globalShortcut, screen, session, type IpcMainEvent, type Rectangle } from "electron";
 import { setTimeout as delay } from "node:timers/promises";
 import { createRequire } from "node:module";
@@ -19,7 +20,7 @@ import { panelLocation, snap } from "./preferences.js";
 
 const page = join(import.meta.dirname, "../side-dive.html");
 const origin = pathToFileURL(page).href;
-const preload = join(import.meta.dirname, "../../preload/side-dive-preload.cjs");
+const preload = join(import.meta.dirname, "../../preload/side-dive-preload.bundle.cjs");
 
 function valid(window: BrowserWindow | undefined, event: IpcMainEvent, hash = "") {
   return (
@@ -215,7 +216,7 @@ export class LiveWindows {
   }
   async open(state: PanelState, draft = "") {
     this.state = state;
-    await this.panel.loadFile(page);
+    await loadSideDivePage(this.panel, page);
     if (this.closed) return;
     this.ready = true;
     this.layout(screen.getDisplayMatching(this.panel.getBounds()).workArea.height);
@@ -690,8 +691,7 @@ export class LiveWindows {
       if (this.pointerLayer === item) this.pointerLayer = undefined;
       if (surface === "marks") this.syncPanel();
     });
-    void win
-      .loadFile(page, { hash: surface })
+    void loadSideDivePage(win, page, surface)
       .then(() => {
         if (win.isDestroyed() || this.closed) return;
         item.loaded = true;

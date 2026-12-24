@@ -12,7 +12,41 @@ function scope() {
 }
 
 describe("SideDive background memory", () => {
-  it("invalidates a cached miss on preference acknowledgement and only supplies the next Search result", async () => {
+  it("restores the interrupted initial preferences after a cold first task without a second lookup", async () => {
+    const { search, memory } = scope();
+    const interrupted = Promise.withResolvers<string[]>();
+    search.mockImplementationOnce(() => interrupted.promise)
+      .mockResolvedValueOnce(["older hit"]).mockResolvedValueOnce(["[较新] correct"]);
+    memory.preload();
+    await tick();
+    const read = memory.lookup("current", new AbortController().signal)!;
+    expect(search.mock.calls[0][1].aborted).toBe(true);
+    expect(read()).toBeUndefined();
+    interrupted.resolve(["stale"]);
+    await tick();
+    await tick();
+    await tick();
+    expect(search.mock.calls.map(([q]) => q)).toEqual([undefined, "current", undefined]);
+    expect(read()).toContain("[较新] correct");
+    expect(read()).toContain("older hit");
+    expect(read()).not.toContain("stale");
+    memory.dispose();
+  });
+
+  it("drops an interrupted cold preload across a memory identity change", async () => {
+    const { search, memory, clear } = scope();
+    memory.preload();
+    const read = memory.lookup("current", new AbortController().signal)!;
+    clear();
+    await tick();
+    await tick();
+    expect(search).not.toHaveBeenCalled();
+    expect(read()).toBeUndefined();
+    expect(memory.readyPreferences()).toBeUndefined();
+    memory.dispose();
+  });
+
+  it("refreshes an acknowledged preference in the open panel using only a new Search result", async () => {
     const { search, add, memory } = scope();
     search.mockResolvedValueOnce([]).mockResolvedValueOnce(["read by service"]);
     memory.preload();
@@ -27,12 +61,82 @@ describe("SideDive background memory", () => {
     await tick();
     expect(memory.readyPreferences()).toBeUndefined();
     expect(search).toHaveBeenCalledOnce();
-    memory.preload();
-    expect(memory.readyPreferences()).toBeUndefined();
     await tick();
     expect(search).toHaveBeenCalledTimes(2);
     expect(memory.readyPreferences()).toContain("read by service");
     expect(memory.readyPreferences()).not.toContain("words never echoed");
+    memory.dispose();
+  });
+
+  it.each([false, true])("retires a task hit predating a confirmed change (late=%s)", async late => {
+    const { memory, add, search } = scope();
+    let finish!: (rows: string[]) => void;
+    search.mockImplementationOnce(() => new Promise(resolve => { finish = resolve; }))
+      .mockResolvedValueOnce(["new default"]);
+    const owner = new AbortController();
+    const read = memory.lookup("next request", owner.signal)!;
+    await tick();
+    if (!late) {
+      finish(["old default"]);
+      await tick();
+      expect(read()).toContain("old default");
+    }
+    add.mockResolvedValueOnce(true);
+    memory.complete("earlier", "unverified write body");
+    await tick();
+    expect(read()).toBeUndefined();
+    if (late) {
+      expect(search.mock.calls[0][1].aborted).toBe(true);
+      finish(["old default"]);
+      await tick();
+    }
+    await tick();
+    expect(read()).toContain("new default");
+    expect(read()).not.toContain("old default");
+    expect(read()).not.toContain("unverified");
+    expect(search.mock.calls.map(([q]) => q)).toEqual(["next request", undefined]);
+    owner.abort();
+    expect(read()).toBeUndefined();
+    memory.dispose();
+  });
+
+  it("lets a foreground task preempt the refresh and retries only the interrupted preference read", async () => {
+    const { memory, search, add } = scope();
+    let finish!: (rows: string[]) => void;
+    search.mockImplementationOnce(() => new Promise(resolve => { finish = resolve; }))
+      .mockResolvedValueOnce(["task hit"]).mockResolvedValueOnce(["approved"]);
+    add.mockResolvedValueOnce(true);
+    memory.complete("previous", "change");
+    await tick();
+    await tick();
+    const read = memory.lookup("confirmed", new AbortController().signal)!;
+    expect(search.mock.calls[0][1].aborted).toBe(true);
+    finish(["stale"]);
+    await tick();
+    await tick();
+    await tick();
+    expect(read()).toContain("task hit");
+    expect(memory.readyPreferences()).toContain("approved");
+    expect(search.mock.calls.map(([q]) => q)).toEqual([undefined, "confirmed", undefined]);
+    memory.dispose();
+  });
+
+  it("does not retry a failed refresh or carry one across a reset", async () => {
+    const { memory, search, add, clear } = scope();
+    add.mockResolvedValue(true);
+    search.mockRejectedValueOnce(Error("offline"));
+    memory.complete("a", "first");
+    await tick();
+    await tick();
+    await tick();
+    expect(search).toHaveBeenCalledOnce();
+    memory.complete("b", "second");
+    await tick();
+    clear();
+    await tick();
+    await tick();
+    expect(search).toHaveBeenCalledOnce();
+    expect(memory.readyPreferences()).toBeUndefined();
     memory.dispose();
   });
 
@@ -61,7 +165,7 @@ describe("SideDive background memory", () => {
     memory.dispose();
   });
 
-  it("uses a ready preference during setup and replaces it only with the same task's search", async () => {
+  it("keeps ready preferences separate from same-task search results", async () => {
     const { memory, search } = scope();
     memory.preload();
     await tick();
@@ -75,6 +179,42 @@ describe("SideDive background memory", () => {
     expect(snapshot()).toBeUndefined();
     expect(memory.readyPreferences()).not.toContain("previous report");
     memory.dispose();
+  });
+
+  it("keeps the service chronology when a later relevance search ranks an older result first", async () => {
+    const { memory, search, clear } = scope();
+    search.mockResolvedValueOnce(["[较新] second", "[较早] first"])
+      .mockResolvedValueOnce(["first", "unrelated detail"]);
+    memory.preload();
+    await tick();
+    const read = memory.lookup("continue", new AbortController().signal)!;
+    const before = read();
+    await tick();
+    expect(JSON.parse(read()!.split("\n").at(-1)!)).toEqual({
+      preferences: ["[较新] second", "[较早] first"], related: ["first", "unrelated detail"],
+    });
+    expect(memory.readyPreferences()).toBe(before);
+    clear();
+    expect(read()).toBeUndefined();
+    expect(memory.readyPreferences()).toBeUndefined();
+    memory.dispose();
+  });
+
+  it("does not duplicate identical hits or reuse expired preferences with a live task", async () => {
+    const { memory, search } = scope();
+    const clock = vi.spyOn(Date, "now").mockReturnValue(100);
+    try {
+      search.mockResolvedValueOnce(["shared", "expires"]).mockResolvedValueOnce(["shared", "task"]);
+      memory.preload();
+      await tick();
+      const read = memory.lookup("new", new AbortController().signal)!;
+      await tick();
+      expect(read()!.match(/shared/g)).toHaveLength(1);
+      clock.mockReturnValue(300101);
+      expect(read()).not.toContain("expires");
+      expect(read()).toContain("shared");
+      expect(read()).toContain("task");
+    } finally { clock.mockRestore(); memory.dispose(); }
   });
 
   it("does not submit an old voice task after a memory reset during the same call", async () => {

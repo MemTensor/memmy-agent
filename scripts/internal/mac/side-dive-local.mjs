@@ -1,7 +1,7 @@
 // Local development only. Pass --build on the first run and after source changes.
 // The distribution build uses its own signed helper and bundled JS runtime.
 import { execFileSync } from "node:child_process";
-import { localSideDiveEdition } from "./side-dive-edition.mjs";
+import { localSideDiveEdition, publicOrigins, sourceBuildDefaults } from "./side-dive-edition.mjs";
 import { launchMemmy, localHelperApp, localProfile as profile } from "./memmy-dev-app.mjs";
 import { createHash } from "node:crypto";
 import { createRequire } from "node:module";
@@ -21,9 +21,11 @@ import { homedir } from "node:os";
 
 process.umask(0o077);
 const root = resolve(import.meta.dirname, "../../..");
-const edition = localSideDiveEdition(join(root, ".env"));
+const envFile = join(root, ".env");
+const edition = localSideDiveEdition(envFile);
 if (process.argv.includes("--build")) {
-  const options = { cwd: root, env: { ...process.env, ...edition }, stdio: "inherit" };
+  const defaults = sourceBuildDefaults(envFile);
+  const options = { cwd: root, env: { ...defaults, ...process.env, ...edition }, stdio: "inherit" };
   execFileSync("npm", ["run", "build"], options);
   execFileSync("npm", ["run", "build", "--prefix", "App/memmy-agent"], options);
 }
@@ -70,6 +72,8 @@ for (const file of [
   join(shell, "dist/desktop-tools/side-dive-worker.mjs"),
   join(shell, "dist/native/side-dive-focus-guard"),
   join(shell, "dist/main/side-dive.html"),
+  join(shell, "dist/preload/side-dive-preload.bundle.cjs"),
+  join(shell, "dist/preload/side-dive-canvas.bundle.cjs"),
   join(root, "App/frontend/desktop/dist/index.html"),
   join(root, "Memory/dist/src/server/index.js"),
   join(root, "App/memmy-agent/dist/main.js"),
@@ -160,9 +164,7 @@ Object.assign(env, {
   MEMMY_PACKAGED_RENDERER_PORT: qa ? "39584" : "39574",
   MEMMY_TEST_PORT_BASE: qa ? "39580" : "39570",
   ...edition,
-  MEMMY_CLOUD_SERVICE: "https://api.memmy.cn",
-  MEMMY_LEGAL_CN_BASE_URL: "https://memmy.cn",
-  MEMMY_LEGAL_INTL_BASE_URL: "https://memmy.bot",
+  ...publicOrigins,
 });
 if ((process.env.MEMMY_SIDE_DIVE_DIAGNOSTICS ?? process.env.MEMMY_SKY_DIVE_DIAGNOSTICS) === "1") {
   env.MEMMATE_TEST_PROFILE_ROOT = profile;

@@ -1,6 +1,6 @@
 {
-  "edition": "cn",
-  "accountChannel": "phone",
+  "edition": "intl",
+  "accountChannel": "email",
   "signing": "unsigned",
   "cloudService": "https://api.memmy.cn"
 }

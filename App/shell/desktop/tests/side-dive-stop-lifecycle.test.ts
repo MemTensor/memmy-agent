@@ -767,7 +767,7 @@ it.runIf(process.platform === "darwin").each([
   }
 });
 
-it("continues a visible development recording after display changes and never after closure", async () => {
+it("records only after a working panel opens, resumes on display changes and stops on closure", async () => {
   vi.resetModules();
   const userData = mkdtempSync(join(tmpdir(), "side-dive-recording-"));
   const handlers = new Map<string, (event: object) => Promise<void>>();
@@ -783,10 +783,20 @@ it("continues a visible development recording after display changes and never af
     return { ok: true, displayCount: 1, clipCount: 1 };
   });
   let notify!: (name: string) => void;
+  let failedPanel: Panel | undefined;
   vi.doMock("electron", () => ({
     app: { getAppPath: () => userData }, nativeImage: {}, ipcMain, powerMonitor: new EventEmitter(),
     globalShortcut: { register: () => true, unregister: vi.fn(), isRegistered: () => false },
-    BrowserWindow: Panel,
+    BrowserWindow: class extends Panel {
+      override async loadFile(path: string, options?: { hash?: string }) {
+        if (!options?.hash && !failedPanel) {
+          failedPanel = this;
+          // A sandbox preload can fail even though the document finishes loading.
+          this.webContents.emit("preload-error", {}, "preload.cjs", new Error("module not found"));
+        }
+        await super.loadFile(path, options);
+      }
+    },
     screen: { getCursorScreenPoint: () => ({ x: 10, y: 20 }),
       getDisplayMatching: () => display, getDisplayNearestPoint: () => display },
     session: { fromPartition: () => ({ setPermissionCheckHandler() {}, setPermissionRequestHandler() {} }) },
@@ -812,7 +822,12 @@ it("continues a visible development recording after display changes and never af
       speech: { getTicket: () => null, refreshTicket: async () => false },
       controls: { getComputerUseSetting: async () => ({ enabled: true, available: true }) },
     } as unknown as ConstructorParameters<typeof SideDiveHost>[0]);
-    await handlers.get(SIDE_DIVE_IPC.open)!({});
+    const open = handlers.get(SIDE_DIVE_IPC.open)!;
+    await expect(open({})).rejects.toThrow("SideDive could not start");
+    expect(failedPanel?.visible).toBe(false);
+    expect(failedPanel?.destroyed).toBe(true);
+    expect(start).not.toHaveBeenCalled();
+    await open({});
     expect(start).toHaveBeenCalledOnce();
     notify("recording-interrupted");
     notify("displays");

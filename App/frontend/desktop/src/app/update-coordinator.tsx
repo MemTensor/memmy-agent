@@ -34,6 +34,7 @@ export interface UpdateFeedback {
 }
 
 export interface UpdateCoordinatorValue {
+  sideDiveManualUpdates?: boolean;
   appVersion: string;
   phase: UpdatePhase;
   preparedUpdatePath: string | null;
@@ -83,6 +84,7 @@ const UpdateCoordinatorContext = createContext<UpdateCoordinatorContextValue | n
 export function UpdateCoordinatorProvider(props: { children: ReactNode }) {
   const { state: appState } = useAppState();
   const { t } = useTranslation();
+  const [sideDiveManualUpdates, setSideDiveManualUpdates] = useState(false);
   const [appVersion, setAppVersion] = useState("0.0.0");
   const [appPlatform, setAppPlatform] = useState<string | null>(() => {
     return typeof window === "undefined" ? null : window.memmy?.platform ?? null;
@@ -131,6 +133,7 @@ export function UpdateCoordinatorProvider(props: { children: ReactNode }) {
       if (disposed) {
         return;
       }
+      setSideDiveManualUpdates(appInfo.sideDiveManualUpdates === true);
       if (appInfo.version) {
         setAppVersion(appInfo.version);
       }
@@ -560,7 +563,7 @@ export function UpdateCoordinatorProvider(props: { children: ReactNode }) {
   const startupReady = appState.startup.status === "ready";
   useEffect(() => {
     const bridge = typeof window === "undefined" ? undefined : window.memmy;
-    if (!startupReady || !bridge?.checkForUpdates) {
+    if (sideDiveManualUpdates || !startupReady || !bridge?.checkForUpdates) {
       return;
     }
 
@@ -616,10 +619,11 @@ export function UpdateCoordinatorProvider(props: { children: ReactNode }) {
       clearTimeout(firstCheckTimer);
       clearInterval(intervalTimer);
     };
-  }, [commitPassiveAvailableUpdate, requestUpdateResult, startupReady]);
+  }, [commitPassiveAvailableUpdate, requestUpdateResult, sideDiveManualUpdates, startupReady]);
 
   const value = useMemo<UpdateCoordinatorContextValue>(() => ({
     appVersion,
+    sideDiveManualUpdates,
     phase: updateState.phase,
     preparedUpdatePath: updateState.preparedUpdatePath,
     downloadProgress: updateState.downloadProgress,
@@ -630,7 +634,7 @@ export function UpdateCoordinatorProvider(props: { children: ReactNode }) {
     requestPrimaryAction,
     dismissDialog,
     confirmDialog
-  }), [appVersion, confirmDialog, dismissDialog, requestInlineAction, requestPrimaryAction, updateState]);
+  }), [appVersion, sideDiveManualUpdates, confirmDialog, dismissDialog, requestInlineAction, requestPrimaryAction, updateState]);
 
   return (
     <UpdateCoordinatorContext.Provider value={value}>

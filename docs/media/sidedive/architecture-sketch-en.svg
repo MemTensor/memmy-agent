@@ -1,0 +1,73 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="1160" height="724" viewBox="0 0 1160 724" role="img" aria-labelledby="title desc"><title id="title">SideDive architecture</title><desc id="desc">One session manager connects the Mac tools and Memmy memory to the selected model adapter. Dashed arrows show memory reads and writes.</desc><rect width="100%" height="100%" fill="#fff"/><g text-anchor="middle" font-family="Chalkboard SE, Kaiti SC, STKaiti, KaiTi, PingFang SC, Microsoft YaHei, sans-serif" stroke-linecap="round" stroke-linejoin="round">
+<path d="M29.25 59.97 C133.40 58.42, 233.73 56.01, 300.25 59.65" fill="none" stroke="#cff4e7" stroke-width="13" />
+<text x="165" y="61.8" font-size="22" font-weight="650" stroke="#076b60" stroke-width="0.36" fill="#076b60">SideDive on macOS</text>
+<path d="M421.55 14.60 L741.23 16.86 L740.62 92.59 L421.47 90.03" fill="#fbfcfe" stroke="none" stroke-width="0" />
+<path d="M418.77 15.16 C497.74 16.56, 574.57 15.49, 739.22 15.73 M419.66 15.40 C510.68 16.18, 602.18 16.37, 739.80 16.34 M741.69 15.56 C741.46 31.59, 739.79 48.90, 741.70 91.03 M739.87 15.44 C740.90 35.75, 740.89 54.45, 739.67 91.84 M740.33 91.57 C660.80 89.58, 584.15 89.90, 419.39 92.06 M740.30 90.62 C613.19 89.52, 485.80 90.80, 420.59 90.60 M418.37 90.49 C420.88 75.71, 421.60 56.32, 418.14 14.72 M419.88 90.78 C420.46 63.82, 420.42 35.21, 419.45 16.08" fill="none" stroke="#1e3041" stroke-width="1.85" />
+<text x="580" y="61.4" font-size="22" font-weight="650" stroke="#1e3041" stroke-width="0.36" fill="#1e3041">Voice or text</text>
+<path d="M580.85 95.99 C580.09 106.48, 580.90 115.84, 580.09 146.84" fill="none" stroke="#076b60" stroke-width="2.25" />
+<path d="M586.19 135.24 C585.06 137.32, 583.61 141.19, 580.23 147.79" fill="none" stroke="#076b60" stroke-width="2.25" />
+<path d="M572.74 134.92 C574.45 137.15, 575.81 141.41, 579.87 147.59" fill="none" stroke="#076b60" stroke-width="2.25" />
+<path d="M19.50 153.03 L304.89 152.65 L305.76 275.90 L19.55 277.42" fill="#f6f9fd" stroke="none" stroke-width="0" />
+<path d="M20.97 152.69 C107.25 153.49, 192.19 155.06, 307.27 152.28 M19.87 153.30 C133.45 152.21, 247.45 153.35, 306.05 153.56 M306.30 154.77 C305.54 190.39, 306.63 228.02, 306.30 275.54 M306.59 152.35 C306.14 193.81, 306.05 236.07, 305.80 277.15 M304.74 277.16 C200.59 276.01, 95.58 276.60, 20.71 276.67 M305.38 276.75 C195.10 277.40, 85.17 277.82, 20.40 276.98 M21.39 275.87 C19.46 237.36, 19.84 196.14, 19.47 153.88 M20.54 276.35 C18.97 228.35, 19.49 179.50, 19.61 152.49" fill="none" stroke="#1e3041" stroke-width="1.86" />
+<text x="163" y="201.1" font-size="22" font-weight="650" stroke="#1e3041" stroke-width="0.36" fill="#1e3041">Mac native tools</text>
+<text x="163" y="246.3" font-size="19" font-weight="500" stroke="#1e3041" stroke-width="0.23" fill="#1e3041">Screen, mouse &amp; keys</text>
+<path d="M437.95 153.26 L723.28 151.69 L724.21 275.93 L436.50 276.71" fill="#e1f8f0" stroke="none" stroke-width="0" />
+<path d="M436.79 151.67 C540.75 151.25, 646.03 151.27, 723.53 154.06 M436.61 153.41 C518.44 152.55, 599.24 151.98, 722.90 152.45 M722.99 152.11 C723.18 184.59, 720.63 215.35, 724.40 275.53 M722.22 153.13 C721.89 183.32, 721.54 212.67, 722.39 277.89 M723.08 278.13 C629.90 274.89, 535.08 275.00, 436.01 276.55 M723.39 277.10 C656.02 277.20, 588.18 276.19, 437.66 276.47 M436.01 277.97 C438.43 240.94, 435.19 202.07, 438.35 154.89 M436.93 276.40 C436.37 252.84, 436.35 226.18, 437.20 153.42" fill="none" stroke="#076b60" stroke-width="1.86" />
+<text x="580" y="201.1" font-size="22" font-weight="650" stroke="#076b60" stroke-width="0.36" fill="#076b60">Session manager</text>
+<text x="580" y="246.3" font-size="19" font-weight="500" stroke="#1e3041" stroke-width="0.23" fill="#1e3041">Task progress &amp; actions</text>
+<path d="M853.18 154.04 L1138.54 153.98 L1141.09 276.96 L854.99 278.62" fill="#fff7e5" stroke="none" stroke-width="0" />
+<path d="M852.73 151.90 C964.24 151.81, 1074.35 153.40, 1141.43 154.25 M854.32 152.45 C959.12 153.01, 1065.51 153.29, 1140.71 152.82 M1140.26 153.74 C1138.83 190.58, 1139.10 225.46, 1140.23 278.27 M1140.67 152.98 C1139.59 191.08, 1139.71 229.04, 1139.48 277.36 M1140.71 275.90 C1066.87 276.67, 994.25 278.74, 855.07 276.83 M1140.01 276.94 C1037.05 277.64, 934.21 277.90, 854.13 277.67 M854.67 278.84 C853.18 250.52, 855.95 223.23, 852.11 151.20 M854.86 276.93 C854.21 232.95, 853.46 189.85, 854.00 153.70" fill="none" stroke="#95521b" stroke-width="1.86" />
+<text x="997" y="201.1" font-size="22" font-weight="650" stroke="#95521b" stroke-width="0.36" fill="#95521b">Memmy memory</text>
+<text x="997" y="246.3" font-size="19" font-weight="500" stroke="#1e3041" stroke-width="0.23" fill="#1e3041">Local store &amp; retrieval</text>
+<path d="M429.37 189.96 C398.34 188.24, 367.87 189.14, 313.96 188.38" fill="none" stroke="#1e3041" stroke-width="2.25" />
+<path d="M326.25 195.38 C321.74 192.98, 319.24 191.36, 313.02 188.56" fill="none" stroke="#1e3041" stroke-width="2.25" />
+<path d="M325.21 182.98 C322.33 184.09, 319.25 185.89, 312.98 189.62" fill="none" stroke="#1e3041" stroke-width="2.25" />
+<text x="371" y="174.0" font-size="17" font-weight="500" stroke="#455c69" stroke-width="0.23" fill="#455c69">Actions</text>
+<path d="M314.25 257.43 C356.27 257.82, 397.39 257.00, 429.19 258.35" fill="none" stroke="#1e3041" stroke-width="2.25" />
+<path d="M417.20 251.08 C418.99 252.83, 421.71 253.47, 429.29 257.88" fill="none" stroke="#1e3041" stroke-width="2.25" />
+<path d="M416.16 264.38 C419.68 262.17, 422.93 262.08, 429.21 257.55" fill="none" stroke="#1e3041" stroke-width="2.25" />
+<text x="371" y="242.0" font-size="17" font-weight="500" stroke="#455c69" stroke-width="0.23" fill="#455c69">Screen &amp; result</text>
+<path d="M729.11 188.03 C758.46 190.37, 787.63 189.49, 847.63 189.05" fill="none" stroke="#95521b" stroke-width="2.25" stroke-dasharray="9 8"/>
+<path d="M833.51 181.81 C839.02 185.58, 843.95 187.76, 847.20 188.15" fill="none" stroke="#95521b" stroke-width="2.25" />
+<path d="M833.38 195.64 C837.87 193.43, 843.50 191.28, 846.94 188.18" fill="none" stroke="#95521b" stroke-width="2.25" />
+<text x="789" y="174.0" font-size="17" font-weight="500" stroke="#95521b" stroke-width="0.23" fill="#95521b">Summary</text>
+<path d="M847.37 257.52 C817.03 257.19, 786.14 257.11, 730.77 258.05" fill="none" stroke="#95521b" stroke-width="2.25" stroke-dasharray="9 8"/>
+<path d="M742.54 264.87 C738.43 262.91, 735.78 260.83, 729.48 257.91" fill="none" stroke="#95521b" stroke-width="2.25" />
+<path d="M742.61 251.37 C738.25 254.63, 733.51 255.19, 730.67 257.24" fill="none" stroke="#95521b" stroke-width="2.25" />
+<text x="789" y="242.0" font-size="17" font-weight="500" stroke="#95521b" stroke-width="0.23" fill="#95521b">Preferences</text>
+<path d="M493.39 283.61 C493.65 310.47, 493.79 336.21, 491.90 355.94" fill="none" stroke="#076b60" stroke-width="2.25" />
+<path d="M499.73 342.27 C496.98 347.15, 495.22 352.81, 493.21 356.26" fill="none" stroke="#076b60" stroke-width="2.25" />
+<path d="M485.98 343.81 C489.37 347.09, 491.27 352.43, 493.29 355.76" fill="none" stroke="#076b60" stroke-width="2.25" />
+<text x="417" y="326.4" font-size="19" font-weight="500" stroke="#076b60" stroke-width="0.23" fill="#076b60">Input &amp; screen</text>
+<path d="M665.96 356.96 C667.60 336.88, 665.50 321.97, 666.73 283.22" fill="none" stroke="#076b60" stroke-width="2.25" />
+<path d="M660.53 295.34 C661.99 292.59, 664.10 287.94, 666.72 282.76" fill="none" stroke="#076b60" stroke-width="2.25" />
+<path d="M673.63 295.45 C671.65 291.88, 669.61 287.68, 666.45 282.13" fill="none" stroke="#076b60" stroke-width="2.25" />
+<text x="747" y="326.4" font-size="19" font-weight="500" stroke="#076b60" stroke-width="0.23" fill="#076b60">Next action</text>
+<path d="M174.51 362.96 L984.14 363.75 L984.76 443.85 L173.40 444.23" fill="#f1fbf7" stroke="none" stroke-width="0" />
+<path d="M175.07 363.13 C432.32 364.41, 690.23 363.40, 984.31 362.30 M174.67 363.02 C337.67 362.59, 500.48 362.64, 985.16 362.94 M984.94 361.66 C985.76 393.98, 986.28 426.38, 986.55 442.41 M985.82 363.10 C984.84 391.40, 984.07 419.11, 985.14 443.65 M985.00 443.00 C689.42 444.66, 393.94 444.92, 175.51 442.99 M984.65 443.09 C799.09 443.54, 613.68 443.69, 174.91 443.24 M175.72 442.53 C176.05 416.64, 174.15 388.48, 174.85 361.75 M175.12 442.65 C175.02 423.65, 175.26 402.68, 175.53 363.83" fill="none" stroke="#076b60" stroke-width="1.9" />
+<text x="375" y="412.1" font-size="22" font-weight="650" stroke="#076b60" stroke-width="0.36" fill="#076b60">Model adapters</text>
+<path d="M485.62 384.08 C484.24 394.68, 483.18 403.59, 483.98 420.32" fill="none" stroke="#67a799" stroke-width="1.5" />
+<text x="710" y="410.7" font-size="22" font-weight="500" stroke="#1e3041" stroke-width="0.23" fill="#1e3041">Connect, format input and parse actions</text>
+<path d="M289.18 452.08 C289.71 470.94, 290.99 490.80, 290.46 546.54" fill="none" stroke="#34538b" stroke-width="2.25" />
+<path d="M297.37 463.69 C295.67 461.27, 293.21 458.64, 290.23 450.25" fill="none" stroke="#34538b" stroke-width="2.25" />
+<path d="M284.05 464.33 C285.13 460.71, 286.95 458.29, 289.97 451.70" fill="none" stroke="#34538b" stroke-width="2.25" />
+<path d="M296.10 533.10 C294.44 537.74, 291.01 543.16, 289.65 545.79" fill="none" stroke="#34538b" stroke-width="2.25" />
+<path d="M282.90 532.22 C285.29 537.47, 287.23 540.91, 290.79 546.24" fill="none" stroke="#34538b" stroke-width="2.25" />
+<path d="M870.25 450.97 C871.30 475.59, 868.94 497.39, 869.71 545.65" fill="none" stroke="#34538b" stroke-width="2.25" />
+<path d="M876.14 463.90 C873.85 458.83, 871.83 453.19, 870.35 451.52" fill="none" stroke="#34538b" stroke-width="2.25" />
+<path d="M864.03 464.75 C865.54 461.58, 866.04 458.58, 869.84 451.25" fill="none" stroke="#34538b" stroke-width="2.25" />
+<path d="M876.10 532.71 C873.22 537.64, 871.83 543.67, 870.56 545.79" fill="none" stroke="#34538b" stroke-width="2.25" />
+<path d="M863.86 533.77 C865.60 536.96, 866.97 541.00, 870.39 546.30" fill="none" stroke="#34538b" stroke-width="2.25" />
+<path d="M434.53 509.06 C515.47 501.33, 600.29 503.01, 725.28 503.57" fill="none" stroke="#e0eaff" stroke-width="13" />
+<text x="580" y="506.7" font-size="22" font-weight="650" stroke="#34538b" stroke-width="0.36" fill="#34538b">Selected services</text>
+<path d="M21.48 554.72 L553.29 554.45 L555.78 704.35 L21.03 703.65" fill="#f6f8ff" stroke="none" stroke-width="0" />
+<path d="M19.95 553.31 C183.21 554.83, 347.32 554.02, 554.87 553.87 M19.97 553.69 C157.83 554.68, 296.05 554.49, 554.96 554.03 M553.85 553.09 C555.33 591.44, 555.17 627.18, 553.89 706.25 M555.72 554.10 C555.55 592.76, 555.07 629.98, 555.08 704.29 M555.53 705.63 C440.71 704.53, 326.97 705.63, 19.82 705.37 M555.27 704.83 C341.86 704.73, 129.26 705.44, 19.70 705.10 M21.55 706.15 C21.50 650.19, 21.63 597.47, 21.13 552.44 M20.78 704.94 C20.01 663.67, 20.19 621.38, 19.47 554.23" fill="none" stroke="#34538b" stroke-width="1.92" />
+<text x="287.5" y="596.8" font-size="22" font-weight="650" stroke="#34538b" stroke-width="0.36" fill="#34538b">1. Real-time multimodal model</text>
+<text x="287.5" y="638.7" font-size="22" font-weight="500" stroke="#1e3041" stroke-width="0.23" fill="#1e3041">Codex real-time service / Qwen Omni</text>
+<text x="287.5" y="679.0" font-size="17" font-weight="500" stroke="#455c69" stroke-width="0.23" fill="#455c69">The model receives audio and screen images</text>
+<path d="M603.77 552.33 L1140.57 552.74 L1139.69 706.40 L603.68 703.66" fill="#f6f8ff" stroke="none" stroke-width="0" />
+<path d="M604.71 554.65 C790.19 553.68, 975.45 554.42, 1139.87 553.56 M605.33 554.00 C769.10 553.87, 934.00 553.48, 1140.03 553.79 M1140.01 552.51 C1141.16 609.18, 1141.74 664.14, 1138.71 703.60 M1140.27 554.20 C1139.97 601.58, 1140.46 650.63, 1139.65 705.71 M1140.02 705.52 C1002.71 705.25, 865.71 704.22, 605.20 704.35 M1140.17 704.69 C1012.59 705.56, 885.93 705.54, 604.72 705.35 M604.74 704.11 C604.67 663.31, 603.03 618.96, 604.88 553.77 M605.52 705.48 C605.00 657.66, 605.30 608.39, 605.35 553.64" fill="none" stroke="#34538b" stroke-width="1.92" />
+<text x="872.5" y="596.8" font-size="22" font-weight="650" stroke="#34538b" stroke-width="0.36" fill="#34538b">2. Speech recognition and a vision model</text>
+<text x="872.5" y="638.7" font-size="22" font-weight="500" stroke="#1e3041" stroke-width="0.23" fill="#1e3041">Memmy Cloud / your own model</text>
+<text x="872.5" y="679.0" font-size="17" font-weight="500" stroke="#455c69" stroke-width="0.23" fill="#455c69">The model receives text and screen images</text>
+</g></svg>

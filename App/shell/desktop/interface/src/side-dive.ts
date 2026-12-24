@@ -7,6 +7,7 @@ export interface SideDivePreferences {
   speed: SideDiveSpeed;
   instructions: string;
   realtimeAudio?: boolean;
+  cloudMicSensitivity?: "sensitive" | "standard" | "noise_resistant";
   position: SideDivePosition;
   /** Derived from the current workstation configuration. */
   connection: "chat" | "realtime";

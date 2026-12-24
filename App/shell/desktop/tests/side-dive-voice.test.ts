@@ -1,6 +1,7 @@
 import { EventEmitter } from "node:events";
 import type { EmployeeWorkstationConfig } from "../src/main/model-platform/profile.js";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
+import { CloudMicrophone } from "../src/main/side-dive/cloud-microphone.js";
 import { LiveVoice } from "../src/main/side-dive/voice.js";
 import type { DuplexAudioInput } from "../src/main/side-dive/live-input.js";
 import { DesktopSpeechService, type SpeechClientEvent } from "../src/main/speech-session.js";
@@ -55,7 +56,7 @@ function service() {
 }
 
 function fixture(openInput?: ConstructorParameters<typeof LiveVoice>[3],
-                 openDuplex?: ConstructorParameters<typeof LiveVoice>[5]) {
+                 openDuplex?: ConstructorParameters<typeof LiveVoice>[5], cloudMic?: CloudMicrophone) {
   const transport = service();
   const session = {
     prime: vi.fn(),
@@ -67,7 +68,7 @@ function fixture(openInput?: ConstructorParameters<typeof LiveVoice>[3],
     submit: vi.fn(async (_text: string, _fromVoice?: boolean) => {}),
   };
   const silence = vi.fn();
-  const voice = new LiveVoice(transport.speech, session, silence, openInput, undefined, openDuplex);
+  const voice = new LiveVoice(transport.speech, session, silence, openInput, undefined, openDuplex, undefined, cloudMic);
   async function start() {
     const pending = voice.start("agt");
     const socket = await transport.connected();
@@ -92,6 +93,462 @@ beforeEach(() => {
 afterEach(() => {
   vi.clearAllTimers();
   vi.useRealTimers();
+});
+
+describe("cloud microphone handoff", () => {
+  it.each(["live", "startup", "boundary"])("holds a possible correction until an empty final (%s)", async mode => {
+    const { voice, session, start, connected } = fixture(undefined, undefined, new CloudMicrophone(() => "standard"));
+    const release = vi.fn();
+    let held = false;
+    Object.assign(session, { canDeferVoiceInterruption: true, holdVoiceInput() {
+      if (held) return;
+      held = true;
+      return (retire: boolean) => { held = false; release(retire); };
+    } });
+    const socket = await start();
+    try {
+      if (mode !== "live") voice.bufferedSpeech();
+      voice.push(Buffer.alloc(1280, 10), mode === "boundary");
+      expect(held).toBe(true);
+      voice.push(Buffer.alloc(1280, 10));
+      for (let i = 0; i < 14; i++) voice.push(Buffer.alloc(1280), mode === "startup" && i === 0);
+      expect(socket.sent.at(-1)).toBe(JSON.stringify({ type: "stop" }));
+      expect(release).not.toHaveBeenCalled();
+      socket.message("finished");
+      await connected();
+      expect(release.mock.calls).toEqual([[false]]);
+      expect(session.voiceBegan).not.toHaveBeenCalled();
+      expect(session.submit).not.toHaveBeenCalled();
+    } finally { voice.dispose(); }
+  });
+});
+
+describe("stateless voice reads", () => {
+  const makeInput = () => ({ transcriptOnly: true as const, push: vi.fn(), resume: vi.fn(), discard: vi.fn(),
+    seal: vi.fn(() => "transcript:final"), prepareTranscript: vi.fn() });
+  const voiced = Buffer.alloc(1280, 12), silence = Buffer.alloc(1280);
+
+  async function listeningTask() {
+    const t = fixture();
+    const release = vi.fn();
+    let held = false;
+    Object.assign(t.session, { canDeferVoiceInterruption: true, holdVoiceInput() {
+      if (held) return;
+      held = true;
+      return (retire: boolean) => { held = false; release(retire); };
+    } });
+    const socket = await t.start();
+    return { ...t, socket, release };
+  }
+
+  async function heldTask() {
+    const t = await listeningTask();
+    t.voice.push(voiced);
+    t.voice.push(voiced);
+    const quiet = () => { for (let i = 0; i < 14; i++) t.voice.push(silence); };
+    expect(t.session.voiceBegan).not.toHaveBeenCalled();
+    return { ...t, quiet };
+  }
+
+  it("holds an isolated early draft on each fresh recognizer, including directly after a real final", async () => {
+    const { voice, socket, session, connected, release } = await listeningTask();
+    try {
+      voice.push(voiced);
+      voice.push(voiced);
+      socket.message("final", "initial request");
+      await vi.advanceTimersByTimeAsync(160);
+      expect(session.submit.mock.calls).toEqual([["initial request", true]]);
+      session.voiceBegan.mockClear();
+      session.partial.mockClear();
+      release.mockClear();
+      let current = socket;
+      for (const [index, gap] of [5, 9, 3].entries()) {
+        for (let k = 0; k < gap; k++) voice.push(silence);
+        current.message("partial", "tentative");
+        current.message("partial", "tentative");
+        for (let k = 0; k < 27; k++) voice.push(silence);
+        expect(current.sent.at(-1)).toBeInstanceOf(Buffer);
+        voice.push(silence);
+        expect(current.sent.at(-1)).toBe(JSON.stringify({ type: "stop" }));
+        if (index === 0) current.message("final", "");
+        if (index === 1) current.message("partial", "");
+        expect(release).not.toHaveBeenCalled();
+        current.message("finished");
+        current = await connected();
+        expect(release.mock.calls).toEqual([[false]]);
+        release.mockClear();
+      }
+      expect(session.voiceBegan).not.toHaveBeenCalled();
+      expect(session.partial).not.toHaveBeenCalled();
+      expect(session.voiceTransport).not.toHaveBeenCalled();
+      expect(session.submit).toHaveBeenCalledOnce();
+    } finally { voice.dispose(); }
+  });
+
+  it("never borrows a previous terminal frame after a new draft loses its connection", async () => {
+    const { voice, socket, session, connected, release } = await listeningTask();
+    try {
+      socket.message("partial", "tentative");
+      for (let i = 0; i < 28; i++) voice.push(silence);
+      socket.message("finished");
+      const next = await connected();
+      next.message("partial", "another");
+      for (let i = 0; i < 28; i++) voice.push(silence);
+      next.close();
+      await connected();
+      expect(release.mock.calls).toEqual([[false], [true]]);
+      expect(session.partial).toHaveBeenLastCalledWith("", "unclear");
+      expect(session.submit).not.toHaveBeenCalled();
+    } finally { voice.dispose(); }
+  });
+
+  it("cannot use a prior final to carry a new unconfirmed onset across an unexpected end", async () => {
+    const { voice, socket, session, connected, release } = await listeningTask();
+    try {
+      socket.message("final", "first request");
+      await vi.advanceTimersByTimeAsync(160);
+      voice.push(voiced);
+      voice.push(voiced);
+      socket.message("finished");
+      await connected();
+      expect(release.mock.calls).toEqual([[true]]);
+      expect(session.partial).toHaveBeenLastCalledWith("", "unclear");
+      expect(session.submit.mock.calls).toEqual([["first request", true]]);
+    } finally { voice.dispose(); }
+  });
+
+  it("does not forget earlier speech when local activity expires before the provider's first words", async () => {
+    const { voice, socket, session, connected, release } = await listeningTask();
+    try {
+      Object.assign(session, { canDeferVoiceInterruption: false });
+      voice.push(voiced);
+      voice.push(voiced);
+      for (let i = 0; i < 60; i++) voice.push(silence);
+      Object.assign(session, { canDeferVoiceInterruption: true });
+      release.mockClear();
+      socket.message("partial", "possible change");
+      for (let i = 0; i < 28; i++) voice.push(silence);
+      socket.message("finished");
+      await connected();
+      expect(session.partial).toHaveBeenLastCalledWith("", "unclear");
+      expect(release).not.toHaveBeenCalledWith(false);
+      expect(session.submit).not.toHaveBeenCalled();
+    } finally { voice.dispose(); }
+  });
+
+  it.each(["final", "revision", "speech", "disconnect"] as const)(
+    "does not settle a fresh-stream draft as empty after %s", async kind => {
+      const { voice, socket, session, connected, release } = await listeningTask();
+      try {
+        for (let i = 0; i < 5; i++) voice.push(silence);
+        socket.message("partial", "wait");
+        expect(session.voiceBegan).not.toHaveBeenCalled();
+        if (kind === "revision") socket.message("partial", "wait for me");
+        if (kind === "speech") { voice.push(voiced); voice.push(voiced); }
+        for (let i = 0; i < 28; i++) voice.push(silence);
+        expect(socket.sent.at(-1)).toBe(JSON.stringify({ type: "stop" }));
+        if (kind === "final") socket.message("final", "wait for the next message");
+        if (kind === "disconnect") socket.close();
+        else socket.message("finished");
+        await connected();
+        await vi.advanceTimersByTimeAsync(160);
+        if (kind === "final") {
+          expect(session.voiceBegan).toHaveBeenCalledOnce();
+          expect(session.submit.mock.calls).toEqual([["wait for the next message", true]]);
+        } else {
+          expect(session.partial).toHaveBeenLastCalledWith("", "unclear");
+          expect(session.submit).not.toHaveBeenCalled();
+          if (kind !== "revision") expect(release.mock.calls).toEqual([[true]]);
+        }
+      } finally { voice.dispose(); }
+    });
+
+  it("requests a provider endpoint for a multi-burst correction without submitting a partial", async () => {
+    const { voice, socket, quiet, session, connected } = await heldTask();
+    try {
+      socket.message("partial", "replace the text");
+      for (let i = 0; i < 5; i++) voice.push(silence);
+      voice.push(voiced);
+      voice.push(voiced);
+      socket.message("partial", "replace the text with the shorter version");
+      await vi.advanceTimersByTimeAsync(8000);
+      expect(socket.sent.at(-1)).not.toBe(JSON.stringify({ type: "stop" }));
+      quiet();
+      quiet();
+      expect(socket.sent.at(-1)).toBe(JSON.stringify({ type: "stop" }));
+      expect(session.submit).not.toHaveBeenCalled();
+      socket.message("final", "replace the text with the shorter version");
+      socket.message("finished");
+      await connected();
+      await vi.advanceTimersByTimeAsync(160);
+      expect(session.submit.mock.calls).toEqual([["replace the text with the shorter version", true]]);
+    } finally { voice.dispose(); }
+  });
+
+  it("measures quiet after a soft-spoken hypothesis, never borrowing silence from before the words", async () => {
+    const { session, start, voice, connected } = fixture();
+    Object.assign(session, { canDeferVoiceInterruption: true });
+    try {
+      const socket = await start();
+      for (let i = 0; i < 80; i++) voice.push(silence);
+      socket.message("partial", "what did");
+      for (let i = 0; i < 12; i++) voice.push(silence);
+      socket.message("partial", "what did I ask");
+      for (let i = 0; i < 12; i++) voice.push(silence);
+      expect(socket.sent.at(-1)).not.toBe(JSON.stringify({ type: "stop" }));
+      for (let i = 0; i < 16; i++) voice.push(silence);
+      expect(socket.sent.at(-1)).toBe(JSON.stringify({ type: "stop" }));
+      socket.message("finished");
+      await connected();
+      expect(session.partial).toHaveBeenLastCalledWith("", "unclear");
+      expect(session.submit).not.toHaveBeenCalled();
+    } finally { voice.dispose(); }
+  });
+
+  it.each(["disconnect", "timeout", "gap", "stop"] as const)(
+    "never interprets an unconfirmed recognizer %s as silence", async failure => {
+      const { voice, socket, release, quiet, session } = await heldTask();
+      try {
+        quiet();
+        expect(socket.sent.at(-1)).toBe(JSON.stringify({ type: "stop" }));
+        socket.message("final", "");
+        expect(release).not.toHaveBeenCalled();
+        if (failure === "disconnect") socket.close();
+        if (failure === "timeout") await vi.advanceTimersByTimeAsync(10_001);
+        if (failure === "gap") voice.captureInterrupted();
+        if (failure === "stop") voice.cancelTurn();
+        await vi.advanceTimersByTimeAsync(0);
+        socket.message("finished");
+        expect(release.mock.calls).toEqual([[true]]);
+        expect(session.submit).not.toHaveBeenCalled();
+      } finally { voice.dispose(); }
+    });
+
+  it.each([1, 2])("carries the barrier over %i new packet(s) during an empty endpoint", async count => {
+    const { voice, socket, release, quiet, session, connected } = await heldTask();
+    try {
+      quiet();
+      for (let i = 0; i < count; i++) voice.push(voiced);
+      socket.message("finished");
+      const next = await connected();
+      expect(next.audio()).toHaveLength(count);
+      expect(release).not.toHaveBeenCalled();
+      if (count === 1) voice.push(voiced);
+      expect(release).not.toHaveBeenCalled();
+      next.message("final", "change the selection");
+      expect(session.voiceBegan).toHaveBeenCalledOnce();
+      expect(release.mock.calls).toEqual([[false]]);
+      await vi.advanceTimersByTimeAsync(160);
+      expect(session.submit.mock.calls).toEqual([["change the selection", true]]);
+    } finally { voice.dispose(); }
+  });
+
+  it("holds the original request through successive empty recognition streams without replaying audio", async () => {
+    const { voice, socket, release, quiet, session, connected } = await heldTask();
+    try {
+      quiet();
+      voice.push(voiced);
+      voice.push(voiced);
+      socket.message("finished");
+      const next = await connected();
+      expect(next.audio()).toHaveLength(2);
+      quiet();
+      expect(release).not.toHaveBeenCalled();
+      next.message("finished");
+      await connected();
+      expect(release.mock.calls).toEqual([[false]]);
+      expect(session.voiceBegan).not.toHaveBeenCalled();
+      expect(session.submit).not.toHaveBeenCalled();
+    } finally { voice.dispose(); }
+  });
+
+  it.each(["extend", "oldFinal", "rewrite", "same", "punctuation", "early", "resume", "otherAdapter"] as const)(
+    "requests a sequence endpoint only for a fresh extension in measured quiet (%s)", async scenario => {
+      const input = { ...makeInput(), liveTranscript: vi.fn(), preparingSequence: scenario !== "otherAdapter" };
+      const { voice, session, start } = fixture(() => input);
+      try {
+        const socket = await start();
+        const before = "show the list", next = before + ", then choose one";
+        voice.push(voiced);
+        voice.push(voiced);
+        socket.message("partial", before);
+        for (let i = 0; i < 5; i++) voice.push(silence);
+        voice.push(voiced);
+        voice.push(voiced);
+        if (scenario === "early") socket.message("partial", next);
+        for (let i = 0; i < 5; i++) voice.push(silence);
+        socket.message("partial", scenario === "same" ? before : scenario === "punctuation" ? before + "." :
+          scenario === "rewrite" ? "wait instead" : next);
+        if (scenario === "resume") {
+          voice.push(voiced);
+          voice.push(voiced);
+          for (let i = 0; i < 5; i++) voice.push(silence);
+        }
+        for (let i = 5; i < 21; i++) voice.push(silence);
+        expect(socket.sent.at(-1)).toBeInstanceOf(Buffer);
+        voice.push(silence);
+        expect(session.submit).not.toHaveBeenCalled();
+        expect(input.seal).not.toHaveBeenCalled();
+        if (scenario !== "extend" && scenario !== "oldFinal") {
+          expect(socket.sent.at(-1)).toBeInstanceOf(Buffer);
+          return;
+        }
+        expect(socket.sent.at(-1)).toBe(JSON.stringify({ type: "stop" }));
+        socket.message("final", scenario === "extend" ? next + "." : before);
+        socket.message("finished");
+        await vi.advanceTimersByTimeAsync(170);
+        if (scenario === "extend")
+          expect(session.submit).toHaveBeenCalledExactlyOnceWith(next + ".", true, "transcript:final");
+        else expect(session.submit).not.toHaveBeenCalled();
+      } finally { voice.dispose(); }
+    });
+
+  it.each(["rise", "rewrite", "withdraw", "silence", "uncovered", "final", "typing", "stop", "gap"] as const)(
+    "invalidates the live navigation callback on %s", async reason => {
+      const liveTranscript = vi.fn((_text: string, _current: () => boolean) => {});
+      const input = { ...makeInput(), liveTranscript };
+      const { voice, start, session } = fixture(() => input);
+      try {
+        const socket = await start();
+        voice.push(voiced);
+        voice.push(voiced);
+        socket.message("partial", "show the list");
+        socket.message("partial", "show the list, then look for");
+        const [line, current] = liveTranscript.mock.calls.at(-1)!;
+        expect(line).toBe("show the list, then look for");
+        expect(current()).toBe(true);
+        if (reason === "rise") {
+          voice.push(silence);
+          voice.push(silence);
+          voice.push(voiced);
+          expect(current()).toBe(false);
+          voice.push(voiced);
+          expect(input.resume).toHaveBeenCalled();
+        }
+        if (reason === "rewrite") socket.message("partial", "leave it there");
+        if (reason === "withdraw") socket.message("partial", "");
+        if (reason === "silence") for (let i = 0; i < 8; i++) voice.push(silence);
+        if (reason === "uncovered") for (let i = 0; i < 14; i++) voice.push(voiced);
+        if (reason === "final") socket.message("final", line);
+        if (reason === "typing") voice.draft("manual");
+        if (reason === "stop") voice.cancelTurn();
+        if (reason === "gap") voice.captureInterrupted();
+        expect(current()).toBe(false);
+        expect(session.submit).not.toHaveBeenCalled();
+      } finally { voice.dispose(); }
+    });
+
+  it.each([true, false])("keeps a delivery through a rewrite and requires its original lease (seal %s)", async valid => {
+    const input = { ...makeInput(), ownsDelivery: true, seal: vi.fn(() => valid ? "transcript:final" : undefined) };
+    const { voice, session, start } = fixture(() => input);
+    try {
+      const socket = await start();
+      voice.push(voiced);
+      voice.push(voiced);
+      socket.message("partial", "show the list, then look for");
+      socket.message("partial", "");
+      expect(input.discard).not.toHaveBeenCalled();
+      socket.message("partial", "stop there");
+      socket.message("final", "Stop there.");
+      await vi.advanceTimersByTimeAsync(165);
+      expect(input.seal).toHaveBeenCalledWith("Stop there.");
+      if (valid) expect(session.submit).toHaveBeenCalledExactlyOnceWith("Stop there.", true, "transcript:final");
+      else expect(session.submit).not.toHaveBeenCalled();
+    } finally { voice.dispose(); }
+  });
+
+  it("requires actual quiet PCM, then waits for the unchanged final submission boundary", async () => {
+    const input = makeInput();
+    const { voice, session, start } = fixture(() => input);
+    try {
+      const socket = await start();
+      voice.push(voiced);
+      voice.push(voiced);
+      socket.message("partial", "write");
+      await vi.advanceTimersByTimeAsync(900);
+      expect(input.prepareTranscript.mock.calls).toEqual([["write", "update"]]);
+      for (let i = 0; i < 8; i++) voice.push(silence);
+      socket.message("partial", "write the new text");
+      expect(input.prepareTranscript).toHaveBeenLastCalledWith("write the new text", "quiet");
+      expect(session.submit).not.toHaveBeenCalled();
+      socket.message("final", "Write the new text.");
+      expect(input.prepareTranscript).toHaveBeenLastCalledWith("Write the new text.", "final");
+      await vi.advanceTimersByTimeAsync(159);
+      expect(session.submit).not.toHaveBeenCalled();
+      await vi.advanceTimersByTimeAsync(1);
+      expect(input.seal).toHaveBeenCalledExactlyOnceWith("Write the new text.");
+      expect(session.submit).toHaveBeenCalledExactlyOnceWith("Write the new text.", true, "transcript:final");
+    } finally { voice.dispose(); }
+  });
+
+  it.each([false, true])("preserves the exact capitalized final after an extended phrase (additional speech: %s)", async stale => {
+    const input = makeInput();
+    const { voice, session, start } = fixture(() => input);
+    try {
+      const socket = await start();
+      voice.push(voiced);
+      voice.push(voiced);
+      socket.message("partial", "start");
+      if (stale) {
+        for (let i = 0; i < 4; i++) voice.push(voiced);
+        socket.message("partial", "start.");
+      }
+      for (let i = 0; i < 6; i++) voice.push(silence);
+      expect(input.prepareTranscript.mock.calls.some(([, phase]) => phase === "quiet")).toBe(false);
+      expect(input.seal).not.toHaveBeenCalled();
+      expect(session.submit).not.toHaveBeenCalled();
+      voice.push(voiced);
+      voice.push(voiced);
+      expect(input.resume).toHaveBeenCalledTimes(1);
+      socket.message("partial", "start tomorrow");
+      for (let i = 0; i < 6; i++) voice.push(silence);
+      expect(input.prepareTranscript).toHaveBeenLastCalledWith("start tomorrow", "update");
+      expect(session.submit).not.toHaveBeenCalled();
+      socket.message("final", "Start tomorrow.");
+      await vi.advanceTimersByTimeAsync(200);
+      expect(input.seal).toHaveBeenCalledExactlyOnceWith("Start tomorrow.");
+    } finally { voice.dispose(); }
+  });
+
+  it("does not mistake a recapitalized prefix for the resumed words", async () => {
+    const input = makeInput();
+    const { voice, session, start } = fixture(() => input);
+    try {
+      const socket = await start();
+      voice.push(voiced);
+      voice.push(voiced);
+      socket.message("partial", "start");
+      for (let i = 0; i < 7; i++) voice.push(silence);
+      voice.push(voiced);
+      voice.push(voiced);
+      socket.message("partial", "Start");
+      socket.message("final", "Start.");
+      await vi.advanceTimersByTimeAsync(900);
+      expect(session.submit).not.toHaveBeenCalled();
+      expect(input.seal).not.toHaveBeenCalled();
+    } finally { voice.dispose(); }
+  });
+
+  it("retracts a prepared transcript if the speaker resumes and the recognizer withdraws it", async () => {
+    const input = makeInput();
+    const { voice, session, start } = fixture(() => input);
+    try {
+      const socket = await start();
+      voice.push(voiced);
+      voice.push(voiced);
+      for (let i = 0; i < 9; i++) voice.push(silence);
+      socket.message("partial", "go back");
+      expect(input.prepareTranscript).toHaveBeenLastCalledWith("go back", "quiet");
+      voice.push(voiced);
+      voice.push(voiced);
+      expect(input.resume).toHaveBeenCalledTimes(1);
+      socket.message("partial", "");
+      expect(input.discard).toHaveBeenCalledTimes(1);
+      await vi.advanceTimersByTimeAsync(1600);
+      expect(input.seal).not.toHaveBeenCalled();
+      expect(session.submit).not.toHaveBeenCalled();
+    } finally { voice.dispose(); }
+  });
 });
 
 describe("native duplex microphone input", () => {

@@ -74,7 +74,7 @@ export class MemoryDebug {
       minWidth: 360, minHeight: 380, fullscreenable: false, skipTaskbar: true,
       webPreferences: {
         sandbox: true, nodeIntegration: false, contextIsolation: true, webSecurity: true, spellcheck: false,
-        preload: join(import.meta.dirname, "../../preload/side-dive-memory.cjs"),
+        preload: join(import.meta.dirname, "../../preload/side-dive-memory.bundle.cjs"),
       },
     });
     win.setContentProtection(true);

@@ -41,7 +41,27 @@ describe("SideDive task requests", () => {
     expect(await send({ ...byok, url: "https://dashscope.aliyuncs.com/compatible-mode/v1" }))
       .toEqual({ enable_thinking: enabled });
     expect(await send({ ...byok, model: "custom" })).toEqual({});
-    expect(await send(() => ({ ...cloud, region: "intl" }))).toEqual({});
+    expect(await send(() => ({ ...cloud, region: "intl" }))).toEqual({
+      thinking: { type: enabled ? "enabled" : "disabled" },
+    });
+    expect(await send(() => ({ ...cloud, region: "unknown" }))).toEqual({});
+  });
+  it("isolates a tentative request without publishing it as the latest submission", async () => {
+    const request = vi.fn(async (_url: RequestInfo | URL, _options?: RequestInit) => reply());
+    const chat = chatConnection(active, () => cloud, request);
+    chat.submitted!("one", "previous");
+    const send = (id?: string) => chat.forSubmission!(id).completions([], true, signal(), "json_object");
+    await chat.forSpeech!("two", "tentative").completions([], true, signal(), "json_object");
+    await send();
+    chat.submitted!("two", "corrected");
+    await send("two");
+    await send("one");
+    expect(request.mock.calls.map(([, options]) => JSON.parse(String(options?.body)).billingTurn)).toEqual([
+      { id: digest("sky-dive", "two"), query: "tentative" },
+      { id: digest("sky-dive", "one"), query: "previous" },
+      { id: digest("sky-dive", "two"), query: "corrected" },
+      { id: digest("sky-dive", "one"), query: "previous" },
+    ]);
   });
   it("pins Memmy account, assignment and billing to the actual submission", async () => {
     const request = vi.fn(async (_url: RequestInfo | URL, _options?: RequestInit) => reply());
@@ -68,6 +88,19 @@ describe("SideDive task requests", () => {
     expect(() => currentAccount(backend, cloudProfile(cloud))).toThrow("authorization");
   });
 
+  it("sends a tentative BYOK read over the original structured chat transport", async () => {
+    const request = vi.fn(async (_url: RequestInfo | URL, _options?: RequestInit) => reply());
+    const chat = chatConnection(active, byok, request);
+    const draft = chat.forSpeech?.("voice", "unconfirmed") ?? chat;
+    const response = await draft.completions([{ role: "user", content: "message" }], true, signal(), "json_object");
+    expect(response.ok).toBe(true);
+    const [url, options] = request.mock.calls[0]!;
+    expect(new URL(url.toString()).origin).toBe(new URL(byok.url).origin);
+    const body = JSON.parse(String(options?.body));
+    expect(body).not.toHaveProperty("billingTurn");
+    expect(body).toMatchObject({ model: byok.model, stream: true, response_format: { type: "json_object" },
+      thinking: { type: "disabled" } });
+  });
   it("keeps BYOK separate with both base URL and full endpoint inputs", async () => {
     for (const suffix of ["/", "/chat/completions", "/chat/completions/"]) {
       const request = vi.fn(async (url: RequestInfo | URL, options?: RequestInit) => {

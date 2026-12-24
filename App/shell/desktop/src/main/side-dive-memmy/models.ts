@@ -8,6 +8,7 @@ import {
 } from "../model-platform/managed-model.js";
 import { RealtimeAdmission } from "../model-platform/realtime-admission.js";
 import { sideDiveDiagnostic } from "../side-dive/diagnostics.js";
+import type { SpeechChatConnection } from "../side-dive/chat-speech.js";
 import { digest, endpointURL, type Endpoint } from "./settings.js";
 
 export type Account = NonNullable<ReturnType<SideDiveBackend["account"]>>;
@@ -22,7 +23,13 @@ export function currentAccount(backend: SideDiveBackend, profile: string) {
 
 /** Keep the switch and the request body in sync, including provider-specific overrides. */
 export function thinkingControl(target: Account | Endpoint) {
-  if ("region" in target) return target.region === "cn" ? "enable_thinking" : undefined;
+  if ("region" in target) {
+    // The two agent_chat routes use different controls. Omitting the
+    // international control leaves reasoning on even in a fast session.
+    if (target.region === "intl") return "thinking";
+    if (target.region === "cn") return "enable_thinking";
+    return;
+  }
   if (/(^|\.)aliyuncs\.com$/.test(new URL(target.url).hostname) || /qwen/i.test(target.model))
     return "enable_thinking";
   if (/deepseek/i.test(target.model)) return "thinking";
@@ -35,7 +42,7 @@ export function chatConnection(
   current: () => boolean,
   target: Endpoint | (() => Account),
   request = fetch,
-): ManagedChatConnection {
+): SpeechChatConnection {
   let unsupportedFormat = false;
   type Turn = { id: string; query: string };
   const turns = new Map<string, Turn>();
@@ -101,7 +108,7 @@ export function chatConnection(
     };
   }
   if (typeof target !== "function") return scoped();
-  const connection: ManagedChatConnection = {
+  const connection: SpeechChatConnection = {
     ...scoped(),
     // Like the Memmy agent, create the marker from the user's actual submission.
     // The planner's images, tool results and system prompt are never billing queries.
@@ -109,6 +116,11 @@ export function chatConnection(
       latest = { id: billingTurnId(id), query: text };
       turns.set(id, latest);
       if (turns.size > 18) turns.delete(turns.keys().next().value!);
+    },
+    forSpeech(id, draft) {
+      // A read during recognition belongs to the same utterance. It must
+      // neither inherit the previous turn nor publish an unconfirmed query.
+      return scoped({ id: billingTurnId(id), query: draft });
     },
     forSubmission(id) {
       return scoped((id && turns.get(id)) || latest);

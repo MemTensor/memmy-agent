@@ -6,6 +6,7 @@ const required = [
   "native/side-dive-focus-guard",
   "desktop-tools/side-dive-worker.mjs",
   "main/side-dive/host.js",
+  "main/side-dive/update-channel.js",
   "main/side-dive/desktop-check.js",
   "main/side-dive/permission-policy.js",
   "main/permission-guide/index.html",
@@ -19,7 +20,7 @@ const required = [
   "main/side-dive/rotating-log-file.js",
   "main/side-dive/realtime-memory.js",
   "main/side-dive-memory.html",
-  "preload/side-dive-memory.cjs",
+  "preload/side-dive-memory.bundle.cjs",
   "main/side-dive-memmy/codex.js",
   "main/side-dive-memmy/models.js",
   "main/side-dive-memmy/speech.js",
@@ -27,13 +28,17 @@ const required = [
   "main/side-dive.html",
   "main/side-dive-canvas.html",
   "main/side-dive-pcm.js",
-  "preload/side-dive-preload.cjs",
-  "preload/side-dive-canvas.cjs",
+  "preload/side-dive-preload.bundle.cjs",
+  "preload/side-dive-canvas.bundle.cjs",
   "native/side-dive-glass.node",
 ];
 // Voice metadata is part of the interaction itself. Keep its original
 // per-signal weak maps even though no diagnostics are written in a release.
 const replacements = {
+  // Keep the formal update manifest and cached installers out of this build.
+  "side-dive/update-channel": [
+    "export const sideDiveManualUpdates = true;",
+  ],
   "side-dive/diagnostics": [
     "export const voiceRequestTrace = new WeakMap();",
     "export const voiceEvidence = new WeakMap();",

@@ -1,5 +1,5 @@
 import { sideDiveProfile } from "../scripts/internal/mac/memmy-dev-app.mjs";
-import { localSideDiveEdition } from "../scripts/internal/mac/side-dive-edition.mjs";
+import { localSideDiveEdition, sourceBuildDefaults } from "../scripts/internal/mac/side-dive-edition.mjs";
 import { finished } from "node:stream/promises";
 import {
   existsSync,
@@ -612,6 +612,8 @@ describe("packaged desktop runtime configuration", { timeout: 20_000 }, () => {
     expect(run(previous).stderr).toContain("SideDive local data");
     const log = await fixture("sidedive-log", ["dist/logs/sky-dive-diagnostics.jsonl.1", "{}"]);
     expect(run(log).stderr).toContain("SideDive local data");
+    const stable = await fixture("sidedive-wrong-channel", ["dist/main/side-dive/update-channel.js", "export const sideDiveManualUpdates = false;"]);
+    expect(run(stable).stderr).toContain("side-dive/update-channel");
     const debug = await fixture("sidedive-dev", ["dist/main/side-dive/diagnostics.js", "export const dev = true;"]);
     expect(run(debug).stderr).toContain("Unstripped SideDive");
     const missing = await fixture("sidedive-missing", ["dist/main/side-dive-memmy/codex.js", null]);
@@ -803,13 +805,13 @@ async function createAsarFixture(
       "desktop-tools/side-dive-worker.mjs", "native/side-dive-focus-guard", "native/side-dive-glass.node",
       "main/side-dive/permission-policy.js", "main/permission-guide/index.html", "main/permission-guide/card.js",
       "main/permission-guide/card.css", "main/permission-guide/marker.js", "main/permission-guide/memmy.png",
-      "main/side-dive/host.js", "main/side-dive/desktop-check.js", "main/side-dive/native-session.js", "main/side-dive-memmy/codex.js",
+      "main/side-dive/host.js", "main/side-dive/update-channel.js", "main/side-dive/desktop-check.js", "main/side-dive/native-session.js", "main/side-dive-memmy/codex.js",
       "main/side-dive-memmy/models.js", "main/side-dive-memmy/speech.js", "main/side-dive-memmy/service.js",
       "main/side-dive/diagnostics.js", "main/side-dive/dev-recording.js", "main/side-dive/dev-microphone.js",
       "main/side-dive/memory-debug.js", "main/side-dive/memory-trace.js", "main/side-dive/rotating-log-file.js",
-      "main/side-dive/realtime-memory.js", "main/side-dive-memory.html", "preload/side-dive-memory.cjs",
+      "main/side-dive/realtime-memory.js", "main/side-dive-memory.html", "preload/side-dive-memory.bundle.cjs",
       "main/side-dive.html", "main/side-dive-canvas.html", "main/side-dive-pcm.js",
-      "preload/side-dive-preload.cjs", "preload/side-dive-canvas.cjs",
+      "preload/side-dive-preload.bundle.cjs", "preload/side-dive-canvas.bundle.cjs",
     ]) {
       const path = join(source, "dist", file);
       mkdirSync(dirname(path), { recursive: true });
@@ -980,11 +982,36 @@ describe("SideDive source edition", () => {
     }
   });
 
+  it("supplies only missing public origins for a source checkout", () => {
+    const dir = mkdtempSync(join(tmpdir(), "memmy-local-build-"));
+    try {
+      const file = join(dir, ".env");
+      expect(sourceBuildDefaults(file, {})).toEqual({
+        MEMMY_CLOUD_SERVICE: "https://api.memmy.cn",
+        MEMMY_LEGAL_CN_BASE_URL: "https://memmy.cn",
+        MEMMY_LEGAL_INTL_BASE_URL: "https://memmy.bot",
+      });
+      writeFileSync(file, "MEMMY_LEGAL_CN_BASE_URL=http://invalid.test\nOTHER=private\n");
+      expect(sourceBuildDefaults(file, { MEMMY_CLOUD_SERVICE: "https://example.test" })).toEqual({
+        MEMMY_LEGAL_INTL_BASE_URL: "https://memmy.bot",
+      });
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
   it("uses the edition from .env for both stages and never forwards unrelated entries", () => {
     const dir = mkdtempSync(join(tmpdir(), "memmy-local-edition-"));
     try {
       const file = join(dir, ".env");
+      const international = { MEMMY_APP_EDITION: "intl", MEMMY_ACCOUNT_CHANNEL: "email" };
+      expect(localSideDiveEdition(file, {})).toEqual(international);
+      expect(localSideDiveEdition(join(dirname(fileURLToPath(import.meta.url)), "../.env.example"), {})).toEqual(international);
+      writeFileSync(file, "MEMMY_APP_EDITION=  \nMEMMY_ACCOUNT_CHANNEL=phone\n");
+      expect(localSideDiveEdition(file, {})).toEqual(international);
+      writeFileSync(file, "MEMMY_APP_EDITION=cn\n");
       expect(localSideDiveEdition(file, {})).toEqual({ MEMMY_APP_EDITION: "cn", MEMMY_ACCOUNT_CHANNEL: "phone" });
+      expect(localSideDiveEdition(file, { MEMMY_APP_EDITION: "intl" })).toEqual(international);
       writeFileSync(file, 'MEMMY_APP_EDITION="intl" # for this checkout\nMEMMY_ACCOUNT_CHANNEL=phone\nOTHER=ignore\n');
       expect(localSideDiveEdition(file, {})).toEqual({ MEMMY_APP_EDITION: "intl", MEMMY_ACCOUNT_CHANNEL: "email" });
       expect(localSideDiveEdition(file, { MEMMY_APP_EDITION: "cn" })).toEqual({

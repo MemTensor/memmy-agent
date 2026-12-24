@@ -79,6 +79,12 @@ export function priorDialogue(conversation: Request["conversation"], id?: string
   return conversation.filter(row => row.speaker !== "device" && (!id || row.submissionID !== id));
 }
 
+// Stateless steering, planning and review share one bounded view. Local
+// submission IDs identify the owner but do not belong in model context.
+export function chatDialogue(previous: readonly Conversation[]) {
+  return dialogueWindow(previous.map(({ speaker, message }) => ({ speaker, message })), false);
+}
+
 // Preserve short exchanges in full. When the window fills, show both ends
 // of long messages and let the model read the original at a stable index.
 export function dialogueWindow(rows: readonly Conversation[], deferred: boolean) {

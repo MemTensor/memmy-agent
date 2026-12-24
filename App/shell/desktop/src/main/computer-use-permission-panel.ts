@@ -69,7 +69,8 @@ export function showComputerUsePermissionPanel(parent: BrowserWindow, initial: P
     if (disposed || window.isDestroyed()) return;
     const currentBounds = window.getBounds();
     const workArea = screen.getDisplayMatching(settingsFrame ?? currentBounds).workArea;
-    const next = permissionPanelBounds(settingsFrame ?? workArea, workArea, contentHeight, appPicker);
+    const reviewTarget = hint?.step === 'review' ? hint.target : undefined;
+    const next = permissionPanelBounds(settingsFrame ?? workArea, workArea, contentHeight, appPicker, reviewTarget);
     if (next.x !== currentBounds.x || next.y !== currentBounds.y
       || next.width !== currentBounds.width || next.height !== currentBounds.height) window.setBounds(next, false);
   };
@@ -117,13 +118,14 @@ export function showComputerUsePermissionPanel(parent: BrowserWindow, initial: P
   };
   const stopFollowing = watcherBinary ? watchSystemSettingsWindow(watcherBinary, (frame, next) => {
     if (disposed || window.isDestroyed()) return;
-    if (frame) { settingsFrame = frame; layout(); }
-    if (marker) {
-      const changed = hint?.step !== next?.step || String(hint?.checked) !== String(next?.checked);
-      hint = next;
-      syncMarker();
-      if (changed) send();
+    const changed = hint?.step !== next?.step || String(hint?.checked) !== String(next?.checked);
+    hint = next;
+    if (frame) {
+      settingsFrame = frame;
+      layout();
     }
+    syncMarker();
+    if (marker && changed) send();
   }, undefined, kind) : () => undefined;
   const dragHelper = (event: IpcMainEvent) => {
     let started = false;
