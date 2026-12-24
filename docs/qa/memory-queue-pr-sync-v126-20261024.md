@@ -41,7 +41,7 @@ Agent首轮仅3项因隔离HOME缺少Chromium测试运行时失败；复制本�
 Memory buildId：`3e82006f0450c9abc60058fd852d3425f08752e4f3e86291c4885924e07bc9d0`。
 DMG SHA256：`4de797265b1790dea8ac6a0427cb5ffb17c9f7cfa09541113a8b3646923a38e2`，完整性校验VALID。
 
-安装包及证据固定存放在 `/Users/lijia/Desktop/memmy-agent-main/queue-pr-sync-20261024`。只读挂载后复制到独立测试目录，没有替换 `/Applications/Memmy.app`。
+安装包及证据固定存放在 `~/Desktop/memmy-agent-main/queue-pr-sync-20261024`。只读挂载后复制到独立测试目录，没有替换 `/Applications/Memmy.app`。
 
 - 包内232个Memory JavaScript模块与本次源码编译产物逐字节一致。
 - 包内Electron、原生SQLite和真实Runner运行10000条受控import_summary积压：后台领取3条持续占位，实时记忆和Onboarding首次报告依次进入第4槽；9997条仍queued、attempts0、无租约；停止后许可、Provider和scope计数清零。

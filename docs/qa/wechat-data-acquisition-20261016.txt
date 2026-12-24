@@ -5,7 +5,7 @@
 本任务最后一次调整后，整合、兼容性检查、发布和打包均由另一位 Agent 负责。本文件不是安装包验收报告。
 
 来源工作区
-/Users/lvbubu/.codex/worktrees/wechat-data-123-20261015/Memmy业务代码
+~/.codex/worktrees/wechat-data-123-20261015/Memmy业务代码
 分支：codex/wechat-data-123-20261015
 基线：855bbd15e4e8994153d28b4ba3fef4194a63b612
 原主工作区中的三个 Cursor 未提交文件未被覆盖，不应将这些未完成文件作为修复来源。
@@ -21,7 +21,7 @@ b57d668b0d09183b61c6165a985aafde91263a51 Mac 多账号以原进程打开文件�
 4f4d9dba0914fb27379077d39b41bd24dfc5c18e 补查修复 Windows 明文 reader 在构造/写入/初始化失败和关闭异常时的临时文件清理；补五项故障回归。
 
 已有整合工作区的映射
-/Users/lvbubu/.codex/worktrees/wechat-release-123-20261015/Memmy业务代码 在 8f9f1cf8bd89f15d3ff0b3d0052f500bbaec0d92 时已纳入前六个修复。
+~/.codex/worktrees/wechat-release-123-20261015/Memmy业务代码 在 8f9f1cf8bd89f15d3ff0b3d0052f500bbaec0d92 时已纳入前六个修复。
 对应提交依次为 029fed624、3539a0dc3、a981d15f0、f931de2aa、386d41942、8f9f1cf8b。
 整合者需检查自己的 HEAD 与 patch 等价关系，避免重复 cherry-pick；本轮补查提交在原修复分支继续追加。
 
@@ -43,7 +43,7 @@ https://github.com/Wxw-Gu/TraceMemo
 TraceMemo 的 Mac 条件不能直接视为本产品条件；本修复不关闭 SIP、不附加用户正在运行的原微信进程。
 
 可复现测试命令（仓库根目录）
-PYTHONDONTWRITEBYTECODE=1 MEMMY_SQLCIPHER_TEST_LIBRARY=/opt/homebrew/opt/sqlcipher/lib/libsqlcipher.dylib MEMMY_SQLCIPHER_CONTEXT_TEST_LIBRARY=/Users/lvbubu/.codex/references/sqlcipher-fixture-4.5.6/sqlcipher-4.5.6/.libs/libsqlcipher-fixture.dylib python3 -m unittest discover -s App/memmy-agent/tests/tools/computer-history/mac -p '*_test.py' -q
+PYTHONDONTWRITEBYTECODE=1 MEMMY_SQLCIPHER_TEST_LIBRARY=/opt/homebrew/opt/sqlcipher/lib/libsqlcipher.dylib MEMMY_SQLCIPHER_CONTEXT_TEST_LIBRARY=~/.codex/references/sqlcipher-fixture-4.5.6/sqlcipher-4.5.6/.libs/libsqlcipher-fixture.dylib python3 -m unittest discover -s App/memmy-agent/tests/tools/computer-history/mac -p '*_test.py' -q
 PYTHONDONTWRITEBYTECODE=1 MEMMY_SQLCIPHER_TEST_LIBRARY=/opt/homebrew/opt/sqlcipher/lib/libsqlcipher.dylib python3 -m unittest discover -s App/memmy-agent/tests/tools/computer-history/win -p '*_test.py' -q
 两个 SQLCipher 环境变量仅指定开发者机器上的合成测试库：4.5.6 用于验证预先打开数据库的内存结构捕获；reader fixture 使用独立的本机 SQLCipher。
 测试没有运行真实微信或读取用户聊天、密钥。真实 SQLCipher fixture 是合成数据库，不代表真实微信已连接成功。

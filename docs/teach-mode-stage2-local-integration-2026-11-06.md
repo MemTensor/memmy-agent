@@ -63,7 +63,7 @@ Teach Mode 继续调用 App 内置 CH 和 CU；保留事件片段管理与 Skill
 
 同一配置检查已有 `plugin-account-tool-sync.test.ts` 时完整复现上述四项诊断；该已有用例另有 `code` / `verificationCode` 不匹配。公共夹具文件与阶段一提交的内容完全相同，新增用例文件自身没有类型诊断。本轮不扩展修改这些无关夹具，也不将此项记录为通过。
 
-诊断原文保存在本机 `/Users/jovian/workspace/memmy-agent-pr766-evidence/2026-11-06-stage2/static-checks/`。临时类型检查配置已删除。
+诊断原文保存在本机 `~/workspace/memmy-agent-pr766-evidence/2026-11-06-stage2/static-checks/`。临时类型检查配置已删除。
 
 ## 后续统一验收
 

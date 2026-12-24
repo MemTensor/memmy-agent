@@ -59,7 +59,7 @@ Agent 主回归显式排除三个会构建 Agent 或原生媒体程序的文件�
 
 ## 证据
 
-本机目录：`/Users/jovian/workspace/memmy-agent-pr766-evidence/2026-11-06-unified-repo/`。
+本机目录：`~/workspace/memmy-agent-pr766-evidence/2026-11-06-unified-repo/`。
 
 - `results.json`：最终范围、提交、各组数量、排除项和插件测试包哈希。
 - 各组 `*-final.json` / `.log`，以及前端、Shell、contracts 的独立报告。

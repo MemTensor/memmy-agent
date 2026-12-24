@@ -4,7 +4,7 @@
 
 PR：[MemTensor/memmy-agent #766](https://github.com/MemTensor/memmy-agent/pull/766)。原始提交为 `af1b58742fe67653776af6e08356faa84a7aa9a3`，实际来源为 `Jovianix/memmy-agent:pxlin/dev`。
 
-本地分支：`codex/pr766-review-fixes`；工作区：`/Users/jovian/workspace/memmy-agent-pr766`。
+本地分支：`codex/pr766-review-fixes`；工作区：`~/workspace/memmy-agent-pr766`。
 已合并上游 `v1.2.7@df5f2ba99bf7fcd398aeb42ec159eefca7339142`，保留 Teach 快捷入口和上游录音附件行为，解决两处冲突。
 
 **最终代码验证提交：`195c9bf09165469f3d67d528ebf599755b603eae`。Teach Host 和原有 History 完整验证均通过，验证期间源码没有变化。** 本文后续提交只记录证据，不改变被测代码。
@@ -63,14 +63,14 @@ PR：[MemTensor/memmy-agent #766](https://github.com/MemTensor/memmy-agent/pull/
 
 ## 本地证据
 
-- 最终统一验证：`/Users/jovian/workspace/memmy-agent-pr766-evidence/2026-11-04/teach-host-validation-sMTP60/results.json`
-- 最终原有录制验证：`/Users/jovian/workspace/memmy-agent-pr766-evidence/2026-11-04/computer-history-validation-dcF1tM/results.json`
-- History 运行前后提交/工作区核对：`/Users/jovian/workspace/memmy-agent-pr766-evidence/2026-11-04/history-fixed-run-metadata.json`
-- 媒体根因实验、原始诊断日志和定向回归：`/Users/jovian/workspace/memmy-agent-pr766-evidence/2026-11-04/part-finalize-investigation/root-cause.md`；同目录包含 `matrix-results.json`、`read-timing.log`、`precision-*.log` 和 `recordings-fixed.json`
+- 最终统一验证：`~/workspace/memmy-agent-pr766-evidence/2026-11-04/teach-host-validation-sMTP60/results.json`
+- 最终原有录制验证：`~/workspace/memmy-agent-pr766-evidence/2026-11-04/computer-history-validation-dcF1tM/results.json`
+- History 运行前后提交/工作区核对：`~/workspace/memmy-agent-pr766-evidence/2026-11-04/history-fixed-run-metadata.json`
+- 媒体根因实验、原始诊断日志和定向回归：`~/workspace/memmy-agent-pr766-evidence/2026-11-04/part-finalize-investigation/root-cause.md`；同目录包含 `matrix-results.json`、`read-timing.log`、`precision-*.log` 和 `recordings-fixed.json`
 - 修复前失败报告保留：同日期目录的 `teach-host-validation-MMOSBW/results.json` 和 `computer-history-validation-Fy54Kz/results.json`
-- 原始 PR 对照：`/Users/jovian/workspace/memmy-agent-pr766-evidence/2026-11-04/baseline/pr766-original-extra-failures.json`（14 通过，4 失败；复用相同依赖，三个失败测试对应的原始源码独立检出）
-- 修复前扩展、lint、Provider/MCP、自动更新竞态日志：`/Users/jovian/workspace/memmy-agent-pr766-evidence/2026-11-04/baseline/`
-- 后续阶段 JSON、CLI 和构建日志、提交元信息：`/Users/jovian/workspace/memmy-agent-pr766-evidence/2026-11-04/`
+- 原始 PR 对照：`~/workspace/memmy-agent-pr766-evidence/2026-11-04/baseline/pr766-original-extra-failures.json`（14 通过，4 失败；复用相同依赖，三个失败测试对应的原始源码独立检出）
+- 修复前扩展、lint、Provider/MCP、自动更新竞态日志：`~/workspace/memmy-agent-pr766-evidence/2026-11-04/baseline/`
+- 后续阶段 JSON、CLI 和构建日志、提交元信息：`~/workspace/memmy-agent-pr766-evidence/2026-11-04/`
 
 ## 后续跟进
 

@@ -133,5 +133,5 @@
   "developmentNativeRestored": true,
   "manualAuthenticatedBusinessUiTest": false,
   "liveCloudProviderLoadTest": false,
-  "evidenceDirectory": "/Users/lijia/Desktop/memmy-agent-main/queue-pr-sync-20261024"
+  "evidenceDirectory": "~/Desktop/memmy-agent-main/queue-pr-sync-20261024"
 }
