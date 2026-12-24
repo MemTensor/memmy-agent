@@ -111,7 +111,6 @@ export function TokenDetailPage() {
       email: session.profile.email ?? "",
       phoneNumber: session.profile.phoneNumber,
       nickname: session.profile.nickname,
-      hasCloudNickname: session.profile.hasCloudNickname,
       registeredAt: session.profile.registeredAt
     }));
 
