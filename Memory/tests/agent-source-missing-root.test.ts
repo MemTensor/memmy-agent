@@ -229,17 +229,17 @@ it("rolls back both writes and retires a missing source only once, without touch
   const db = new Database(store.path);
   try {
     db.exec("CREATE TRIGGER stop_update BEFORE UPDATE ON scan_source_state BEGIN SELECT RAISE(ABORT, 'rollback'); END");
-    expect(() => store.retireMissingSource("codex", sessionsRoot)).toThrow("rollback");
+    expect(() => store.retireMissingSource("codex", [sessionsRoot])).toThrow("rollback");
     store.close();
     store = await open("retry");
     expect(store.getSourceState("codex")).toMatchObject({ phase: "failed", errorCount: 1 });
     expect(store.conversationErrorCount("codex")).toBe(1);
     db.exec("DROP TRIGGER stop_update");
-    store.retireMissingSource("codex", sessionsRoot);
+    store.retireMissingSource("codex", [sessionsRoot]);
     expect(store.getSourceState("codex")).toMatchObject({ phase: "done", resultCount: 1, errorCount: 0, error: null });
     expect(db.prepare("SELECT active FROM scan_results WHERE item_key='reader'").get()).toEqual({ active: 0 });
     db.exec("CREATE TRIGGER no_repeat BEFORE UPDATE ON scan_source_state BEGIN SELECT RAISE(ABORT, 'repeated'); END");
-    store.retireMissingSource("codex", sessionsRoot);
+    store.retireMissingSource("codex", [sessionsRoot]);
     expect(store.unresolvedSourceIds()).toEqual(["cursor"]);
     expect(store.unfinishedSourceIds()).toEqual(["cursor"]);
     expect(store.count("cursor")).toBe(1);

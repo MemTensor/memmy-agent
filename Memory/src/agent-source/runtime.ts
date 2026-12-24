@@ -677,8 +677,8 @@ export function createAgentSourceExecutor(options: CreateAgentSourceExecutorOpti
         // The full registry includes Agents with neither a root nor any data. Reconcile
         // their missing installations as before, but do not count them as synced Agents.
         if (request.sourceId === "all" && skillResult.rootStatus !== "present" && !skillResult.errorCount) {
-          if (reusedFailedJob && skillResult.rootStatus === "missing") {
-            store.retireMissingSource(sourceId, adapter.descriptor.dataPath);
+          if (reusedFailedJob && skillResult.rootStatus === "missing" && adapter.scanDirectories?.length) {
+            store.retireMissingSource(sourceId, adapter.scanDirectories);
           }
           continue;
         }

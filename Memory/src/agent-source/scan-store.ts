@@ -31,7 +31,7 @@ export interface MemoryAgentSourceScanStore extends ScanStore { readonly path: s
   /** Skills are re-read in full by every scan, so their earlier errors are cleared first. */
   resolveSkillErrors(sourceId: string): void;
   /** End a confirmed missing source's directory retry without advancing its sync progress. */
-  retireMissingSource(sourceId: string, dataPath: string): void;
+  retireMissingSource(sourceId: string, scanDirectories: readonly string[]): void;
   /** Unresolved errors of conversations, leaving out skill import errors. */
   conversationErrorCount(sourceId: string): number;
   saveResult(result: ScanStoredResult & { itemKey?: string }): void;
@@ -127,8 +127,8 @@ export async function openMemoryAgentSourceScanStore(path: string, job: MemorySc
     resolveSkillErrors(sourceId) {
       cachedStatement(db, `UPDATE scan_results SET active=0 WHERE source_id=? AND active=1 AND ${SKILL_RESULT}`).run(sourceId);
     },
-    retireMissingSource: db.transaction((sourceId: string, dataPath: string) => {
-      if (!isAbsolute(dataPath)) return;
+    retireMissingSource: db.transaction((sourceId: string, scanDirectories: readonly string[]) => {
+      if (!scanDirectories.length) return;
       const staged = cachedStatement(db, "SELECT 1 FROM staged_messages WHERE job_id=? AND source_id=? LIMIT 1");
       if (staged.get(job.jobId, sourceId)) return;
 
@@ -141,7 +141,7 @@ export async function openMemoryAgentSourceScanStore(path: string, job: MemorySc
       for (const row of errors.iterate(sourceId)) {
         if (row.conversation_id !== "scan" || row.item_key !== "reader") return;
         const directory = /^E[A-Z0-9_]+: [^,\r\n]+, (?:scandir|opendir) (['"])(.+)\1$/u.exec(row.error)?.[2];
-        if (directory !== dataPath) return;
+        if (!directory || !isAbsolute(directory) || !scanDirectories.includes(directory)) return;
         found = true;
       }
       if (!found) return;

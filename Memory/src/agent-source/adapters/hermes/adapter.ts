@@ -25,6 +25,7 @@ type HermesScanTarget =
 /** Creates create hermes source adapter. */
 export function createHermesSourceAdapter(deps: CreateHermesSourceAdapterDeps = {}): SourceAdapter {
   const rootDirectory = deps.rootDirectory ?? resolveHermesHomeDirectory();
+  const sessionsRoot = join(rootDirectory, "sessions");
   const descriptor =
     deps.descriptor ??
     Object.freeze({
@@ -36,6 +37,7 @@ export function createHermesSourceAdapter(deps: CreateHermesSourceAdapterDeps = 
 
   return {
     descriptor,
+    scanDirectories: [sessionsRoot],
 
     async detect() {
       try {
@@ -53,7 +55,7 @@ export function createHermesSourceAdapter(deps: CreateHermesSourceAdapterDeps = 
     async *scan(options: ScanOptions) {
       throwIfAborted(options.signal);
       options.onProgress?.({ sourceId: descriptor.sourceId, phase: "discover", current: 0, total: 1 });
-      const targets = await discoverHermesTargets(rootDirectory, options);
+      const targets = await discoverHermesTargets(rootDirectory, sessionsRoot, options);
       options.onProgress?.({
         sourceId: descriptor.sourceId,
         phase: "discover",
@@ -117,9 +119,9 @@ export function createHermesSourceAdapter(deps: CreateHermesSourceAdapterDeps = 
   };
 }
 
-async function discoverHermesTargets(rootDirectory: string, options: ScanOptions): Promise<HermesScanTarget[]> {
+async function discoverHermesTargets(rootDirectory: string, sessionsRoot: string, options: ScanOptions): Promise<HermesScanTarget[]> {
   const sessions = await discoverHermesSessions({
-    root: rootDirectory,
+    sessionsRoot,
     order: options.order === "recent_first" ? "recent_first" : "path_asc",
     maxSessions: options.maxScanTargets
   });
