@@ -8,6 +8,14 @@
 
 我们做 SideDive，是希望你用自己熟悉的模型，也能这样和 AI 一起工作。
 
+<p align="center">
+  <a href="https://memos-file.oss-cn-shanghai.aliyuncs.com/memmy/sidedive-experimental/Memmy-SideDive-2.0.0-Experimental.dmg"><img width="212" alt="下载 Mac 体验包" src="docs/media/sidedive/mac-zh.png"></a><br>
+  <strong>Memmy 2.0.0</strong> · Apple 芯片 · macOS 14 及以上 · 邮箱登录<br>
+  <a href="docs/sidedive-mac.md#校验安装包">校验安装包</a> · <a href="https://raw.githubusercontent.com/MemTensor/memmy-agent/sidedive-experimental/docs/media/sidedive/Memmy-SideDive-2.0.0-Notices.zip">软件与第三方声明（ZIP）</a>
+</p>
+
+已安装 Memmy？请先退出并备份原应用和数据。体验包会替换同名应用并沿用本机数据。
+
 ## <img src="docs/media/sidedive/chapter-demo.svg" width="30" align="absmiddle" alt=""> 操作演示
 
 以下是 SideDive 接入不同模型服务后的实际操作录屏。**操作过程无剪辑、无加速。**
@@ -65,24 +73,9 @@ SideDive 的四种接入方式分为两种模式。使用 Codex 或千问 Omni �
 
 ## <img src="docs/media/sidedive/chapter-start.svg" width="30" align="absmiddle" alt=""> 快速开始
 
-### 从源码运行
-
-[实验分支](https://github.com/MemTensor/memmy-agent/tree/sidedive-experimental)提供完整源码。请先安装 Node.js 22 或更新版本、npm 和包含 Swift 6.1 或更新版本的 Xcode 命令行工具。
-
-```bash
-git clone --single-branch --branch sidedive-experimental https://github.com/MemTensor/memmy-agent.git memmy-sidedive
-cd memmy-sidedive
-cp .env.example .env
-npm ci
-npm ci --prefix App/memmy-agent
-node scripts/internal/mac/side-dive-local.mjs --build
-```
-
-首次构建完成后，Memmy 会自动启动。以后可以直接双击项目目录中的 **启动 Memmy SideDive.command**。
-
-[首次启动](docs/sidedive-mac.md#第一次启动) · [授权和停止](docs/sidedive-mac.md#授权和停止) · [常见问题](docs/sidedive-mac.md#常见问题)
-
 ### 首次使用
+
+打开[体验包](https://memos-file.oss-cn-shanghai.aliyuncs.com/memmy/sidedive-experimental/Memmy-SideDive-2.0.0-Experimental.dmg)，将 **Memmy** 拖入「应用程序」，再从那里打开。开发者也可以[从源码运行](#从源码运行)。
 
 1. 使用邮箱登录或配置自定义模型。完成首次设置后，在左侧打开 **SideDive**，选择电脑操作使用的[模型服务](#models)。
 2. 按提示允许屏幕录制、设备控制和麦克风访问。如果 macOS 要求重启应用，请重新打开 Memmy，回到 SideDive。如果仍提示缺少权限，点击 **重新检测**。三项权限就绪后，点击 **打开 SideDive**。
@@ -101,6 +94,23 @@ node scripts/internal/mac/side-dive-local.mjs --build
 </details>
 
 按 **⌥ 空格** 唤起悬浮栏，用语音或文字告诉 SideDive 想做什么。你可以让它圈出屏幕上要找的位置，也可以让它直接操作。按 **⌘ D** 切换输入方式，连按两次 **Esc** 停止当前任务。关闭悬浮栏会结束本次会话。
+
+### 从源码运行
+
+[实验分支](https://github.com/MemTensor/memmy-agent/tree/sidedive-experimental)提供完整源码。请先安装 Node.js 22 或更新版本、npm 和包含 Swift 6.1 或更新版本的 Xcode 命令行工具。
+
+```bash
+git clone --single-branch --branch sidedive-experimental https://github.com/MemTensor/memmy-agent.git memmy-sidedive
+cd memmy-sidedive
+cp .env.example .env
+npm ci
+npm ci --prefix App/memmy-agent
+node scripts/internal/mac/side-dive-local.mjs --build
+```
+
+首次构建完成后，Memmy 会自动启动。以后可以直接双击项目目录中的 **启动 Memmy SideDive.command**。
+
+[首次启动](docs/sidedive-mac.md#第一次启动) · [授权和停止](docs/sidedive-mac.md#授权和停止) · [常见问题](docs/sidedive-mac.md#常见问题)
 
 ## <img src="docs/media/sidedive/chapter-architecture.svg" width="30" align="absmiddle" alt=""> SideDive 的实现
 

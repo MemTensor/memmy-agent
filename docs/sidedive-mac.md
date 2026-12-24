@@ -6,12 +6,15 @@
 
 ## 第一次启动
 
-先按[从源码运行](../README.zh-CN.md#从源码运行)完成安装。请在可解锁、可以查看屏幕的 Mac 上使用。建议先关掉私人窗口，在空白文档里试用。
+**安装体验包**　[下载 Memmy 2.0.0](https://memos-file.oss-cn-shanghai.aliyuncs.com/memmy/sidedive-experimental/Memmy-SideDive-2.0.0-Experimental.dmg)，适用于 Apple 芯片和 macOS 14 及以上版本。已有用户请先退出 Memmy，备份原应用和本机数据。安装会替换同名应用并沿用原数据。打开 DMG，将 Memmy 拖到「应用程序」，从那里启动。若要恢复旧版，请先退出应用，再使用安装前的应用和配套数据备份。
+
+欢迎页用来设置 Memmy。登录或配置自定义模型后进入主界面，再从左侧 **SideDive** 选择这次电脑操作要使用的模型。这里也可以调整唤起快捷键、速度和悬浮栏位置。请保持 Mac 解锁，先关掉私人窗口，在空白文档中试用。
+
+**从源码运行**　开发者按[源码启动步骤](../README.zh-CN.md#从源码运行)安装依赖。以下三项仅适用于源码版。
 
 - 第一次运行 `node scripts/internal/mac/side-dive-local.mjs --build` 会编译工作区、Agent 和 Swift 组件。终端留在前台，退出 Memmy 后命令才会结束。
 - 之后可以直接双击根目录的 **启动 Memmy SideDive.command**。提示启动后可关闭终端。修改过代码、切换分支或更换了登录地区，请退出正在运行的开发版，重新执行带 `--build` 的命令。
 - 源码启动默认使用国际版（邮箱登录）。启动脚本先读取终端中的 `MEMMY_APP_EDITION`，再读取项目根目录的 `.env`。两处都没有设置时使用 `intl`。如需国内版（手机号登录），可显式设置 `MEMMY_APP_EDITION=cn`。两个版本共用开发数据目录，切换前请先退出账号和开发版，修改后重新运行带 `--build` 的命令。
-- 欢迎页用来设置 Memmy。登录或配置自定义模型后进入主界面，再从左侧 **SideDive** 选择这次电脑操作要使用的模型。这里也可以调整唤起快捷键、速度和悬浮栏位置。
 
 ### 第一次试用
 
@@ -43,7 +46,7 @@
 
 **屏幕录制**用于读取当前画面，**设备控制**用于操作键盘和鼠标，**麦克风**用于接收语音。SideDive 无需开启「电脑历史」。请先看清 macOS 显示的权限范围，再决定是否允许。
 
-1. 从权限弹窗进入系统设置，找到当前运行的 **Memmy**。如果有多个同名应用，在访达按 **⌘ ⇧ G**，输入 `~/Library/Application Support/Memmy Development/` 找到源码版程序。它和 `/Applications/Memmy.app` 的签名不同，权限可能需要分别授予。
+1. 从权限弹窗进入系统设置，选择正在使用的 **Memmy**。安装包对应 `/Applications/Memmy.app`。使用源码版时，在访达按 **⌘ ⇧ G**，输入 `~/Library/Application Support/Memmy Development/` 找到开发版程序。两个版本可能需要分别授权。
 2. 系统和版本不同，可能需要开启对应开关，或按卡片提示添加应用。macOS 27.3.x 上，当前实现需要整机与所有 App 的控制范围及键鼠输入权限。系统可能要求逐项确认重要权限，包括访问数据和记录键盘输入。若不接受该范围，请停止设置。
 3. 根据系统提示重启 Memmy，回到 SideDive。如果仍提示缺少权限，请点「重新检测」。点击「打开 SideDive」时会先在本机检查能否读到画面。看到「画面不可用」时，请核对正在运行的应用、屏幕是否解锁和系统权限，再重试。
 
@@ -64,6 +67,14 @@
 - 首次从源码启动时，开发数据保存在 `~/Library/Application Support/Memmy SideDive Local/`。升级时，如果只有旧目录 `Memmy Sky Dive Local/`，开发版会继续使用它。两个目录都存在时，开发版使用新目录，不会合并数据。
 - 如需重置开发环境，请先退出开发版，把上述实际存在的目录分别移到安全的备份位置。下次启动会创建新目录。备份可能包含账号、密钥、文字记录和开发录制，请勿上传。
 - 在本机清理数据或停止任务，无法撤回已经交给所选服务处理的内容。需要停用自备密钥时，请在对应服务商后台撤销。
+
+## 校验安装包
+
+以下校验值对应 [`ab90ac34d`](https://github.com/MemTensor/memmy-agent/tree/ab90ac34da442e577845cb81843667f6af359321) 构建的邮箱登录版。可在下载目录打开终端，运行 `shasum -a 256 Memmy-SideDive-2.0.0-Experimental.dmg`。若结果与下方 SHA-256 不一致，请勿安装。
+
+```text
+fbcca81f8d9722a649de8a5c77ac0b4659dbcd6ce811866b4ee4118143436eee
+```
 
 ## 更新
 
@@ -137,11 +148,11 @@ MEMMY_SIDE_DIVE_RECORDING_TOOLS=1 node scripts/internal/mac/side-dive-local.mjs
 
 ### 常见问题
 
-- **启动后没有 SideDive**　先用 `git branch --show-current` 核对分支，确认已进入 Memmy 主界面。缺少构建文件时，重新运行带 `--build` 的命令。
+- **启动后没有 SideDive**　安装包用户请确认打开的是「应用程序」中的 Memmy 2.0.0 实验版，并已完成首次设置。源码用户请用 `git branch --show-current` 核对分支，缺少构建文件时重新运行带 `--build` 的命令。
 - **模型连接失败**　先核对登录、账号额度、模型 ID、服务地址和语音配置。任务不会在途中改用另一家服务。
 - **输入跑到别的窗口**　先停止，在单屏空白文档里重试，再把相同任务移到另一块屏幕。确认实际输入的位置和次数，尤其要检查焦点切换以及改口后的动作。
 - **前端测试提示 localStorage 不可用**　在启用了实验性 Web Storage 的 Node.js 25 环境中，可仅对测试命令设置 `NODE_OPTIONS=--no-experimental-webstorage`。
 
-[提交反馈](https://github.com/MemTensor/memmy-agent/issues)时请附上分支、`git rev-parse --short HEAD` 输出、系统版本、模型、复现步骤和实际结果。先删去个人信息、凭证、账号、路径和私人画面。
+[提交反馈](https://github.com/MemTensor/memmy-agent/issues)时请附上系统版本、模型、复现步骤和实际结果。安装包用户请注明文件名和版本，源码用户请注明分支及 `git rev-parse --short HEAD` 的输出。先删去个人信息、凭证、账号、路径和私人画面。
 
 [反馈示例、模型接入和提交改动](sidedive-contributing.zh-CN.md)

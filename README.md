@@ -8,6 +8,14 @@ What struck us when we first tried ChatGPT’s Sky Dive was how naturally we cou
 
 We built SideDive so you can work that way with a model you already use.
 
+<p align="center">
+  <a href="https://memos-file.oss-cn-shanghai.aliyuncs.com/memmy/sidedive-experimental/Memmy-SideDive-2.0.0-Experimental.dmg"><img width="212" alt="Download for Mac" src="docs/media/sidedive/mac-en.png"></a><br>
+  <strong>Memmy 2.0.0</strong> · Apple silicon · macOS 14 or later · Email sign-in<br>
+  <a href="docs/sidedive-mac.en.md#verify-the-download">Verify download</a> · <a href="https://raw.githubusercontent.com/MemTensor/memmy-agent/sidedive-experimental/docs/media/sidedive/Memmy-SideDive-2.0.0-Notices.zip">Software and third-party notices (ZIP)</a>
+</p>
+
+Already using Memmy? Quit and back up your app and data first. This build replaces Memmy and uses its existing local data.
+
 ## <img src="docs/media/sidedive/chapter-demo.svg" width="30" align="absmiddle" alt=""> See SideDive in action
 
 Watch SideDive create slides in PowerPoint with three different services. **Each task runs in real time, without cuts or speed changes.**
@@ -65,24 +73,9 @@ There are four ways to connect and two ways to process voice and screen input.
 
 ## <img src="docs/media/sidedive/chapter-start.svg" width="30" align="absmiddle" alt=""> Quick start
 
-### Run from source
-
-The [experimental branch](https://github.com/MemTensor/memmy-agent/tree/sidedive-experimental) contains the source. You need Node.js 22 or later, npm and Xcode Command Line Tools with Swift 6.1 or later.
-
-```bash
-git clone --single-branch --branch sidedive-experimental https://github.com/MemTensor/memmy-agent.git memmy-sidedive
-cd memmy-sidedive
-cp .env.example .env
-npm ci
-npm ci --prefix App/memmy-agent
-node scripts/internal/mac/side-dive-local.mjs --build
-```
-
-Memmy opens when the build finishes. For subsequent runs, double-click **启动 Memmy SideDive.command** in the project root.
-
-[First launch](docs/sidedive-mac.en.md#first-launch) · [Permissions and stopping](docs/sidedive-mac.en.md#permissions-and-stopping) · [Troubleshooting](docs/sidedive-mac.en.md#troubleshooting)
-
 ### First use
+
+Open the [disk image](https://memos-file.oss-cn-shanghai.aliyuncs.com/memmy/sidedive-experimental/Memmy-SideDive-2.0.0-Experimental.dmg), drag **Memmy** into Applications, then open it from there. Developers can also [run from source](#run-from-source).
 
 1. Sign in with email or configure your own model. After setup, open **SideDive** in the sidebar and [choose a service](#models) for computer control.
 2. Follow the prompts for Screen Recording, device control and microphone access. Restart Memmy if macOS asks. Return to SideDive, recheck any outstanding permissions and open SideDive.
@@ -101,6 +94,23 @@ Memmy opens when the build finishes. For subsequent runs, double-click **启动 
 </details>
 
 Press **⌥ Space** to open the floating panel. Speak or type your request. Ask SideDive to point out a target or act on it. **⌘ D** switches input methods. Press **Esc twice** to stop the current task. Closing the panel ends the session.
+
+### Run from source
+
+The [experimental branch](https://github.com/MemTensor/memmy-agent/tree/sidedive-experimental) contains the source. You need Node.js 22 or later, npm and Xcode Command Line Tools with Swift 6.1 or later.
+
+```bash
+git clone --single-branch --branch sidedive-experimental https://github.com/MemTensor/memmy-agent.git memmy-sidedive
+cd memmy-sidedive
+cp .env.example .env
+npm ci
+npm ci --prefix App/memmy-agent
+node scripts/internal/mac/side-dive-local.mjs --build
+```
+
+Memmy opens when the build finishes. For subsequent runs, double-click **启动 Memmy SideDive.command** in the project root.
+
+[First launch](docs/sidedive-mac.en.md#first-launch) · [Permissions and stopping](docs/sidedive-mac.en.md#permissions-and-stopping) · [Troubleshooting](docs/sidedive-mac.en.md#troubleshooting)
 
 ## <img src="docs/media/sidedive/chapter-architecture.svg" width="30" align="absmiddle" alt=""> How SideDive works
 

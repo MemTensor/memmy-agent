@@ -6,12 +6,15 @@
 
 ## First launch
 
-Follow [Run from source](../README.md#run-from-source) on an unlocked Mac. Close private windows and start with a blank test document.
+**Install the app.** [Download Memmy 2.0.0](https://memos-file.oss-cn-shanghai.aliyuncs.com/memmy/sidedive-experimental/Memmy-SideDive-2.0.0-Experimental.dmg) for Apple silicon running macOS 14 or later. If you already use Memmy, quit and back up the app and local data first. This build replaces the app and uses its existing data. Open the DMG, drag Memmy into Applications and launch it there. To go back, quit the app and restore both the earlier app and its matching data backup.
+
+Sign in or configure your own model during Memmy setup. Open **SideDive** in the sidebar to choose a model for computer control. Later, use the same page to change the shortcut, speed and panel position. Keep your Mac unlocked, close private windows and start with a blank test document.
+
+**Run from source.** Follow the [build instructions](../README.md#run-from-source). The next three notes apply only to source builds.
 
 - `node scripts/internal/mac/side-dive-local.mjs --build` compiles the workspaces, agent and Swift helper. Leave the terminal open while Memmy runs. Quit Memmy to return to the prompt.
 - For later runs, double-click **启动 Memmy SideDive.command**. You can close the terminal once it reports that Memmy has started. Quit the development app and rerun the command with `--build` after changing code, branch or edition.
 - Source builds default to the international edition (email sign-in). The launcher reads `MEMMY_APP_EDITION` from the shell first, then the root `.env`, and uses `intl` if neither sets it. To use the China edition (phone sign-in), set `MEMMY_APP_EDITION=cn`. Both editions share a development profile. Sign out and quit the app before switching, then rebuild with `--build`.
-- Sign in or configure your own model during Memmy setup. Open **SideDive** in the sidebar to choose a model for computer control. Later, use the same page to change the shortcut, speed and panel position.
 
 ### Try a first task
 
@@ -43,7 +46,7 @@ The Omni form starts with a generic endpoint or shows your saved configuration. 
 
 **Screen Recording** lets SideDive see the current screen. **Device control** lets it use the keyboard and mouse. **Microphone** access enables spoken instructions. You can leave Computer History off.
 
-1. Follow the prompt into System Settings. If two apps are named Memmy, press **⌘ ⇧ G** in Finder and open `~/Library/Application Support/Memmy Development/` to locate the source build. macOS can request separate grants for this app and `/Applications/Memmy.app`.
+1. Follow the prompt into System Settings and select the copy of **Memmy** you are using. The installed app is `/Applications/Memmy.app`. For a source build, press **⌘ ⇧ G** in Finder and open `~/Library/Application Support/Memmy Development/`. You may need to grant permissions separately for each copy.
 2. Review the scope shown by macOS. You may need to enable a switch or add the running app. On macOS 27.3.x, this implementation requires control across the Mac and all apps, including keyboard and mouse input. The system may ask you to confirm broad capabilities, including data access and keystroke recording. Stop setup if that scope is unsuitable.
 3. Restart Memmy if requested. Return to SideDive. If permissions are still missing, select **Check again**. When you open the panel, the app checks locally that it can read a frame. If the screen is unavailable, verify the running app, screen lock and permissions before retrying.
 
@@ -64,6 +67,14 @@ Opening a configured SideDive page or panel can start a preference lookup. Spoke
 - A new source build stores its profile in `~/Library/Application Support/Memmy SideDive Local/`. If only the previous `Memmy Sky Dive Local/` folder exists, the launcher keeps using it in place. If both exist, the new folder takes priority. The launcher never merges them.
 - To start fresh, quit the source app and move each existing profile folder to a separate secure backup location. Keep these backups private. They can contain login data, keys, text records and developer recordings.
 - Stopping a task or clearing local records cannot recall data already sent to a service. Revoke any keys you no longer need with the provider.
+
+## Verify the download
+
+The email sign-in build comes from [`ab90ac34d`](https://github.com/MemTensor/memmy-agent/tree/ab90ac34da442e577845cb81843667f6af359321). In Terminal, open your download directory and run `shasum -a 256 Memmy-SideDive-2.0.0-Experimental.dmg`. If the result differs from the SHA-256 below, do not install the file.
+
+```text
+fbcca81f8d9722a649de8a5c77ac0b4659dbcd6ce811866b4ee4118143436eee
+```
 
 ## Updates
 
@@ -137,11 +148,11 @@ The diagnostic log is `logs/side-dive-diagnostics.jsonl` under the development p
 
 ### Troubleshooting
 
-- **No SideDive entry.** Check `git branch --show-current` and finish the main Memmy setup. Rebuild with `--build` if files are missing.
+- **SideDive is missing**　If you installed the DMG, open Memmy 2.0.0 Experimental from Applications and finish setup. For a source build, check `git branch --show-current` and run the launcher with `--build` if build files are missing.
 - **Connection failure.** Verify sign-in, quota, model ID, endpoint and speech settings. A task stays with its selected provider.
 - **Input goes to another window.** Stop the task and try the same step in a blank document on one display. Then repeat on the second display. Check where the text went and whether the app received it more than once.
 - **Frontend tests report unavailable localStorage.** On Node.js 25 with experimental Web Storage enabled, set `NODE_OPTIONS=--no-experimental-webstorage` for the test command.
 
-When [reporting a problem](https://github.com/MemTensor/memmy-agent/issues), include the branch, output of `git rev-parse --short HEAD`, OS version, model, steps and observed result. Remove personal details, keys, sign-in data, paths and private screen content.
+When [reporting a problem](https://github.com/MemTensor/memmy-agent/issues), include the macOS version, model, steps and observed result. For an installed app, include the DMG filename and app version. For a source build, include the branch and `git rev-parse --short HEAD`. Remove personal details, keys, sign-in data, paths and private screen content.
 
 [Reporting, adapters and pull requests](sidedive-contributing.md)
