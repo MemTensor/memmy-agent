@@ -4203,6 +4203,9 @@ async function collectProtectedUpdatePaths(): Promise<Set<string>> {
  * @returns Resolves once cleanup completes; any exception is only logged and does not affect startup.
  */
 async function pruneUpdatesDirectory(): Promise<void> {
+  // The installed experiment can share userData with the stable app. Even
+  // pruning old installers would touch files owned by the other channel.
+  if (usesManualSideDiveUpdates()) return;
   try {
     if (isManagedUpdateInstallerRunning || existsSync(resolvePreparedRequiredUpdateLockPath())) {
       return;
