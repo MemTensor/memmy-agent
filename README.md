@@ -43,7 +43,7 @@ There are four ways to connect and two ways to process voice and screen input.
 | Option | What you need | Usage |
 | --- | --- | --- |
 | Local Codex | Install Codex, sign in, then select **Use local Codex quota** to check for an `sd-fast` connection. | Counts against your Codex quota. The check itself may use quota. |
-| Qwen Omni | Choose **Qwen Omni Realtime** under **Use my own model**. Enter the model ID, workspace endpoint and an API key for the same region. | Your provider bills you directly. |
+| Qwen Omni | Choose **Qwen Omni Realtime** under **Use my own model**. Enter the model ID, service URL and an API key for the same region. | Your provider bills you directly. |
 | Memmy Cloud | Choose **Use Memmy Cloud** and sign in with credits available. | Uses Memmy credits. |
 | Your own model | Choose **Use my own model** → **OpenAI compatible**. Configure a streaming model with image input and a real-time speech service. You can reuse compatible speech settings. | The two services are billed separately. |
 
