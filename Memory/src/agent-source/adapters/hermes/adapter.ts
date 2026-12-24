@@ -1,7 +1,8 @@
 /** Adapter module. */
 import { access } from "node:fs/promises";
 import { join } from "node:path";
-import { resolveHermesHomeDirectory } from "../../agent-paths.js";
+import { resolveHermesHomeCandidates, resolveHermesHomeDirectory } from "../../agent-paths.js";
+import { isConfirmedMissingDirectory } from "../read-directory.js";
 import { readSessionFile } from "../session-file-io.js";
 import { streamConversationWindow, remainingMessageCapacity } from "../conversation-window.js";
 import { redactSecrets } from "../secret-redactor.js";
@@ -38,6 +39,15 @@ export function createHermesSourceAdapter(deps: CreateHermesSourceAdapterDeps = 
   return {
     descriptor,
     scanDirectories: [sessionsRoot],
+    async getRetirableScanDirectories() {
+      // After removal and restart, Windows selects the new default even for a legacy-only install.
+      const [current, legacy] = deps.rootDirectory === undefined ? resolveHermesHomeCandidates() : [rootDirectory];
+      if (rootDirectory !== current && rootDirectory !== legacy) return [];
+      if (!(await isConfirmedMissingDirectory(current))) return [];
+      if (!legacy) return [sessionsRoot];
+      if (!(await isConfirmedMissingDirectory(legacy))) return [];
+      return [join(current, "sessions"), join(legacy, "sessions")];
+    },
 
     async detect() {
       try {
