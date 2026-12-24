@@ -230,6 +230,7 @@ export function LogsSubPageView(props: LogsSubPageViewProps) {
     const output = parseJson(log.outputJson);
     const isExpanded = expanded.has(log.id);
     const summary = buildSummary(log, input, output, t);
+    const historical = asRecord(output).projectCall === true && asRecord(output).historical === true;
     return (
       <article key={log.id} className={`memory-log-card${isExpanded ? " memory-log-card--expanded" : ""}`}>
         <button
@@ -242,8 +243,8 @@ export function LogsSubPageView(props: LogsSubPageViewProps) {
           </span>
           <span className={`memory-log-card__summary${summary.tail ? " memory-log-card__summary--with-tail" : ""}`}>{summary.text}</span>
           {summary.tail && <span className="memory-log-card__summary-tail">{summary.tail}</span>}
-          <span className="memory-log-card__meta">{formatDuration(log.durationMs)}</span>
-          <span className="memory-log-card__meta">{formatDate(log.calledAt)}</span>
+          <span className="memory-log-card__meta">{historical ? "—" : formatDuration(log.durationMs)}</span>
+          <span className="memory-log-card__meta">{historical ? t("memory.logs.project.history") : formatDate(log.calledAt)}</span>
           <span className="memory-log-card__action">{isExpanded ? t("memory.logs.collapse") : t("memory.logs.expand")}</span>
         </button>
         {isExpanded && (
@@ -438,6 +439,17 @@ interface ProjectRecallDisplay {
 }
 
 function LogDetail(props: { log: MemoryApiLog; input: unknown; output: unknown } & ProjectRecallDisplay) {
+  const { t } = useTranslation();
+  const output = asRecord(props.output);
+  if (output.projectCall === true) {
+    const spaces = projectCallSpaces(props.input);
+    return <div className="memory-log-detail"><LogMetaList items={[
+      { label: t("memory.logs.sourceAgent"), value: props.log.sourceAgent ?? "", tone: "agent" },
+      { label: t("memory.logs.project.session"), value: String(asRecord(props.input).sessionId ?? "") },
+      spaces ? { label: t("memory.logs.project.spaces"), value: spaces } : null,
+      { label: t("memory.logs.project.title"), value: projectCallStatus(output, t) }
+    ]} /></div>;
+  }
   if (props.log.toolName === "memory_search") {
     return <MemorySearchDetail sourceAgent={props.log.sourceAgent} input={props.input} output={props.output}
       projectRecallScope={props.projectRecallScope} readProjectMemory={props.readProjectMemory} />;
@@ -740,7 +752,28 @@ interface LogSummary {
   tail?: string;
 }
 
+function projectCallSpaces(input: unknown) {
+  const ids = asRecord(input).projectIds;
+  return Array.isArray(ids) ? ids.filter(id => typeof id === "string").join(", ") : "";
+}
+
+function projectCallStatus(output: Record<string, unknown>, t: Translate) {
+  const count = Number(output.count ?? 0);
+  switch (output.status) {
+    case "accepted": return t("memory.logs.project.accepted");
+    case "success": return t("memory.logs.project.search", { count });
+    case "partial": return t("memory.logs.project.partial", { count });
+    case "unknown": return t("memory.logs.project.unknown");
+    default: return t("memory.logs.project.failed");
+  }
+}
+
 function buildSummary(log: MemoryApiLog, input: unknown, output: unknown, t: Translate): LogSummary {
+  const metadata = asRecord(output);
+  if (metadata.projectCall === true) {
+    return { text: [t("memory.logs.project.title"), projectCallStatus(metadata, t), projectCallSpaces(input),
+      asRecord(input).sessionId].filter(Boolean).join(" · ") };
+  }
   if (log.toolName === "memory_search") {
     const searchInput = asRecord(input) as SearchInput;
     const searchOutput = asRecord(output) as SearchOutput;

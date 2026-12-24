@@ -52,6 +52,14 @@ export function registerProjectMemoryRoutes(app: FastifyInstance, deps: AgentRun
   const auth = { preHandler: deps.authenticateRuntimeToken };
   const base = "/api/project-memory/";
   if (linked) {
+    app.post(base + "codex/prompt", auth, withErrorEnvelope(async req => ({
+      evidence: await linked.codexPrompt(contract.codexHookPrompt.parse(req.body))
+    })));
+    app.post(base + "codex/stop", auth, withErrorEnvelope(async req => {
+      const queued = await linked.codexStop(contract.codexHookSession.parse(req.body));
+      if (queued) deliver();
+      return { queued };
+    }));
     app.put(base + "linked-sessions", auth, withErrorEnvelope(async req => {
       const input = contract.project.strict().parse(req.body);
       await linked.save(input.project_id);

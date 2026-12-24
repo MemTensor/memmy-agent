@@ -1,6 +1,7 @@
 import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
-import { join } from "node:path";
+import { dirname, join } from "node:path";
+import { spawn } from "node:child_process";
 import { DatabaseSync } from "node:sqlite";
 import { expect, it, vi } from "vitest";
 import { createCodexSourceAdapter } from "@memmy/agent-source-readers/adapters/codex/adapter";
@@ -12,6 +13,8 @@ import type { CollabLinks } from "../../collab-service.js";
 import { readCollaborationWorkspaces } from "../collaboration-workspaces.js";
 import { LinkedProjectMemory } from "../linked-sessions.js";
 import { ProjectMemoryService } from "../service.js";
+import { createCodexSkillTarget } from "../../../adapters/outbound/skill-writer/codex/target.js";
+import { ProjectActivity } from "../activity.js";
 
 const pick = (conversationId: string) => ({ sourceId: "codex", conversationId });
 const group = (groupId: string, ...excluded: string[]) => ({ sourceId: "codex", groupId, excluded });
@@ -63,7 +66,7 @@ function fixture() {
       const ids = body!.project_ids as string[];
       if (path === "search") {
         searches.push(ids);
-        return { project_mem: { topics: ids.map(project_id => ({ project_id, id: "topic-" + project_id })) } };
+        return { project_mem: { topics: ids.map(project_id => ({ project_id, id: "topic-" + project_id, topic_summary: "Only for this space" })) } };
       }
       if (path === "index") return { projects: ids.map(project_id => ({ project_id, topics: [] })) };
       if (path !== "add") throw new Error(path);
@@ -203,6 +206,11 @@ it("gates each space separately, including overlapping path grants, revocation a
     await Promise.all([f.finish("shared"), f.sync()]);
     await f.sync();
     expect(f.writes.sort()).toEqual(["one/codex:only-one", "one/codex:shared", "two/codex:shared"]);
+    const activity = new ProjectActivity(f.store.db, () => "local");
+    const shared = await activity.list({ sourceAgent: "codex", q: "codex:shared" }, async () => ({
+      logs: [], total: 0, limit: 20, offset: 0, serverTime: new Date().toISOString()
+    }));
+    expect(shared.logs.map(log => JSON.parse(log.inputJson).projectIds).sort()).toEqual([["one"], ["two"]]);
     f.access.disabledAgents.push("codex");
     expect(await f.start("shared", "disabled")).toEqual([]);
     f.access.disabledAgents.length = 0;
@@ -261,3 +269,69 @@ it("recognizes the earlier folder-only receipt when the same thread is later lin
     expect(f.writes).toEqual(["space/codex:session_opaque_existing", "space/codex:existing"]);
   } finally { await f.close(); }
 });
+
+it("runs the installed project-only hook against real local routes without enabling personal memory", async () => {
+  const f = fixture();
+  const home = dirname(f.projects);
+  const app = projectMemoryTestApp(f.memory, f.linked);
+  try {
+    const baseUrl = await app.listen({ host: "127.0.0.1", port: 0 });
+    await f.linked.sync();
+    writeFileSync(join(home, "runtime.json"), JSON.stringify({ baseUrl, localToken: "local" }));
+    writeFileSync(join(home, "collab-agent-access.json"), JSON.stringify({ granted: true, disabledAgents: [] }));
+    const target = createCodexSkillTarget({ rootDirectory: home, memmyConfigPath: join(home, "config.yaml"),
+      trustHooks: async () => {} });
+    await target.installProjectHook!();
+    const hook = (session_id: string, hook_event_name = "UserPromptSubmit") => new Promise<string>((resolve, reject) => {
+      const child = spawn(process.execPath, [join(home, "hooks", "memmy-project-hook.mjs")], { cwd: home });
+      let stdout = "", stderr = "";
+      child.stdout.on("data", data => { stdout += data; });
+      child.stderr.on("data", data => { stderr += data; });
+      child.on("error", reject);
+      child.on("close", code => code ? reject(new Error(stderr)) : resolve(stdout));
+      child.stdin.end(JSON.stringify({ session_id, hook_event_name, cwd: f.B, turn_id: "first",
+        prompt: "unique request text", last_assistant_message: "Never accept an answer from stdin" }));
+    });
+
+    f.selections.space = { groups: [group("B", "private")], sessions: [] };
+    f.memory.scope.replace("local", "unrelated", [], [f.B]);
+    await f.linked.save("space");
+    f.write("selected", "B", 0);
+    f.write("private", "B");
+    f.write("staying", "A");
+    for (const id of ["private", "staying"]) {
+      expect(await hook(id)).not.toContain("Only for this space");
+      await hook(id, "Stop");
+    }
+    expect(f.searches).toEqual([]);
+    expect(f.writes).toEqual([]);
+    expect(await hook("selected")).toContain("Only for this space");
+    expect(f.searches).toEqual([["space"]]);
+    f.write("selected", "B");
+    await hook("selected", "Stop");
+    await vi.waitFor(() => expect(f.writes).toEqual(["space/codex:selected"]));
+    await hook("selected", "Stop");
+    await f.sync();
+    expect(f.writes).toEqual(["space/codex:selected"]);
+    const activity = new ProjectActivity(f.store.db, () => "local");
+    const page = await activity.list({ sourceAgent: "codex" }, async () => ({
+      logs: [], total: 0, limit: 20, offset: 0, serverTime: new Date().toISOString()
+    }));
+    expect(page.logs.map(log => log.toolName)).toEqual(["memory_add", "memory_search"]);
+    expect(page.logs.map(log => JSON.parse(log.inputJson).projectIds)).toEqual([["space"], ["space"]]);
+    expect(JSON.stringify(page.logs)).not.toMatch(/unique request text|Only for this space|Never accept an answer|private|staying/u);
+    expect(JSON.parse(page.logs[1]!.outputJson)).toMatchObject({ status: "success", count: 1 });
+    f.access.granted = false;
+    expect(await hook("selected")).not.toContain("Only for this space");
+    f.access.granted = true;
+    await target.installPlugin!("codex");
+    expect(await hook("selected")).not.toContain("Only for this space");
+    f.write("selected", "B", 2);
+    await hook("selected", "Stop");
+    expect(f.searches).toHaveLength(1);
+    expect(f.writes).toHaveLength(1);
+  } finally {
+    await app.close();
+    await f.close();
+  }
+}, 30000);

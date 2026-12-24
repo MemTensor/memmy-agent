@@ -53,11 +53,12 @@ const WORKSPACE_BRIDGE_FILE_NAME = "memmy-workspace-bridge.mjs";
 // 项目钩子只登记自己会用到的事件；Codex 的用户级钩子要写入信任状态才会执行。
 const PROJECT_HOOKS_FILE_EVENTS = [
   { event: "UserPromptSubmit", statusMessage: "Loading Memmy project context" },
+  { event: "Stop", statusMessage: "Syncing linked Memmy project turns" },
   { event: "SessionStart", statusMessage: "Loading Memmy project context" },
   { event: "PostCompact", statusMessage: "Restoring Memmy project context" }
 ] as const;
 // 信任状态按 Codex 自己的事件名记录，与 hooks.json 里的键只差大小写的驼峰写法。
-const PROJECT_HOOK_TRUST_EVENTS = ["userPromptSubmit", "sessionStart", "postCompact"] as const;
+const PROJECT_HOOK_TRUST_EVENTS = ["userPromptSubmit", "stop", "sessionStart", "postCompact"] as const;
 const HOOK_TIMEOUT_SECONDS = 60;
 const SESSION_END_TIMEOUT_SECONDS = 3;
 const START_MARKER = "<!-- memmy:start v=1 -->";

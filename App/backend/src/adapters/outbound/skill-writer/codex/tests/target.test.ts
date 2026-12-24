@@ -171,14 +171,12 @@ describe("codex skill target", () => {
     const memoryCommands = commandsFor(config, "SessionStart").filter((command) => command.includes("memmy-resume-hook.mjs"));
     expect(projectCommands).toHaveLength(1);
     expect(memoryCommands).toHaveLength(1);
-    // 项目钩子只登记自己的三个事件，Codex 也只给这三个事件写信任。
-    for (const event of ["UserPromptSubmit", "SessionStart", "PostCompact"]) {
+    for (const event of ["UserPromptSubmit", "Stop", "SessionStart", "PostCompact"]) {
       expect(commandsFor(config, event).filter((command) => command.includes("memmy-project-hook.mjs"))).toHaveLength(1);
     }
-    expect(commandsFor(config, "Stop").filter((command) => command.includes("memmy-project-hook.mjs"))).toHaveLength(0);
     const projectTrust = trustCalls.filter((call) => call.hookCommand.includes("memmy-project-hook.mjs"));
     expect(projectTrust).toHaveLength(2);
-    expect(projectTrust[0]?.events).toEqual(["userPromptSubmit", "sessionStart", "postCompact"]);
+    expect(projectTrust[0]?.events).toEqual(["userPromptSubmit", "stop", "sessionStart", "postCompact"]);
     // 记忆钩子的信任调用不传事件，保持原来的五个。
     expect(trustCalls.find((call) => call.hookCommand.includes("memmy-resume-hook.mjs"))?.events).toBeUndefined();
     await expect(target.isProjectHookCurrent?.()).resolves.toBe(true);
@@ -238,7 +236,7 @@ describe("codex skill target", () => {
     await target.uninstallProjectHook?.();
 
     const config = readHooksFile(rootDirectory);
-    for (const event of ["UserPromptSubmit", "SessionStart", "PostCompact"]) {
+    for (const event of ["UserPromptSubmit", "Stop", "SessionStart", "PostCompact"]) {
       expect(commandsFor(config, event).filter((command) => command.includes("memmy-project-hook.mjs"))).toHaveLength(0);
       expect(commandsFor(config, event).filter((command) => command.includes("memmy-resume-hook.mjs"))).toHaveLength(1);
     }

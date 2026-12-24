@@ -20,6 +20,7 @@ import type {
 import { MemoryLayerError } from "../adapters/outbound/memory-client/index.js";
 import type { MemoryClient } from "../adapters/outbound/memory-client/index.js";
 import type { RuntimeContext } from "./runtime-context.js";
+import type { ProjectActivity } from "./project-memory/activity.js";
 
 /** Contract for panel service. */
 export interface PanelService {
@@ -42,7 +43,7 @@ export interface PanelService {
 }
 
 /** Creates create panel service. */
-export function createPanelService(deps: { memoryClient: MemoryClient; getUserId: () => string }): PanelService {
+export function createPanelService(deps: { memoryClient: MemoryClient; getUserId: () => string; projectActivity?: ProjectActivity }): PanelService {
   const context = (ctx: RuntimeContext): RuntimeContext => ({ ...ctx, userId: undefined });
   const writeContext=(ctx:RuntimeContext):RuntimeContext=>({...ctx,userId:deps.getUserId()});
   return {
@@ -61,8 +62,13 @@ export function createPanelService(deps: { memoryClient: MemoryClient; getUserId
       return deps.memoryClient.panelItems(input, context(ctx));
     },
 
-    async logs(input,ctx) {return deps.memoryClient.panelLogs(input,context(ctx));},
-    async logDetail(id,ctx) {return deps.memoryClient.panelLogDetail(id,context(ctx));},
+    async logs(input, ctx) {
+      const read = (page: PanelLogsInput) => deps.memoryClient.panelLogs(page, context(ctx));
+      return deps.projectActivity?.list(input, read) ?? read(input);
+    },
+    async logDetail(id, ctx) {
+      return deps.projectActivity?.detail(id) ?? deps.memoryClient.panelLogDetail(id, context(ctx));
+    },
     async stats(ctx) {return deps.memoryClient.panelStats(context(ctx));},
     async overviewStats(ctx) {return deps.memoryClient.panelOverviewStats(context(ctx));},
     async browse(input,ctx) {
@@ -91,20 +97,21 @@ export function createPanelService(deps: { memoryClient: MemoryClient; getUserId
     },
 
     async memoryApiLogs(input, ctx) {
-      try {
-        return await deps.memoryClient.memoryApiLogs(input, context(ctx));
-      } catch (error) {
-        if (isMissingMemoryLogsRoute(error)) {
+      const read = async (page: MemoryApiLogsInput) => {
+        try {
+          return await deps.memoryClient.memoryApiLogs(page, context(ctx));
+        } catch (error) {
+          if (!isMissingMemoryLogsRoute(error)) throw error;
           return {
             logs: [],
             total: 0,
-            limit: input.limit ?? 50,
-            offset: input.offset ?? 0,
+            limit: page.limit ?? 50,
+            offset: page.offset ?? 0,
             serverTime: new Date().toISOString()
           };
         }
-        throw error;
-      }
+      };
+      return deps.projectActivity?.list(input, read, false) ?? read(input);
     }
   };
 }
