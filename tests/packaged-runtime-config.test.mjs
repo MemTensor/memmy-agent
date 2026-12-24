@@ -612,6 +612,8 @@ describe("packaged desktop runtime configuration", { timeout: 20_000 }, () => {
     expect(run(previous).stderr).toContain("SideDive local data");
     const log = await fixture("sidedive-log", ["dist/logs/sky-dive-diagnostics.jsonl.1", "{}"]);
     expect(run(log).stderr).toContain("SideDive local data");
+    const stable = await fixture("sidedive-wrong-channel", ["dist/main/side-dive/update-channel.js", "export const sideDiveManualUpdates = false;"]);
+    expect(run(stable).stderr).toContain("side-dive/update-channel");
     const debug = await fixture("sidedive-dev", ["dist/main/side-dive/diagnostics.js", "export const dev = true;"]);
     expect(run(debug).stderr).toContain("Unstripped SideDive");
     const missing = await fixture("sidedive-missing", ["dist/main/side-dive-memmy/codex.js", null]);
@@ -803,7 +805,7 @@ async function createAsarFixture(
       "desktop-tools/side-dive-worker.mjs", "native/side-dive-focus-guard", "native/side-dive-glass.node",
       "main/side-dive/permission-policy.js", "main/permission-guide/index.html", "main/permission-guide/card.js",
       "main/permission-guide/card.css", "main/permission-guide/marker.js", "main/permission-guide/memmy.png",
-      "main/side-dive/host.js", "main/side-dive/desktop-check.js", "main/side-dive/native-session.js", "main/side-dive-memmy/codex.js",
+      "main/side-dive/host.js", "main/side-dive/update-channel.js", "main/side-dive/desktop-check.js", "main/side-dive/native-session.js", "main/side-dive-memmy/codex.js",
       "main/side-dive-memmy/models.js", "main/side-dive-memmy/speech.js", "main/side-dive-memmy/service.js",
       "main/side-dive/diagnostics.js", "main/side-dive/dev-recording.js", "main/side-dive/dev-microphone.js",
       "main/side-dive.html", "main/side-dive-canvas.html", "main/side-dive-pcm.js",
