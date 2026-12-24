@@ -1,9 +1,10 @@
-import { chmodSync, mkdirSync, readFileSync, renameSync, writeFileSync } from "node:fs";
+import { chmodSync, existsSync, mkdirSync, readFileSync, renameSync, writeFileSync } from "node:fs";
 import { homedir } from "node:os";
-import { dirname, join } from "node:path";
+import { dirname, join, win32 } from "node:path";
 import { afterEach, expect, it, vi } from "vitest";
 import { createDeepseekHarnessSourceAdapter } from "../src/agent-source/adapters/deepseek-harness/index.js";
-import { resolveCursorDataPaths, resolveDeepseekHarnessSessionDirectories, resolveHermesHomeDirectory } from "../src/agent-source/agent-paths.js";
+import { createHermesSourceAdapter } from "../src/agent-source/adapters/hermes/index.js";
+import * as agentPaths from "../src/agent-source/agent-paths.js";
 import { createAgentSourceExecutor, createBuiltinSourceRegistry } from "../src/agent-source/runtime.js";
 import { openMemoryAgentSourceScanStore } from "../src/agent-source/scan-store.js";
 import { createMemoryServiceFixture } from "./fixtures/memory-service-fixture.js";
@@ -14,6 +15,7 @@ let executor: ReturnType<typeof createAgentSourceExecutor> | undefined;
 afterEach(async () => {
   await executor?.dispose();
   executor = undefined;
+  vi.restoreAllMocks();
   vi.unstubAllEnvs();
   await fixture.cleanup();
 });
@@ -32,14 +34,14 @@ function isolateHome(root: string) {
 }
 
 const targets: Array<[sourceId: string, directory: (home: string) => string]> = [
-  ["cursor", () => resolveCursorDataPaths().workspaceStorageDirectory],
+  ["cursor", () => agentPaths.resolveCursorDataPaths().workspaceStorageDirectory],
   ["claude_code", home => join(home, ".claude", "projects")],
   ["codex", home => join(home, ".codex", "sessions")],
   ["antigravity", home => join(home, ".gemini", "antigravity", "brain")],
   ["openclaw", home => join(home, ".openclaw")],
-  ["hermes", () => join(resolveHermesHomeDirectory(), "sessions")],
+  ["hermes", () => join(agentPaths.resolveHermesHomeDirectory(), "sessions")],
   ["deepseek_harness", home => join(home, ".dsh", "sessions")],
-  ["deepseek_harness", () => resolveDeepseekHarnessSessionDirectories()[1]!],
+  ["deepseek_harness", () => agentPaths.resolveDeepseekHarnessSessionDirectories()[1]!],
   ["workbuddy", home => join(home, ".workbuddy", "projects")],
   ["pi", home => join(home, ".pi", "agent", "sessions")],
   ["qwenwork", home => join(home, ".qwenworkcn", "projects")]
@@ -52,7 +54,7 @@ it("covers every built-in, including both DeepSeek installations and database-on
   const expected: Record<string, string[]> = { opencode: [] };
   for (const [id, directory] of targets) (expected[id] ??= []).push(directory(home));
   expect(directories).toStrictEqual(expected);
-  expect(registry.require("hermes").descriptor.dataPath).toBe(resolveHermesHomeDirectory());
+  expect(registry.require("hermes").descriptor.dataPath).toBe(agentPaths.resolveHermesHomeDirectory());
   expect(registry.require("antigravity").descriptor.dataPath).toBe(join(home, ".gemini", "antigravity"));
   expect(registry.require("deepseek_harness").descriptor.dataPath).toBe(join(home, ".dsh", "sessions"));
 });
@@ -70,6 +72,7 @@ it("honours configured locations and keeps an explicit DeepSeek profile exclusiv
     expect(registry.require(id).scanDirectories).toEqual([join(custom, "projects")]);
   }
   expect(registry.require("openclaw").scanDirectories).toEqual([custom]);
+  expect(await registry.require("hermes").getRetirableScanDirectories!()).toEqual([join(custom, "sessions")]);
   expect(await registry.require("deepseek_harness").getRetirableScanDirectories!()).toEqual([join(custom, "sessions")]);
   vi.stubEnv("DSH_HOME", undefined);
   expect(createDeepseekHarnessSourceAdapter({ sessionsRoot: home }).scanDirectories).toEqual([home]);
@@ -81,9 +84,9 @@ function setup() {
   const registry = createBuiltinSourceRegistry();
   const statePath = join(root, "state.json");
   const scanStoreDirectory = join(root, "scans");
-  const start = () => {
+  const start = (sourceRegistry = registry) => {
     const scan = createAgentSourceExecutor({
-      service, statePath, scanStoreDirectory, sourceRegistry: registry, configPath: join(root, "config.yaml")
+      service, statePath, scanStoreDirectory, sourceRegistry, configPath: join(root, "config.yaml")
     });
     executor = scan;
     return async () => {
@@ -167,9 +170,101 @@ it.skipIf(process.platform === "win32" || process.getuid?.() === 0).each(targets
   }
 );
 
+// Exercise the Windows path selection rules against isolated native directories on any host.
+function windowsHermes(home: string) {
+  const homeDirectory = "C:\\Users\\test";
+  const options = { platform: "win32" as const, homeDirectory, environment: { LOCALAPPDATA: "C:\\Users\\LocalData" } };
+  const local = (path: string) => join(home, ...win32.relative(homeDirectory, path).split("\\"));
+  const resolve = agentPaths.resolveHermesHomeDirectory;
+  const [current, legacy] = agentPaths.resolveHermesHomeCandidates(options);
+  const roots = { current: local(current), legacy: local(legacy!) };
+  vi.spyOn(agentPaths, "resolveHermesHomeCandidates").mockReturnValue([roots.current, roots.legacy]);
+  vi.spyOn(agentPaths, "resolveHermesHomeDirectory").mockImplementation(() =>
+    local(resolve({ ...options, exists: path => existsSync(local(path)) })));
+  return roots;
+}
+
+it("does not expand an injected Hermes profile or retire a still-present Windows root", async () => {
+  const home = isolateHome(fixture.createTestRoot());
+  const { legacy, current } = windowsHermes(home);
+  const pinned = createHermesSourceAdapter({ rootDirectory: current });
+  expect(await pinned.getRetirableScanDirectories!()).toEqual([join(current, "sessions")]);
+  const adapter = createHermesSourceAdapter();
+  mkdirSync(legacy, { recursive: true });
+  expect(await adapter.getRetirableScanDirectories!()).toEqual([]);
+  renameSync(legacy, legacy + ".removed");
+  writeFileSync(dirname(current), "not a directory");
+  expect(await adapter.getRetirableScanDirectories!()).toEqual([]);
+});
+
+it.skipIf(process.platform === "win32" || process.getuid?.() === 0).each(["legacy", "current"] as const)(
+  "keeps the Windows Hermes error if the %s location cannot be inspected", async location => {
+    const home = isolateHome(fixture.createTestRoot());
+    const roots = windowsHermes(home);
+    const adapter = createHermesSourceAdapter();
+    const parent = dirname(roots[location]);
+    mkdirSync(parent, { recursive: true });
+    chmodSync(parent, 0);
+    try {
+      expect(await adapter.getRetirableScanDirectories!()).toEqual([]);
+    } finally { chmodSync(parent, 0o700); }
+  }
+);
+
+it("retires a persisted Windows Hermes legacy error without adding a second live scan path", async () => {
+  const { home, open, start } = setup();
+  const { legacy, current } = windowsHermes(home);
+  await savePriorFailure(open, "hermes", join(legacy, "sessions"));
+  const registry = createBuiltinSourceRegistry();
+  expect(registry.require("hermes").scanDirectories).toEqual([join(current, "sessions")]);
+  const run = start(registry);
+  expect(await run()).toMatchObject({ jobId: "prior", status: "completed", results: [] });
+  const saved = await open("prior");
+  try {
+    expect(saved.getSourceState("hermes")).toMatchObject({ phase: "done", errorCount: 0 });
+    expect(saved.unresolvedSourceIds()).toEqual([]);
+  } finally { saved.close(); }
+});
+
+it.skipIf(process.platform === "win32" || process.getuid?.() === 0)(
+  "reopens a failed Windows Hermes job after the default changes, retaining only Cursor's error", async () => {
+    const { root, home, start, statePath } = setup();
+    const { legacy, current } = windowsHermes(home);
+    const sessions = join(legacy, "sessions");
+    mkdirSync(sessions, { recursive: true });
+    const initial = createBuiltinSourceRegistry();
+    expect(initial.require("hermes").descriptor.dataPath).toBe(legacy);
+    const run = start(initial);
+    expect((await run()).status).toBe("completed");
+    const progress = () => JSON.parse(readFileSync(statePath, "utf8")).sources.hermes;
+    const before = progress();
+    chmodSync(sessions, 0);
+    const failed = await run().finally(() => chmodSync(sessions, 0o700));
+    expect(failed).toMatchObject({ status: "failed", results: [{ sourceId: "hermes", conversationErrorCount: 1 }] });
+    await executor!.dispose();
+    renameSync(legacy, join(root, "removed"));
+    const restarted = createBuiltinSourceRegistry();
+    expect(restarted.require("hermes").descriptor.dataPath).toBe(current);
+    const skill = join(home, ".cursor", "skills", "sample", "SKILL.md");
+    mkdirSync(dirname(skill), { recursive: true });
+    writeFileSync(skill, "---\nname: sample\ndescription: Test\n---\nTest", { mode: 0 });
+    const retry = start(restarted);
+    const remaining = await retry().finally(() => chmodSync(skill, 0o600));
+    expect(remaining).toMatchObject({ jobId: failed.jobId, status: "failed",
+      results: [{ sourceId: "cursor", skills: { reason: "read" } }] });
+    expect(await retry()).toMatchObject({ jobId: failed.jobId, status: "completed" });
+    for (let i = 0; i < 2; i++) {
+      const next = await retry();
+      expect(next.status).toBe("completed");
+      expect(next.jobId).not.toBe(failed.jobId);
+    }
+    expect(progress()).toEqual(before);
+  }
+);
+
 it("keeps a prior desktop-only DeepSeek failure until its installation disappears", async () => {
   const { root, start, open } = setup();
-  const desktop = resolveDeepseekHarnessSessionDirectories()[1]!;
+  const desktop = agentPaths.resolveDeepseekHarnessSessionDirectories()[1]!;
   const harness = dirname(desktop);
   mkdirSync(harness, { recursive: true });
   await savePriorFailure(open, "deepseek_harness", desktop);
@@ -189,7 +284,7 @@ it("keeps a prior desktop-only DeepSeek failure until its installation disappear
 
 it("rechecks a desktop root restored while the directory probe is paused", async () => {
   const { registry, start, open } = setup();
-  const desktop = resolveDeepseekHarnessSessionDirectories()[1]!;
+  const desktop = agentPaths.resolveDeepseekHarnessSessionDirectories()[1]!;
   await savePriorFailure(open, "deepseek_harness", desktop);
   const adapter = registry.require("deepseek_harness");
   const probe = adapter.getRetirableScanDirectories!;
@@ -209,7 +304,7 @@ it("rechecks a desktop root restored while the directory probe is paused", async
 it.skipIf(process.platform === "win32" || process.getuid?.() === 0)(
   "retains a real DeepSeek desktop error across missing sessions and denied parent access until recovery", async () => {
     const { root, start, open } = setup();
-    const desktop = resolveDeepseekHarnessSessionDirectories()[1]!;
+    const desktop = agentPaths.resolveDeepseekHarnessSessionDirectories()[1]!;
     mkdirSync(desktop, { recursive: true });
     const run = start();
     chmodSync(desktop, 0);
@@ -253,7 +348,7 @@ it("does not retire OpenCode database errors after the database disappears", asy
 it("rejects descriptor-only paths, arbitrary subdirectories and inactive DeepSeek profiles", async () => {
   const root = fixture.createTestRoot();
   const home = isolateHome(root);
-  const desktop = resolveDeepseekHarnessSessionDirectories()[1]!;
+  const desktop = agentPaths.resolveDeepseekHarnessSessionDirectories()[1]!;
   vi.stubEnv("DSH_HOME", join(home, "custom"));
   const registry = createBuiltinSourceRegistry();
   const store = await openMemoryAgentSourceScanStore(join(root, "prior.sqlite"), {
