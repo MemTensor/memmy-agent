@@ -60,7 +60,7 @@ describe("nickname 公共逻辑", () => {
 
   it("账号模式提交昵称走 updateProfile、不落本地", async () => {
     const storage = new MapStorage();
-    const updateProfile = vi.fn(async (nickname: string) => ({ nickname, hasCloudNickname: true }));
+    const updateProfile = vi.fn(async (nickname: string) => ({ nickname }));
     const update = await persistNickname({
       rawNickname: "明朗白鹤",
       language: "zh-CN",
@@ -73,7 +73,6 @@ describe("nickname 公共逻辑", () => {
     expect(updateProfile).toHaveBeenCalledWith("明朗白鹤");
     expect(readLocalNickname(storage)).toBeNull();
     expect(update.nickname).toBe("明朗白鹤");
-    expect(update.hasCloudNickname).toBe(true);
   });
 
   it("账号模式 updateProfile 失败时回退最终昵称，不抛错", async () => {
@@ -89,7 +88,6 @@ describe("nickname 公共逻辑", () => {
     });
 
     expect(update.nickname).toBe("灵动松鼠");
-    expect(update.hasCloudNickname).toBeUndefined();
     expect(update.email).toBe("grace@example.com");
   });
 });

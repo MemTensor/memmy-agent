@@ -17,13 +17,11 @@ export interface NicknameProfilePatch {
   email?: string | null;
   phoneNumber?: string | null;
   nickname?: string | null;
-  hasCloudNickname?: boolean;
   registeredAt?: string | null;
 }
 
 /** Contract for account nickname update. */
 export interface AccountNicknameUpdate {
-  hasCloudNickname?: boolean;
   email: string;
   phoneNumber: string | null;
   nickname: string;
@@ -56,7 +54,6 @@ export function buildAccountNicknameUpdate(
     email: profile?.email ?? current.email,
     phoneNumber: profile?.phoneNumber ?? current.phoneNumber,
     nickname: profile?.nickname ?? finalNickname,
-    hasCloudNickname: profile?.hasCloudNickname,
     registeredAt: profile?.registeredAt ?? current.registeredAt
   };
 }

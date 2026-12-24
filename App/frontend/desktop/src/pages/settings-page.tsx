@@ -1466,7 +1466,6 @@ export function SettingsPageView(props: SettingsPageViewProps) {
         email: profile?.email ?? state.account.email,
         phoneNumber: profile?.phoneNumber ?? state.account.phoneNumber,
         nickname: profile?.nickname ?? nextNickname,
-        hasCloudNickname: profile?.hasCloudNickname,
         registeredAt: profile?.registeredAt ?? state.account.registeredAt
       }));
       setIsEditingNickname(false);
