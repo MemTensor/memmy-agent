@@ -3,6 +3,8 @@ import os from "node:os";
 import path from "node:path";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { AgentHook, AgentHookContext } from "../../../src/core/agent-runtime/hook.js";
+import { AgentProgressHook } from "../../../src/core/agent-runtime/progress-hook.js";
+import { withProgressCapabilities } from "../../../src/utils/progress-events.js";
 import { AgentLoop, UNIFIED_SESSION_KEY } from "../../../src/core/agent-runtime/loop.js";
 import { Config } from "../../../src/config/schema.js";
 import {
@@ -66,6 +68,31 @@ async function waitUntil(predicate: () => boolean, timeout = 5000): Promise<void
 }
 
 describe("AgentRunner injection drain", () => {
+  it("publishes the spawn result while the parent is still waiting for child results", async () => {
+    const progress: Record<string, any>[] = [];
+    let release!: () => void;
+    const gate = new Promise<void>(resolve => { release = resolve; });
+    let waiting = false;
+    let calls = 0;
+    const provider = makeProvider(() => ++calls === 1
+      ? new LLMResponse({ content: "", toolCalls: [new ToolCallRequest({ id: "launch", name: "spawn", arguments: { label: "Research", task: "Research AI" } })] })
+      : new LLMResponse({ content: "Finished" }));
+    const report = "Subagent [Research] started (id: child). I'll notify you when it completes.";
+    const onProgress = withProgressCapabilities(async (_content: string, opts: Record<string, any> = {}) => {
+      progress.push(...(opts.toolEvents ?? []));
+    }, { toolEvents: true });
+    const running = new AgentRunner(provider).run(new AgentRunSpec({
+      messages: [{ role: "user", content: "Start a child" }], provider,
+      tools: makeTools(() => report), hook: new AgentProgressHook(onProgress),
+      injectionCallback: async () => { waiting = true; await gate; return []; },
+    }));
+    try {
+      await waitUntil(() => waiting);
+      expect(progress).toContainEqual(expect.objectContaining({ name: "spawn", phase: "end", result: report }));
+      expect(calls).toBe(1);
+    } finally { release(); await running; }
+  });
+
   it("keeps injection and microcompact guard constants bounded", () => {
     expect(MAX_INJECTION_CYCLES).toBeGreaterThan(0);
     expect(MAX_INJECTIONS_PER_TURN).toBeGreaterThan(0);
