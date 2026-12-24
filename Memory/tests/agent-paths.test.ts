@@ -1,11 +1,19 @@
 import { describe, expect, it } from "vitest";
-import { resolveHermesHomeDirectory } from "../src/agent-source/agent-paths.js";
+import { resolveHermesHomeCandidates, resolveHermesHomeDirectory } from "../src/agent-source/agent-paths.js";
 
 describe("resolveHermesHomeDirectory", () => {
   const windowsHome = "C:\\Users\\alice";
   const localAppData = "D:\\LocalData";
   const official = "D:\\LocalData\\hermes";
   const legacy = "C:\\Users\\alice\\.hermes";
+
+  it("only offers both retry locations for Windows without an explicit profile", () => {
+    const options = { platform: "win32" as const, homeDirectory: windowsHome };
+    expect(resolveHermesHomeCandidates({ ...options, environment: { LOCALAPPDATA: localAppData } })).toEqual([official, legacy]);
+    expect(resolveHermesHomeCandidates({ ...options, environment: { HERMES_HOME: official } })).toEqual([official]);
+    expect(resolveHermesHomeCandidates({ platform: "linux", homeDirectory: "/home/alice", environment: {} }))
+      .toEqual(["/home/alice/.hermes"]);
+  });
 
   it.each([
     { layout: "fresh install", existing: [], expected: official },

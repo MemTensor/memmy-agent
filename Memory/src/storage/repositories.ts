@@ -1,3 +1,5 @@
+import { pendingSkillAccess, skillRevision } from "./skill-permissions.js";
+import { cleanupPrefix, protectedRecords, protectApi, protectCopy, protectPayload, protectRequest, redactSkillBody, redactSkillBodyJson } from "./skill-copies.js";
 import { creditFailure } from "../model/credit-failure.js";
 import {
   agentSkillInstallationsKey,
@@ -1043,7 +1045,7 @@ export class MemoryRepository {
   }
 
   /** All imported (read-only) Skill records of one source Agent, deleted ones included. */
-  listImportedSkillsForSource(sourceAgentId: string, options: { displayOnly?: boolean; sourceSkillId?: string } = {}): MemoryRow[] {
+  listImportedSkillsForSource(sourceAgentId: string, options: { withoutVectors?:boolean; displayOnly?: boolean; sourceSkillId?: string } = {}): MemoryRow[] {
     const rows = this.db.prepare(
       `SELECT ${options.displayOnly ? DISPLAY_MEMORY_COLUMNS : "*"} FROM memories
        WHERE memory_layer = 'Skill'
@@ -1052,7 +1054,7 @@ export class MemoryRepository {
          ${options.sourceSkillId === undefined ? "" : `AND ${SKILL_SOURCE_ID_SQL} = ?`}
        ORDER BY created_at, id`
     ).all(normalizeAgentIdKey(sourceAgentId), ...(options.sourceSkillId === undefined ? [] : [options.sourceSkillId])) as MemorySqlRow[];
-    return rows.map((row) => options.displayOnly ? memoryFromSql(row) : this.hydrate(memoryFromSql(row)));
+    return rows.map((row) => options.displayOnly || options.withoutVectors ? memoryFromSql(row) : this.hydrate(memoryFromSql(row)));
   }
 
   /** Candidates include already-repaired R9 rows whose false edge survives only in history. */
@@ -4421,6 +4423,7 @@ export class RuntimeRepository {
   }
 
   insertRecallEvent(event: RecallEventRecord): RecallEventRecord {
+    event = { ...event, request: protectRequest(event.request, protectedRecords(this.db)) };
     this.db
       .prepare(
         `INSERT INTO recall_events (
@@ -4477,14 +4480,15 @@ export class RuntimeRepository {
          LIMIT ?`
       )
       .all(...params, input.limit ?? 10_000) as SqlRecallEventRow[];
-    return rows.map(recallEventFromSql);
+    const denied = protectedRecords(this.db, true);
+    return rows.map(row => recallEventFromSql(row, denied));
   }
 
   getRecallEvent(id: string): RecallEventRecord | undefined {
     const row = this.db
       .prepare(`SELECT * FROM recall_events WHERE id = ?`)
       .get(id) as SqlRecallEventRow | undefined;
-    return row ? recallEventFromSql(row) : undefined;
+    return row ? recallEventFromSql(row, protectedRecords(this.db, true)) : undefined;
   }
 
   getRecallEventByQueryId(queryId: string, scope?: RecallEvidenceReadScope): RecallEventRecord | undefined {
@@ -4539,7 +4543,7 @@ export class RuntimeRepository {
         workspaceId: scope.workspaceId ?? null, tenantId: scope.tenantId ?? null,
         sourceKeys: JSON.stringify(sourceKeys)
       }) as SqlRecallEventRow | undefined;
-      return row ? recallEventFromSql(row) : undefined;
+      return row ? recallEventFromSql(row, protectedRecords(this.db, true)) : undefined;
     }
     const row = this.db
       .prepare(
@@ -4549,7 +4553,7 @@ export class RuntimeRepository {
          LIMIT 1`
       )
       .get(queryId) as SqlRecallEventRow | undefined;
-    return row ? recallEventFromSql(row) : undefined;
+    return row ? recallEventFromSql(row, protectedRecords(this.db, true)) : undefined;
   }
 
   getTurnStartRecallEvent(sessionId: string, turnId: string): RecallEventRecord | undefined {
@@ -4564,13 +4568,13 @@ export class RuntimeRepository {
          LIMIT 1`
       )
       .get(sessionId, turnId) as SqlRecallEventRow | undefined;
-    return row ? recallEventFromSql(row) : undefined;
+    return row ? recallEventFromSql(row, protectedRecords(this.db, true)) : undefined;
   }
 
   updateRecallEventRequest(id: string, request: unknown): RecallEventRecord | undefined {
     this.db
       .prepare(`UPDATE recall_events SET request_json = ? WHERE id = ?`)
-      .run(toJson(request), id);
+      .run(toJson(protectRequest(request, protectedRecords(this.db))), id);
     return this.getRecallEvent(id);
   }
 
@@ -4692,6 +4696,11 @@ export class RuntimeRepository {
   appendChange(change: Omit<ChangeLogRecord, "seq">): number {
     const kind = change.kind ?? inferChangeKind(change);
     const op = change.op ?? inferChangeOp(change.changeType);
+    if (kind === "skill" || kind === "embedding_retry" || (isRecordLike(change.after) && change.after.targetId)) {
+      const denied = protectedRecords(this.db);
+      change = { ...change, before: protectPayload(change.before, denied, change.memoryId),
+        after: protectPayload(change.after, denied, change.memoryId) };
+    }
     const result = this.db
       .prepare(
         `INSERT INTO memory_change_log (
@@ -4749,6 +4758,7 @@ export class RuntimeRepository {
          LIMIT ?`
       )
       .all(...params, limit) as SqlChangeRow[];
+    const denied = protectedRecords(this.db, true);
     return rows.map((row) => ({
       seq: row.seq,
       memoryId: row.memory_id,
@@ -4759,8 +4769,8 @@ export class RuntimeRepository {
       userId: row.user_id,
       changeType: row.change_type,
       version: row.version ?? undefined,
-      before: row.before_json ? parseJson(row.before_json, undefined) : undefined,
-      after: row.after_json ? parseJson(row.after_json, undefined) : undefined,
+      before: row.before_json ? protectPayload(parseJson(row.before_json, undefined), denied, denied.has(row.memory_id) ? row.memory_id : row.entity_id) : undefined,
+      after: row.after_json ? protectPayload(parseJson(row.after_json, undefined), denied, denied.has(row.memory_id) ? row.memory_id : row.entity_id) : undefined,
       source: row.source,
       createdAt: row.created_at
     }));
@@ -4851,6 +4861,11 @@ export class RuntimeRepository {
       return undefined;
     }
     const parsed = parseJson(row.response_json, undefined);
+    const pending = pendingSkillAccess(this.db).records;
+    if (pending.size && [...pending].some(id => row.response_json.includes(JSON.stringify(id)))) {
+      if (key.startsWith("memory.search:") || key.startsWith("turn.start:")) return;
+      if (key.startsWith("memory.add:")) return { requestHash: row.request_hash, response: redactSkillBody(parsed) };
+    }
     const response = this.sanitizeIdempotencyResponse(key, parsed, currentAgentId, installedNames);
     if (response === undefined) {
       this.db.prepare("DELETE FROM idempotency_keys WHERE key = ?").run(key);
@@ -6994,6 +7009,7 @@ export class RuntimeRepository {
     id?: string;
     createdAt?: string;
   }): AuditLogRecord {
+    const denied = protectedRecords(this.db);
     const row: AuditLogRecord = {
       id: input.id ?? newId("audit"),
       userId: input.userId,
@@ -7002,9 +7018,9 @@ export class RuntimeRepository {
       action: input.action,
       targetKind: input.targetKind,
       targetId: input.targetId,
-      before: input.before,
-      after: input.after,
-      meta: input.meta,
+      before: protectPayload(input.before, denied, input.targetId),
+      after: protectPayload(input.after, denied, input.targetId),
+      meta: protectPayload(input.meta, denied, input.targetId),
       createdAt: input.createdAt ?? nowIso()
     };
     const result = this.db
@@ -7051,7 +7067,12 @@ export class RuntimeRepository {
          LIMIT ?`
       )
       .all(...params, input.limit ?? 50) as SqlAuditLogRow[];
-    return rows.map(auditLogFromSql);
+    const denied = protectedRecords(this.db, true);
+    return rows.map(row => {
+      const entry = auditLogFromSql(row);
+      return { ...entry, before: protectPayload(entry.before,denied,entry.targetId),
+        after: protectPayload(entry.after,denied,entry.targetId), meta: protectPayload(entry.meta,denied,entry.targetId) };
+    });
 
     function addOptional(column: string, value: string | undefined): void {
       if (value === undefined) return;
@@ -7061,6 +7082,7 @@ export class RuntimeRepository {
   }
 
   insertApiLog(input: Omit<ApiLogRecord, "id">): ApiLogRecord {
+    input = protectApi(input, protectedRecords(this.db));
     const result = this.db
       .prepare(
         `INSERT INTO api_logs (
@@ -7114,18 +7136,29 @@ export class RuntimeRepository {
          LIMIT ? OFFSET ?`
       )
       .all(...parameters, input.limit ?? 50, input.offset ?? 0) as SqlApiLogRow[];
+    const denied = protectedRecords(this.db, true);
     return {
-      logs: rows.map(apiLogFromSql),
+      logs: rows.map(row => protectApi(apiLogFromSql(row), denied)),
       total: total.n
     };
   }
 
   exportBundleTables(includeRawText = false, options: { includeApiLogs?: boolean } = {}): Record<string, Array<Record<string, unknown>>> {
     const tables: Record<string, Array<Record<string, unknown>>> = {};
+    const denied = protectedRecords(this.db, true);
     for (const table of BUNDLE_TABLES) {
       if (table === "api_logs" && options.includeApiLogs === false) continue;
       const rows = this.db.prepare(`SELECT * FROM ${table}`).all() as Array<Record<string, unknown>>;
-      tables[table] = rows.map((row) => {
+      tables[table] = rows.flatMap<Record<string, unknown>>((raw) => {
+        if (table === "runtime_kv" && String(raw.key).startsWith(cleanupPrefix)) return [];
+        const row = protectCopy(table,raw,denied);
+        if (!row) return [];
+        if (table === "memories" && denied.has(String(row.id))) {
+          const stripped = stripImportedSkillBody(memoryFromSql(row as unknown as MemorySqlRow));
+          row.memory_value = "";
+          row.info_json = toJson(stripped.info);
+          row.properties_json = toJson(stripped.properties);
+        }
         const projected = table === "memory_change_log" ? compactHistoryChangeRow(row) : row;
         return serializeBundleRow(table, includeRawText ? projected : redactBundleRow(table, projected));
       });
@@ -7204,7 +7237,7 @@ export class RuntimeRepository {
         const tableColumns = this.tableColumns(table);
         for (const row of rows) {
           // Runtime panel tokens belong to this database instance, never to an export.
-          if (table === "runtime_kv" && row.key === "panel_safety_token") continue;
+          if (table === "runtime_kv" && (row.key === "panel_safety_token" || String(row.key).startsWith(cleanupPrefix))) continue;
           const defaults = applyBundleDefaults(table, deserializeBundleRow(row));
           const normalized = table === "memory_change_log" ? compactHistoryChangeRow(defaults) : defaults;
           const l3UnitKey = keptL3Units.size > 0 ? bundleRowL3UnitKey(table, normalized) : null;
@@ -7293,6 +7326,8 @@ export class RuntimeRepository {
             .run(...values);
           if (table === "l3_world_model_scopes" && typeof normalized.scope_key === "string") acceptedL3Scopes.add(normalized.scope_key);
           if (table === "memories" && typeof normalized.id === "string") {
+            if (normalized.memory_layer === "Skill") this.db.prepare("DELETE FROM runtime_kv WHERE key=? AND json_extract(value_json,'$.done')=1")
+              .run(cleanupPrefix + normalized.id);
             writtenMemories.push(normalized.id);
             if (normalized.memory_layer === "L3") acceptedL3Memories.add(normalized.id);
           }
@@ -8902,6 +8937,8 @@ export class Repositories {
   }
 
   /** Shared source gate for candidates and all embedding queues; reload after await. */
+  skillRevision(id: string, permissionOnly = false) { return skillRevision(this.db, id, permissionOnly); }
+
   isImportedSkillEligibleForEmbedding(memory: MemoryRow): boolean {
     return importedSkillSourceEligible(this.db, memory);
   }
@@ -8973,7 +9010,7 @@ export class Repositories {
       : memory;
     const sourceAgentId = String(resolved.properties.internal_info.source_agent_id ?? "");
     const sourceState = importedSkillSourceState(resolved);
-    if (agentSkillSourceDisconnected(this.db, sourceAgentId)
+    if (pendingSkillAccess(this.db).records.has(memory.id) || agentSkillSourceDisconnected(this.db, sourceAgentId)
       || hasRestrictedImportedSkillContent(resolved)
       || hasUnobservedCodexSkillPolicy(resolved)
       || isUnverifiedLegacySkillCollision(resolved)
@@ -10561,7 +10598,7 @@ interface SqlRecallEventRow {
   created_at: string;
 }
 
-function recallEventFromSql(row: SqlRecallEventRow): RecallEventRecord {
+function recallEventFromSql(row: SqlRecallEventRow, denied: Set<string>): RecallEventRecord {
   return {
     id: row.id,
     namespaceId: row.namespace_id ?? undefined,
@@ -10577,7 +10614,7 @@ function recallEventFromSql(row: SqlRecallEventRow): RecallEventRecord {
     hitMemoryIds: asStringArray(parseJson(row.hit_memory_ids_json, [])),
     dropped: parseJson(row.dropped_json, []),
     outcome: row.outcome,
-    request: parseJson(row.request_json, {}),
+    request: protectRequest(parseJson(row.request_json, {}), denied),
     queryId: row.query_id ?? undefined,
     userMemoryCandidateIds: asStringArray(parseJson(row.user_memory_candidate_ids_json, [])),
     l1CandidateIds: asStringArray(parseJson(row.l1_candidate_ids_json, [])),
@@ -11500,6 +11537,7 @@ function hasImportedSkillCollisionHistory(db: Database.Database, memory: MemoryR
 function importedSkillSourceEligible(db: Database.Database, memory: ImportedSkillEligibilityMemory): boolean {
   if (!isImportedSkill(memory)) return true;
   if (!importedSkillMayEmbed(memory)) return false;
+  if ("id" in memory && pendingSkillAccess(db).records.has(String(memory.id))) return false;
   if (agentSkillSourceDisconnected(db, String(memory.properties.internal_info.source_agent_id ?? ""))) return false;
   if ("id" in memory && typeof (memory as Partial<MemoryRow>).id === "string" && hasImportedSkillCollisionHistory(db, memory as MemoryRow)) {
     const resolved = new MemoryRepository(db, new SqliteVecStore(db)).resolveLegacyImportedSkillVersion(memory as MemoryRow);
@@ -11522,47 +11560,6 @@ function importedSkillEligibleForRecall(db: Database.Database, memory: MemoryRow
   if (normalizeAgentIdKey(sourceAgentId) === normalizeAgentIdKey(currentAgentId)) return false;
   const names = installed ?? installedSkillNames(new MemoryRepository(db, new SqliteVecStore(db)), currentAgentId);
   return !names.has(importedSkillName(memory));
-}
-
-const SKILL_BODY_KEYS = new Set([
-  "memoryValue",
-  "memory_value",
-  "invocation_guide",
-  "invocationGuide",
-  "procedure_json",
-  "procedureJson",
-  "content",
-  "snippet",
-  "sourceText",
-  "source_text",
-  "summary",
-  "description",
-  "skill_description",
-  "blurb",
-  "retrievalBlurb",
-  "retrieval_previous",
-  "steps",
-  "trigger"
-]);
-
-/** Blanks every skill-body field of a value, at any depth. */
-function redactSkillBody<T>(value: T): T {
-  if (Array.isArray(value)) return value.map((item) => redactSkillBody(item)) as T;
-  if (!isRecordLike(value)) return value;
-  const next: Record<string, unknown> = {};
-  for (const [key, child] of Object.entries(value)) {
-    next[key] = SKILL_BODY_KEYS.has(key) ? (typeof child === "string" ? "" : null) : redactSkillBody(child);
-  }
-  return next as T;
-}
-
-function redactSkillBodyJson(json: string | null): string | null {
-  if (json === null) return null;
-  try {
-    return JSON.stringify(redactSkillBody(JSON.parse(json) as unknown));
-  } catch {
-    return json;
-  }
 }
 
 function parseJsonRecord(json: string): Record<string, unknown> {

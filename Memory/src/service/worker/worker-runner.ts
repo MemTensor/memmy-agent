@@ -151,7 +151,7 @@ type EmbeddingRetryResult = {
  * that the scheduler invokes.
  */
 export interface WorkerRunnerDeps {
-  repos: Pick<Repositories, "isImportedSkillEligibleForEmbedding" | "transaction" | "memories" | "processing" | "runtime"> & Partial<Pick<Repositories, "l3WorldModels">>;
+  repos: Partial<Pick<Repositories, "skillRevision">> & Pick<Repositories, "isImportedSkillEligibleForEmbedding" | "transaction" | "memories" | "processing" | "runtime"> & Partial<Pick<Repositories, "l3WorldModels">>;
   onJobSettled?: (job: EvolutionJobRecord, at: string) => void;
   recoverDependencies?: (at: string) => Generator<void>;
   reconcileObservation?: (job: EvolutionJobRecord, at: string) => void;
@@ -1169,6 +1169,7 @@ export class WorkerRunner {
   private refreshImportedEmbeddingItem(item: PreparedEmbeddingJob): PreparedEmbeddingJob | null {
     if (!isImportedSkill(item.memory)) return item;
     return this.withJobLease(item.job, () => this.deps.repos.transaction(() => {
+      if (item.permission && this.deps.repos.skillRevision?.(item.memory.id) !== item.permission) return null;
       const current = this.deps.repos.memories.get(item.memory.id);
       if (!current || !this.deps.repos.isImportedSkillEligibleForEmbedding(current)) {
         this.deps.repos.memories.deleteVector(item.memory.id, item.vectorField);

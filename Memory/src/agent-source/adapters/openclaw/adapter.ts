@@ -29,6 +29,7 @@ export function createOpenclawSourceAdapter(deps: CreateOpenclawSourceAdapterDep
 
   return {
     descriptor,
+    scanDirectories: [rootDirectory],
 
     async detect() {
       return (await pathExists(rootDirectory)) || (await discoverOpenclawDatabases({ root: rootDirectory })).length > 0;

@@ -1,6 +1,7 @@
-import type { AgentSourceView, ScanResult } from "@memmy/local-api-contracts";
+import { conversationScanErrors, type AgentSourceView, type ScanResult } from "@memmy/local-api-contracts";
 import { ApiRequestError } from "../api/http.js";
 import type { MessageKey } from "../i18n/messages.js";
+import { hasConversationError } from "../state/skill-sync-issues.js";
 import { agentSourceDisplayName } from "./agent-source-logos.js";
 
 export type AgentSourceScanErrorTranslator = (
@@ -13,9 +14,13 @@ export function formatScanCompletedError(
   sources: readonly AgentSourceView[],
   t: AgentSourceScanErrorTranslator
 ): string | null {
-  const messages = results.flatMap((result) =>
-    result.errors.map((error) => formatScanError(result.sourceId, error.reason, sources, t))
-  );
+  const messages = results.flatMap((result) => {
+    if (!hasConversationError(result)) return [];
+    const errors = conversationScanErrors(result);
+    // The detail page can be truncated before the first conversation error.
+    if (!errors.length) return [formatScanError(result.sourceId, "", sources, t)];
+    return errors.map((error) => formatScanError(result.sourceId, error.reason, sources, t));
+  });
   const uniqueMessages = [...new Set(messages)];
   return uniqueMessages.length > 0 ? uniqueMessages.join("; ") : null;
 }

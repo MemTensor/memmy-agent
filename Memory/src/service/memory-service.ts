@@ -1,9 +1,11 @@
+import { runScanSteps, scanMetrics, type SkillScanControl, type SkillSteps } from "./import/skill-sync.js";
 import { timePanelStage } from "./panel/skill-timing.js";
 import { contentInstruction, displayInstruction, validPresentation } from "../algorithm/skill-presentation.js";
 import { runSkillJob } from "./worker/skill-display.js";
 import { retrySkillLearning } from "./skill-learning.js";
 import type { SkillLearningInput } from "../contracts/memory-runtime.js";
 import { settleDisplay, matchesSkillJob, currentRule } from "../storage/skill-jobs.js";
+import { orderSkillJobs } from "../storage/skill-order.js";
 import { SkillCatalog } from "../storage/skill-catalog.js";
 import { skillPanelResource } from "./read-model/skill-panel.js";
 import { accountHasCredits } from "../model/credit-checkpoint.js";
@@ -2324,8 +2326,59 @@ export class MemoryService {
     return this.agentSkills.connectionEvent(sourceAgentId);
   }
 
-  /** Brings the imported Skills of one source Agent in line with one scan of that Agent. */
-  reconcileAgentSkills(request: AgentSkillReconcileRequest): AgentSkillReconcileResult {
+  skillRestrictionObserver(source: string) {
+    this.assertMemoryAddEnabled();
+    return this.agentSkills.observer(source);
+  }
+
+  private *syncCatalogPages(): SkillSteps<void> {
+    const dirty = this.repos.db.prepare("SELECT 1 FROM skill_dirty LIMIT 1");
+    if (!dirty.get()) return;
+    do {
+      yield {
+        phase: "catalog",
+        write: () => {
+          this.skillCatalog.sync({ limit: 25 });
+        }
+      };
+    } while (dirty.get());
+    // Limited catalog sync defers ordering until all dirty cards have their defaults.
+    yield { phase: "catalog", write: () => orderSkillJobs(this.repos) };
+  }
+
+  private async scanAgentSkills(request: AgentSkillReconcileRequest, control: SkillScanControl) {
+    const metrics = scanMetrics();
+    const start = Date.now();
+    try {
+      const result = await runScanSteps(
+        this.repos,
+        this.panelWrites,
+        this.agentSkills.scan(request, control, metrics),
+        control,
+        metrics
+      );
+      if (result.skills.some((item) => item.outcome === "failed")) this.scheduleSkillWithdrawalReplay();
+      await runScanSteps(this.repos, this.panelWrites, this.syncCatalogPages(), control, metrics);
+      return result;
+    } catch (error) {
+      control.failedPhase?.(metrics.phase);
+      this.scheduleSkillWithdrawalReplay();
+      throw error;
+    } finally {
+      serviceLogger.info("agent_skill.sync", {
+        jobId: control.jobId,
+        attemptId: control.attemptId,
+        sourceId: request.sourceAgentId,
+        ...metrics,
+        durationMs: Date.now() - start
+      });
+    }
+  }
+
+  /** HTTP and scan producers use a cooperative driver. Synchronous callers keep the original API. */
+  reconcileAgentSkills(request: AgentSkillReconcileRequest & { scanControl: SkillScanControl }): Promise<AgentSkillReconcileResult>;
+  reconcileAgentSkills(request: AgentSkillReconcileRequest): AgentSkillReconcileResult;
+  reconcileAgentSkills(request: AgentSkillReconcileRequest & { scanControl?: SkillScanControl }): AgentSkillReconcileResult | Promise<AgentSkillReconcileResult> {
     if (typeof request.sourceAgentId !== "string" || !request.sourceAgentId.trim()) {
       throw new MemoryServiceError("invalid_argument", "agent skill reconcile requires sourceAgentId");
     }
@@ -2337,6 +2390,7 @@ export class MemoryService {
       && request.registrations === undefined && request.registrationsComplete !== true
       && (request.connectionState === "connected" || request.connectionState === "disconnected" || request.disconnected === true);
     if (!connectionOnly) this.assertMemoryAddEnabled();
+    if (request.scanControl) return this.scanAgentSkills(request,request.scanControl);
     let result: AgentSkillReconcileResult;
     try {
       result = this.agentSkills.reconcile(request);

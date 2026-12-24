@@ -43,9 +43,25 @@ export interface SourceDescriptor {
   dataPath: string;
 }
 
+export interface SourceSkillResult {
+  checked: number;
+  imported: number;
+  created: number;
+  updated: number;
+  unchanged: number;
+  skipped: number;
+  format: number;
+  restricted: number;
+  unknown: number;
+  failed: number;
+  reason?: "read" | "busy" | "write" | "history" | "catalog";
+  failures?: Partial<Record<NonNullable<SourceSkillResult["reason"]>, number>>;
+}
+
 export interface ScanProgress {
+  pausedPhase?: Exclude<ScanProgress["phase"],"stopped">;
   sourceId: string;
-  phase: "discover" | "read" | "redact" | "emit" | "scan" | "prepare" | "add" | "summarize" | "done" | "stopped";
+  phase: "saving_messages" | "finding_skills" | "skills" | "finalizing" | "discover" | "read" | "redact" | "emit" | "scan" | "prepare" | "add" | "summarize" | "done" | "stopped";
   current: number;
   total: number;
   message?: string;

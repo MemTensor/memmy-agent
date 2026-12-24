@@ -28,10 +28,13 @@ import {
   appActions
 } from "../state/app-actions.js";
 import type { AgentSourceScanProgress } from "../state/app-actions.js";
+import { recordQueryFailure, type QueryFailures } from "../state/query-failures.js";
 import { useAppState } from "../state/app-state.js";
 import { writePendingFirstEncounterTaskLaunch } from "./first-encounter-task-launch.js";
 import { AGENT_SOURCE_LOGOS } from "./agent-source-logos.js";
 import { formatAgentSourceScanRequestError } from "./agent-source-scan-error.js";
+import "./memory-source-sync.css";
+import { describeSkillWarning, describeSync, describeSyncResult, syncSteps } from "./agent-source-sync-feedback.js";
 import { startAgentSourceScan } from "./memory-source-scan.js";
 import { clearMemoryPanelCache } from "./memory/memory-panel-cache.js";
 import {
@@ -110,6 +113,7 @@ interface MemoryServiceMonitor {
   requestId: number;
   pendingHealth: Promise<MemoryServiceHealthResult> | null;
   healthController: AbortController | null;
+  failures?: QueryFailures;
   refresh(): Promise<MemoryServiceHealthResult>;
 }
 
@@ -123,6 +127,17 @@ export interface MemorySourcesContentProps {
 }
 
 export const MANUAL_AGENT_NAME_PRESETS = ["kimi code", "zcode", "minimax code", "coder"] as const;
+
+function ScanSweep() {
+  return (
+    <div className="mm-sweep" aria-hidden="true">
+      <svg viewBox="0 0 20 20" fill="none" stroke="currentColor" strokeWidth="1.65" strokeLinecap="round">
+        <path d="M2 6V4.75Q2 2 4.75 2H6M14 2h1.25Q18 2 18 4.75V6M18 14v1.25Q18 18 15.25 18H14M6 18H4.75Q2 18 2 15.25V14" />
+      </svg>
+      <div className="mm-window"><div className="mm-line" /></div>
+    </div>
+  );
+}
 
 export function MemorySourcesContent(props: MemorySourcesContentProps = {}) {
   const { state, dispatch } = useAppState();
@@ -167,11 +182,19 @@ export function MemorySourcesContent(props: MemorySourcesContentProps = {}) {
   const scanCancelling = Boolean(state.agentSources.cancellingScanJobId || state.agentSources.scanControl?.control === "cancel");
   const scanControlBusy = !state.agentSources.scanStamp || Boolean(state.agentSources.scanUnavailable) || startup.blocked || memoryServiceBusy || state.agentSources.memoryServiceRestarting || state.agentSources.memoryDataClearing || state.agentSources.scanStateSyncRequired || Boolean(state.agentSources.scanControl);
   const showScanProgress = isScanning || scanStopped || scanCancelling;
-  const hasDeterminateScanProgress = Boolean(scanProgress && scanProgress.phase !== "scan" && scanProgress.phase !== "stopped" && scanProgress.total > 0);
   const memoryUnavailable = !startup.blocked && memoryServiceStatus === "unavailable";
+  const delayed = state.agentSources.scanQueryFailures?.prolonged && isScanning && !scanCancelling &&
+    !memoryServiceBusy && !startup.blocked && !state.agentSources.scanStateSyncRequired &&
+    state.agentSources.scanUnavailable?.code !== "memory_scan_upgrade_required";
+  const sync = describeSync(scanProgress, state.agentSources.items, t, memoryUnavailable || startup.failed, delayed);
+  const scanPercent = sync.percent ?? 0;
+  const hasDeterminateScanProgress = sync.percent !== null;
+  const feedback = !showScanProgress && !startup.blocked ? state.agentSources.scanFeedback : null;
+  const result = feedback ? describeSyncResult(feedback, state.agentSources.items, t) : null;
+  const skillWarning = !startup.blocked && !memoryUnavailable && !memoryServiceBusy && !state.agentSources.memoryServiceRestarting
+    ? describeSkillWarning(state.agentSources.skillIssues, state.agentSources.items, t, feedback) : null;
   const visibleSources = visibleAgentSources(state.agentSources.items);
   const connectedNames = new Set(visibleSources.map((source) => source.displayName.trim().toLocaleLowerCase()));
-  const scanPercent = scanProgress && hasDeterminateScanProgress ? formatActiveScanPercent(scanProgress.current, scanProgress.total) : 0;
   const scannableSources = state.agentSources.items.filter((source) => source.available);
   const memoryServiceAddress = formatMemoryServiceAddress(clients?.runtimeConfig.memory?.baseUrl);
   const cliPathMessageKey = resolveMemoryCliPathMessageKey(
@@ -234,8 +257,10 @@ export function MemorySourcesContent(props: MemorySourcesContentProps = {}) {
             // Fetch receives the same signal; the race also bounds custom clients
             // that do not settle their promise when cancellation is requested.
             const health = await Promise.race([clients.memoryRuntime.health(controller.signal), cancelled]);
-            const ready = health.ok && health.storage.ready;
+            // Model availability is independent of local storage and scan control.
+            const ready = health.storage.ready;
             if (isCurrent()) {
+              monitor.failures = undefined;
               setMemoryServiceStatus(ready ? "ok" : "unavailable");
               setMemoryServiceError("");
             }
@@ -243,6 +268,14 @@ export function MemorySourcesContent(props: MemorySourcesContentProps = {}) {
           } catch (error) {
             const message = formatErrorMessage(error);
             if (isCurrent()) {
+              const previous = monitor.failures;
+              monitor.failures = recordQueryFailure(previous, Date.now());
+              if (monitor.failures.prolonged && !previous?.prolonged) {
+                console.warn("[Memory] health checks delayed", { count: monitor.failures.count, elapsedMs: Date.now() - monitor.failures.firstAt });
+              }
+            }
+            // A slow request does not prove the local service stopped. Preserve the last observation.
+            if (isCurrent() && !controller.signal.aborted && !/timeout|timed out|超时|abort/i.test(message)) {
               setMemoryServiceStatus("unavailable");
               setMemoryServiceError(message);
             }
@@ -277,6 +310,10 @@ export function MemorySourcesContent(props: MemorySourcesContentProps = {}) {
       if (memoryServiceMonitor.current === monitor) memoryServiceMonitor.current = null;
     };
   }, [clients, startup.blocked]);
+
+  useEffect(() => {
+    if (memoryServiceMonitor.current) memoryServiceMonitor.current.failures = undefined;
+  }, [scanProgress?.jobId, scanProgress?.attemptId, state.agentSources.scanStateSyncGeneration]);
 
   useEffect(() => {
     if (!clients || startup.blocked || state.agentSources.scanStateSyncRequired) return;
@@ -691,7 +728,9 @@ export function MemorySourcesContent(props: MemorySourcesContentProps = {}) {
         runSourceAction(clients.agentSources.uninstallSkill(source.sourceId), source);
         return;
       case "delete_source":
-        runSourceAction(clients.agentSources.removeSource(source.sourceId), source);
+        runSourceAction(clients.agentSources.removeSource(source.sourceId).then(() => {
+          dispatch({ type: "agentSources/sourceRemoved", sourceId: source.sourceId });
+        }), source);
         return;
     }
   }
@@ -871,30 +910,29 @@ export function MemorySourcesContent(props: MemorySourcesContentProps = {}) {
       </div>
 
       {showScanProgress && (
-        <div className="mb-5 bg-background-paper border border-action-sky/20 rounded-card-lg p-5 animate-in fade-in" aria-busy={isScanning && !scanCancelling}>
+        <div className="agent-sync-progress mb-5 bg-background-paper border border-action-sky/20 rounded-card-lg p-5 animate-in fade-in" aria-busy={isScanning && !scanCancelling}>
           <div className="flex items-start justify-between gap-3 mb-4">
             <div className="flex items-center gap-3 min-w-0">
-              <div className="relative">
-                <Radar size={20} className={isScanning && !scanCancelling ? "text-action-sky animate-spin" : "text-text-ink/45"} />
-                {isScanning && !scanCancelling && <span className="absolute -top-0.5 -right-0.5 w-2 h-2 bg-action-sky rounded-full animate-ping" />}
-              </div>
+              <ScanSweep />
               <div className="min-w-0">
-                <div className="text-sm font-medium text-text-ink">{t(formatScanProgressTitleKey(scanProgress?.phase ?? "scan"))}</div>
-                <div className="text-xs text-text-ink/55 mt-0.5">{scanProgress ? formatScanProgress(scanProgress, t) : t("memory.scanProgressDescription")}</div>
+                <div className="text-sm font-medium text-text-ink" role="status" aria-live="polite">{sync.title}</div>
+                <div className="text-xs text-text-ink/55 mt-0.5">{sync.body}</div>
               </div>
             </div>
           </div>
           <div className="flex items-center gap-3">
-            <div className="h-2 bg-canvas-oat rounded-pill overflow-hidden flex-1 min-w-0">
+            <div role="progressbar" aria-label={sync.title} aria-valuetext={sync.body} aria-valuenow={sync.percent ?? undefined}
+              className="h-2 bg-canvas-oat rounded-pill overflow-hidden flex-1 min-w-0">
               <div
                 className={
-                  scanStopped
+                  scanStopped && hasDeterminateScanProgress
                     ? "h-full bg-action-sky/55 rounded-pill transition-all duration-300 ease-out"
                     : hasDeterminateScanProgress
                     ? "h-full bg-action-sky rounded-pill transition-all duration-300 ease-out"
                     : "agent-source-progress-fill--indeterminate h-full bg-action-sky rounded-pill"
                 }
-                style={scanStopped ? { width: `${scanPercent}%` } : hasDeterminateScanProgress ? { width: `${scanPercent}%` } : undefined}
+                key={[sync.step, scanTargetSourceId, hasDeterminateScanProgress].join("-")}
+                style={hasDeterminateScanProgress ? { width: scanPercent + "%" } : scanStopped ? { animationPlayState: "paused" } : undefined}
               />
             </div>
             <button
@@ -920,18 +958,36 @@ export function MemorySourcesContent(props: MemorySourcesContentProps = {}) {
               {t(scanCancelling ? "memory.scanCancelling" : "memory.scanStop")}
             </button>
           </div>
-          <div className="flex justify-between mt-2">
-            <span className="text-[10px] text-text-ink/45">{t(formatScanPhaseKey(scanProgress?.phase ?? "scan"))}</span>
-            <span className="text-[10px] text-text-ink/45">{formatScanProgressTail(scanProgress, hasDeterminateScanProgress, scanPercent, t)}</span>
+          <div className="flex justify-between items-start gap-2 mt-2 text-[10px] text-text-ink/45">
+            <span className="flex flex-wrap min-w-0">
+              {syncSteps.map((label, index) => (
+                <span key={label} className="whitespace-nowrap">
+                  {index > 0 && <span aria-hidden="true">{"\u00a0\u00a0→\u00a0\u00a0"}</span>}
+                  <span className={index + 1 === sync.step ? "text-action-sky font-medium" : index < sync.step ? "text-text-ink/70" : undefined}
+                    aria-current={index + 1 === sync.step ? "step" : undefined}>{t(label)}</span>
+                </span>
+              ))}
+            </span>
+            <span className="shrink-0 tabular-nums">{formatScanProgressTail(scanProgress, hasDeterminateScanProgress, scanPercent, t)}</span>
           </div>
         </div>
       )}
 
-      {!startup.blocked && state.agentSources.scanUnavailable && <Banner tone="danger">{
-        t(state.agentSources.scanUnavailable.code === "memory_scan_upgrade_required"
-          ? "memory.scanUpgradeRequired" : "memory.scanServiceUnavailable")
-      }</Banner>}
-      {!startup.blocked && state.agentSources.error && <Banner tone="danger">{state.agentSources.error}</Banner>}
+      {!startup.blocked && !memoryUnavailable && state.agentSources.scanUnavailable?.code === "memory_scan_upgrade_required" &&
+        <Banner tone="danger">{t("memory.scanUpgradeRequired")}</Banner>}
+      {!startup.blocked && !memoryUnavailable && state.agentSources.error && <Banner tone="danger">{state.agentSources.error}</Banner>}
+      {skillWarning && (
+        <div className="skill-sync-warning">
+          <Banner tone="warning" onDismiss={() => dispatch({ type: "agentSources/skillIssuesDismissed" })} dismissLabel={t("common.close")}>
+            {skillWarning}
+          </Banner>
+        </div>
+      )}
+      {result && !memoryUnavailable && !skillWarning && (
+        <Banner tone={result.tone} onDismiss={() => dispatch({ type: "agentSources/scanFeedbackDismissed" })} dismissLabel={t("common.close")}>
+          {result.lines.map((line, index) => <div key={index}>{line}</div>)}
+        </Banner>
+      )}
 
       <div data-tour-anchor={PRODUCT_TOUR_MEMORY_AGENTS_LIST_ANCHOR}>
       <div className="mb-3 flex flex-wrap items-end justify-between gap-3">
@@ -1786,115 +1842,17 @@ export function formatAgentSourceActionError(
   return error instanceof Error ? error.message : String(error);
 }
 
-/**
- * Formats the scan progress text.
- *
- * @param progress The backend scan progress.
- * @param t The translation function.
- * @returns Scan progress text to display to the user.
- */
-function formatScanProgress(progress: AgentSourceScanProgress, t: (key: MessageKey, values?: Record<string, string | number>) => string): string {
-  if (progress.sourceId === "all") {
-    if (progress.total <= 0) {
-      return t("memory.scanProgressGlobalIndeterminate", {
-        phase: t(formatScanPhaseKey(progress.phase)),
-        current: progress.current
-      });
-    }
-    return t("memory.scanProgressGlobal", {
-      phase: t(formatScanPhaseKey(progress.phase)),
-      current: progress.current,
-      total: progress.total
-    });
-  }
-
-  if (progress.total <= 0) {
-    return t("memory.scanProgressIndeterminate", {
-      phase: t(formatScanPhaseKey(progress.phase)),
-      source: progress.sourceId,
-      current: progress.current
-    });
-  }
-
-  return t("memory.scanProgress", {
-    phase: t(formatScanPhaseKey(progress.phase)),
-    current: progress.current,
-    total: progress.total,
-    source: progress.sourceId
-  });
-}
-
-/**
- * Formats the scan percentage.
- *
- * @param current The number processed in the current phase.
- * @param total The total for the current phase.
- * @returns An integer percentage between 0 and 100.
- */
-function formatScanPercent(current: number, total: number): number {
-  if (total <= 0) {
-    return 0;
-  }
-
-  return Math.max(0, Math.min(100, Math.round((current / total) * 100)));
-}
-
-/**
- * While the scan is running, shows phase progress; completion of the whole round closes the progress card via the scan completed event.
- *
- * @param current The number processed in the current phase.
- * @param total The total for the current phase.
- * @returns The percentage to show while running.
- */
-function formatActiveScanPercent(current: number, total: number): number {
-  return Math.min(99, formatScanPercent(current, total));
-}
-
 export function formatScanProgressTail(
-  progress: AgentSourceScanProgress | null,
+  _progress: AgentSourceScanProgress | null,
   hasDeterminateScanProgress: boolean,
   scanPercent: number,
-  t: (key: MessageKey, values?: Record<string, string | number>) => string
+  _t: (key: MessageKey, values?: Record<string, string | number>) => string
 ): string {
-  if (progress?.phase === "stopped") {
-    return "";
-  }
-
-  return hasDeterminateScanProgress ? `${scanPercent}%` : t("memory.scanIndeterminate");
+  return hasDeterminateScanProgress ? scanPercent + "%" : "";
 }
 
 export function resolveScanContinueSourceId(progress: AgentSourceScanProgress | null): string {
   return progress?.phase === "stopped" ? progress.requestedSourceId ?? progress.sourceId : "all";
-}
-
-/**
- * Maps a scan phase to a message key.
- *
- * @param phase The backend scan phase.
- * @returns The message key for the phase.
- */
-function formatScanPhaseKey(phase: AgentSourceScanProgress["phase"]): MessageKey {
-  const keyByPhase: Record<AgentSourceScanProgress["phase"], MessageKey> = {
-    scan: "memory.scanPhase.scan",
-    add: "memory.scanPhase.add",
-    summarize: "memory.scanPhase.summarize",
-    done: "memory.scanPhase.done",
-    stopped: "memory.scanPhase.stopped"
-  };
-
-  return keyByPhase[phase];
-}
-
-function formatScanProgressTitleKey(phase: AgentSourceScanProgress["phase"]): MessageKey {
-  const keyByPhase: Record<AgentSourceScanProgress["phase"], MessageKey> = {
-    scan: "memory.scanProgressTitle.scan",
-    add: "memory.scanProgressTitle.add",
-    summarize: "memory.scanProgressTitle.summarize",
-    done: "memory.scanProgressTitle.done",
-    stopped: "memory.scanProgressTitle.stopped"
-  };
-
-  return keyByPhase[phase];
 }
 
 /**

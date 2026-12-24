@@ -1,0 +1,109 @@
+.skill-sync-warning .banner {
+  align-items: center;
+  color: color-mix(in srgb, var(--color-icon-ember) 54%, var(--color-text-ink));
+}
+
+.skill-sync-warning .banner__body {
+  padding-top: 0;
+  white-space: normal;
+  overflow-wrap: anywhere;
+}
+
+.skill-sync-warning .banner__dismiss {
+  margin-block: 0;
+}
+
+.agent-sync-progress {
+  overflow-wrap: anywhere;
+}
+
+.agent-sync-progress .mm-sweep {
+  --mm-period: 2.8s;
+  --mm-line-color: light-dark(#38af9a, #86e3ce);
+  position: relative;
+  flex: none;
+  width: 20px;
+  height: 20px;
+  color: var(--color-action-sky);
+}
+
+.mm-sweep svg {
+  display: block;
+  width: 100%;
+  height: 100%;
+  overflow: visible;
+}
+
+.mm-sweep .mm-window {
+  position: absolute;
+  inset: 12% 16%;
+  overflow: hidden;
+  border-radius: 16%;
+}
+
+.mm-sweep .mm-line {
+  position: absolute;
+  left: 3%;
+  width: 94%;
+  height: 11.5%;
+  top: 44.25%;
+  border-radius: 99px;
+  background: var(--mm-line-color);
+  animation: agentSourceSweep var(--mm-period) cubic-bezier(.42, 0, .58, 1) infinite;
+}
+
+/* The two gradients alternate so the glow trails the line in either direction. */
+.mm-sweep .mm-line::before,
+.mm-sweep .mm-line::after {
+  content: "";
+  position: absolute;
+  left: 0;
+  right: 0;
+  height: 380%;
+  bottom: 50%;
+  background: linear-gradient(to top, color-mix(in srgb, currentColor 31%, transparent), transparent);
+  animation: agentSourceWake var(--mm-period) ease-in-out infinite;
+}
+
+.mm-sweep .mm-line::after {
+  bottom: auto;
+  top: 50%;
+  transform: rotate(180deg);
+  animation-direction: reverse;
+}
+
+.mm-sweep .mm-line,
+.mm-sweep .mm-line::before,
+.mm-sweep .mm-line::after {
+  animation-delay: calc(var(--mm-period) * -.25);
+}
+
+@keyframes agentSourceSweep {
+  0%, 100% { transform: translateY(-236%); }
+  50% { transform: translateY(236%); }
+}
+
+@keyframes agentSourceWake {
+  0%, 50%, 65%, 85%, 100% { opacity: 0; }
+  17%, 32% { opacity: 1; }
+}
+
+.agent-sync-progress[aria-busy="false"] .mm-sweep {
+  color: light-dark(#778683, #a0b4ae);
+  --mm-line-color: currentColor;
+  opacity: .72;
+}
+
+.agent-sync-progress[aria-busy="false"] .mm-line,
+.agent-sync-progress[aria-busy="false"] .mm-line::before,
+.agent-sync-progress[aria-busy="false"] .mm-line::after {
+  animation-play-state: paused;
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .mm-sweep .mm-line,
+  .mm-sweep .mm-line::before,
+  .mm-sweep .mm-line::after {
+    animation: none;
+  }
+}

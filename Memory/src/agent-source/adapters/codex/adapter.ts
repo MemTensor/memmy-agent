@@ -31,6 +31,7 @@ export function createCodexSourceAdapter(deps: CreateCodexSourceAdapterDeps = {}
 
   return {
     descriptor,
+    scanDirectories: [sessionsRoot],
 
     async detect() {
       try {

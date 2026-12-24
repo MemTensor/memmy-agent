@@ -4,6 +4,7 @@ import { trackAgentSourceScanOutcome } from "../analytics/memory-ui-analytics.js
 import { clearMemoryPanelCache } from "../pages/memory/memory-panel-cache.js";
 import { formatScanCompletedError } from "../pages/agent-source-scan-error.js";
 import type { useTranslation } from "../i18n/use-translation.js";
+import { failedConversationSources } from "../state/skill-sync-issues.js";
 import type { AgentSourcesState } from "../state/app-reducer.js";
 import { appActions, AGENT_SOURCE_SCAN_COMPLETION_FEEDBACK_MS, type AppAction } from "../state/app-actions.js";
 
@@ -30,7 +31,8 @@ export function useScanCompletions(enabled: boolean, state: AgentSourcesState,
       trackAgentSourceScanOutcome({ ...completion, succeeded: completion.succeeded ?? true });
       clearMemoryPanelCache();
       const stamp = state.scanStamp;
-      if (completion.succeeded === false && (!stamp?.jobId || agentSourceScanExecutionKey({ ...stamp, jobId: stamp.jobId }) === key)) {
+      const current = !stamp?.jobId || agentSourceScanExecutionKey({ ...stamp, jobId: stamp.jobId }) === key;
+      if (current && failedConversationSources(completion).size) {
         const error = completion.results ? formatScanCompletedError(completion.results, state.items, translate) : null;
         dispatch(appActions.agentSourcesFailed(error ?? translate("memory.scanFailed")));
       }

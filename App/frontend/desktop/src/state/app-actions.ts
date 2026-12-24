@@ -48,6 +48,7 @@ export interface AgentSourceScanProgress extends importScanStamp {
   attemptStartedAt?: string;
   sourceId: string;
   phase: ScanPhase;
+  pausedPhase?: ScanPhase;
   current: number;
   total: number;
   message?: string;
@@ -113,7 +114,7 @@ export type AppAction =
   | { type: "agentSources/loading" }
   | { type: "agentSources/refreshRequested" }
   | { type: "agentSources/loaded"; sources: AgentSourceView[]; request: { generation: number; revision: number } }
-  | { type: "agentSources/backgroundScanStatus"; status: AgentSourceScanStatusResponse; generation: number; requestGeneration: number }
+  | { type: "agentSources/backgroundScanStatus"; status: AgentSourceScanStatusResponse | null; at: number; generation: number; requestGeneration: number }
   | { type: "agentSources/manualAdded"; source: AgentSourceView; generation: number }
   | { type: "agentSources/error"; message: string }
   | { type: "agentSources/scanAvailability"; unavailable: AgentSourceScanUnavailable | null }
@@ -130,6 +131,9 @@ export type AppAction =
   | { type: "agentSources/scanCancelRequested"; jobId: string }
   | { type: "agentSources/scanCancelFailed"; message: string }
   | { type: "agentSources/scanCompleted"; scan?: AgentSourceScanFinished }
+  | { type: "agentSources/scanFeedbackDismissed" }
+  | { type: "agentSources/skillIssuesDismissed" }
+  | { type: "agentSources/sourceRemoved"; sourceId: string }
   | { type: "agentSources/scanCompletionExpired"; jobId: string; attemptId?: string }
   | { type: "scanPreferences/updated"; preferences: Partial<ScanPreferences> }
   | { type: "preferredMode/updated"; preferredMode: PreferredMode }
@@ -231,8 +235,8 @@ export const appActions = {
     return { type: "agentSources/loaded", sources, request };
   },
 
-  backgroundScanStatus(status: AgentSourceScanStatusResponse, generation: number, requestGeneration: number): AppAction {
-    return { type: "agentSources/backgroundScanStatus", status, generation, requestGeneration };
+  backgroundScanStatus(status: AgentSourceScanStatusResponse | null, generation: number, requestGeneration: number): AppAction {
+    return { type: "agentSources/backgroundScanStatus", status, generation, requestGeneration, at: Date.now() };
   },
 
   agentSourceManualAdded(source: AgentSourceView, generation: number): AppAction {
