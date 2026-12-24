@@ -14,9 +14,9 @@
 
 <table>
   <tr>
-    <td width="33%" align="center"><a href="docs/sidedive-demos.md#codex"><img src="docs/media/sidedive/codex-zh.png" alt="播放 Codex 演示" width="100%"><br>Codex</a></td>
-    <td width="33%" align="center"><a href="docs/sidedive-demos.md#千问-omni--qwen-omni"><img src="docs/media/sidedive/omni-zh.png" alt="播放 千问 Omni 演示" width="100%"><br>千问 Omni</a></td>
-    <td width="33%" align="center"><a href="docs/sidedive-demos.md#memmy-云服务--memmy-cloud"><img src="docs/media/sidedive/memmy-cloud-zh.png" alt="播放 Memmy 云服务 演示" width="100%"><br>Memmy 云服务</a></td>
+    <td width="33%" align="center"><a href="docs/sidedive-demos/codex.md"><img src="docs/media/sidedive/codex-zh.png" alt="播放 Codex 演示" width="100%"><br>Codex</a></td>
+    <td width="33%" align="center"><a href="docs/sidedive-demos/omni.md"><img src="docs/media/sidedive/omni-zh.png" alt="播放 千问 Omni 演示" width="100%"><br>千问 Omni</a></td>
+    <td width="33%" align="center"><a href="docs/sidedive-demos/memmy-cloud.md"><img src="docs/media/sidedive/memmy-cloud-zh.png" alt="播放 Memmy 云服务 演示" width="100%"><br>Memmy 云服务</a></td>
   </tr>
 </table>
 

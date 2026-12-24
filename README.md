@@ -14,9 +14,9 @@ Watch SideDive create slides in PowerPoint with three different services. **Each
 
 <table>
   <tr>
-    <td width="33%" align="center"><a href="docs/sidedive-demos.md#codex"><img src="docs/media/sidedive/codex-en.png" alt="Play the Codex demo" width="100%"><br>Codex</a></td>
-    <td width="33%" align="center"><a href="docs/sidedive-demos.md#千问-omni--qwen-omni"><img src="docs/media/sidedive/omni-en.png" alt="Play the Qwen Omni demo" width="100%"><br>Qwen Omni</a></td>
-    <td width="33%" align="center"><a href="docs/sidedive-demos.md#memmy-云服务--memmy-cloud"><img src="docs/media/sidedive/memmy-cloud-en.png" alt="Play the Memmy Cloud demo" width="100%"><br>Memmy Cloud</a></td>
+    <td width="33%" align="center"><a href="docs/sidedive-demos/codex.md"><img src="docs/media/sidedive/codex-en.png" alt="Play the Codex demo" width="100%"><br>Codex</a></td>
+    <td width="33%" align="center"><a href="docs/sidedive-demos/omni.md"><img src="docs/media/sidedive/omni-en.png" alt="Play the Qwen Omni demo" width="100%"><br>Qwen Omni</a></td>
+    <td width="33%" align="center"><a href="docs/sidedive-demos/memmy-cloud.md"><img src="docs/media/sidedive/memmy-cloud-en.png" alt="Play the Memmy Cloud demo" width="100%"><br>Memmy Cloud</a></td>
   </tr>
 </table>
 
