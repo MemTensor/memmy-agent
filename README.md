@@ -8,6 +8,18 @@ What struck us when we first tried ChatGPT’s Sky Dive was how naturally we cou
 
 We built SideDive so you can work that way with a model you already use.
 
+## <img src="docs/media/sidedive/chapter-demo.svg" width="30" align="absmiddle" alt=""> See SideDive in action
+
+Watch SideDive create slides in PowerPoint with three different services. **Each task runs in real time, without cuts or speed changes.**
+
+<table>
+  <tr>
+    <td width="33%" align="center"><a href="docs/sidedive-demos.md#codex"><img src="docs/media/sidedive/codex-en.png" alt="Play the Codex demo" width="100%"><br>Codex</a></td>
+    <td width="33%" align="center"><a href="docs/sidedive-demos.md#千问-omni--qwen-omni"><img src="docs/media/sidedive/omni-en.png" alt="Play the Qwen Omni demo" width="100%"><br>Qwen Omni</a></td>
+    <td width="33%" align="center"><a href="docs/sidedive-demos.md#memmy-云服务--memmy-cloud"><img src="docs/media/sidedive/memmy-cloud-en.png" alt="Play the Memmy Cloud demo" width="100%"><br>Memmy Cloud</a></td>
+  </tr>
+</table>
+
 ## <img src="docs/media/sidedive/chapter-why.svg" width="30" align="absmiddle" alt=""> Why we opened the source
 
 Some people can’t use OpenAI services where they live. Others prefer a different provider because of cost or because they need to choose who can process audio and screen images from work.

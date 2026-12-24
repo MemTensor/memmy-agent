@@ -8,6 +8,18 @@
 
 我们做 SideDive，是希望你用自己熟悉的模型，也能这样和 AI 一起工作。
 
+## <img src="docs/media/sidedive/chapter-demo.svg" width="30" align="absmiddle" alt=""> 操作演示
+
+以下是 SideDive 接入不同模型服务后的实际操作录屏。**操作过程无剪辑、无加速。**
+
+<table>
+  <tr>
+    <td width="33%" align="center"><a href="docs/sidedive-demos.md#codex"><img src="docs/media/sidedive/codex-zh.png" alt="播放 Codex 演示" width="100%"><br>Codex</a></td>
+    <td width="33%" align="center"><a href="docs/sidedive-demos.md#千问-omni--qwen-omni"><img src="docs/media/sidedive/omni-zh.png" alt="播放 千问 Omni 演示" width="100%"><br>千问 Omni</a></td>
+    <td width="33%" align="center"><a href="docs/sidedive-demos.md#memmy-云服务--memmy-cloud"><img src="docs/media/sidedive/memmy-cloud-zh.png" alt="播放 Memmy 云服务 演示" width="100%"><br>Memmy 云服务</a></td>
+  </tr>
+</table>
+
 ## <img src="docs/media/sidedive/chapter-why.svg" width="30" align="absmiddle" alt=""> 为什么开源 SideDive
 
 并非每个人都能使用或愿意使用 OpenAI 的服务。除了所在地区和使用成本，大家也会考虑数据安全，尤其是工作中的语音和屏幕画面可以交给谁处理。
