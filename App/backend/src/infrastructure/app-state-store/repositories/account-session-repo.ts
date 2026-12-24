@@ -156,13 +156,6 @@ export function createAccountSessionRepository(db: DatabaseSync, secretStore: Se
       const isNewUser = input.isNewUser ?? (!previous?.user_id || previous.user_id !== input.profile.userId);
       const now = new Date().toISOString();
       const registeredAt = resolveRegisteredAt(previous, input.profile, now);
-      const rawProfile = buildPersistedRawProfile(
-        previous,
-        input.rawProfileMode === "merge" && previous?.user_id === input.profile.userId
-          ? { ...parseRawProfile(previous.raw_profile_json ?? "{}"), ...input.profile.rawProfile }
-          : input.profile.rawProfile,
-        input.authChannel
-      );
 
       db.prepare(
         `INSERT INTO cloud_accounts (
@@ -207,7 +200,13 @@ export function createAccountSessionRepository(db: DatabaseSync, secretStore: Se
         toNullableInteger(input.profile.hasFinishedGuide),
         input.profile.region,
         registeredAt,
-        JSON.stringify(rawProfile),
+        JSON.stringify(buildPersistedRawProfile(
+          previous,
+          input.rawProfileMode === "merge" && previous?.user_id === input.profile.userId
+            ? { ...parseRawProfile(previous.raw_profile_json ?? "{}"), ...input.profile.rawProfile }
+            : input.profile.rawProfile,
+          input.authChannel
+        )),
         previous?.cloud_uuid_ref ?? null,
         now,
         now,
@@ -245,6 +244,10 @@ export function createAccountSessionRepository(db: DatabaseSync, secretStore: Se
       }
       setActiveAccountUuid(db, accountUuid);
 
+      const userName = input.rawProfileMode === "merge" && previous?.user_id === input.profile.userId
+        && !Object.hasOwn(input.profile.rawProfile, "userName")
+        ? parseRawProfile(previous.raw_profile_json ?? "{}")?.userName
+        : input.profile.rawProfile.userName;
       return AccountSessionViewSchema.parse({
         authenticated: true,
         isNewUser,
@@ -254,7 +257,7 @@ export function createAccountSessionRepository(db: DatabaseSync, secretStore: Se
           email: input.profile.email,
           phoneNumber: input.profile.phoneNumber,
           nickname: input.profile.nickname,
-          hasCloudNickname: Boolean(readRawProfileString(rawProfile.userName)),
+          hasCloudNickname: Boolean(readRawProfileString(userName)),
           avatarUrl: input.profile.avatarUrl,
           planType: input.profile.planType,
           hasFinishedGuide: input.profile.hasFinishedGuide,
