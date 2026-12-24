@@ -1,6 +1,6 @@
 import { mkdir } from "node:fs/promises";
 import { rmSync } from "node:fs";
-import { dirname } from "node:path";
+import { dirname, isAbsolute } from "node:path";
 import Database from "better-sqlite3";
 import { cachedStatement } from "../storage/cached-statement.js";
 import { hasStagedSourceTurn, sourceTurnFromMessages } from "@memmy/agent-source-core";
@@ -30,6 +30,8 @@ export interface MemoryAgentSourceScanStore extends ScanStore { readonly path: s
   resolveItem(sourceId: string, conversationId: string, itemKey: string): void;
   /** Skills are re-read in full by every scan, so their earlier errors are cleared first. */
   resolveSkillErrors(sourceId: string): void;
+  /** End a confirmed missing source's directory retry without advancing its sync progress. */
+  retireMissingSource(sourceId: string, dataPath: string): void;
   /** Unresolved errors of conversations, leaving out skill import errors. */
   conversationErrorCount(sourceId: string): number;
   saveResult(result: ScanStoredResult & { itemKey?: string }): void;
@@ -125,6 +127,29 @@ export async function openMemoryAgentSourceScanStore(path: string, job: MemorySc
     resolveSkillErrors(sourceId) {
       cachedStatement(db, `UPDATE scan_results SET active=0 WHERE source_id=? AND active=1 AND ${SKILL_RESULT}`).run(sourceId);
     },
+    retireMissingSource: db.transaction((sourceId: string, dataPath: string) => {
+      if (!isAbsolute(dataPath)) return;
+      const staged = cachedStatement(db, "SELECT 1 FROM staged_messages WHERE job_id=? AND source_id=? LIMIT 1");
+      if (staged.get(job.jobId, sourceId)) return;
+
+      // The reader also saves file, parsing and other failures. Match the exact
+      // directory operation in the stored Node error, including its target.
+      const errors = db.prepare<[string], { conversation_id: string; item_key: string; error: string }>(
+        `SELECT conversation_id, item_key, error FROM scan_results
+         WHERE source_id=? AND active=1 AND error IS NOT NULL`);
+      let found = false;
+      for (const row of errors.iterate(sourceId)) {
+        if (row.conversation_id !== "scan" || row.item_key !== "reader") return;
+        const directory = /^E[A-Z0-9_]+: [^,\r\n]+, (?:scandir|opendir) (['"])(.+)\1$/u.exec(row.error)?.[2];
+        if (directory !== dataPath) return;
+        found = true;
+      }
+      if (!found) return;
+
+      store.resolveItem(sourceId, "scan", "reader");
+      cachedStatement(db, `UPDATE scan_source_state SET phase='done', error=NULL, error_count=0,
+        result_count=?, updated_at=? WHERE source_id=?`).run(store.resultCount(sourceId), new Date().toISOString(), sourceId);
+    }),
     conversationErrorCount(sourceId) {
       return (db.prepare(`SELECT COUNT(*) AS count FROM scan_results WHERE source_id=? AND error IS NOT NULL AND active=1 AND NOT ${SKILL_RESULT}`).get(sourceId) as { count: number }).count;
     },

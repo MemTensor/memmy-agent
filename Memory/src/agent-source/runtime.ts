@@ -13,7 +13,7 @@ import { mkdir, readFile, readdir, rename, rm, stat, writeFile } from "node:fs/p
 import { once } from "node:events";
 import { homedir } from "node:os";
 import { performance } from "node:perf_hooks";
-import { basename, dirname, join } from "node:path";
+import { basename, dirname, isAbsolute, join } from "node:path";
 import Database from "better-sqlite3";
 import { loadMemmyConfig } from "../config/index.js";
 import { createMemoryLogger, memoryErrorFields } from "../logging/logger.js";
@@ -495,7 +495,7 @@ export function createAgentSourceExecutor(options: CreateAgentSourceExecutorOpti
             const reason = isBusy(error) ? "busy" : "write";
             jobStore.saveResult({ sourceId, conversationId: "skills", error: reason });
             return {
-              rootExists: false,
+              rootStatus: "unknown" as const,
               written: 0,
               errorCount: 1,
               memoryIdCount: 0,
@@ -676,7 +676,12 @@ export function createAgentSourceExecutor(options: CreateAgentSourceExecutorOpti
           showProgress({ sourceId: request.sourceId, phase: "finalizing", current: 0, total: 0 });
         // The full registry includes Agents with neither a root nor any data. Reconcile
         // their missing installations as before, but do not count them as synced Agents.
-        if (request.sourceId === "all" && !skillResult.rootExists && !skillResult.errorCount) continue;
+        if (request.sourceId === "all" && skillResult.rootStatus !== "present" && !skillResult.errorCount) {
+          if (reusedFailedJob && skillResult.rootStatus === "missing") {
+            store.retireMissingSource(sourceId, adapter.descriptor.dataPath);
+          }
+          continue;
+        }
         const summary = store.resultSummary(sourceId);
         setScan({
           ...scan,
@@ -705,8 +710,8 @@ export function createAgentSourceExecutor(options: CreateAgentSourceExecutorOpti
       // A source disappearing between attempts must not erase its unresolved failures.
       for (const sourceId of store.unresolvedSourceIds()) {
         if (scan.results?.some((result) => result.sourceId === sourceId)) continue;
-        // Skill-only sources were just imported again and reported their current errors.
-        if (skillOnly.some((adapter) => adapter.descriptor.sourceId === sourceId)) continue;
+        // A failed job may still have unreported errors even without a saved source phase.
+        if (!reusedFailedJob && skillOnly.some((adapter) => adapter.descriptor.sourceId === sourceId)) continue;
         const summary = store.resultSummary(sourceId);
         const errors = store.errorDetails(sourceId);
         failureCount += summary.errors;
@@ -2253,7 +2258,7 @@ async function ingestAgentSkills(
   store.resolveSkillErrors(sourceId);
   const root = resolveAgentSkillRoot(sourceId);
   if (!root)
-    return { rootExists: false, written: 0, memoryIdCount: 0, errorCount: 0, errors: [] as string[], skills: stats };
+    return { rootStatus: "unknown" as const, written: 0, memoryIdCount: 0, errorCount: 0, errors: [] as string[], skills: stats };
   // An empty inventory can still wait on reconciliation of previously installed skills.
   onProgress?.({ sourceId, phase: "finding_skills", current: 0, total: 0 });
   const errors: string[] = [];
@@ -2270,13 +2275,15 @@ async function ingestAgentSkills(
     }
   };
 
-  let rootExists = false;
+  let rootStatus: "present" | "missing" | "unknown" = "unknown";
   let rootComplete = true;
   try {
-    rootExists = (await stat(root)).isDirectory();
+    if ((await stat(root)).isDirectory()) rootStatus = "present";
   } catch (error) {
-    const missing = error instanceof Error && "code" in error && (error.code === "ENOENT" || error.code === "ENOTDIR");
-    if (!missing) {
+    const code = isNodeError(error) ? error.code : undefined;
+    if (code === "ENOENT") {
+      if (isAbsolute(root)) rootStatus = "missing";
+    } else if (code !== "ENOTDIR") {
       rootComplete = false;
       reportScanErrors([{ path: root, reason: error instanceof Error ? error.message : String(error) }]);
     }
@@ -2292,7 +2299,7 @@ async function ingestAgentSkills(
       onProgress?.({ sourceId, phase: "finding_skills", current: discovered, total: 0 });
   };
   const inventories: Array<{ prefix: string; inventory: AgentSkillInventory }> = [];
-  if (rootExists) {
+  if (rootStatus === "present") {
     inventories.push({
       prefix: "",
       inventory: await readAgentSkillInventory(join(root, "skills"), { checkpoint, onItem: observe("") })
@@ -2345,7 +2352,7 @@ async function ingestAgentSkills(
       });
     }
   }
-  const plugins = !rootExists
+  const plugins = rootStatus !== "present"
     ? { complete: rootComplete, items: [], errors: [] }
     : sourceId === "claude_code"
       ? await readClaudeCodePluginSkills(root, { checkpoint })
@@ -2482,7 +2489,7 @@ async function ingestAgentSkills(
     }
   }
   if (result.skills.some((item) => item.outcome === "created" || item.outcome === "updated")) scheduleWorker?.();
-  return { rootExists, written, memoryIdCount, errorCount, errors, skills: stats };
+  return { rootStatus, written, memoryIdCount, errorCount, errors, skills: stats };
 }
 
 /** The user removed this Agent's connection; its skills stop being shared. */
