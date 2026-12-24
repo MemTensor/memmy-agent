@@ -1,20 +1,61 @@
-# Memmy SideDive 2.0 Experimental
+<p align="center"><img src="docs/media/sidedive/sidedive-en.png" width="1120" alt="SideDive · Memmy 2.0 Experimental · macOS 14 or later"></p>
 
-**English** · [简体中文](https://github.com/MemTensor/memmy-agent/blob/sidedive-experimental/README.zh-CN.md)　|　[Run from source](#run-from-source) · [Models and costs](#models-and-costs) · [Mac developer guide](docs/sidedive-mac.en.md)
+<p align="center"><strong>English</strong> · <a href="README.zh-CN.md">简体中文</a> · <a href="#start">Quick start</a> · <a href="docs/sidedive-mac.en.md">Developer guide</a> · <a href="#how-to-contribute">Contribute</a> · <a href="https://x.com/MemTensor">X</a></p>
 
-Tell Memmy what you want to do on your Mac. SideDive can point out a field, click it and type for you. Speak or type while it works to add a detail, change your mind or take over.
+**SideDive is an open-source experiment in Memmy. Tell an AI what you want to do on your Mac, by voice or in writing.**
 
-![SideDive highlights the meeting time, moves it to 2:30, changes it to 3 and stops before sending the invitation](docs/media/sidedive/voice-en.gif)
+What struck us when we first tried ChatGPT’s Sky Dive was how naturally we could talk while it worked. You look at the screen, tell it what you want, and it gets started. If you change your mind halfway through, you can interrupt. It knows how far it got and can pick up from there.
 
-*Scripted example with a sample calendar and the SideDive panel. No live model was used.*
+We built SideDive so you can work that way with a model you already use.
 
-> **Experimental branch · macOS 14 or later · Apple silicon recommended**
->
-> [`sidedive-experimental`](https://github.com/MemTensor/memmy-agent/tree/sidedive-experimental) is available as source code. The internal build number is `2.0.0`. There is no installer for this branch. For the regular Memmy app, see [main](https://github.com/MemTensor/memmy-agent/tree/main).
+## <img src="docs/media/sidedive/chapter-why.svg" width="30" align="absmiddle" alt=""> Why we opened the source
 
-## Run from source
+Some people can’t use OpenAI services where they live. Others prefer a different provider because of cost or because they need to choose who can process audio and screen images from work.
 
-Install Node.js 22 or later, npm and the Xcode Command Line Tools with Swift 6.1 or later. The first run downloads dependencies and compiles the native Mac helper.
+**We believe that as models improve, other models will be able to match or surpass the experience Sky Dive offers today.**
+
+During development we connected SideDive to the Codex real-time service. We used Sky Dive as a reference for three things we could observe on a Mac. How quickly does the first action happen? Does it hit the intended target? Can it keep a task on track across several steps?
+
+We want to make it easier to connect more models. Developers can reuse the Mac tools for capturing screens, locating windows and controlling the keyboard and mouse. A fix to those tools can help every model that uses them. As models get better at understanding instructions and reading screens, the same tools can take on more complex tasks.
+
+<a name="models"></a>
+
+## <img src="docs/media/sidedive/chapter-models.svg" width="30" align="absmiddle" alt=""> Choosing a model
+
+**If your account has access to the Codex real-time service, we suggest starting with Local Codex.**
+
+There are four ways to connect and two ways to process voice and screen input.
+
+### Real-time multimodal models
+
+**Local Codex** uses the Codex sign-in and quota on this Mac. The model runs on OpenAI’s servers, where it processes audio and screen images. SideDive carries out the clicks, drags and keystrokes on your Mac.
+
+**Qwen Omni** is available through Alibaba Cloud Model Studio. We chose [Qwen3.8-Omni-Flash-Realtime](https://help.aliyun.com/zh/model-studio/qwen3-8-omni-flash-realtime) because it can receive audio and screen images throughout a session, handle interruptions and call tools. If you change your instructions, the model can use the new request and the latest screen to decide what to do next.
+
+### Speech recognition and a vision model
+
+**Memmy Cloud** comes with real-time speech recognition and a model that understands text and images. Sign in with a Memmy account that has credits available.
+
+**Your own model** lets you choose speech recognition and vision services separately. The “OpenAI compatible” option describes the API format. Other providers can implement that format too.
+
+### Models and costs
+
+| Option | What you need | Usage |
+| --- | --- | --- |
+| Local Codex | Install Codex, sign in, then select **Use local Codex quota** to check for an `sd-fast` connection. | Counts against your Codex quota. The check itself may use quota. |
+| Qwen Omni | Choose **Qwen Omni Realtime** under **Use my own model**. Enter the model ID, workspace endpoint and an API key for the same region. | Your provider bills you directly. |
+| Memmy Cloud | Choose **Use Memmy Cloud** and sign in with credits available. | Uses Memmy credits. |
+| Your own model | Choose **Use my own model** → **OpenAI compatible**. Configure a streaming model with image input and a real-time speech service. You can reuse compatible speech settings. | The two services are billed separately. |
+
+[Model and speech setup](docs/sidedive-mac.en.md#models-and-speech) · [How screens, speech and memory are handled](docs/sidedive-mac.en.md#data-and-cleanup)
+
+<a name="start"></a>
+
+## <img src="docs/media/sidedive/chapter-start.svg" width="30" align="absmiddle" alt=""> Quick start
+
+### Run from source
+
+The [experimental branch](https://github.com/MemTensor/memmy-agent/tree/sidedive-experimental) contains the source. You need Node.js 22 or later, npm and Xcode Command Line Tools with Swift 6.1 or later.
 
 ```bash
 git clone --single-branch --branch sidedive-experimental https://github.com/MemTensor/memmy-agent.git memmy-sidedive
@@ -25,43 +66,78 @@ npm ci --prefix App/memmy-agent
 node scripts/internal/mac/side-dive-local.mjs --build
 ```
 
-Source builds default to the **international edition**. Sign in with an email address or configure your own model. On subsequent runs, double-click **启动 Memmy SideDive.command** in the checkout. The development app uses a separate data directory.
+Memmy opens when the build finishes. For subsequent runs, double-click **启动 Memmy SideDive.command** in the project root.
 
-If your checkout is set to the China edition, sign out and quit the development app before switching. Set `MEMMY_APP_EDITION=intl` in the root `.env` and rerun the last command. See the [development guide](docs/sidedive-mac.en.md) for other options.
+[First launch](docs/sidedive-mac.en.md#first-launch) · [Permissions and stopping](docs/sidedive-mac.en.md#permissions-and-stopping) · [Troubleshooting](docs/sidedive-mac.en.md#troubleshooting)
 
-### Try it in a blank document
+### First use
 
-1. Complete Memmy setup by signing in or configuring your own model. Open **SideDive** in the sidebar and choose a model for SideDive. You still need to enter the main app if you already use Codex.
-2. Review the requests for Screen Recording, device control and microphone access. You can leave Computer History off. Select **Open SideDive**.
-3. In a blank document, say “Type ‘Meet on Friday at two’ and leave the cursor there.” Then say “Actually, change it to three.” Check the text in the document. Use sample data for your first task.
+1. Sign in with email or configure your own model. After setup, open **SideDive** in the sidebar and [choose a service](#models) for computer control.
+2. Follow the prompts for Screen Recording, device control and microphone access. Restart Memmy if macOS asks. Return to SideDive, recheck any outstanding permissions and open SideDive.
 
-![SideDive in the Memmy sidebar and the settings for keyboard shortcut, speed and model](docs/media/sidedive/settings-en.png)
+<details>
+<summary>Permissions and SideDive settings</summary>
 
-Press **⌥ Space** to open the panel, **⌘ D** to switch between speech and text, and **Esc twice** to stop a task. Stopping does not undo clicks or edits the app has already received. Close the panel or quit Memmy when you finish.
+![Permission checks before opening SideDive](docs/media/sidedive/permissions-en.png)
 
-## Models and costs
+*Figure 1. Each row shows the current status and a way to open the corresponding system setting.*
 
-![SideDive model chooser with Local Codex, Qwen Omni, and Memmy Cloud or your own model](docs/media/sidedive/models-en.png)
+![SideDive in Memmy and the settings page](docs/media/sidedive/settings-en.png)
 
-| Option | What you need | Processing and usage |
-| --- | --- | --- |
-| Local Codex | A signed-in Codex installation with access to `sd-fast` realtime sessions | Memmy uses your local sign-in to connect to OpenAI. Your account quota applies, including possible usage during connection checks. |
-| Qwen Omni | A realtime model ID, endpoint and API key under **Use my own model** | The same provider handles screen images and speech. Its rates apply. |
-| Memmy Cloud | A signed-in Memmy account with credits | Memmy provides the task model and speech service. Usage consumes Memmy credits. |
-| Your own compatible model | A model supporting images and streaming Chat Completions, plus a compatible realtime transcription service | The speech service receives the audio. The model receives text and relevant screen images. Each provider may charge separately. |
+*Figure 2. Adjust the shortcut, operating speed and panel position in SideDive settings.*
 
-Speed, speech recognition and control accuracy vary. If the connection fails, SideDive asks you to check the selected service. It will not switch providers during a task. Codex is installed separately. Access depends on your account and client version.
+</details>
 
-## Screens, speech and memory
+Press **⌥ Space** to open the floating panel. Speak or type your request. Ask SideDive to point out a target or act on it. **⌘ D** switches input methods. Press **Esc twice** to stop the current task. Closing the panel ends the session.
 
-Actions run on your Mac. The selected services can receive screen images, instructions, audio or transcripts for the task. Close windows containing passwords, customer information or private messages, including those on other displays.
+## <img src="docs/media/sidedive/chapter-architecture.svg" width="30" align="absmiddle" alt=""> How SideDive works
 
-Memmy can save task text, summaries and preferences locally. Memory processing and retrieval can use configured remote services. Relevant excerpts may reach the selected model. Closing the panel leaves saved memories in place. See [data and cleanup](docs/sidedive-mac.en.md#data-and-cleanup).
+All models use the same set of Mac tools. The session manager tracks progress, calls native components and sends the results back to the model. To add a model, start at the adapter. It formats the instructions and screen images for the provider and turns responses into actions SideDive can perform.
 
-## Development and feedback
+![Session manager, native Mac tools, model adapters and Memmy memory](docs/media/sidedive/architecture-sketch-en.svg)
 
-With several displays, check which window received the input. After a connection loss, you may have to repeat part of an instruction. A model can miss details or click the wrong control. Review recipients and content before sending or submitting anything.
+*Figure 3. A task uses one of the two routes at the bottom. Dashed arrows show task summaries going into memory and relevant preferences coming back.*
 
-- The [Mac developer guide](docs/sidedive-mac.en.md) covers permissions, source files, checks and troubleshooting.
-- To [report an issue](https://github.com/MemTensor/memmy-agent/issues), include `SideDive`, the commit, macOS version, model, steps and observed result. Omit keys, sign-in files, raw recordings and logs with private data.
-- [MIT license](LICENSE) · [Native helper attribution and license](App/native-computer-use/LICENSE.upstream). Thanks to [open-codex-computer-use](https://github.com/iFurySt/open-codex-computer-use), [OpenClaw](https://github.com/openclaw/openclaw), [hermes-agent](https://github.com/NousResearch/hermes-agent), [nanobot](https://github.com/HKUDS/nanobot) and [all contributors](https://github.com/MemTensor/memmy-agent/graphs/contributors).
+### Matching speech to the screen
+
+SideDive can capture screen images as you speak so that the model can identify what you mean. Scrolling or moving a window can shift the target, so the Mac client checks the window and coordinates before clicking.
+
+### Changing instructions mid-task
+
+You can add instructions while SideDive is working. It sends your latest request, the original task and recent action results to the model so it can decide what is done, what to change and when to stop.
+
+### Memmy memory
+
+You can tell SideDive which date format you prefer in spreadsheets. Under the same account, a later session can use that preference even if you switch models. You can ask for a different format for a specific task.
+
+After a task, SideDive can add text instructions or a summary of a spoken request to Memmy memory. At the start of a new task it looks up relevant preferences. Memory is stored locally. Processing and retrieval may use remote models.
+
+## <img src="docs/media/sidedive/chapter-contribute.svg" width="30" align="absmiddle" alt=""> Improving SideDive together
+
+Tell us in [Discussions](https://github.com/MemTensor/memmy-agent/discussions) which model you want to use, in which app, and what you want it to do.
+
+If you have tried SideDive, tell us where it worked and where you had to take over. That helps us decide what to improve next.
+
+| Area | What we want to improve |
+| --- | --- |
+| **Responsiveness** | Reduce the delay from the end of a spoken request to the first action and the pauses between steps. |
+| **Accuracy** | Hit the right control when targets are close together, even after a window moves or changes displays. |
+| **Continuity** | Continue without repeating work when instructions change, you switch apps or the connection drops. |
+
+### How to contribute
+
+[Find a first task](docs/sidedive-contributing.md) · [Report template and privacy](docs/sidedive-contributing.md#report-a-problem) · [Verify a change](docs/sidedive-contributing.md#verify-a-change)
+
+- **Report a problem** in [Issues](https://github.com/MemTensor/memmy-agent/issues). Start the title with `[SideDive]` and include the macOS version, model, app, steps, expected and actual results. For multiple displays, tell us where the window was.
+- **Connect a model** using the [existing adapters](App/shell/desktop/src/main/side-dive-memmy/). You can reuse screen capture, annotations, keyboard and mouse control.
+- **Submit a pull request** against `sidedive-experimental`. Describe what changed and how you tested it. We welcome adapters, fixes, tests and documentation. The [developer guide](docs/sidedive-mac.en.md#development-and-checks) maps the code and tests.
+
+## <img src="docs/media/sidedive/chapter-community.svg" width="30" align="absmiddle" alt=""> Community and acknowledgments
+
+[Discussions](https://github.com/MemTensor/memmy-agent/discussions) · [Issues](https://github.com/MemTensor/memmy-agent/issues) · [Contribute](#how-to-contribute) · [X @MemTensor](https://x.com/MemTensor) · [Discord](https://discord.gg/zfhKKn52wP) · [Memmy WeChat group](https://github.com/MemTensor/memmy-agent/blob/sidedive-experimental/docs/assets/wechat-code.png)
+
+Thank you to [MiniSkydive](https://github.com/MiG-NJU/MiniSkydive), [open-codex-computer-use](https://github.com/iFurySt/open-codex-computer-use), [OpenClaw](https://github.com/openclaw/openclaw), [hermes-agent](https://github.com/NousResearch/hermes-agent), [nanobot](https://github.com/HKUDS/nanobot) and [everyone who has contributed to Memmy](https://github.com/MemTensor/memmy-agent/graphs/contributors).
+
+SideDive uses Memmy’s [MIT license](LICENSE). See the [upstream notice](App/native-computer-use/LICENSE.upstream) for the native Mac computer control component.
+
+<img src="docs/media/sidedive/signoff.svg" width="1080" alt="">

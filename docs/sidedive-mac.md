@@ -2,6 +2,8 @@
 
 [中文首页](../README.zh-CN.md) · [English guide](sidedive-mac.en.md) · [源码分支](https://github.com/MemTensor/memmy-agent/tree/sidedive-experimental)
 
+[参与贡献](sidedive-contributing.zh-CN.md) · [更新与恢复](sidedive-builds.zh-CN.md)
+
 ## 第一次启动
 
 先按[从源码运行](../README.zh-CN.md#从源码运行)完成安装。请在可解锁、可以查看屏幕的 Mac 上使用。建议先关掉私人窗口，在空白文档里试用。
@@ -11,14 +13,27 @@
 - 源码启动默认使用国际版（邮箱登录）。启动脚本先读取终端中的 `MEMMY_APP_EDITION`，再读取项目根目录的 `.env`。两处都没有设置时使用 `intl`。如需国内版（手机号登录），可显式设置 `MEMMY_APP_EDITION=cn`。两个版本共用开发数据目录，切换前请先退出账号和开发版，修改后重新运行带 `--build` 的命令。
 - 欢迎页用来设置 Memmy。登录或配置自定义模型后进入主界面，再从左侧 **SideDive** 选择这次电脑操作要使用的模型。这里也可以调整唤起快捷键、速度和悬浮栏位置。
 
+### 第一次试用
+
+在空白文档里试一句「请在这里输入下周计划，先不要换行」。核对文字是否只出现一次。再试着补充要求，或连按两次 Esc 停止。看一下目标文档里的结果。登录和模型配置是两个步骤，首次引导中的历史导入可以跳过。
+
 ## 模型和语音
 
-[模型与费用](../README.zh-CN.md#模型与费用)列出了四种使用方式。模型选择页有三栏，第三栏下方分别提供 Memmy 云服务和自定义模型入口。
+[模型与费用](../README.zh-CN.md#models)列出了四种使用方式。点击第三张卡片会选择 Memmy 云服务。自备兼容模型时，请点卡片下方的「使用自定义模型」。
 
 - **本机 Codex**　先自行安装并登录 Codex。点击使用后，Memmy 通过本机的 Codex 程序检查登录及实时连接。连接检测用空白画面，不会为此读取当前桌面或麦克风。账号能登录不保证能建立 `sd-fast` 实时会话。此连接依赖所安装的客户端和账号能力，可能随服务变化。仓库不包含 Codex 程序。
-- **千问 Omni**　点「使用自定义模型」，选择「千问 Omni 实时协议」，填入实时模型 ID、WebSocket 地址和该地域的密钥。例如 `qwen3.8-omni-flash-realtime`。语音由同一个实时模型处理。
+- **千问 Omni**　点击千问 Omni 卡片，或从「使用自定义模型」选择「千问 Omni 实时协议」。填写模型 ID、业务空间对应的 WebSocket 地址和同地域的 API 密钥。语音由同一个实时模型处理。
 - **Memmy 云服务**　使用 Memmy 账号、任务模型和语音服务。具体任务模型和积分消耗取决于当前服务配置。
 - **自定义兼容模型**　选择 OpenAI 兼容协议，配置支持图片和流式响应的 Chat Completions 服务。还需要支持实时输入的语音识别，可以复用已有兼容配置。例如百炼中国内地的 `qwen3-asr-flash-realtime` 和 `wss://dashscope.aliyuncs.com/api-ws/v1/realtime`。请核对模型、地址和密钥是否属于同一地域。只支持上传录音文件的转写服务无法在这里使用。
+
+如果使用 `qwen3.8-omni-flash-realtime`，请按[百炼实时接入说明](https://help.aliyun.com/zh/model-studio/realtime)填写绑定业务空间的地址。北京地域示例为 `wss://WorkspaceId.cn-beijing.maas.aliyuncs.com/api-ws/v1/realtime`。将 `WorkspaceId` 换成实际业务空间 ID，模型 ID 单独填写。其他地域请使用对应地址。旧配置中的通用地址需要替换。
+
+<details>
+<summary>查看自定义模型的协议选择</summary>
+
+![使用自定义模型时，可选择兼容协议或千问 Omni 实时协议](media/sidedive/protocols-zh.png)
+
+</details>
 
 ## 授权和停止
 
@@ -30,7 +45,7 @@
 
 1. 从权限弹窗进入系统设置，找到当前运行的 **Memmy**。如果有多个同名应用，在访达按 **⌘ ⇧ G**，输入 `~/Library/Application Support/Memmy Development/` 找到源码版程序。它和 `/Applications/Memmy.app` 的签名不同，权限可能需要分别授予。
 2. 系统和版本不同，可能需要开启对应开关，或按卡片提示添加应用。macOS 27.3.x 上，当前实现需要整机与所有 App 的控制范围及键鼠输入权限。系统可能要求逐项确认重要权限，包括访问数据和记录键盘输入。若不接受该范围，请停止设置。
-3. 根据系统提示重启 Memmy，回到 SideDive 点「重新检测」。点击「打开 SideDive」时会先在本机检查能否读到画面。看到「画面不可用」时，请核对正在运行的应用、屏幕是否解锁和系统权限，再重试。
+3. 根据系统提示重启 Memmy，回到 SideDive。如果仍提示缺少权限，请点「重新检测」。点击「打开 SideDive」时会先在本机检查能否读到画面。看到「画面不可用」时，请核对正在运行的应用、屏幕是否解锁和系统权限，再重试。
 
 在悬浮栏按 **⌘ D** 切换语音和文字。按 **Esc 两次** 停止当前任务，关闭悬浮栏可以结束本次会话。任务停止后请核对目标窗口，已执行的输入、点击或发送不会自动回退。需要撤销授权时，退出程序，在系统设置里关闭对应应用的权限。
 
@@ -78,6 +93,12 @@ swift test --package-path App/native-computer-use
 
 如只想核对真实授权，先启动一次源码版，再运行 `node scripts/internal/mac/check-memmy-permissions.mjs --local --agent --frames`。它会在每块屏幕上依次显示三种颜色，请保持桌面解锁。`verified` 表示取画和设备控制检测通过。麦克风请另看 `microphone` 是否为 `granted`。这项检查不会连接模型，也不能替代实际输入测试。
 
+如果已经安装 Xcode，仍提示缺少 `XCTest`，可仅为这次测试指定工具目录，不用更改系统默认工具。
+
+```bash
+DEVELOPER_DIR=/Applications/Xcode.app/Contents/Developer xcrun swift test --package-path App/native-computer-use
+```
+
 ### 运行整个仓库的测试
 
 上面的 SideDive 检查可以单独运行。要在新下载的源码里运行根目录的 `npm test`，先在本机生成 Office 插件测试所需的文件。这个步骤不需要发布插件。
@@ -109,3 +130,5 @@ MEMMY_SIDE_DIVE_RECORDING_TOOLS=1 node scripts/internal/mac/side-dive-local.mjs
 - **前端测试提示 localStorage 不可用**　在启用了实验性 Web Storage 的 Node.js 25 环境中，可仅对测试命令设置 `NODE_OPTIONS=--no-experimental-webstorage`。
 
 [提交反馈](https://github.com/MemTensor/memmy-agent/issues)时请附上分支、`git rev-parse --short HEAD` 输出、系统版本、模型、复现步骤和实际结果。先删去个人信息、凭证、账号、路径和私人画面。
+
+[反馈示例、模型接入和提交改动](sidedive-contributing.zh-CN.md) · [版本与恢复](sidedive-builds.zh-CN.md)

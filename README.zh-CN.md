@@ -1,20 +1,61 @@
-# Memmy SideDive 2.0 实验版
+<p align="center"><img src="docs/media/sidedive/sidedive-zh.png" width="1120" alt="SideDive · Memmy 2.0 实验版 · macOS 14 及以上"></p>
 
-[English](https://github.com/MemTensor/memmy-agent/blob/sidedive-experimental/README.md) · **简体中文**　|　[从源码运行](#从源码运行) · [模型与费用](#模型与费用) · [开发与排查](docs/sidedive-mac.md)
+<p align="center"><strong>简体中文</strong> · <a href="README.md">English</a> · <a href="#start">快速开始</a> · <a href="docs/sidedive-mac.md">开发指南</a> · <a href="#参与贡献">参与贡献</a> · <a href="https://x.com/MemTensor">X</a></p>
 
-在 Mac 上打开 SideDive，用语音或文字告诉 Memmy 你想做什么。它可以在当前画面上圈出目标，也可以替你点击和输入。操作过程中，你可以补充一句、改主意，或随时接手。
+**SideDive 是 Memmy 的一项开源实验。你可以用语音或文字，让 AI 帮你操作 Mac。**
 
-![在会议草稿中圈出时间，先改到两点半，再改成三点，最后停下并保留草稿](docs/media/sidedive/voice-zh.gif)
+第一次用 ChatGPT 的 Sky Dive 时，最让我们惊艳的是它能跟上人说话的节奏。你看着屏幕告诉它想做什么，它就开始操作。中途改了主意，随时可以打断它。它知道刚才做到了哪一步，能按你的新要求接着做。
 
-*这段动画用虚构的日历和 SideDive 悬浮栏演示交互。步骤由脚本编排，未调用模型。*
+我们做 SideDive，是希望你用自己熟悉的模型，也能这样和 AI 一起工作。
 
-> **实验分支 · macOS 14 及以上 · 建议使用 Apple 芯片 Mac**
->
-> [`sidedive-experimental`](https://github.com/MemTensor/memmy-agent/tree/sidedive-experimental) 仅提供源码。`2.0.0` 是内部版本号。常规版 Memmy 见[主分支](https://github.com/MemTensor/memmy-agent/tree/main)。
+## <img src="docs/media/sidedive/chapter-why.svg" width="30" align="absmiddle" alt=""> 为什么开源 SideDive
 
-## 从源码运行
+并非每个人都能使用或愿意使用 OpenAI 的服务。除了所在地区和使用成本，大家也会考虑数据安全，尤其是工作中的语音和屏幕画面可以交给谁处理。
 
-准备 Node.js 22 或更新版本、npm 和带 Swift 6.1 或更新版本的 Xcode 命令行工具。在终端执行以下命令。首次安装需要联网下载依赖，启动时还会编译 Mac 原生组件。
+**我们相信，随着模型不断进步，用其他模型操作电脑的体验也会逐渐接近甚至超过今天的 Sky Dive。**
+
+开发 SideDive 时，我们接入了 Codex 的实时服务，以 Sky Dive 为参照，重点评估指令响应速度、目标定位精度和连续操作的稳定性。
+
+我们把这套工具开源，希望和大家一起接入更多模型。开发者可以直接复用屏幕采集、窗口定位和键鼠控制等功能。大家对这些功能的改进，能让不同的模型受益。随着模型理解指令和辨认屏幕内容的能力提升，同一套工具也能帮你完成更复杂的操作。
+
+<a name="models"></a>
+
+## <img src="docs/media/sidedive/chapter-models.svg" width="30" align="absmiddle" alt=""> 模型接入与体验建议
+
+**如果你能使用 Codex 的实时服务，我们建议先选「本机 Codex」体验 SideDive。**
+
+SideDive 的四种接入方式分为两种模式。使用 Codex 或千问 Omni 时，实时模型可以直接接收语音和画面。使用 Memmy 云服务或自定义模型时，语音识别服务负责实时转写，视觉模型结合转写文字和屏幕画面判断下一步操作。
+
+### 模式一　实时多模态模型
+
+选择 **本机 Codex** 时，SideDive 沿用你在这台 Mac 上登录的 Codex 账号和额度。实时模型运行在 OpenAI 的服务器上，负责理解你的语音和屏幕画面。SideDive 根据模型返回的指令，在你的 Mac 上执行点击、拖动和输入等操作。
+
+**千问 Omni** 是阿里云百炼提供的实时模型。我们选择 [Qwen3.8-Omni-Flash-Realtime](https://help.aliyun.com/zh/model-studio/qwen3-8-omni-flash-realtime)，看重的是它能在同一次会话中持续接收语音和画面，支持语音打断，还能调用工具。你在操作中途改了主意，模型可以结合新的要求和最新画面，调整下一步操作。
+
+### 模式二　语音识别服务与视觉模型
+
+**Memmy 云服务** 是 Memmy 自带的模型服务，已经配好了实时语音识别和能理解文字与图片的多模态大模型。登录有可用积分的 Memmy 账号就可以使用。
+
+如果你或团队已经开通了模型服务，可以选择 **自定义模型**，分别指定语音识别服务和视觉模型。设置里的「OpenAI 兼容协议」指的是接口格式，其他服务商也可以提供这种接口。
+
+### 接入方式与费用
+
+| 接入方式 | 如何连接 | 用量与费用 |
+| --- | --- | --- |
+| 本机 Codex | 在 Mac 上安装并登录 Codex，选择「使用本机 Codex 额度」检测账号能否建立 `sd-fast` 实时连接 | 使用 Codex 账号额度，连接检测也可能消耗额度 |
+| 千问 Omni | 选择「使用自定义模型」中的「千问 Omni 实时协议」，填写模型 ID、服务地址和对应地域的 API 密钥 | 按服务商的规则计费 |
+| Memmy 云服务 | 选择「使用 Memmy 云服务」，登录有可用积分的 Memmy 账号 | 消耗 Memmy 积分 |
+| 自定义模型 | 在「使用自定义模型」中选择「OpenAI 兼容协议」，配置支持图片输入和流式回复的模型，再配置或复用实时语音识别服务 | 模型和语音识别服务分别结算 |
+
+[模型和语音服务配置](docs/sidedive-mac.md#模型和语音) · [画面、语音和记忆的处理方式](docs/sidedive-mac.md#数据和清理)
+
+<a name="start"></a>
+
+## <img src="docs/media/sidedive/chapter-start.svg" width="30" align="absmiddle" alt=""> 快速开始
+
+### 从源码运行
+
+[实验分支](https://github.com/MemTensor/memmy-agent/tree/sidedive-experimental)提供完整源码。请先安装 Node.js 22 或更新版本、npm 和包含 Swift 6.1 或更新版本的 Xcode 命令行工具。
 
 ```bash
 git clone --single-branch --branch sidedive-experimental https://github.com/MemTensor/memmy-agent.git memmy-sidedive
@@ -25,43 +66,78 @@ npm ci --prefix App/memmy-agent
 node scripts/internal/mac/side-dive-local.mjs --build
 ```
 
-从源码启动时默认使用**国际版**，可以用邮箱登录，也可以直接配置自定义模型。下次双击仓库里的 **启动 Memmy SideDive.command** 即可。开发版使用独立的数据目录。
+首次构建完成后，Memmy 会自动启动。以后可以直接双击项目目录中的 **启动 Memmy SideDive.command**。
 
-如果之前按旧版说明配置过国内版，请先退出账号和开发版，将项目根目录 `.env` 中的 `MEMMY_APP_EDITION` 改为 `intl`，再执行最后一条命令。其他启动选项见[开发指南](docs/sidedive-mac.md)。
+[首次启动](docs/sidedive-mac.md#第一次启动) · [授权和停止](docs/sidedive-mac.md#授权和停止) · [常见问题](docs/sidedive-mac.md#常见问题)
 
-### 试试第一条指令
+### 首次使用
 
-1. 完成 Memmy 引导，登录或配置自定义模型，进入主界面。点左边的 **SideDive**，再选本次要用的模型。装好 Codex 后也需要先进入 Memmy。
-2. 查看系统授权范围，再决定是否允许屏幕录制、设备控制和麦克风。无需开启「电脑历史」。点 **打开 SideDive**。
-3. 在空白文档里说「帮我输入周五下午两点开会，先别换行」，再说「改成三点」。核对文档中的时间。第一次请用没有个人信息的测试窗口。
+1. 使用邮箱登录或配置自定义模型。完成首次设置后，在左侧打开 **SideDive**，选择电脑操作使用的[模型服务](#models)。
+2. 按提示允许屏幕录制、设备控制和麦克风访问。如果 macOS 要求重启应用，请重新打开 Memmy，回到 SideDive。如果仍提示缺少权限，点击 **重新检测**。三项权限就绪后，点击 **打开 SideDive**。
 
-![Memmy 主窗口，SideDive 入口位于新任务下方，设置页可以改快捷键、操作速度和模型](docs/media/sidedive/settings-zh.png)
+<details>
+<summary>查看授权面板和 SideDive 设置</summary>
 
-按 **⌥ 空格** 唤起悬浮栏，按 **⌘ D** 切换语音和文字，**连按两次 Esc** 停止任务。已发生的点击或输入不会自动撤销。结束使用时关闭悬浮栏或退出 Memmy。
+![首次使用时的权限设置](docs/media/sidedive/permissions-zh.png)
 
-## 模型与费用
+*图 1　授权面板会显示每项权限的状态和对应的系统设置入口。*
 
-![SideDive 模型选择页，显示本机 Codex、千问 Omni、Memmy 云服务或自定义模型三个选项](docs/media/sidedive/models-zh.png)
+![SideDive 在 Memmy 主界面的位置和常用设置](docs/media/sidedive/settings-zh.png)
 
-| 选择 | 使用条件 | 谁处理请求、怎样计费 |
-| --- | --- | --- |
-| 本机 Codex | Mac 上有已登录的 Codex，账号能建立 `sd-fast` 实时连接 | 通过本机登录连接 OpenAI，使用对应账号额度。连接检测也可能占用额度 |
-| 千问 Omni | 在「使用自定义模型」中填写 Omni 实时模型、服务地址和密钥 | 千问实时模型直接处理画面和语音，按服务商规则计费 |
-| Memmy 云服务 | 登录 Memmy，账号有可用积分 | 使用 Memmy 的任务模型和语音服务，按积分规则结算 |
-| 自定义兼容模型 | 模型支持图片和流式 Chat Completions，另配或复用实时语音识别 | 语音服务接收声音，模型接收转写文字和相关画面。两项服务各自结算 |
+*图 2　在 SideDive 设置中，可以调整唤起快捷键、操作速度和悬浮栏位置。*
 
-各路径的响应速度、语音理解和操作准确度会有差异。连接失败时，SideDive 会提示你处理当前配置。执行过程中不会自动改用另一个模型。Codex 由用户另行安装，实时连接受客户端版本和账号可用性影响。
+</details>
 
-## 画面、语音和记忆
+按 **⌥ 空格** 唤起悬浮栏，用语音或文字告诉 SideDive 想做什么。你可以让它圈出屏幕上要找的位置，也可以让它直接操作。按 **⌘ D** 切换输入方式，连按两次 **Esc** 停止当前任务。关闭悬浮栏会结束本次会话。
 
-屏幕操作在 Mac 上执行。使用时，任务所需的画面、指令、声音或转写文字会发送给所选服务。请先关掉含密码、客户资料或私人消息的窗口，注意其他显示器上能看到的内容。
+## <img src="docs/media/sidedive/chapter-architecture.svg" width="30" align="absmiddle" alt=""> SideDive 的实现
 
-Memmy 可以在本机保存任务文字、摘要和偏好。记忆加工和检索可能调用已配置的远程服务，相关片段也可能交给当前模型。关闭悬浮栏不会清空本地记忆。[数据范围、清理方式和权限说明](docs/sidedive-mac.md#数据和清理)
+不同模型共用一套 Mac 端的桌面操作工具。会话管理模块记录任务进度，调用 Mac 原生组件执行操作，并将结果反馈给模型。接入新模型时，开发者可以从图中的「模型适配层」入手，按模型要求的格式发送指令和画面，再将模型返回的动作转换为 SideDive 能执行的指令。
 
-## 开发与反馈
+![SideDive 系统架构。会话管理模块通过模型适配层连接选定的模型服务，调用 Mac 原生组件执行操作，并向 Memmy 记忆服务写入任务摘要、读取相关偏好。](docs/media/sidedive/architecture-sketch-zh.svg)
 
-多屏操作时，请核对实际收到输入的窗口。网络中断后，上一句可能需要重说。模型可能漏记细节，也可能误点。发送或提交前，请先核对收件人和内容。
+*图 3　SideDive 系统架构。每次任务使用下方两种模式中的一种。虚线表示任务摘要的写入和相关偏好的读取。*
 
-- [开发指南](docs/sidedive-mac.md)包含代码位置、测试命令和排查步骤。
-- 在[仓库 Issues](https://github.com/MemTensor/memmy-agent/issues) 反馈时，请写明 `SideDive`、提交号、macOS 版本、所选模型、重现步骤和实际结果。请勿公开密钥、登录文件、原始录屏或含私人内容的日志。
-- 项目采用 [MIT 许可证](LICENSE)。原生电脑操作组件沿用[上游署名和许可](App/native-computer-use/LICENSE.upstream)。感谢 [open-codex-computer-use](https://github.com/iFurySt/open-codex-computer-use)、[OpenClaw](https://github.com/openclaw/openclaw)、[hermes-agent](https://github.com/NousResearch/hermes-agent)、[nanobot](https://github.com/HKUDS/nanobot) 和[所有贡献者](https://github.com/MemTensor/memmy-agent/graphs/contributors)。
+### 语音与画面同步
+
+SideDive 可在语音输入期间采集屏幕画面，供模型识别指令中的操作对象。页面滚动或窗口移动可能改变目标位置，因此 Mac 端会在点击前核对当前窗口和目标坐标。
+
+### 执行中调整任务
+
+你可以在操作过程中随时补充要求。SideDive 会把你刚说的话、原来的任务和最近几步的执行结果一起交给模型。模型据此判断哪些步骤已经完成，接下来该继续、调整还是停下来。
+
+### Memmy 记忆
+
+你可以告诉 SideDive，以后处理表格时用哪种日期格式。在同一账号下，即使换了模型，新会话也可以沿用这项偏好。如果这次指定了其他格式，就以这次的要求为准。
+
+任务结束后，SideDive 可以把文字指令或语音任务摘要写入 Memmy 记忆。开始新任务时，SideDive 会查找相关偏好，供当前模型参考。记忆保存在本机，整理和检索时可能调用远程模型。
+
+## <img src="docs/media/sidedive/chapter-contribute.svg" width="30" align="absmiddle" alt=""> 一起改进 SideDive
+
+如果你希望 SideDive 支持某个模型，欢迎在 [Discussions](https://github.com/MemTensor/memmy-agent/discussions) 告诉我们你用的是哪款模型，希望它在哪个应用里帮你做什么。
+
+如果你已经用过 SideDive，也欢迎分享实际体验。哪些操作能顺利完成，哪些环节还需要自己接手，都能帮助我们确定改进的重点。
+
+| 改进方向 | 具体目标 |
+| --- | --- |
+| **响应速度** | 缩短从语音指令结束到执行首个动作的等待时间，减少连续操作中的停顿。 |
+| **操作准确性** | 提高相邻控件的定位精度，减少窗口移动或切换显示器后的误点。 |
+| **连续操作的稳定性** | 在用户修改指令、切换应用或网络重连后，根据当前任务进度继续执行，避免重复操作。 |
+
+### 参与贡献
+
+[选择一项任务](docs/sidedive-contributing.zh-CN.md) · [反馈示例和隐私提醒](docs/sidedive-contributing.zh-CN.md#反馈问题) · [验证改动](docs/sidedive-contributing.zh-CN.md#验证改动)
+
+- **反馈问题**时，请在 [Issues](https://github.com/MemTensor/memmy-agent/issues) 中提交，标题注明 `[SideDive]`。正文请附上 macOS 版本、模型、应用、复现步骤、预期结果和实际结果。涉及多块屏幕时，也请说明窗口所在的屏幕。
+- **接入新模型**时，可以从[模型接入代码](App/shell/desktop/src/main/side-dive-memmy/)看起。屏幕采集、标注和键鼠控制都可以直接复用。
+- **提交改动**时，请向 `sidedive-experimental` 分支发起合并请求（Pull Request），附上改动说明和验证方法。我们欢迎模型适配、问题修复、测试用例和文档方面的贡献。各模块的代码位置和测试方法见[开发指南](docs/sidedive-mac.md#开发和验证)。
+
+## <img src="docs/media/sidedive/chapter-community.svg" width="30" align="absmiddle" alt=""> 社区与致谢
+
+[项目讨论](https://github.com/MemTensor/memmy-agent/discussions) · [问题反馈](https://github.com/MemTensor/memmy-agent/issues) · [参与贡献](#参与贡献) · [X @MemTensor](https://x.com/MemTensor) · [Discord](https://discord.gg/zfhKKn52wP) · [Memmy 微信群](https://github.com/MemTensor/memmy-agent/blob/sidedive-experimental/docs/assets/wechat-code.png)
+
+感谢 [MiniSkydive](https://github.com/MiG-NJU/MiniSkydive)、[open-codex-computer-use](https://github.com/iFurySt/open-codex-computer-use)、[OpenClaw](https://github.com/openclaw/openclaw)、[hermes-agent](https://github.com/NousResearch/hermes-agent)、[nanobot](https://github.com/HKUDS/nanobot) 等开源项目，也感谢[每一位参与 Memmy 开发的贡献者](https://github.com/MemTensor/memmy-agent/graphs/contributors)。
+
+SideDive 与 Memmy 一样，采用 [MIT 许可证](LICENSE)。Mac 原生电脑操作组件的来源和许可见[上游声明](App/native-computer-use/LICENSE.upstream)。
+
+<img src="docs/media/sidedive/signoff.svg" width="1080" alt="">

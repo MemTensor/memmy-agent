@@ -2,6 +2,8 @@
 
 [Overview](../README.md) · [中文使用说明](sidedive-mac.md) · [Experimental branch](https://github.com/MemTensor/memmy-agent/tree/sidedive-experimental)
 
+[Contribute](sidedive-contributing.md) · [Updates and recovery](sidedive-builds.md)
+
 ## First launch
 
 Follow [Run from source](../README.md#run-from-source) on an unlocked Mac. Close private windows and start with a blank test document.
@@ -11,14 +13,27 @@ Follow [Run from source](../README.md#run-from-source) on an unlocked Mac. Close
 - Source builds default to the international edition (email sign-in). The launcher reads `MEMMY_APP_EDITION` from the shell first, then the root `.env`, and uses `intl` if neither sets it. To use the China edition (phone sign-in), set `MEMMY_APP_EDITION=cn`. Both editions share a development profile. Sign out and quit the app before switching, then rebuild with `--build`.
 - Sign in or configure your own model during Memmy setup. Open **SideDive** in the sidebar to choose a model for computer control. Later, use the same page to change the shortcut, speed and panel position.
 
+### Try a first task
+
+Open a blank document and ask, “Type Weekly plan here and stay on this line.” Check that the words appear once. Try adding an instruction or pressing Esc twice to stop, then check the document again. Sign-in and model selection are separate. You can skip importing existing conversations during setup.
+
 ## Models and speech
 
-[Models and costs](../README.md#models-and-costs) lists the four ways to connect. The third card has separate options for Memmy Cloud and a custom model.
+[Models and costs](../README.md#models-and-costs) lists the four ways to connect. Clicking the third card selects Memmy Cloud. To connect a compatible model, use **Use my own model** below the card.
 
 - **Local Codex**. Install and sign in to Codex separately. After you select this option, Memmy uses the local Codex executable to check sign-in and try a realtime connection with a blank image. The check does not read the desktop or microphone. Signing in alone does not guarantee access to `sd-fast`. Compatibility depends on your installed client and service access. This repository does not redistribute Codex.
-- **Qwen Omni**. Select **Use my own model**, then Qwen Omni Realtime. Supply a realtime model ID such as `qwen3.8-omni-flash-realtime`, the WebSocket endpoint and a key for the same region. This model handles speech directly.
+- **Qwen Omni**. Click the Qwen Omni card or choose **Use my own model** → **Qwen Omni Realtime**. Supply a realtime model ID such as `qwen3.8-omni-flash-realtime`, the WebSocket endpoint and a key for the same region. This model handles speech directly.
 - **Memmy Cloud**. Sign in to use the configured task model and speech service. The model version and credit usage depend on the service configuration.
 - **OpenAI-compatible model**. Use a Chat Completions endpoint that accepts images and streams responses. Reuse compatible realtime transcription settings or configure them separately. One example for mainland China is `qwen3-asr-flash-realtime` at `wss://dashscope.aliyuncs.com/api-ws/v1/realtime`. Match the endpoint and key to your region. A file-only transcription API cannot accept this live stream.
+
+For `qwen3.8-omni-flash-realtime`, use a workspace-specific endpoint from the [Model Studio real-time guide](https://help.aliyun.com/zh/model-studio/realtime). For Beijing, use `wss://WorkspaceId.cn-beijing.maas.aliyuncs.com/api-ws/v1/realtime` with your actual workspace ID in place of `WorkspaceId`. Use your own region and key. Enter the model ID in its own field. Replace any generic URL saved by an older build.
+
+<details>
+<summary>See the protocol options for your own model</summary>
+
+![Choose between an OpenAI-compatible endpoint and Qwen Omni Realtime](media/sidedive/protocols-en.png)
+
+</details>
 
 ## Permissions and stopping
 
@@ -30,7 +45,7 @@ Follow [Run from source](../README.md#run-from-source) on an unlocked Mac. Close
 
 1. Follow the prompt into System Settings. If two apps are named Memmy, press **⌘ ⇧ G** in Finder and open `~/Library/Application Support/Memmy Development/` to locate the source build. macOS can request separate grants for this app and `/Applications/Memmy.app`.
 2. Review the scope shown by macOS. You may need to enable a switch or add the running app. On macOS 27.3.x, this implementation requires control across the Mac and all apps, including keyboard and mouse input. The system may ask you to confirm broad capabilities, including data access and keystroke recording. Stop setup if that scope is unsuitable.
-3. Restart Memmy if requested. Return to SideDive and select **Check again**. When you open the panel, the app checks locally that it can read a frame. If the screen is unavailable, verify the running app, screen lock and permissions before retrying.
+3. Restart Memmy if requested. Return to SideDive. If permissions are still missing, select **Check again**. When you open the panel, the app checks locally that it can read a frame. If the screen is unavailable, verify the running app, screen lock and permissions before retrying.
 
 Press **⌘ D** to switch between speech and typing. Press **Esc twice** to stop a task. Close the panel to end the session. Check the target window for actions already sent to the system. Stopping cannot undo an edit or retract a sent message. To revoke access, quit the app and disable its permissions in System Settings.
 
@@ -78,6 +93,12 @@ swift test --package-path App/native-computer-use
 
 After launching the source build once, run `node scripts/internal/mac/check-memmy-permissions.mjs --local --agent --frames` to display three test colors per monitor. Keep the desktop unlocked. `verified` means the capture and device control checks passed. Check for `microphone` set to `granted` separately. This test makes no model calls. Confirm actual input in a test app too.
 
+If Xcode is installed but Swift reports a missing `XCTest` module, select Xcode for this command alone.
+
+```bash
+DEVELOPER_DIR=/Applications/Xcode.app/Contents/Developer xcrun swift test --package-path App/native-computer-use
+```
+
 ### Run the repository test suite
 
 The SideDive checks above run independently. For `npm test` in a fresh checkout, first build the local Office plugin files used by the backend tests. These commands do not publish the plugin.
@@ -109,3 +130,5 @@ The diagnostic log is `logs/side-dive-diagnostics.jsonl` under the development p
 - **Frontend tests report unavailable localStorage.** On Node.js 25 with experimental Web Storage enabled, set `NODE_OPTIONS=--no-experimental-webstorage` for the test command.
 
 When [reporting a problem](https://github.com/MemTensor/memmy-agent/issues), include the branch, output of `git rev-parse --short HEAD`, OS version, model, steps and observed result. Remove personal details, keys, sign-in data, paths and private screen content.
+
+[Reporting, adapters and pull requests](sidedive-contributing.md) · [Builds and recovery](sidedive-builds.md)
