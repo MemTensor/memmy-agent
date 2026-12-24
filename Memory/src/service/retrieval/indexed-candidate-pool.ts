@@ -19,7 +19,8 @@ import type {
   MemoryRow
 } from "../../types.js";
 import { isImportedSkill, normalizeSkillName } from "../../storage/imported-skill.js";
-import { createRecallSourceResolver, deduplicateCrossAccountMemoryCandidates } from "./cross-account-candidate-dedup.js";
+import { CandidateReads } from "./candidate-reads.js";
+import { type RecallSourceRow, deduplicateCrossAccountMemoryCandidates } from "./cross-account-candidate-dedup.js";
 
 export function dedupeStrings(values: readonly string[]): string[] {
   const out: string[] = [];
@@ -44,20 +45,44 @@ export interface RecallRouteDiagnostic {
   stopReason: "target_met" | "scope_exhausted" | "work_budget_limited" | "deadline" | "cancelled" | "error" | "no_progress";
 }
 
+interface CandidateScope {
+  userId: string;
+  layers: MemoryLayer[];
+  tags?: string[];
+  projectId?: string | null;
+}
+
 interface IndexedCandidatePoolDependencies {
   repos: Repositories;
   memoryHasImportPipeline(memory: MemoryRow): boolean;
 }
 
+// A provider can finish after cancellation or after a synchronous route has
+// consumed the budget. A late vector never enters the scorer or a refill.
+async function waitForVector(
+  pending: Promise<number[] | undefined>, deadlineAt: number, signal?: AbortSignal
+): Promise<number[] | undefined> {
+  let timer: NodeJS.Timeout | undefined;
+  let stop!: () => void;
+  const stopped = new Promise<undefined>(resolve => {
+    stop = () => resolve(undefined);
+    if (signal?.aborted || Date.now() >= deadlineAt) return stop();
+    timer = setTimeout(stop, Math.ceil(deadlineAt - Date.now()));
+    signal?.addEventListener("abort", stop, {once: true});
+  });
+  try {
+    const vector = await Promise.race([pending, stopped]);
+    return !signal?.aborted && Date.now() < deadlineAt && vector?.length ? vector : undefined;
+  } finally {
+    clearTimeout(timer);
+    signal?.removeEventListener("abort", stop);
+  }
+}
+
 export class IndexedCandidatePool {
   constructor(private readonly deps: IndexedCandidatePoolDependencies) {}
 
-  retrievalCandidateCount(input: {
-    userId: string;
-    layers: MemoryLayer[];
-    tags?: string[];
-    projectId?: string | null;
-  }): number {
+  private candidateFilter(input: CandidateScope): MemoryFilter {
     const baseFilter: MemoryFilter = {
       memoryLayer: input.layers,
       status: ["activated", "resolving"],
@@ -66,31 +91,29 @@ export class IndexedCandidatePool {
     const scopedFilter = input.layers.includes("L1") && input.projectId !== undefined
       ? { ...baseFilter, workMemoryUserId: input.userId, workMemoryProjectId: input.projectId }
       : baseFilter;
-    return this.deps.repos.memories.count(input.tags?.length ? { ...scopedFilter, tags: input.tags } : scopedFilter);
+    return input.tags?.length ? { ...scopedFilter, tags: input.tags } : scopedFilter;
   }
 
-  hasRetrievalVectorCandidates(input: {
-    userId: string;
-    layers: MemoryLayer[];
-    tags?: string[];
-    projectId?: string | null;
-  }): boolean {
-    if (input.layers.length === 0) return false;
-    const baseFilter: MemoryFilter = {
-      memoryLayer: input.layers,
-      status: ["activated", "resolving"],
-      ...(input.layers.includes("Skill") ? { eligibleImportedSkillsOnly: true } : {})
-    };
-    const scopedFilter = input.layers.includes("L1") && input.projectId !== undefined
-      ? { ...baseFilter, workMemoryUserId: input.userId, workMemoryProjectId: input.projectId }
-      : baseFilter;
-    return this.deps.repos.memories.hasVectorRows(input.tags?.length ? { ...scopedFilter, tags: input.tags } : scopedFilter);
+  retrievalCandidateCount(input: CandidateScope): number {
+    return this.deps.repos.memories.count(this.candidateFilter(input));
+  }
+
+  hasRetrievalCandidates(input: CandidateScope, repos = this.deps.repos): boolean {
+    return input.layers.length > 0 && repos.memories.exists(this.candidateFilter(input));
+  }
+
+  hasRetrievalVectorCandidates(input: CandidateScope, repos = this.deps.repos): boolean {
+    return input.layers.length > 0 && repos.memories.hasVectorRows(this.candidateFilter(input));
   }
 
   async indexedRetrievalCandidatePool(input: {
     userId: string;
+    reads?: CandidateReads;
+    skillReads?: CandidateReads;
+    installedSkillNames?: ReadonlySet<string>;
     compiledQuery: CompiledRetrievalQuery;
     queryVector?: number[];
+    pendingVector?: Promise<number[] | undefined>;
     layers: MemoryLayer[];
     tags?: string[];
     projectId?: string | null;
@@ -110,6 +133,7 @@ export class IndexedCandidatePool {
     memories: MemoryRow[];
     channelScoresByMemory: ReadonlyMap<string, SeededChannelScores>;
     diagnostics: RecallRouteDiagnostic[];
+    queryVector?: number[];
   }> {
     const diagnostics: RecallRouteDiagnostic[] = [];
     const usage = input.budget?.usage ?? {rows: 0, metadataRows: 0};
@@ -123,18 +147,31 @@ export class IndexedCandidatePool {
       if (Date.now() >= work.deadlineAt) return "deadline";
       return undefined;
     };
-    const keyCache = new Map<string, string>();
-    const resolveSourceKey = createRecallSourceResolver(this.deps.repos);
+    const reads = input.reads ?? new CandidateReads(this.deps.repos);
+    const skillReads = input.skillReads ?? reads;
+    const skillRepos = skillReads.repos;
+    const installed = input.installedSkillNames ?? (input.layers.includes("Skill") && input.currentAgentId
+      ? skillRepos.listInstalledSkillNamesForAgent(input.currentAgentId) : new Set<string>());
+    const skillIds = new Set<string>();
     const groupCache = new Map<string, string[]>();
     const recentGroups = new Set<string>();
-    const keyOf = (memory: MemoryRow) => {
-      if (!keyCache.has(memory.id)) keyCache.set(memory.id, resolveSourceKey(memory) ?? `id:${memory.id}`);
-      return keyCache.get(memory.id)!;
+    const keyOf = (memory: RecallSourceRow) => reads.sources(memory) ?? `id:${memory.id}`;
+    let groupRevision = reads.sources;
+    const load = (ids: string[]) => {
+      const rows = reads.read(ids);
+      if (reads.sources !== groupRevision) {
+        groupCache.clear();
+        groupRevision = reads.sources;
+      }
+      return rows;
     };
     const refill = async (filter: MemoryFilter, limit: number, channel: string,
       run: (filter: MemoryFilter, limit: number, onWindow: (ids: string[], more: boolean) => void) => MemorySearchIdHit[]) => {
       if (filter.memoryLayer !== "L1") {
-        try { return run(filter, limit, () => {}); }
+        try {
+          const hits = run(filter, limit, () => {});
+          return stopReason() ? [] : hits;
+        }
         catch { diagnostics.push({channel,rounds:1,rawHits:0,duplicateHits:0,unknownIdentityCount:0,metadataRows:0,uniqueCandidates:0,stopReason:"error"});return []; }
       }
       const routeStarted=Date.now();
@@ -157,12 +194,13 @@ export class IndexedCandidatePool {
           hits = run({...filter, excludedIds: [...excluded]}, size,
             (ids, more) => {window=ids; windowMore=more;});
         } catch {diagnostic.stopReason="error"; break;}
-        interactiveModelSignal()?.throwIfAborted();
+        const late = stopReason();
+        if (late) { diagnostic.stopReason = late; break; }
         diagnostic.rounds++;
         usage.rows += hits.length;
         diagnostic.rawHits += hits.length;
         const fresh = hits.filter(hit => !excluded.has(hit.id));
-        const memories = this.deps.repos.memories.getMany(dedupeStrings(fresh.map(hit => hit.id)));
+        const memories = load(dedupeStrings(fresh.map(hit => hit.id)));
         const memoriesById = new Map(memories.map(memory => [memory.id, memory]));
         const before = excluded.size;
         for (const hit of fresh) {
@@ -171,7 +209,7 @@ export class IndexedCandidatePool {
           if (!memory) continue;
           const key = keyOf(memory);
           if (key.startsWith("id:")) unknownIdentities.add(memory.id);
-          if (!this.isMemoryReadyForRetrieval(memory)) continue;
+          if (!this.isMemoryReadyForRetrieval(memory, reads)) continue;
           const trace = isRecord(memory.properties.internal_info.trace) ? memory.properties.internal_info.trace : undefined;
           const raw = trace?.raw_turn_id ?? memory.info.raw_turn_id;
           if (typeof raw === "string" && input.excludeTraceRawTurnIds?.has(raw)) recentGroups.add(key);
@@ -188,6 +226,7 @@ export class IndexedCandidatePool {
                 diagnostic.stopReason="work_budget_limited";
                 break;
               }
+              reads.sources.preload(members);
               const sameSource=members.filter(row => keyOf(row) === key);
               groupCache.set(key, sameSource.map(row => row.id));
               if (sameSource.some(row => {
@@ -227,7 +266,10 @@ export class IndexedCandidatePool {
       diagnostic.durationMs=Date.now()-routeStarted;
       return [...accepted.values()].slice(0,limit);
     };
-    const queryVector = input.queryVector && input.queryVector.length > 0 ? input.queryVector : undefined;
+    let queryVector = input.queryVector?.length ? input.queryVector : undefined;
+    const ready = input.pendingVector && input.layers.length
+      ? waitForVector(input.pendingVector, work.deadlineAt, input.budget?.signal)
+      : undefined;
     const commonFilter: MemoryFilter = {
       status: ["activated", "resolving"],
       ...(input.tags?.length ? { tags: input.tags } : {})
@@ -243,9 +285,15 @@ export class IndexedCandidatePool {
     const collectRoutes = (layers: readonly MemoryLayer[], extraPool: number): Array<Promise<MemorySearchIdHit[]>> => {
       const routeTasks: Array<Promise<MemorySearchIdHit[]>> = [];
       for (const layer of layers) {
+        const routeReads = layer === "Skill" ? skillReads : reads;
+        const repository = routeReads.repos.memories;
+        const markLayer = (hits: MemorySearchIdHit[]) => {
+          if (layer === "Skill") for (const hit of hits) skillIds.add(hit.id);
+          return hits;
+        };
         const addRoute = (run: () => MemorySearchIdHit[] | Promise<MemorySearchIdHit[]>): void => {
           // L1 records the precise stop reason in refill, including on its first page.
-          routeTasks.push(Promise.resolve().then(() => layer !== "L1" && stopReason() ? [] : run()));
+          routeTasks.push(Promise.resolve().then(() => layer !== "L1" && stopReason() ? [] : run()).then(markLayer));
         };
         const filter: MemoryFilter = layer === "Skill" ? skillFilter : {
           ...commonFilter,
@@ -257,41 +305,69 @@ export class IndexedCandidatePool {
         const vectorPool = this.retrievalVectorPoolSize(layer, input.config) + extraPool;
         const keywordPool = this.retrievalKeywordPoolSize(layer, input.config) + extraPool;
 
-        if (queryVector) {
-          if (layer === "L1") {
-            addRoute(async () => {
-              const tags = input.config.tagFilter === "off" ? [] : input.compiledQuery.tags;
-              const search = (field: "vec_summary" | "vec_action", anyOfTags?: string[]) =>
-                refill(filter, vectorPool, field, (scoped, limit, onWindow) =>
-                  this.deps.repos.memories.searchVectorIds(queryVector, field, scoped, limit, { anyOfTags, onWindow }));
-              if (!tags.length) return [...await search("vec_summary"), ...await search("vec_action")];
-              const tagged = [...await search("vec_summary", tags), ...await search("vec_action", tags)];
-              return tagged.length || input.config.tagFilter === "on" ? tagged : search("vec_summary");
-            });
-          } else {
-            addRoute(() => this.deps.repos.memories.searchVectorIds(queryVector, "vec", filter, vectorPool));
-          }
+        // Reserve the vector slot in the original order. Text routes can run
+        // immediately, while this slot waits for the shared network request.
+        if (queryVector || ready) {
+          const runVector = async () => {
+            const vector = ready ? await ready : queryVector;
+            const stop = stopReason();
+            if (stop && layer === "L1") {
+              for (const channel of ["vec_summary", "vec_action"]) {
+                diagnostics.push({channel, rounds:0, rawHits:0, duplicateHits:0, unknownIdentityCount:0,
+                  metadataRows:0, uniqueCandidates:0, stopReason:stop});
+              }
+            }
+            if (!vector || stop) return [];
+            queryVector = vector;
+            if (layer !== "L1") {
+              const hits = repository.searchVectorIds(vector, "vec", filter, vectorPool,
+                layer === "Skill" ? {skills: skillReads.skills} : {});
+              return stopReason() ? [] : hits;
+            }
+            const tags = input.config.tagFilter === "off" ? [] : input.compiledQuery.tags;
+            const search = (field: "vec_summary" | "vec_action", anyOfTags?: string[]) =>
+              refill(filter, vectorPool, field, (scoped, limit, onWindow) =>
+                this.deps.repos.memories.searchVectorIds(vector, field, scoped, limit, {
+                  anyOfTags, onWindow, windows: reads.windows, useIndex: reads.useIndex, useRouting: reads.useRouting
+                }));
+            if (!tags.length) return [...await search("vec_summary"), ...await search("vec_action")];
+            const tagged = [...await search("vec_summary", tags), ...await search("vec_action", tags)];
+            return tagged.length || input.config.tagFilter === "on" ? tagged : search("vec_summary");
+          };
+          // Always attach to the pending promise, even when a request is
+          // cancelled before the first microtask can run.
+          routeTasks.push(Promise.resolve().then(runVector).then(markLayer));
         }
 
+        const keyword = (channel: string, terms: unknown, run: (scope: MemoryFilter, take: number) => MemorySearchIdHit[]) => {
+          if (layer !== "Skill") return addRoute(() => refill(filter, keywordPool, channel, run));
+          const key = JSON.stringify([filter, channel, terms]);
+          addRoute(() => refill(filter, keywordPool, channel, () =>
+            skillReads.skillRoute(key, keywordPool, take => run(filter, take))));
+        };
         if (input.compiledQuery.ftsMatch) {
-          addRoute(() => refill(filter, keywordPool, "fts", (scoped, limit) => this.deps.repos.memories.searchFtsIds(input.compiledQuery.ftsMatch, scoped, limit, layer === "L1")));
+          keyword("fts", input.compiledQuery.ftsMatch, (scoped, limit) =>
+            repository.searchFtsIds(input.compiledQuery.ftsMatch, scoped, limit, layer === "L1", routeReads.useIndex));
         }
         if (input.compiledQuery.patternTerms.length > 0) {
-          addRoute(() => refill(filter, keywordPool, "pattern", (scoped, limit) => this.deps.repos.memories.searchPatternIds(input.compiledQuery.patternTerms, scoped, limit, layer === "Skill")));
+          keyword("pattern", input.compiledQuery.patternTerms, (scoped, limit) =>
+            repository.searchPatternIds(input.compiledQuery.patternTerms, scoped, limit, layer === "Skill", routeReads.useIndex, routeReads.grams, routeReads.values));
         }
         if (layer === "Skill" && importedBodyTerms.length > 0) {
           // Both imported routes share actual coverage, so a time-ranked legacy
           // pattern hit cannot overwrite the body route's relevance evidence.
           if (input.compiledQuery.patternTerms.length > 0) {
-            addRoute(() => this.deps.repos.memories.searchImportedSkillPatternIds(importedBodyTerms, filter, keywordPool));
+            keyword("importedPattern", importedBodyTerms, (scoped, take) =>
+              repository.searchImportedSkillPatternIds(importedBodyTerms, scoped, take));
           }
-          addRoute(() => this.deps.repos.memories.searchImportedSkillBodyIds(importedBodyTerms, filter, keywordPool));
+          keyword("importedBody", importedBodyTerms, (scoped, take) =>
+            repository.searchImportedSkillBodyIds(importedBodyTerms, scoped, take));
         }
         if (layer === "L1" && input.compiledQuery.structuralFragments.length > 0) {
           // Exact identifiers and error signatures have their own shortlist before
           // the channel hits are merged by memory ID.
           addRoute(() => refill(filter, Math.max(input.config.tier2TopK, 10), "structural", (scoped, limit) =>
-            this.deps.repos.memories.searchStructuralIds(input.compiledQuery.structuralFragments, scoped, limit)));
+            this.deps.repos.memories.searchStructuralIds(input.compiledQuery.structuralFragments, scoped, limit, reads.useIndex, reads.grams, reads.values)));
         }
       }
       return routeTasks;
@@ -299,8 +375,9 @@ export class IndexedCandidatePool {
 
     const routeTasks = collectRoutes(input.layers, 0);
     if (input.targetSkillId && input.layers.includes("Skill") && !stopReason()) {
-      const target = this.deps.repos.memories.list(skillFilter, 1)[0];
-      if (target) routeTasks.push(Promise.resolve([{ id: target.id, score: 1, channel: "vec" }]));
+      const target = skillRepos.memories.listForRecall(skillFilter, 1)[0];
+      if (target) skillIds.add(target.id);
+      if (target && !stopReason()) routeTasks.push(Promise.resolve([{ id: target.id, score: 1, channel: "vec" }]));
     }
     if (routeTasks.length === 0) {
       return { memories: [], channelScoresByMemory: new Map(), diagnostics };
@@ -319,14 +396,20 @@ export class IndexedCandidatePool {
       }
       const newIds = dedupeStrings(flattenedHits.map((hit) => hit.id)).filter((id) => !seenIds.has(id));
       for (const id of newIds) seenIds.add(id);
-      return this.deps.repos.memories.getMany(newIds).filter((memory) =>
-        this.isMemoryReadyForRetrieval(memory) &&
-        this.isSkillVisibleToAgent(memory, input.currentAgentId)
-      );
+      if (!skillIds.size) return load(newIds).filter(row => this.isMemoryReadyForRetrieval(row, reads));
+      // Preserve the original channel order when hydrating from two read views.
+      const ordinary = load(newIds.filter(id => !skillIds.has(id)));
+      const skills = skillReads.read(newIds.filter(id => skillIds.has(id)));
+      const byId = new Map([...ordinary, ...skills].map(row => [row.id, row]));
+      return newIds.flatMap(id => {
+        const row = byId.get(id);
+        return row && this.isMemoryReadyForRetrieval(row, skillIds.has(id) ? skillReads : reads)
+          && this.isSkillVisibleToAgent(row, input.currentAgentId, skillRepos) ? [row] : [];
+      });
     };
 
     const takenNames = new Set<string>();
-    const grouped = this.groupImportedSkillsByName(await loadHits(routeTasks), channelScoresByMemory, skillFilter, takenNames);
+    const grouped = this.groupImportedSkillsByName(await loadHits(routeTasks), channelScoresByMemory, skillFilter, takenNames, installed, skillRepos);
     let readyMemories = grouped.memories;
     // Same-name copies dropped by grouping would otherwise leave the Skill
     // layer short; widen the Skill queries by the number dropped so far until
@@ -339,7 +422,7 @@ export class IndexedCandidatePool {
         await loadHits(collectRoutes(["Skill"], removed)),
         channelScoresByMemory,
         skillFilter,
-        takenNames
+        takenNames, installed, skillRepos
       );
       readyMemories = [...readyMemories, ...refill.memories];
       if (seenIds.size === seenBefore) break;
@@ -350,9 +433,9 @@ export class IndexedCandidatePool {
       memories: readyMemories,
       repos: this.deps.repos,
       preferredUserId: input.userId,
-      resolveSourceKey,
+      resolveSourceKey: reads.sources,
       channelScoresByMemory
-    }), diagnostics};
+    }), diagnostics, queryVector};
   }
 
   /**
@@ -366,15 +449,16 @@ export class IndexedCandidatePool {
     memories: readonly MemoryRow[],
     channelScoresByMemory: Map<string, SeededChannelScores>,
     filter: MemoryFilter,
-    takenNames: Set<string>
+    takenNames: Set<string>,
+    installed: ReadonlySet<string>,
+    repos: Repositories
   ): { memories: MemoryRow[]; removed: number } {
     const currentAgentId = filter.excludedImportedSkillSourceAgentId;
     const named = memories.filter((memory) => isImportedSkill(memory) && importedSkillName(memory));
     if (named.length === 0) return { memories: [...memories], removed: 0 };
-    const installed = currentAgentId ? this.deps.repos.listInstalledSkillNamesForAgent(currentAgentId) : new Set<string>();
     const names = dedupeStrings(named.map((memory) => importedSkillName(memory)!))
       .filter((name) => !installed.has(name) && !takenNames.has(name));
-    const latest = this.deps.repos.memories.latestImportedSkillsByName(names, filter);
+    const latest = repos.memories.latestImportedSkillsByName(names, filter);
     const groupScores = new Map<string, SeededChannelScores>();
     for (const memory of named) {
       const name = importedSkillName(memory)!;
@@ -398,8 +482,8 @@ export class IndexedCandidatePool {
         continue;
       }
       const chosenId = latest.get(name) ?? memory.id;
-      const eligible = this.deps.repos.memories.list({ ...filter, ids: [chosenId, memory.id] }, 2)
-        .filter(candidate => this.isMemoryReadyForRetrieval(candidate) && this.isSkillVisibleToAgent(candidate, currentAgentId));
+      const eligible = repos.memories.listForRecall({ ...filter, ids: [chosenId, memory.id] }, 2)
+        .filter(candidate => this.isMemoryReadyForRetrieval(candidate, undefined, repos) && this.isSkillVisibleToAgent(candidate, currentAgentId, repos));
       const usable = eligible.find(candidate => candidate.id === chosenId) ?? eligible[0];
       if (!usable) {
         removed += 1;
@@ -412,11 +496,11 @@ export class IndexedCandidatePool {
     return { memories: kept, removed };
   }
 
-  private isSkillVisibleToAgent(memory: MemoryRow, currentAgentId?: string): boolean {
+  private isSkillVisibleToAgent(memory: MemoryRow, currentAgentId: string | undefined, repos: Repositories): boolean {
     if (memory.memoryLayer !== "Skill") return true;
     const internal = memory.properties.internal_info;
     if (!isImportedSkill(memory)) return true;
-    if (!this.deps.repos.isImportedSkillEligibleForEmbedding(memory)) return false;
+    if (!repos.isImportedSkillEligibleForEmbedding(memory)) return false;
     const sourceAgentId = typeof internal.source_agent_id === "string"
       ? internal.source_agent_id.trim()
       : "";
@@ -424,8 +508,8 @@ export class IndexedCandidatePool {
     return !currentAgentId || normalizeAgentId(sourceAgentId) !== normalizeAgentId(currentAgentId);
   }
 
-  isMemoryReadyForRetrieval(memory: MemoryRow): boolean {
-    const processing = this.deps.repos.processing.get(memory.id);
+  isMemoryReadyForRetrieval(memory: MemoryRow, reads?: CandidateReads, repos = this.deps.repos): boolean {
+    const processing = reads ? reads.states.get(memory.id) : repos.processing.get(memory.id);
     if (!processing || !this.deps.memoryHasImportPipeline(memory)) return isMemoryReadyForRetrieval(memory);
     if (processing.state === "ready" || processing.state === "ready_text_only") return true;
     if (

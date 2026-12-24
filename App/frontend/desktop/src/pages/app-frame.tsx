@@ -1,4 +1,4 @@
-import { BookOpen, CalendarClock, LayoutPanelLeft } from "lucide-react";
+import { BookOpen, LayoutPanelLeft } from "lucide-react";
 import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState, useSyncExternalStore, type CSSProperties, type MouseEvent, type ReactNode } from "react";
 import { createPortal } from "react-dom";
 import {
@@ -281,7 +281,6 @@ interface SidebarUpdateActionView {
 
 const navItems: NavItem[] = [
   { path: "/main", icon: <MessageSquarePlus size={16} /> },
-  { path: "/scheduled-tasks", icon: <CalendarClock size={16} /> },
   { path: "/tools", icon: <Link2 size={16} /> },
   { path: "/knowledge", icon: <BookOpen size={16} /> },
   { action: "record", icon: <Mic size={16} />, labelKey: "recording.page.title" }

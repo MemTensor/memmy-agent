@@ -17,6 +17,9 @@ describe("model HTTP responses", () => {
     const lowerCase = new ModelHttpError("unknown", "openai_compatible", 502, "credit_call_uncertain", "unknown");
     expect(isCreditModelError(lowerCase)).toBe(true);
     expect(classifyProcessingError(lowerCase)).toEqual({ code: "CREDIT_CALL_UNCERTAIN", retryAction: "none" });
+    const legacy = new ModelHttpError("generic", "openai_compatible", 400, "40000", "积分不足");
+    expect(isCreditModelError(legacy)).toBe(true);
+    expect(classifyProcessingError(legacy)).toEqual({ code: "PAUSED_CREDIT", retryAction: "retry" });
     expect(isCreditModelError(new ModelHttpError("CREDIT_INSUFFICIENT", "openai_compatible", 400, "invalid_request", "other"))).toBe(false);
   });
 

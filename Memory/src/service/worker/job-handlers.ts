@@ -15,7 +15,7 @@ import type {
   Repositories,
   SessionRecord
 } from "../../storage/repositories.js";
-import { ModelHttpError, ModelRequestTimeoutError } from "../../model/http.js";
+import { modelCreditFailure, ModelHttpError, ModelRequestTimeoutError } from "../../model/http.js";
 import type { JobType,MemoryRow,RuntimeNamespace } from "../../types.js";
 import { newId,stableHash } from "../../utils/id.js";
 import { isRecord } from "../../utils/json.js";
@@ -534,6 +534,7 @@ export function enqueueImportSummaryIfMissing(
 ): void {
   const jobType = memoryHasImportPipeline(memory) ? "import_summary" : "trace_summary";
   if (deps.repos.runtime.hasPendingJob(memory.id, jobType, memory.contentHash ?? undefined)) return;
+  if (deps.repos.processing.get(memory.id)?.state === "failed") return;
   deps.repos.transaction(() => {
     const job = enqueueJob(deps, {
       jobType,
@@ -637,11 +638,10 @@ export function classifyProcessingError(error: unknown): {
     return { code: "model_input_too_long", retryAction: "none" };
   }
   const creditCode = error instanceof ModelHttpError ? error.errorCode?.toUpperCase() : undefined;
-  if (creditCode === "CREDIT_BALANCE_RESERVED") return { code: creditCode, retryAction: "retry" };
-  if (creditCode === "CREDIT_CALL_UNCERTAIN") return { code: creditCode, retryAction: "none" };
-  if (creditCode === "CREDIT_INSUFFICIENT" || (error instanceof ModelHttpError &&
-      (creditCode === "40308" || creditCode === "40309") &&
-      (error.actualModelContext?.source === "account" || /memory_evolution/i.test(error.detail)))) {
+  const billing = modelCreditFailure(error);
+  if (billing) return { code: billing, retryAction: billing === "CREDIT_CALL_UNCERTAIN" ? "none" : "retry" };
+  if (error instanceof ModelHttpError && (creditCode === "40308" || creditCode === "40309") &&
+      (error.actualModelContext?.source === "account" || /memory_evolution/i.test(error.detail))) {
     return { code: "PAUSED_CREDIT", retryAction: "retry" };
   }
   const providerCode = error instanceof ModelHttpError ? error.errorCode?.toLowerCase().replace(/[\s_-]/g, "") : undefined;
@@ -672,9 +672,6 @@ export function classifyProcessingError(error: unknown): {
     ? `${error.message}\n${error.detail}`
     : error instanceof Error ? error.message : String(error);
   const normalized = message.toLowerCase();
-  if (!hasStructuredCode && /\bcredit_call_uncertain\b/.test(normalized)) return { code: "CREDIT_CALL_UNCERTAIN", retryAction: "none" };
-  if (!hasStructuredCode && /\bcredit_balance_reserved\b/.test(normalized)) return { code: "CREDIT_BALANCE_RESERVED", retryAction: "retry" };
-  if (!hasStructuredCode && /\bcredit_insufficient\b/.test(normalized)) return { code: "PAUSED_CREDIT", retryAction: "retry" };
   if (!hasStructuredCode && /\b(?:40308|40309)\b/.test(normalized)) {
     return { code: QUOTA_PROCESSING_ERROR_CODE, retryAction: "open_settings" };
   }

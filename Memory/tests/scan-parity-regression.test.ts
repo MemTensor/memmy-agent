@@ -1,5 +1,7 @@
 import { withUnrestrictedScanPermit } from "./fixtures/scan-admission-fixture.js";
-import { mkdirSync, readFileSync, writeFileSync } from "node:fs";
+import fs, { mkdirSync, readFileSync, renameSync, writeFileSync } from "node:fs";
+import promises from "node:fs/promises";
+import { syncBuiltinESMExports } from "node:module";
 import { join } from "node:path";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { createAgentSourceExecutor } from "../src/agent-source/runtime.js";
@@ -59,6 +61,73 @@ describe("backend scan behavior preserved in Memory", () => {
       });
     }
     expect(state(root).sources.fixture).toMatchObject({ messageCount: 2, latestSeenAt: turn("one")[1]!.createdAt });
+  });
+
+  it.each(["before stat", "during read", "after a staged batch"])("skips one Pi file lost %s and retries it from the saved boundary", async when => {
+    const { root, service, db } = fixture.createTestService();
+    const sessions = join(root, "sessions");
+    mkdirSync(sessions);
+    const source = createPiSourceAdapter({ rootDirectory: root, sessionsRoot: sessions });
+    const scan = create(root, service, [source]);
+    const write = (id: string, count: number, start: number) => {
+      const rows = Array.from({ length: count }, (_, i) => turn(id + i, start + i, "pi")).flat()
+        .map(m => JSON.stringify({ type: "message", id: m.messageId, timestamp: m.createdAt, message: { role: m.role, content: m.content } }));
+      writeFileSync(join(sessions, id + ".jsonl"), rows.join("\n") + "\n");
+      return Buffer.byteLength(rows.join("\n") + "\n");
+    };
+    write("seed", 1, 0);
+    expect((await run(scan, "pi", "full")).error).toBeNull();
+    const previous = state(root).sources.pi;
+    write("a", 1, 1);
+    const prefixBytes = write("b", when === "after a staged batch" ? 55 : 1, 2);
+    const file = join(sessions, "b.jsonl");
+    fs.appendFileSync(file, "not-json\n");
+    write("c", 1, 100);
+    let interrupted = false;
+    if (when === "before stat") {
+      const stat = promises.stat;
+      vi.spyOn(promises, "stat").mockImplementation(async (path, options) => {
+        if (path === file) {
+          renameSync(file, file + ".gone");
+          interrupted = true;
+        }
+        return stat(path, options);
+      });
+    } else {
+      // A file descriptor can fail after open with no path on the read error.
+      const createStream = fs.createReadStream;
+      vi.spyOn(fs, "createReadStream").mockImplementation((path, options) => {
+        if (path !== file) return createStream(path, options);
+        let reads = 0;
+        return createStream(path, { highWaterMark: prefixBytes, fs: {
+          open: fs.open, close: fs.close,
+          read(fd, buffer, offset, length, position, callback) {
+            if (reads++ === 0) return fs.read(fd, buffer, offset, length, position, callback);
+            interrupted = true;
+            callback(Object.assign(new Error("session gone"), { code: "ENOENT" }), 0, buffer);
+          }
+        } });
+      });
+    }
+    syncBuiltinESMExports();
+    try {
+      const partial = await run(scan, "pi", "full");
+      expect(interrupted).toBe(true);
+      expect(partial.error).toBeNull();
+      expect(partial.results?.[0]?.emittedMessages).toBe(6);
+      expect(state(root).sources.pi).toMatchObject({ lastScannedAt: previous.lastScannedAt, latestSeenAt: previous.latestSeenAt });
+      expect(db.db.prepare("SELECT COUNT(*) AS n FROM memories").get()).toEqual({ n: 3 });
+    } finally {
+      vi.restoreAllMocks();
+      syncBuiltinESMExports();
+    }
+    if (when === "before stat") renameSync(file + ".gone", file);
+    write("b", 1, 2);
+    await scan.startScan({ sourceId: "pi" });
+    await vi.waitFor(() => expect(scan.scanStatus().running).toBe(false));
+    expect(scan.scanStatus().error).toBeNull();
+    expect(db.db.prepare("SELECT COUNT(*) AS n FROM memories").get()).toEqual({ n: 4 });
+    expect(state(root).sources.pi.latestSeenAt).toBe(turn("c0", 100)[1]!.createdAt);
   });
 
   it("keeps real Pi history counts and memory rows stable across scans and restart", async () => {
@@ -210,6 +279,90 @@ it.each(["stage", "prepare", "ingest", "failed", "missing"])("retains unavailabl
   expect(db.db.prepare("SELECT COUNT(*) AS count FROM memories WHERE deleted_at IS NULL").get()).toEqual({ count: 1 });
   expect((await run(next, "all", "full")).error).toBeNull();
   expect(db.db.prepare("SELECT COUNT(*) AS count FROM memories WHERE deleted_at IS NULL").get()).toEqual({ count: 1 });
+});
+
+it("keeps initial scope when one source failed but the automatic job was interrupted during import", async () => {
+  const root = fixture.createTestRoot();
+  const service = stub();
+  const source = adapter(turn("recent", 10));
+  const first = create(root, service, [source]);
+  expect((await run(first, "fixture", "full")).error).toBeNull();
+  await first.dispose();
+
+  // Conversation progress was saved before skill sync failed. Another source was still importing.
+  const now = new Date().toISOString();
+  const store = await openMemoryAgentSourceScanStore(join(root, "scans", "interrupted.sqlite"), {
+    jobId: "interrupted", sourceId: "all", mode: "initial_subset", phase: "ingest", createdAt: now, updatedAt: now
+  });
+  store.saveRequestedMode(null);
+  store.saveSourceState({ sourceId: "fixture", mode: "initial_subset", phase: "failed",
+    messageCount: 2, resultCount: 1, errorCount: 1, updatedAt: now });
+  store.close();
+
+  const reader = vi.spyOn(source, "scan");
+  const resumed = create(root, service, [source]);
+  expect((await resumed.startScan({ sourceId: "all" })).jobId).toBe("interrupted");
+  await vi.waitFor(() => expect(resumed.scanStatus().running).toBe(false));
+  expect(resumed.scanStatus().error).toBeNull();
+  expect(reader.mock.calls[0]![0]).toMatchObject({ order: "recent_first", fullHistory: true });
+});
+
+it("uses saved progress if a completed source fails detection before a retry is interrupted", async () => {
+  const root = fixture.createTestRoot();
+  const service = stub();
+  const known = adapter(turn("known"));
+  const other = adapter([], "other");
+  other.detect = vi.fn().mockRejectedValueOnce(new Error("other unavailable"));
+  const first = create(root, service, [known, other]);
+  const failed = await run(first, "all", "full");
+  expect(failed.error).toContain("other unavailable");
+  const since = state(root).sources.fixture.latestSeenAt;
+  expect(since).toBeTruthy();
+
+  vi.spyOn(known, "detect").mockRejectedValueOnce(new Error("permission denied"));
+  let release!: () => void;
+  const gate = new Promise<void>(resolve => { release = resolve; });
+  other.detect = vi.fn(async () => { await gate; return true; });
+  await first.startScan({ sourceId: "all" });
+  await vi.waitFor(() => expect(other.detect).toHaveBeenCalledOnce());
+  const stopping = first.dispose();
+  release();
+  await stopping;
+
+  const reader = vi.spyOn(known, "scan");
+  const resumed = create(root, service, [known, other]);
+  expect((await resumed.startScan({ sourceId: "all" })).jobId).toBe(failed.jobId);
+  await vi.waitFor(() => expect(resumed.scanStatus().running).toBe(false));
+  expect(resumed.scanStatus().error).toBeNull();
+  expect(reader.mock.calls[0]![0]).toMatchObject({ fullHistory: false, since });
+});
+
+it("does not restore a failed full scan when an automatic retry stops during detection", async () => {
+  const root = fixture.createTestRoot();
+  const source = adapter(Array.from({ length: 1001 }, (_, i) => turn(String(i).padStart(4, "0"), i)).flat());
+  const service = stub({ addMemory: vi.fn().mockImplementationOnce(() => { throw new Error("write failed"); })
+    .mockReturnValue({ id: "saved", duplicate: false }) });
+  const first = create(root, service, [source]);
+  const failed = await run(first, "fixture", "full");
+  expect(failed.error).toContain("write failed");
+
+  let release!: () => void;
+  const gate = new Promise<void>(resolve => { release = resolve; });
+  source.detect = vi.fn(async () => { await gate; return true; });
+  await first.startScan({ sourceId: "fixture" });
+  await vi.waitFor(() => expect(source.detect).toHaveBeenCalledOnce());
+  const stopping = first.dispose();
+  release();
+  await stopping;
+
+  vi.mocked(service.addMemory).mockClear();
+  const reader = vi.spyOn(source, "scan");
+  const resumed = create(root, service, [source]);
+  expect((await resumed.startScan({ sourceId: "fixture" })).jobId).toBe(failed.jobId);
+  await vi.waitFor(() => expect(resumed.scanStatus().running).toBe(false), { timeout: 10000 });
+  expect(resumed.scanStatus().error).toBeNull();
+  expect(service.addMemory).toHaveBeenCalledTimes(1000);
+  expect(reader.mock.calls[0]![0]).toMatchObject({ fullHistory: true, order: "recent_first" });
 });
 
 it("preserves full scope for unstarted sources when resuming the confirmed mode", async () => {

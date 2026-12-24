@@ -60,7 +60,7 @@ describe("OnboardingPage source", () => {
     expect(source).toContain("const [firstScanAnimationStartedAt, setFirstScanAnimationStartedAt]");
     expect(source).toContain("setFirstScanAnimationStartedAt(Date.now());");
     expect(source).toContain("Math.max(0, FIRST_SCAN_ANIMATION_MIN_MS - elapsedMs)");
-    expect(source).toContain("async function startFirstScanWithAnimation()");
+    expect(source).toContain("function startFirstScanWithAnimation()");
     expect(source).toContain("async function startFirstScanInBackground()");
     expect(source).toContain('if (!firstReportPayload) {');
     expect(source).toContain('setFirstScanStep("preparing_report");');

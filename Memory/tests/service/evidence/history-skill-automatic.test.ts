@@ -27,8 +27,10 @@ function observationModel(): LlmClient {
     complete: async () => "", status: () => ({ provider: "test", configured: true, remote: false }),
     async completeJson<T extends Record<string, unknown>>(messages: LlmMessage[]) {
       const source = (JSON.parse(messages[1]!.content) as { sources: Array<{ id: string; content: string }> }).sources[0]!;
-      return { keep: true, title: "Release review context", summary: source.content,
-        items: [{ category: "context", text: source.content, source_memory_id: source.id, evidence_quote: source.content }] } as unknown as T;
+      const excerpt = /^\[evidence_ref:([^\]\n]+)\]\n([\s\S]*?)(?=\n\n\[evidence_ref:|$)/u.exec(source.content);
+      if (!excerpt) throw new Error("observation fixture expected a labeled evidence excerpt");
+      return { keep: true, title: "Release review context", summary: excerpt[2],
+        items: [{ category: "context", text: excerpt[2], evidence_ref: excerpt[1] }] } as unknown as T;
     } };
 }
 function skillModel(generate: () => unknown = () => draft): LlmClient {

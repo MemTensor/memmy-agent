@@ -1,10 +1,7 @@
 {
   "schemaVersion": 1,
   "repository": "MemTensor/memmy-agent",
-  "targets": [
-    "v1.2.9",
-    "v1.3.0"
-  ],
+  "targetPolicy": "newer-development-branches",
   "maxRounds": 6,
   "maxNoProgress": 2,
   "maxDurationMinutes": 180

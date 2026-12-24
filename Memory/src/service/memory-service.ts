@@ -7,6 +7,7 @@ import { finishStartupSteps, runStartupSteps } from "./worker/startup-reconcilia
 import { AgentSkillLibrary, type AgentSkillReconcileRequest, type AgentSkillReconcileResult } from "./import/agent-skill-library.js";
 import { isImportedSkill } from "../storage/imported-skill.js";
 import { PanelMemoryBudget } from "./panel/memory-budget.js";
+import { startRecallIndexMaintenance } from "../storage/recall-index.js";
 import { retryFtsRepairs } from "../storage/fts-maintenance.js";
 import { DEVICE_MEMORY_OWNER } from "./namespace/memory-owner.js";
 import { statsStore } from "./panel/stats-store.js";
@@ -223,6 +224,7 @@ import {
   retrievedMemorySourceIds,
   turnStartMemoryLayers
 } from "./retrieval/retrieval-service.js";
+import type { SkillRecall } from "./retrieval/skill-recall.js";
 import {
   SessionTurnService,
   allowsLegacyHistoryCapture,
@@ -231,6 +233,7 @@ import {
 } from "./session/session-turn-service.js";
 import { SkillTrialResolver } from "./trials/skill-trial-resolver.js";
 import { WorkMemoryPipeline } from "./work-memory/work-memory-pipeline.js";
+import { DependencyRecovery } from "./worker/dependency-recovery.js";
 import { ObservationMemoryPipeline } from "./evidence/observation-memory-pipeline.js";
 import { lookupExternalEvidence, lookupExternalEvidenceSkill, externalEvidenceSourceMatchesMemory, externalEvidenceNamespaceForMemory, namespaceIdFromMemory, namespaceIdFromContext } from "./external-evidence-source.js";
 import { observationMemoryState, isObservationMemoryProcessed, OBSERVATION_SUMMARY_MODEL_UNCONFIGURED } from "./observation-memory-state.js";
@@ -311,6 +314,8 @@ interface DecisionRepairSummary {
   reason?: string;
   attachedPolicyIds?: string[];
 }
+
+type ScanRecoveryOptions = { retryFailedSummaries?: boolean };
 
 type InternalMemorySearchRequest = MemorySearchRequest & {
   episodeId?: string;
@@ -477,6 +482,7 @@ export class MemoryService {
   private skillMaintenance: Promise<void> = Promise.resolve();
   private readonly maintenanceWriteEnabled = new Int32Array(new SharedArrayBuffer(Int32Array.BYTES_PER_ELEMENT));
   private beforeWorkerRun?: () => Promise<void>;
+  private activeRetrievals = 0;
   private closing = false;
   private stopping?: Promise<void>;
   private viewerEndpoint?: string;
@@ -529,6 +535,7 @@ export class MemoryService {
     const serviceOwner = this;
     this.workMemory = new WorkMemoryPipeline({
       repos: this.repos,
+      get language() { return serviceOwner.config.language; },
       get llm() { return serviceOwner.llm; },
       get embedder() { return serviceOwner.embedder; },
       get embedAfterCapture() { return serviceOwner.config.algorithm.capture.embedAfterCapture; },
@@ -751,10 +758,15 @@ export class MemoryService {
         if (observationMemoryState(memory)?.status === "skipped") this.retractExternalEvidenceSkills(memory.id, at, "source_updated");
         const origin = memory.properties.internal_info.external_evidence;
         if (isRecord(origin) && typeof origin.source === "string" && typeof origin.sourceRecordId === "string") {
-          this.invalidateDependentExternalEvidence(memory, origin.source, origin.sourceRecordId, at);
+          this.invalidateDependentExternalEvidence(memory, origin.source, origin.sourceRecordId, at, "processed");
         }
         this.reconcileAutomaticHistorySkills(at, 10_000, memory.id);
       }
+    });
+    const reconcileObservation = this.observationMemory.reconcile.bind(this.observationMemory);
+    const dependencies = new DependencyRecovery({
+      repos: this.repos, enqueueJob: this.enqueueJob.bind(this), reconcileObservation,
+      markTurnJudgeFailed: job => this.embeddingJobs.markTurnJudgeFailed(job)
     });
     const workerRunnerOwner = this;
     this.workerRunner = new WorkerRunner({
@@ -762,7 +774,19 @@ export class MemoryService {
       observer: this.workerMetrics,
       prepareExecution: this.prepareWorkerExecution.bind(this),
       prepareExecutionBatch: this.prepareWorkerExecutionBatch.bind(this),
-      onTurnJudgeDeadLetter: (job) => this.embeddingJobs.markTurnJudgeFailed(job),
+      recoverDependencies: at => dependencies.startup(at),
+      reconcileObservation,
+      onJobSettled: (job, at) => {
+        if (job.jobType === "observation_extract" && job.targetMemoryId) {
+          const root = this.repos.memories.getWithoutVectors(job.targetMemoryId);
+          const origin = root?.properties.internal_info.external_evidence;
+          if (root && isRecord(origin) && typeof origin.source === "string" && typeof origin.sourceRecordId === "string") {
+            this.invalidateDependentExternalEvidence(root, origin.source, origin.sourceRecordId, at, "failed");
+          }
+        } else if (job.jobType === "episode_assignment" || job.jobType === "episode_finalize" || job.payload.turnJudge) {
+          this.repos.transaction(() => dependencies.settle(job, at));
+        }
+      },
       repos: this.repos,
       get embedder() { return workerRunnerOwner.embedder; },
       get capture() { return workerRunnerOwner.config.algorithm.capture; },
@@ -1001,6 +1025,11 @@ export class MemoryService {
       withDuplicateFlag
     });
     this.startLegacyCaptureMigration();
+    startRecallIndexMaintenance(this.repos.db, this.budgetAbort.signal, () => {
+      const activity = this.concurrency.snapshot();
+      return this.activeRetrievals > 0 || activity.activeJobs > activity.backgroundActiveJobs ||
+        activity.embeddingRequests > 0;
+    });
     serviceLogger.info("initialized", memoryConfigLogFields(this.config));
     this.tokenUsageRecorder.start();
     this.workerMetrics.start();
@@ -1622,19 +1651,25 @@ export class MemoryService {
     }
     const requestHash = stableHash({ operation, fingerprint });
     const currentAgentId = this.resolveContext(request).namespace.source;
-    const existing = this.repos.runtime.getIdempotency(idempotencyKey, currentAgentId);
-    if (existing) {
-      if (existing.requestHash !== requestHash) {
-        throw new MemoryServiceError("conflict", "idempotency key reused with different request body");
+    const execute = async (skills?: SkillRecall): Promise<T> => {
+      const names = skills ? () => skills.installed(currentAgentId) : undefined;
+      const existing = this.repos.runtime.getIdempotency(idempotencyKey, currentAgentId, names);
+      if (existing) {
+        if (existing.requestHash !== requestHash) {
+          throw new MemoryServiceError("conflict", "idempotency key reused with different request body");
+        }
+        return withDuplicateFlag(existing.response) as T;
       }
-      return withDuplicateFlag(existing.response) as T;
-    }
-    const result = await scopedRun();
-    const response = operation === "memory.search" || operation === "turn.start"
-      ? this.retrieval.refreshImportedSkillResponse(result, request, operation === "turn.start" ? "turn_start" : "search")
-      : this.repos.runtime.sanitizeIdempotencyResponse(idempotencyKey, result, currentAgentId) as T;
-    this.repos.runtime.saveIdempotency(idempotencyKey, requestHash, response, nowIso(), currentAgentId);
-    return response;
+      const result = await scopedRun();
+      const response = skills
+        ? this.retrieval.refreshImportedSkillResponse(result, request, operation === "turn.start" ? "turn_start" : "search")
+        : this.repos.runtime.sanitizeIdempotencyResponse(idempotencyKey, result, currentAgentId) as T;
+      if (!skills || skills.cacheable) {
+        this.repos.runtime.saveIdempotency(idempotencyKey, requestHash, response, nowIso(), currentAgentId, names);
+      }
+      return response;
+    };
+    return recallPolicyKey ? this.retrieval.withSkillRecall(execute) : execute();
   }
 
   async idempotentExact<T>(
@@ -1980,10 +2015,10 @@ export class MemoryService {
     status: string[];
     serverTime: string;
   }> {
-    return withInteractiveModelRequest(async () => {
+    return this.withForegroundRetrieval(() => this.retrieval.withSkillRecall(async () => {
       const response = await this.withModelTaskContext(() => this.sessionTurns.startTurn(this.withTimeZone(request)), request.sessionId);
       return this.retrieval.refreshImportedSkillResponse(response, request, "turn_start");
-    });
+    }));
   }
 
   /** Keep a session write and its idempotency response between maintenance transactions. */
@@ -2017,7 +2052,7 @@ export class MemoryService {
     return result;
   }
 
-  async completeSourceTurn(request: SourceTurnCompleteRequest,
+  async completeSourceTurn(request: SourceTurnCompleteRequest & ScanRecoveryOptions,
     signalOrScheduled?: AbortSignal | (() => void), onEvolutionScheduled?: () => void): Promise<SourceTurnCompleteResponse> {
     const signal = typeof signalOrScheduled === "function" ? undefined : signalOrScheduled;
     const notifyEvolution = typeof signalOrScheduled === "function" ? signalOrScheduled : onEvolutionScheduled;
@@ -2144,10 +2179,19 @@ export class MemoryService {
     verbose: boolean;
     serverTime: string;
   }> {
-    return withInteractiveModelRequest(() =>
+    return this.withForegroundRetrieval(() =>
       this.withModelTaskContext(() => this.retrieval.search(this.withTimeZone(request)), request.sessionId));
   }
 
+
+  private async withForegroundRetrieval<T>(run: () => Promise<T>): Promise<T> {
+    this.activeRetrievals++;
+    try {
+      return await withInteractiveModelRequest(run);
+    } finally {
+      this.activeRetrievals--;
+    }
+  }
 
   private isMemoryReadyForRetrieval(memory: MemoryRow): boolean {
     return this.retrieval.isMemoryReadyForRetrieval(memory);
@@ -2689,23 +2733,27 @@ export class MemoryService {
     }
   }
 
-  private invalidateDependentExternalEvidence(root: MemoryRow, source: string, recordId: string, at: string): void {
-    const filter = { memoryLayer: "L1" as const, status: ["activated", "archived", "resolving"] as Array<MemoryRow["status"]>,
-      memoryKind: "observed_activity" as const, userId: root.userId };
-    const memories = this.repos.memories.list(filter, this.repos.memories.count(filter));
+  private invalidateDependentExternalEvidence(root: MemoryRow, source: string, recordId: string, at: string,
+    event: "updated" | "processed" | "failed" = "updated"): void {
     const pending = [recordId];
     const visited = new Set([root.id]);
     while (pending.length) {
       const parentId = pending.shift()!;
-      for (const memory of memories) {
+      for (const memory of this.repos.memories.observationDependents(root.userId, parentId)) {
         if (visited.has(memory.id) || namespaceIdFromMemory(memory) !== namespaceIdFromMemory(root)) continue;
         const origin = memory.properties.internal_info.external_evidence;
         if (!isRecord(origin) || !externalEvidenceSourceMatchesMemory(memory, source)
           || !Array.isArray(origin.parentSourceRecordIds) || !origin.parentSourceRecordIds.includes(parentId)) continue;
         visited.add(memory.id);
+        if (event === "failed") {
+          const active = this.repos.processing.get(memory.id)?.activeJobId;
+          const job = active && this.repos.runtime.getJob(active);
+          if (job) this.observationMemory.reconcile(job, at);
+          continue;
+        }
         if (typeof origin.sourceRecordId === "string") pending.push(origin.sourceRecordId);
         this.retractExternalEvidenceSkills(memory.id, at, "source_updated");
-        this.observationMemory.schedule(memory, "evidence.parent_updated", at);
+        this.observationMemory.schedule(memory, event === "processed" ? "evidence.parent_processed" : "evidence.parent_updated", at);
       }
     }
   }
@@ -3977,7 +4025,7 @@ export class MemoryService {
     return retried.length ? { ...result, accepted: true, job: result.job ?? jobToRef(retried[0]!.after) } : result;
   }
 
-  retryFailedMemoryProcessingOnScan(memoryId: string, request: RequestEnvelope = {}): boolean {
+  retryFailedMemoryProcessingOnScan(memoryId: string, request: RequestEnvelope & ScanRecoveryOptions = {}): boolean {
     let accepted: boolean;
     try {
       accepted = this.repos.transaction(() => {
@@ -3985,6 +4033,7 @@ export class MemoryService {
         const memory = this.repos.memories.get(memoryId);
         const processing = this.repos.processing.get(memoryId);
         if (!memory || !processing || !canRetryMemoryProcessing(memory, processing)) return false;
+        if (processing.stage === "summary" && request.retryFailedSummaries === false) return false;
         const scopedRequest = { ...request, namespace: request.namespace ?? {
           source: request.source ?? memory.agentId ?? "memmy", profileId: "default", userId: this.config.userId
         } };

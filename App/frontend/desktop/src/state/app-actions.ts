@@ -111,8 +111,10 @@ export type AppAction =
   | { type: "tokenUsage/updated"; tokenUsage: TokenUsageDto }
   | { type: "onboarding/updated"; onboarding: Partial<OnboardingStateDto> }
   | { type: "agentSources/loading" }
-  | { type: "agentSources/loaded"; sources: AgentSourceView[] }
-  | { type: "agentSources/refreshed"; sources: AgentSourceView[] }
+  | { type: "agentSources/refreshRequested" }
+  | { type: "agentSources/loaded"; sources: AgentSourceView[]; request: { generation: number; revision: number } }
+  | { type: "agentSources/backgroundScanStatus"; status: AgentSourceScanStatusResponse; generation: number; requestGeneration: number }
+  | { type: "agentSources/manualAdded"; source: AgentSourceView; generation: number }
   | { type: "agentSources/error"; message: string }
   | { type: "agentSources/scanAvailability"; unavailable: AgentSourceScanUnavailable | null }
   | { type: "agentSources/restartStarted"; baseGeneration: number | null }
@@ -221,13 +223,20 @@ export const appActions = {
     return { type: "agentSources/loading" };
   },
 
-  /** Handles agent sources loaded. */
-  agentSourcesLoaded(sources: AgentSourceView[]): AppAction {
-    return { type: "agentSources/loaded", sources };
+  agentSourcesRefreshRequested(): AppAction {
+    return { type: "agentSources/refreshRequested" };
   },
 
-  agentSourcesRefreshed(sources: AgentSourceView[]): AppAction {
-    return { type: "agentSources/refreshed", sources };
+  agentSourcesLoaded(sources: AgentSourceView[], request: { generation: number; revision: number }): AppAction {
+    return { type: "agentSources/loaded", sources, request };
+  },
+
+  backgroundScanStatus(status: AgentSourceScanStatusResponse, generation: number, requestGeneration: number): AppAction {
+    return { type: "agentSources/backgroundScanStatus", status, generation, requestGeneration };
+  },
+
+  agentSourceManualAdded(source: AgentSourceView, generation: number): AppAction {
+    return { type: "agentSources/manualAdded", source, generation };
   },
 
   agentSourceScanAvailability(unavailable: AgentSourceScanUnavailable | null): AppAction {

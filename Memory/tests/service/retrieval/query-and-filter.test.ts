@@ -1,9 +1,10 @@
 import { assignedEpisodeId } from "../../fixtures/memory-service-fixture.js";
 import { LEGACY_TEST_CONFIG } from "../../fixtures/memory-service-fixture.js";
 import { join } from "node:path";
-import { afterEach, describe, expect, it } from "vitest";
+import { afterEach, describe, expect, it, vi } from "vitest";
 import { MemoryDb, type LlmClient, type LlmCompletionOptions, type LlmMessage, type MemoryRow, type RecallHit } from "../../../src/index.js";
-import { Repositories, type RawTurnRecord } from "../../../src/storage/repositories.js";
+import { MemoryRepository, Repositories, type RawTurnRecord } from "../../../src/storage/repositories.js";
+import { syncRecallIndex } from "../../../src/storage/recall-index.js";
 import { DEVICE_MEMORY_OWNER } from "../../../src/service/namespace/memory-owner.js";
 import {
   policyIsEligibleForDownstream,
@@ -744,6 +745,30 @@ describe("MemoryService / retrieval / query and filtering", () => {
     expect(bounded.droppedDueToBudget.every(item => item.reason === "token_budget")).toBe(true);
 
     db.close();
+  });
+
+  it.each(["search", "turn_start"])("uses original error features in every rewritten %s candidate pool", async mode => {
+    const namespace = { source: "codex", profileId: "default", userId: "rewrite-errors" };
+    const config = configWithMemoryGates({ enableQueryRewrite: true });
+    config.algorithm.retrieval = { ...config.algorithm.retrieval, llmFilterEnabled: false };
+    const llm = createFailingLlm();
+    const queries = ["TypeError: generated details", "ERR_INVENTED", "retry payment"];
+    const complete = vi.spyOn(llm, "completeJson").mockImplementation(async (_, options) =>
+      options.operation.includes("rewrite") ? { queries } : { queryVecText: "SQLException: generated", keywords: ["payment"] }
+    );
+    const { service } = createTestService({ config, llm });
+    const structural = vi.spyOn(MemoryRepository.prototype, "searchStructuralIds");
+    try {
+      service.addMemory({ namespace, layer: "Skill", title: "payment", content: "retry payment", deferProcessing: true });
+      const request = { namespace, query: "排查支付错误 AB-419 ECONNRESET", layers: ["L1" as const, "Skill" as const] };
+      if (mode === "search") await service.search(request);
+      else await service.startTurn({ ...request, sessionId: service.openSession({ namespace }).sessionId });
+      expect(complete.mock.calls.filter(([, options]) => options.operation.includes("rewrite"))).toHaveLength(1);
+      expect(structural.mock.calls.map(([terms]) => terms)).toEqual(queries.map(() => ["AB-419", "ECONNRESET"]));
+    } finally {
+      structural.mockRestore();
+      complete.mockRestore();
+    }
   });
 
   it("rewrites the retrieval query only when enabled", async () => {
@@ -1553,6 +1578,7 @@ describe("MemoryService / retrieval / query and filtering", () => {
            properties_json = ?
        WHERE id = ?`
     ).run(JSON.stringify(sqliteInfo), JSON.stringify(sqliteProperties), sqlite.l1MemoryId);
+    syncRecallIndex(db.db, sqlite.l1MemoryId!);
     await service.runWorkerOnce(10);
 
     const recall = await service.search({
@@ -2218,3 +2244,25 @@ function createQueryRewriteLlm(
     }
   };
 }
+
+it("excludes pending traces before the time range limit without hiding them from management", async () => {
+  const {db,service} = createTestService({llm:createTimeFilterLlm([], {
+    startAt:"2026-08-04T00:00:00.000Z",endAt:"2026-08-05T00:00:00.000Z"
+  })});
+  const repos = new Repositories(db.db);
+  for (const [id,minute] of [["visible","01"],["blocked","02"]] as const) {
+    repos.memories.insert(timeFilteredTraceMemory({
+      id,at:`2026-08-04T00:${minute}:00.000Z`,value:5,agentId:"codex",summary:id + " activity"
+    }));
+  }
+  db.db.exec("INSERT INTO recall_route_pending_v3 VALUES('blocked')");
+  const result = await service.search({
+    namespace:{source:"codex",profileId:"jiang",userId:"user-time-filter"},
+    query:"我今天做了什么，总结一下",limit:1
+  });
+  expect(result.status).toContain("time_filter:l1");
+  expect(result.hits.map(hit => hit.id)).toEqual(["visible"]);
+  expect(result.sourceMemoryIds).toEqual(["visible"]);
+  expect(result.injectedContext.markdown).not.toContain("blocked activity");
+  expect(repos.memories.list({memoryLayer:"L1"})).toHaveLength(2);
+});

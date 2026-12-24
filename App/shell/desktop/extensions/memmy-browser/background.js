@@ -8,7 +8,7 @@ const BRIDGE_PORTS = [47321, 47322, 47323];
 // Memmy updates replace these files in place, but Chrome keeps running the worker script it
 // registered at install, even across browser restarts, until the extension reloads.
 // Must equal "version" in manifest.json.
-const EXTENSION_VERSION = "1.2.6";
+const EXTENSION_VERSION = "1.2.8";
 // Chrome stops an idle MV3 worker about 30 seconds after Memmy goes away, which ends
 // the setTimeout retries. The alarm wakes the worker so it reconnects once Memmy is back.
 const RECONNECT_ALARM = "memmy-reconnect";
@@ -88,6 +88,7 @@ let reloadCheckTask = null;
 let sessionLive = false;
 const runningCommands = new Set();
 const cancelledCommands = new Set();
+const pendingTabCloses = new Map();
 const protectedCredentialTabs = new Set();
 const protectedCredentialOrigins = new Map();
 const authWindows = new Map();
@@ -376,12 +377,16 @@ function connectPort(port) {
           error => send({ type: "response", id: message.id, ok: false, error: String(error?.message || error) }));
       } else if (message.type === "cancel" && typeof message.id === "string" && runningCommands.has(message.id)) {
         cancelledCommands.add(message.id);
+        pendingTabCloses.get(message.id)?.cancel("CDP operation cancelled");
       }
     });
     ws.addEventListener("error", () => { recordConnectionEvent("failed", port, "socket_error"); fail(new Error("Cannot connect to Memmy")); });
     ws.addEventListener("close", event => {
       clearInterval(socketKeepalive);
       clearInterval(historyFocusRefresh);
+      for (const close of pendingTabCloses.values()) {
+        if (close.connection === ws) close.cancel("External browser disconnected");
+      }
       if (socket === ws) {
         // Optional History cleanup must not prevent execution from reconnecting.
         try { browserHistory?.disconnected(); } catch { browserHistory = null; }
@@ -1178,7 +1183,12 @@ async function requestAuth(tabId, raw, commandId) {
 chrome.debugger.onDetach.addListener((source, reason) => {
   if (!Number.isSafeInteger(source.tabId)) return;
   if (claims.has(source.tabId)) markDebuggerDetached(claims.get(source.tabId));
-  if (reason === "canceled_by_user") void pauseByUser(source.tabId).catch(() => undefined);
+  if (reason === "canceled_by_user") {
+    for (const close of pendingTabCloses.values()) {
+      if (close.tabId === source.tabId) close.cancel(USER_CANCELLED_REASON);
+    }
+    void pauseByUser(source.tabId).catch(() => undefined);
+  }
 });
 chrome.tabs.onCreated?.addListener?.(tab => {
   if (!Number.isSafeInteger(tab.id)) return;
@@ -1186,6 +1196,9 @@ chrome.tabs.onCreated?.addListener?.(tab => {
   matchOpenedTabs();
 });
 chrome.tabs.onRemoved.addListener(tabId => {
+  for (const close of pendingTabCloses.values()) {
+    if (close.connection === socket && close.tabId === tabId) close.removed();
+  }
   historyInputEvidence.delete(tabId);
   invalidateHistoryFocus();
   void refreshHistoryFocus();
@@ -1666,20 +1679,73 @@ function cdpTargetUrls(method, params) {
   return [];
 }
 
-async function cdpRead(tabId, name, args, commandId) {
+// Page.close may acknowledge before or after onRemoved. Neither signal alone
+// proves completion, and normal removal also tears down the debugger and claim.
+async function closeCdpTab(tabId, commandId, connection, params, timeoutMs, prepare, releaseWrite) {
+  let timer;
+  let closeCommand;
+  let commandAcknowledged = false;
+  let tabRemoved = false;
+  let finished = false;
+  try {
+    return await new Promise((resolve, reject) => {
+      const confirm = () => {
+        if (commandAcknowledged && tabRemoved) {
+          resolve({ status: 'closed', tabId, commandAcknowledged, tabRemoved });
+        }
+      };
+      const pending = {
+        tabId, connection,
+        removed() { tabRemoved = true; confirm(); },
+        cancel(reason) { reject(new Error(reason)); },
+      };
+      timer = setTimeout(() => {
+        if (pendingTabCloses.get(commandId) !== pending) {
+          reject(new Error('Page.close timed out before dispatch'));
+          return;
+        }
+        resolve({ status: 'unconfirmed', tabId, commandAcknowledged, tabRemoved, reason: 'timeout' });
+      }, timeoutMs);
+      prepare().then(async () => {
+        if (finished) return;
+        if (cancelledCommands.has(commandId)) throw new Error('CDP operation cancelled');
+        if (socket !== connection || connection?.readyState !== WebSocket.OPEN) {
+          throw new Error('Page.close not sent: external browser disconnected');
+        }
+        pendingTabCloses.set(commandId, pending);
+        closeCommand = command(tabId, 'Page.close', params);
+        await closeCommand;
+        commandAcknowledged = true;
+        confirm();
+      }).catch(reject);
+    });
+  } finally {
+    finished = true;
+    clearTimeout(timer);
+    pendingTabCloses.delete(commandId);
+    // Timeout and cancellation end the wait, but a dispatched debugger command
+    // still owns the tab's write guard until it settles. Never delay the reply.
+    if (closeCommand) void closeCommand.then(releaseWrite, releaseWrite);
+    else releaseWrite();
+  }
+}
+
+async function cdpRead(tabId, name, args, commandId, connection) {
   const approvedOrigin = pageOrigin(String(args.approvedOrigin || ''));
   const check = async () => {
-    if (!claims.has(tabId) || cancelledCommands.has(commandId)) throw new Error('CDP operation cancelled');
-    if (claims.get(tabId).credentialProtected || claims.get(tabId).protectedActivity || claims.get(tabId).playwrightLease) {
+    const current = claims.get(tabId);
+    if (!current || cancelledCommands.has(commandId)) throw new Error('CDP operation cancelled');
+    if (current.credentialProtected || current.protectedActivity || current.playwrightLease) {
       throw new Error('Raw CDP is unavailable during browser credential protection or autofill');
     }
     const tab = await chrome.tabs.get(tabId);
+    if (claims.get(tabId) !== current || cancelledCommands.has(commandId)) throw new Error('CDP operation cancelled');
     const liveOrigin = pageOrigin(tab.url || '');
-    resetCdpOrigin(claims.get(tabId), liveOrigin);
-    if (liveOrigin !== approvedOrigin || !claims.get(tabId).allowedOrigins.has(liveOrigin)) {
+    resetCdpOrigin(current, liveOrigin);
+    if (liveOrigin !== approvedOrigin || !current.allowedOrigins.has(liveOrigin)) {
       throw new Error('CDP site changed');
     }
-    return claims.get(tabId);
+    return current;
   };
   const claim = await check();
   const approvedEpoch = claim.cdpEpoch;
@@ -1704,19 +1770,27 @@ async function cdpRead(tabId, name, args, commandId) {
       if (claim.protectedActivity) throw new Error('Raw CDP is unavailable during browser autofill or upload');
       claim.cdpWriteDepth = (claim.cdpWriteDepth || 0) + 1;
     } else claim.cdpReadDepth = (claim.cdpReadDepth || 0) + 1;
+    const prepare = async () => {
+      const child = await resolveCdpTarget(tabId, claim, target);
+      if (child) assertCdpChildApproval(claim, child, args.approvedTarget);
+      if (await check() !== claim || claim.cdpEpoch !== approvedEpoch) throw new Error('CDP claim changed');
+      if (child && (claim.cdpSessions.get(child.sessionId) !== child.info
+        || child.info.revision !== child.revision || pageOrigin(child.info.url) !== child.origin)) {
+        throw new Error('CDP child target changed');
+      }
+      if (name === 'cdpWrite') {
+        await assertUserIsNotUsingTab(tabId);
+        checkCdpObjects(claim, child?.sessionId, params);
+      }
+      return child;
+    };
+    if (name === 'cdpWrite' && method === 'Page.close' && !target) {
+      return closeCdpTab(tabId, commandId, connection, params, timeoutMs ?? 3000, prepare,
+        () => { claim.cdpWriteDepth--; });
+    }
     const ongoing = (async () => {
-    const child = await resolveCdpTarget(tabId, claim, target);
-    if (child) assertCdpChildApproval(claim, child, args.approvedTarget);
+    const child = await prepare();
     const sessionId = child?.sessionId;
-    if (await check() !== claim || claim.cdpEpoch !== approvedEpoch) throw new Error('CDP claim changed');
-    if (child && (claim.cdpSessions.get(sessionId) !== child.info
-      || child.info.revision !== child.revision || pageOrigin(child.info.url) !== child.origin)) {
-      throw new Error('CDP child target changed');
-    }
-    if (name === 'cdpWrite') {
-      await assertUserIsNotUsingTab(tabId);
-      checkCdpObjects(claim, sessionId, params);
-    }
     const objectScope = claim.inputObservers?.get(sessionId || '')?.objects;
     const result = await command(tabId, method, params, sessionId);
     if (child) {
@@ -2225,7 +2299,7 @@ function keyboardEvent(key, modifiers) {
     modifiers, text, unmodifiedText: text };
 }
 
-async function run(tabId, name, args, commandId) {
+async function run(tabId, name, args, commandId, connection = socket) {
   if (name === 'playwrightEnd') return playwrightControl(tabId, name, args, commandId);
   if (!claims.has(tabId)) throw new Error("Tab is not connected");
   if (claims.get(tabId).credentialProtected) {
@@ -2264,7 +2338,7 @@ async function run(tabId, name, args, commandId) {
     }
     case "cdpCall":
     case "cdpEvents":
-    case "cdpWrite": return cdpRead(tabId, name, args, commandId);
+    case "cdpWrite": return cdpRead(tabId, name, args, commandId, connection);
     case 'cdpTarget': return probeCdpTarget(tabId, args, commandId);
     case "upload": return withProtectedActivity(tabId, () => upload(tabId, args, commandId));
     case "snapshot": return { nodes: await snapshot(tabId), tab: await chrome.tabs.get(tabId) };
@@ -2439,15 +2513,16 @@ async function run(tabId, name, args, commandId) {
 async function handleCommand(message) {
   const tabId = message.tabId;
   if (!Number.isSafeInteger(tabId) || typeof message.id !== "string") return;
+  const connection = socket;
   runningCommands.add(message.id);
   clearIdleDetach(tabId);
   tabCommandCounts.set(tabId, (tabCommandCounts.get(tabId) || 0) + 1);
   try {
     if (!COMMANDS_WITHOUT_DEBUGGER.has(message.command)) await ensureAttached(tabId);
-    const result = await run(tabId, message.command, message.args || {}, message.id);
-    send({ type: "response", id: message.id, ok: true, result });
+    const result = await run(tabId, message.command, message.args || {}, message.id, connection);
+    if (socket === connection) send({ type: "response", id: message.id, ok: true, result });
   } catch (error) {
-    send({ type: "response", id: message.id, ok: false,
+    if (socket === connection) send({ type: "response", id: message.id, ok: false,
       error: pausedTabs.has(tabId) ? USER_CANCELLED_REASON : String(error?.message || error) });
   } finally {
     runningCommands.delete(message.id);

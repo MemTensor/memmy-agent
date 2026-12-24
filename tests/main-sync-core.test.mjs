@@ -5,7 +5,7 @@ import { join, resolve } from 'node:path';
 import { createHash } from 'node:crypto';
 import { afterEach, describe, expect, it } from 'vitest';
 import YAML from 'yaml';
-import { createRequest } from '../scripts/main-sync/cli.mjs';
+import { createRequest, releaseInstallerNames } from '../scripts/main-sync/cli.mjs';
 import { normalizeConfig, validateRelease } from '../scripts/main-sync/core.mjs';
 
 const roots=[];
@@ -14,15 +14,15 @@ const source='a'.repeat(40),controller='b'.repeat(40),main='c'.repeat(40);
 const config=Buffer.from(JSON.stringify({schemaVersion:1,repository:'MemTensor/memmy-agent',targets:['v1.2.5','v1.2.6','v1.2.7']}));
 const env={GITHUB_REPOSITORY:'MemTensor/memmy-agent',GITHUB_REPOSITORY_ID:'1302496224',GITHUB_REF:'refs/heads/main',
  GITHUB_WORKFLOW_SHA:controller,GITHUB_RUN_ID:'12345',GITHUB_RUN_ATTEMPT:'1',GITHUB_EVENT_NAME:'workflow_dispatch',SYNC_SOURCE_SHA:source,SYNC_RELEASE_ID:'123'};
-function fixture() {
+function fixture(version='1.2.401') {
  const directory=mkdtempSync(join(tmpdir(),'main-sync-signal-'));roots.push(directory);
- const names=['Memmy-win-cn.exe','Memmy-win-intl.exe','Memmy-arm-cn.dmg','Memmy-arm-intl.dmg','Memmy-x64-cn.dmg','Memmy-x64-intl.dmg',
+ const names=[...releaseInstallerNames('v'+version),
   'MD5SUMS.txt','SHA256SUMS.txt','RELEASE_NOTES.md','RELEASE_NOTES_SOURCE.json','QUALITY_REPORT.json','RELEASE_EVIDENCE.json'];
  const assets=names.map(name=>{
   const value=Buffer.from('fixture '+name);writeFileSync(join(directory,name),value);
   return {name,state:'uploaded',size:value.length,digest:'sha256:'+createHash('sha256').update(value).digest('hex')};
  });
- const release={id:123,tag_name:'v1.2.401',target_commitish:source,draft:true,prerelease:false,created_at:'2026-10-28T00:00:00Z',assets};
+ const release={id:123,tag_name:'v'+version,target_commitish:source,draft:true,prerelease:false,created_at:'2026-10-28T00:00:00Z',assets};
  const requests=[];
  const api={request(method,path){
   requests.push({method,path});expect(method).toBe('GET');
@@ -78,15 +78,20 @@ describe('Draft recovery job permission boundary',()=>{
 function draftProducerFixture(options={}) {
  const directory=mkdtempSync(join(tmpdir(),'main-sync-draft-id-'));roots.push(directory);
  const assetsDirectory=join(directory,'release-assets');mkdirSync(assetsDirectory);
- const names=['Memmy-1.2.5-win32-x64-cn-signed.exe','Memmy-1.2.5-win32-x64-intl-signed.exe',
-  'Memmy-1.2.5-darwin-arm64-cn-signed.dmg','Memmy-1.2.5-darwin-arm64-intl-signed.dmg',
-  'Memmy-1.2.5-darwin-x64-cn-signed.dmg','Memmy-1.2.5-darwin-x64-intl-signed.dmg',
+ const version=options.version ?? '1.3.0';
+ const tag='v'+version;
+ const installers=releaseInstallerNames(tag);
+ writeFileSync(join(assetsDirectory,'INSTALLERS.txt'),installers.join('\n')+'\n');
+ if (options.staleIntel) {
+  writeFileSync(join(assetsDirectory,`Memmy-${version}-darwin-x64-cn-signed.dmg`),'left over from an earlier build');
+ }
+ const names=[...installers,
   'MD5SUMS.txt','SHA256SUMS.txt','RELEASE_NOTES.md','RELEASE_NOTES_SOURCE.json','QUALITY_REPORT.json','RELEASE_EVIDENCE.json'];
  const assets=names.map(name=>{
   const bytes=Buffer.from('Owned Draft asset '+name);writeFileSync(join(assetsDirectory,name),bytes);
   return {name,state:'uploaded',size:bytes.length,digest:'sha256:'+createHash('sha256').update(bytes).digest('hex')};
  });
- const view={databaseId:123,tagName:'v1.2.5',isDraft:true,isPrerelease:false,targetCommitish:source,...options.view};
+ const view={databaseId:123,tagName:tag,isDraft:true,isPrerelease:false,targetCommitish:source,...options.view};
  const bin=join(directory,'bin');mkdirSync(bin);
  const calls=join(directory,'gh-argv.jsonl'),stateFile=join(directory,'remote-state.json'),output=join(directory,'github-output');
  writeFileSync(stateFile,JSON.stringify({created:false,uploaded:false,deleted:false}));
@@ -104,7 +109,7 @@ if(args[1]==='create'){
 }
 if(args[1]==='upload'){
  const files=args.slice(3,args.indexOf('--repo'));
- if(!state.created||files.length!==12||new Set(files.map(file=>path.basename(file))).size!==12)throw new Error('Duplicate or missing upload argv');
+ if(!state.created||files.length!==names.length||new Set(files.map(file=>path.basename(file))).size!==names.length)throw new Error('Duplicate or missing upload argv');
  if(JSON.stringify(files.map(file=>path.basename(file)).sort())!==JSON.stringify([...names].sort()))throw new Error('Wrong asset set');
  for(const file of files)if(!fs.lstatSync(file).isFile()||fs.lstatSync(file).isSymbolicLink())throw new Error('Missing actual asset');
  state.uploadFiles=files;state.uploaded=process.env.FIXTURE_FAIL_UPLOAD!=='1';finish(state.uploaded?0:1);
@@ -122,9 +127,9 @@ throw new Error('Unexpected gh operation');
 `,{mode:0o755});
  const document=YAML.parse(readFileSync(new URL('../.github/workflows/github-draft-release-v2.yml',import.meta.url),'utf8'));
  const script=document.jobs.release.steps.find(step=>step.name==='Create draft release and upload every asset').run;
- return {directory,assetsDirectory,assets,view,
+ return {directory,assetsDirectory,assets,view,tag,
   run(){return spawnSync('bash',['-c',script],{cwd:directory,encoding:'utf8',env:{...process.env,
-   PATH:bin+':'+process.env.PATH,TAG:'v1.2.5',TARGET_SHA:source,TAG_PREEXISTS:options.tagPreexists?'true':'false',
+   PATH:bin+':'+process.env.PATH,TAG:tag,VERSION:version,TARGET_SHA:source,TAG_PREEXISTS:options.tagPreexists?'true':'false',
    GITHUB_REPOSITORY:'MemTensor/memmy-agent',GITHUB_OUTPUT:output,FIXTURE_CALLS:calls,FIXTURE_STATE:stateFile,
    FIXTURE_VIEW:JSON.stringify(view),FIXTURE_VIEW_FAIL:options.viewFail?'1':'0',FIXTURE_INVALID_JSON:options.invalidJson?'1':'0',
    FIXTURE_FAIL_UPLOAD:options.failUpload?'1':'0'}});},
@@ -133,6 +138,42 @@ throw new Error('Unexpected gh operation');
   output:()=>existsSync(output)?readFileSync(output,'utf8'):'',
  };
 }
+
+describe('desktop release installer sets',()=>{
+ it.each(['1.3.0','1.10.0','2.0.0'])('requires both editions for Windows x64 and Apple Silicon in %s',version=>{
+  expect(releaseInstallerNames('v'+version)).toEqual([
+   `Memmy-${version}-win32-x64-cn-signed.exe`, `Memmy-${version}-win32-x64-intl-signed.exe`,
+   `Memmy-${version}-darwin-arm64-cn-signed.dmg`, `Memmy-${version}-darwin-arm64-intl-signed.dmg`,
+  ]);
+ });
+ it('keeps both Intel packages mandatory for historical recovery',async()=>{
+  const f=fixture('1.2.901');
+  f.release.draft=false;
+  const intel=f.release.assets.filter(item=>item.name.includes('darwin-x64'));
+  expect(intel.map(item=>item.name)).toEqual([
+   'Memmy-1.2.901-darwin-x64-cn-signed.dmg','Memmy-1.2.901-darwin-x64-intl-signed.dmg',
+  ]);
+  f.release.assets=f.release.assets.filter(item=>!intel.includes(item));
+  await expect(createRequest({api:f.api,env,configBytes:config,allowPublished:true})).rejects.toThrow(/Canonical release assets/);
+ });
+ it('recovers published releases with extra Linux assets and rejects a substituted installer',async()=>{
+  const f=fixture('1.3.0');
+  f.release.draft=false;
+  f.release.assets.push({name:'install.sh',state:'uploaded',size:12});
+  const recover=()=>createRequest({api:f.api,env,configBytes:config,allowPublished:true});
+  const request=await recover();
+  expect(request.assets).toHaveLength(11);
+  expect(request.assets.some(item=>item.name==='install.sh')).toBe(true);
+  f.release.assets.find(item=>item.name.endsWith('darwin-arm64-cn-signed.dmg')).name='Memmy-1.3.0-darwin-x64-cn-signed.dmg';
+  await expect(recover()).rejects.toThrow(/Canonical release assets/);
+ });
+ it('requires the local installer for each edition before sealing a Draft',async()=>{
+  const f=fixture('1.3.0');
+  rmSync(join(f.directory,'Memmy-1.3.0-win32-x64-intl-signed.exe'));
+  writeFileSync(join(f.directory,'Memmy-1.3.0-darwin-x64-intl-signed.dmg'),'wrong platform');
+  await expect(createRequest({api:f.api,env,configBytes:config,assetDirectory:f.directory})).rejects.toThrow(/Local release assets/);
+ });
+});
 
 describe('immutable Draft release ID consumer',()=>{
  it.each([undefined,''])('rejects a missing release ID before any provider call: %s',async releaseId=>{
@@ -181,17 +222,18 @@ describe('immutable Draft release ID consumer',()=>{
 
 describe('actual Draft ID producer workflow',()=>{
  it.each([
-  {name:'new Draft',options:{}},
-  {name:'pre-existing exact tag with branch metadata',options:{tagPreexists:true,view:{targetCommitish:'main'}}},
- ])('hands off twelve unique real assets from a $name by numeric ID',async({options})=>{
+  {name:'new Draft with a stale Intel file on disk',options:{staleIntel:true},count:10},
+  {name:'pre-existing exact tag with branch metadata',options:{tagPreexists:true,view:{targetCommitish:'main'}},count:10},
+  {name:'historical six-installer Draft',options:{version:'1.2.5'},count:12},
+ ])('hands off $count unique real assets from a $name by numeric ID',async({options,count})=>{
   const f=draftProducerFixture(options),result=f.run();
   expect(result.error).toBeUndefined();expect(result.status,result.stderr).toBe(0);
   expect(f.state()).toMatchObject({created:true,uploaded:true,deleted:false});
-  expect(f.state().uploadFiles).toHaveLength(12);
-  expect(new Set(f.state().uploadFiles).size).toBe(12);
+  expect(f.state().uploadFiles).toHaveLength(count);
+  expect(new Set(f.state().uploadFiles).size).toBe(count);
   expect(f.output()).toMatch(/^release_id=123$/m);
   const releaseId=f.output().match(/^release_id=(\d+)$/m)[1],calls=[];
-  const release={id:123,tag_name:'v1.2.5',target_commitish:f.view.targetCommitish,draft:true,prerelease:false,
+  const release={id:123,tag_name:f.tag,target_commitish:f.view.targetCommitish,draft:true,prerelease:false,
    created_at:'2026-11-06T00:00:00Z',assets:f.assets};
   const api={request(method,path){
    calls.push({method,path});expect(method).toBe('GET');
@@ -201,9 +243,9 @@ describe('actual Draft ID producer workflow',()=>{
    if(path.startsWith('/compare/'))return {merge_base_commit:{sha:source}};
    throw new Error('Unexpected provider route '+path);
   }};
-  const request=await createRequest({api,env:{...env,SYNC_RELEASE_ID:releaseId,SYNC_TAG:'v1.2.5'},configBytes:config,assetDirectory:f.assetsDirectory});
-  expect(request).toMatchObject({releaseId:123,tag:'v1.2.5',sourceSha:source,phase:'draft_ready'});
-  expect(request.assets).toHaveLength(12);
+  const request=await createRequest({api,env:{...env,SYNC_RELEASE_ID:releaseId,SYNC_TAG:f.tag},configBytes:config,assetDirectory:f.assetsDirectory});
+  expect(request).toMatchObject({releaseId:123,tag:f.tag,sourceSha:source,phase:'draft_ready'});
+  expect(request.assets).toHaveLength(count);
   expect(calls.some(call=>call.path.startsWith('/releases/tags/'))).toBe(false);
  });
  it.each([

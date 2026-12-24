@@ -1,6 +1,7 @@
 import { existsSync } from "node:fs";
 import { readFile, readdir, stat } from "node:fs/promises";
 import { basename, dirname, join } from "node:path";
+import { discoverSessionFile, isUnavailableSessionFile } from "../session-file-io.js";
 import { readWorkbuddyHistory } from "./history-reader.js";
 
 export interface WorkbuddySessionFile {
@@ -25,14 +26,16 @@ export async function discoverWorkbuddySessions(
       : left.path.localeCompare(right.path))
     .slice(0, options.maxSessions ?? files.length);
 
-  return Promise.all(selected.map(async (file) => {
-    const workspacePath = await readWorkspacePath(file.path);
+  const sessions = await Promise.all(selected.map(async (file) => {
+    const workspacePath = await discoverSessionFile(file.path, () => readWorkspacePath(file.path), options.projectsRoot);
+    if (workspacePath === undefined) return undefined;
     return {
       sessionFilePath: file.path,
       workspacePath,
       gitRoot: workspacePath ? findGitRoot(workspacePath) : null
     };
   }));
+  return sessions.filter(session => session !== undefined);
 }
 
 async function listJsonlFiles(root: string): Promise<Array<{ path: string; mtimeMs: number }>> {
@@ -56,7 +59,8 @@ async function listJsonlFiles(root: string): Promise<Array<{ path: string; mtime
       if (entry.isDirectory()) {
         directories.push(path);
       } else if (entry.isFile() && entry.name.endsWith(".jsonl") && !/\.jsonl\.bak-/u.test(entry.name)) {
-        files.push({ path, mtimeMs: (await stat(path)).mtimeMs });
+        const fileStat = await discoverSessionFile(path, () => stat(path), root);
+        if (fileStat) files.push({ path, mtimeMs: fileStat.mtimeMs });
       }
     }
   }
@@ -75,7 +79,8 @@ async function readWorkspacePath(filePath: string): Promise<string | null> {
         return message.workspacePath;
       }
     }
-  } catch {
+  } catch (error) {
+    if (isUnavailableSessionFile(error, filePath)) throw error;
     return null;
   }
   return null;

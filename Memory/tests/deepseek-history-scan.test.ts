@@ -1,4 +1,5 @@
-import { mkdtemp, mkdir, writeFile, rm } from 'node:fs/promises';
+import promises, { chmod, mkdtemp, mkdir, writeFile, rm } from 'node:fs/promises';
+import { syncBuiltinESMExports } from 'node:module';
 import { join } from 'node:path';
 import { tmpdir } from 'node:os';
 import { afterEach, describe, expect, it, vi } from 'vitest';
@@ -15,6 +16,35 @@ describe('DSH history roots and backup scan',()=>{
  ['linux','/home/fixture',{XDG_CONFIG_HOME:'/custom/config'},'/custom/config/dsh-desktop/harness/sessions']
  ] as const)('includes Desktop history on %s',(platform,homeDirectory,environment,expected)=>{expect(resolveDeepseekHarnessSessionDirectories({platform,homeDirectory,environment})).toContain(expected);});
  it('keeps explicit DSH_HOME exclusive',()=>{expect(resolveDeepseekHarnessSessionDirectories({platform:'darwin',homeDirectory:'/Users/test',environment:{DSH_HOME:'/custom/dsh'}})).toEqual(['/custom/dsh/sessions']);});
+ it('continues when a headerless session directory disappears during identity lookup',async()=>{
+  const root=await mkdtemp(join(tmpdir(),'memmy-dsh-scan-'));dirs.push(root);
+  const missing=join(root,'a');
+  await mkdir(missing);
+  await mkdir(join(root,'b'));
+  await writeFile(join(missing,'session.jsonl'),events.slice(1).map(e=>JSON.stringify(e)).join('\n'));
+  await writeFile(join(root,'b','session.jsonl'),events.map(e=>JSON.stringify(e)).join('\n'));
+  const read=promises.readFile;
+  const lookup=vi.spyOn(promises,'readFile').mockImplementationOnce(async file=>{
+   const bytes=await read(file);
+   await promises.rename(missing,join(root,'moved'));
+   return bytes;
+  });
+  syncBuiltinESMExports();
+  try {
+   const messages=await collect(createDeepseekHarnessSourceAdapter({sessionsRoot:root}).scan({}));
+   expect(lookup).toHaveBeenCalledWith(join(missing,'session.jsonl'));
+   expect(messages.map(m=>m.conversationId)).toEqual(['491-history','491-history']);
+  } finally {lookup.mockRestore();syncBuiltinESMExports();}
+ });
+ it.skipIf(process.platform==='win32'||process.getuid?.()===0)('propagates permission errors outside scan staging',async()=>{
+  const root=await mkdtemp(join(tmpdir(),'memmy-dsh-scan-'));dirs.push(root);
+  const file=join(root,'session.jsonl');
+  await writeFile(file,events.map(e=>JSON.stringify(e)).join('\n'));
+  await chmod(file,0);
+  try {
+   await expect(collect(createDeepseekHarnessSourceAdapter({sessionsRoot:root}).scan({}))).rejects.toMatchObject({code:'EACCES',path:file});
+  } finally {await chmod(file,0o600);}
+ });
  it('scans a backup-only directory through the real adapter with stable message identity',async()=>{
   const p=await mkdtemp(join(tmpdir(),'memmy-dsh-scan-'));dirs.push(p);const sessions=join(p,'sessions');await mkdir(sessions);const text=events.map(e=>JSON.stringify(e)).join('\n');await writeFile(join(sessions,'session.v4.jsonl.bak-123'),text);
   const a=createDeepseekHarnessSourceAdapter({rootDirectory:p});expect(await a.detect()).toBe(true);

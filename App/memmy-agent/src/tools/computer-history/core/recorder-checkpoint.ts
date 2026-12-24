@@ -30,7 +30,7 @@ export const recorderRotationResult = z.union([
 export const recordingCheckpointRecord = z.object({ recordType: z.literal("human_event"), sequence: count.min(1),
   eventType: z.literal("recording_checkpoint"), timestamp: checkpointTime,
   details: z.object({ checkpointId, nativeSessionId: z.string().regex(/^[0-9a-f]{32}$/u),
-    nativeSequence: count.min(1), captureSequence: count.min(1) }).strict(),
+    nativeSequence: count.min(1), captureSequence: count.min(1), boundaryIncomplete: z.literal(true).optional() }).strict(),
 }).strict();
 
 export const recordingGapRecord = z.object({ recordType: z.literal("human_event"), sequence: count.min(1),

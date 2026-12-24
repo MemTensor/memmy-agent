@@ -139,7 +139,7 @@ import {
   mergeVoiceTranscript,
   useAsrRecorder
 } from "./asr-recorder.js";
-import { FirstEncounterRelayChallenge, FirstEncounterRelayOptIn, firstEncounterFollowUpMode, hasDetectedRelayAgents, relayAgentOptions } from "./first-encounter-relay-challenge.js";
+import { FirstEncounterRelayChallenge, FirstEncounterRelayOptIn, firstEncounterFollowUpMode, relayAgentOptions } from "./first-encounter-relay-challenge.js";
 import {
   consumeFirstEncounterRelayArm,
   consumePendingFirstEncounterTaskLaunch,
@@ -1775,16 +1775,8 @@ export function HomePage(props: { hiddenSurface?: boolean } = {}) {
   const firstEncounterRelayAnchorMessageId = isFirstEncounterFollowUpChat && firstEncounterRelayReadyChatId === firstEncounterRelayChatId
     ? firstTurnTerminalMessageId(state.agent.messages)
     : null;
-  const agentSourceOptions = state.agentSources.items.map((source) => ({
-    sourceId: source.sourceId,
-    displayName: source.displayName,
-    available: source.available,
-    builtin: source.builtin,
-    messageCount: source.messageCount,
-    status: source.status
-  }));
-  const relayAgents = relayAgentOptions(agentSourceOptions);
-  const hasDetectedAgents = hasDetectedRelayAgents(agentSourceOptions);
+  const relayAgents = relayAgentOptions(state.agentSources.items);
+  const hasDetectedAgents = state.agentSources.sourcesStatus !== "pending" && relayAgents.length > 0;
 
   const rememberFirstEncounterRelayChatIfArmed = useCallback((chatId: string) => {
     const storage = typeof window === "undefined" ? undefined : window.sessionStorage;

@@ -1,8 +1,14 @@
+import { syncRecallIndex } from "./recall-index.js";
 import type Database from "better-sqlite3";
 import type { MemoryVectorField, MemoryVectorValue } from "./memory-vector-state.js";
 
 export const SQLITE_VEC_VERSION = "0.1.9";
 export const VECTOR_SEARCH_WINDOW = 2_000;
+const DIRECT_COSINE_LIMIT = 600;
+// sqlite-vec 0.1.9 can accumulate scalar and KNN distances differently
+// for trailing lanes (e.g. 2- and 3-dimensional vectors). Keep unmeasured
+// dimensions on KNN; changing even a low bit can change a tie.
+const DIRECT_COSINE_DIMS = new Set([384, 512, 768, 1024, 1536, 2048, 3072]);
 
 interface VectorEntryRow {
   id: number;
@@ -18,6 +24,8 @@ export interface VectorSearchCandidate {
   memoryId: string;
   embeddingDim: number;
 }
+
+export type DirectDistances = Map<string, Array<{rowid: number; distance: number | null}>>;
 
 export interface VectorSearchHit {
   id: string;
@@ -168,14 +176,28 @@ export class SqliteVecStore {
 
   replace(memoryId: string, vectors: MemoryVectorValue[], updatedAt: string): void {
     this.db.transaction(() => {
-      this.deleteMemory(memoryId);
-      for (const vector of vectors) {
-        this.upsert(memoryId, vector, updatedAt);
-      }
+      this.removeVectors(memoryId);
+      for (const vector of vectors) this.writeVector(memoryId, vector, updatedAt);
+      syncRecallIndex(this.db, memoryId, true);
     })();
   }
 
+  // The sqlite-vec payload and its entry are one source write. Only the
+  // derived recall projection may fail independently, inside its savepoint.
+  private mutate(memoryId: string, change: () => void): void {
+    const run = () => {
+      change();
+      syncRecallIndex(this.db, memoryId, true);
+    };
+    if (this.db.inTransaction) run();
+    else this.db.transaction(run)();
+  }
+
   upsert(memoryId: string, value: MemoryVectorValue, updatedAt: string): void {
+    this.mutate(memoryId, () => this.writeVector(memoryId, value, updatedAt));
+  }
+
+  private writeVector(memoryId: string, value: MemoryVectorValue, updatedAt: string): void {
     assertVector(value.vector);
     const prior = this.db
       .prepare(
@@ -224,26 +246,20 @@ export class SqliteVecStore {
   }
 
   deleteMemory(memoryId: string): void {
-    const rows = this.db
-      .prepare(`SELECT id, embedding_dim FROM memory_vector_entries WHERE memory_id = ?`)
-      .all(memoryId) as Array<{ id: number; embedding_dim: number }>;
-    for (const row of rows) {
-      this.deleteVectorRow(row.id, row.embedding_dim);
-    }
-    this.db.prepare(`DELETE FROM memory_vector_entries WHERE memory_id = ?`).run(memoryId);
+    this.mutate(memoryId, () => this.removeVectors(memoryId));
+  }
+
+  private removeVectors(memoryId: string, field?: MemoryVectorField): void {
+    const where = "memory_id = ?" + (field ? " AND vector_field = ?" : "");
+    const params = field ? [memoryId, field] : [memoryId];
+    const rows = this.db.prepare(`SELECT id, embedding_dim FROM memory_vector_entries WHERE ${where}`)
+      .all(...params) as Array<{ id: number; embedding_dim: number }>;
+    for (const row of rows) this.deleteVectorRow(row.id, row.embedding_dim);
+    if (rows.length) this.db.prepare(`DELETE FROM memory_vector_entries WHERE ${where}`).run(...params);
   }
 
   delete(memoryId: string, vectorField: MemoryVectorField): void {
-    const row = this.db
-      .prepare(
-        `SELECT id, embedding_dim
-         FROM memory_vector_entries
-         WHERE memory_id = ? AND vector_field = ?`
-      )
-      .get(memoryId, vectorField) as { id: number; embedding_dim: number } | undefined;
-    if (!row) return;
-    this.deleteVectorRow(row.id, row.embedding_dim);
-    this.db.prepare(`DELETE FROM memory_vector_entries WHERE id = ?`).run(row.id);
+    this.mutate(memoryId, () => this.removeVectors(memoryId, vectorField));
   }
 
   getMany(memoryIds: string[]): Map<string, MemoryVectorValue[]> {
@@ -263,9 +279,10 @@ export class SqliteVecStore {
       const ids = grouped.map((row) => row.id);
       const vectorRows = this.db
         .prepare(
-          `SELECT rowid, embedding
-           FROM ${table}
-           WHERE rowid IN (SELECT CAST(value AS INTEGER) FROM json_each(?))`
+          // Drive vec0 by the finite ID list. An IN subquery can scan all chunks.
+          `SELECT v.rowid, v.embedding
+           FROM json_each(?) AS ids CROSS JOIN ${table} AS v
+           WHERE v.rowid = CAST(ids.value AS INTEGER)`
         )
         .all(JSON.stringify(ids)) as Array<{ rowid: number; embedding: Buffer }>;
       const byId = new Map(vectorRows.map((row) => [Number(row.rowid), bufferToVector(row.embedding)]));
@@ -285,7 +302,7 @@ export class SqliteVecStore {
     return result;
   }
 
-  search(query: number[], candidates: VectorSearchCandidate[], limit: number): VectorSearchHit[] {
+  search(query: number[], candidates: VectorSearchCandidate[], limit: number, distances?: DirectDistances): VectorSearchHit[] {
     if (query.length === 0 || candidates.length === 0 || limit <= 0) return [];
     const compatible = candidates.filter((candidate) => candidate.embeddingDim === query.length);
     if (compatible.length === 0) return [];
@@ -293,6 +310,35 @@ export class SqliteVecStore {
     if (!this.tableExists(table)) return [];
     const ids = compatible.map((candidate) => candidate.id);
     const memoryIdByEntryId = new Map(compatible.map((candidate) => [candidate.id, candidate.memoryId]));
+    const k = Math.min(limit, compatible.length);
+    const encoded = vectorToBuffer(query);
+    const idList = JSON.stringify(ids);
+    if (ids.length <= DIRECT_COSINE_LIMIT && ids.length === memoryIdByEntryId.size &&
+        DIRECT_COSINE_DIMS.has(query.length) && this.hasLargeSharedTable(query.length)) {
+      // The scalar and vec0 paths share sqlite-vec's float32 cosine distance.
+      // Only vec0 defines the tie order, including at the K/K+1 boundary.
+      try {
+        // The caller owns this cache for one candidate page and DB revision.
+        // Re-check the actual K/K+1 boundary even on a cache hit.
+        const key = distances ? encoded.toString("base64") : "";
+        const direct = distances?.get(key) ?? this.db.prepare(
+          `SELECT v.rowid, vec_distance_cosine(v.embedding, ?) AS distance
+           FROM json_each(?) AS ids CROSS JOIN ${table} AS v
+           WHERE v.rowid = CAST(ids.value AS INTEGER)
+           ORDER BY distance`
+        ).all(encoded, idList) as Array<{rowid: number; distance: number | null}>;
+        if (direct.length === ids.length) distances?.set(key, direct);
+        if (direct.length === ids.length && direct.slice(0, k + 1).every((row, index) =>
+          Number.isFinite(row.distance) && (index === 0 || row.distance !== direct[index - 1]!.distance)
+        )) {
+          return direct.slice(0, k).map(row => ({
+            id: memoryIdByEntryId.get(row.rowid)!, score: 1 - row.distance!
+          }));
+        }
+      } catch {
+        // Older bindings may not expose the scalar function. Preserve KNN errors below.
+      }
+    }
     const rows = this.db
       .prepare(
         `SELECT rowid, distance
@@ -302,7 +348,7 @@ export class SqliteVecStore {
            AND rowid IN (SELECT CAST(value AS INTEGER) FROM json_each(?))
          ORDER BY distance`
       )
-      .all(vectorToBuffer(query), Math.min(limit, compatible.length), JSON.stringify(ids)) as Array<{
+      .all(encoded, k, idList) as Array<{
         rowid: number;
         distance: number;
       }>;
@@ -310,6 +356,18 @@ export class SqliteVecStore {
       const id = memoryIdByEntryId.get(Number(row.rowid));
       return id ? [{ id, score: 1 - Number(row.distance) }] : [];
     });
+  }
+
+  private hasLargeSharedTable(dimension: number): boolean {
+    // Only a cost hint. On small databases scanning the vec0 chunks is
+    // cheaper than hundreds of individual seeks. Bound the index walk and
+    // never count the whole table or depend on vec0's internal schema.
+    try {
+      return Boolean(this.db.prepare(`SELECT 1 FROM recall_vectors_v1
+        WHERE vector_field='vec_summary' AND embedding_dim=? LIMIT 1 OFFSET 8191`).get(dimension));
+    } catch {
+      return false;
+    }
   }
 
   exportRows(): SerializedMemoryVector[] {
@@ -356,18 +414,23 @@ export class SqliteVecStore {
 
   importRows(rows: SerializedMemoryVector[]): void {
     this.db.transaction(() => {
+      const changed = new Set<string>();
       for (const row of rows) {
         const vector = bufferToVector(Buffer.from(row.embedding, "base64"));
         if (vector.length !== row.embedding_dim) {
           throw new Error(`invalid vector dimension for ${row.memory_id}:${row.vector_field}`);
         }
-        this.upsert(row.memory_id, {
+        this.writeVector(row.memory_id, {
           vectorField: row.vector_field,
           vector,
           embeddingModel: row.embedding_model,
           embeddingProvider: row.embedding_provider
         }, row.updated_at);
+        changed.add(row.memory_id);
       }
+      // A deferred or failed content publication keeps content=1 across
+      // both import transactions. Vector-only sync cannot spend a new quota.
+      for (const id of changed) syncRecallIndex(this.db, id, true);
     })();
   }
 

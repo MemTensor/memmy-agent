@@ -551,10 +551,14 @@ export class SessionTurnService {
     return this.deps.llm.isConfigured() ? undefined : this.ensureEpisode(session);
   }
 
+  private assignmentGeneration(raw: RawTurnRecord, turnJudge: boolean): string {
+    return stableHash({ user: raw.userText, assistant: raw.assistantText, tools: raw.toolResults, turnJudge });
+  }
+
   queueAssignment(raw: RawTurnRecord, turnJudge = false, requestedEpisodeId = raw.episodeId, captureOrigin?: "agent_source_scan"): EvolutionJobRecord[] {
     if (!this.deps.llm.isConfigured()) return [];
     const at = nowIso();
-    const generation = stableHash({ user: raw.userText, assistant: raw.assistantText, tools: raw.toolResults, turnJudge });
+    const generation = this.assignmentGeneration(raw, turnJudge);
     const previous = isRecord(raw.messagePayload?.episode_assignment) ? raw.messagePayload.episode_assignment : {};
     this.deps.repos.runtime.updateRawTurn({ ...raw, messagePayload: {
       ...raw.messagePayload, episode_assignment: previous.generation === generation ? previous : { status: "pending", turnJudge, requestedEpisodeId, generation }
@@ -770,6 +774,7 @@ export class SessionTurnService {
       this.deps.repos.runtime.updateRawTurn({ ...current, messagePayload: {
         ...current.messagePayload, episode_assignment: { ...latest, selection, status: "selected" }
       } });
+      if (latest.failedJobId) this.deps.repos.runtime.setConfirmationBlocked(current.id, String(latest.generation), false, nowIso());
     });
   }
 
@@ -2725,6 +2730,7 @@ export class SessionTurnService {
               decideCapture: modelDecidesCapture,
               ...(turnJudge ? {
                 turnJudge: true,
+                assignmentGeneration: this.assignmentGeneration(sourceRawTurn, true),
                 promptVersion: TURN_JUDGE_PROMPT_VERSION,
                 // Judgments of one session run in turn order (see leaseQueuedJobs).
                 ...(stepRawTurnId !== rawTurn.id ? { turnJudgeCatchUp: true } : {}),

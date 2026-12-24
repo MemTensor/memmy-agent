@@ -35,7 +35,198 @@ process.on('SIGTERM',()=>process.exit(0));
   const child = () => (service as unknown as { segment: { child: { pid: number } } }).segment?.child;
   return { service, root, pid: () => child()?.pid };
 }
+function deferredPermissions() {
+  type Permissions = Awaited<ReturnType<ComputerHistoryDemoService["checkPermissions"]>>;
+  let grant!: (permissions: Permissions) => void;
+  let reject!: (error: Error) => void;
+  const pending = new Promise<Permissions>((resolve, fail) => { grant = resolve; reject = fail; });
+  return { pending, grant, reject };
+}
+
+const granted = { supported: true, accessibility: true, inputMonitoring: true };
+function intent(root: string) {
+  return JSON.parse(fs.readFileSync(path.join(root, "histories/recording-intent.json"), "utf8")).state;
+}
+
 describe("Computer History capture subscriptions", () => {
+  it("retains the live collector if History stops in the same turn as the first acquisition", async () => {
+    const f = fixture();
+    await f.service.startObservationWithPermissions();
+    const pid = f.pid();
+    const acquiring = f.service.acquireEventCapture();
+    const stopped = await f.service.stopObservation();
+    const subscription = await acquiring;
+    expect(stopped.observation.state).toBe("stopped");
+    expect(intent(f.root)).toBe("stopped");
+    expect(f.pid()).toBe(pid);
+    expect(await subscription.checkpoint()).toMatchObject({ running: true, complete: true });
+    await subscription.release();
+    expect(f.pid()).toBeUndefined();
+    expect(intent(f.root)).toBe("stopped");
+  });
+
+  it.each(["stopped", "paused"])("keeps the first subscription alive if History stops during a %s bootstrap", async state => {
+    const f = fixture();
+    if (state === "paused") {
+      f.service.startObservation();
+      await f.service.pauseObservation();
+    }
+    const probe = deferredPermissions();
+    const read = vi.spyOn(f.service, "checkPermissions").mockReturnValueOnce(probe.pending);
+    const acquiring = f.service.acquireEventCapture();
+    await vi.waitFor(() => expect(read).toHaveBeenCalledOnce());
+    const stopped = f.service.stopObservation();
+    probe.grant(granted);
+    const [snapshot, subscription] = await Promise.all([stopped, acquiring]);
+    expect(snapshot.observation.state).toBe("stopped");
+    expect(f.service.observationStatus().state).toBe("stopped");
+    expect(f.service.getBrowserCaptureIntent().enabled).toBe(false);
+    expect(intent(f.root)).toBe("stopped");
+    expect(await subscription.checkpoint()).toMatchObject({ running: true, complete: true });
+    await subscription.release();
+    expect(f.pid()).toBeUndefined();
+    expect(intent(f.root)).toBe("stopped");
+  });
+
+  it.each(["stop", "pause"])("ignores a late History start after shared %s through the last release", async action => {
+    const f = fixture();
+    await f.service.startObservationWithPermissions();
+    const first = await f.service.acquireEventCapture();
+    const last = await f.service.acquireEventCapture();
+    const pid = f.pid();
+    const probe = deferredPermissions();
+    vi.spyOn(f.service, "checkPermissions").mockReturnValueOnce(probe.pending);
+    const pending = f.service.startObservationWithPermissions();
+    const expected = action === "stop" ? "stopped" : "paused";
+    if (action === "stop") await f.service.stopObservation();
+    else await f.service.pauseObservation();
+    probe.grant(granted);
+    await pending;
+    await first.release();
+    expect(intent(f.root)).toBe(expected);
+    expect(f.service.observationStatus().state).toBe(expected);
+    expect(f.pid()).toBe(pid);
+    expect(await last.checkpoint()).toMatchObject({ running: true, complete: true });
+    await last.release();
+    expect(f.pid()).toBeUndefined();
+    expect(f.service.observationStatus().state).toBe(expected);
+    expect(intent(f.root)).toBe(expected);
+  });
+
+  it.each(["success", "failure"])("isolates obsolete History %s from a newer start on a subscribed collector", async outcome => {
+    const f = fixture();
+    const subscription = await f.service.acquireEventCapture();
+    const pid = f.pid();
+    const probe = deferredPermissions();
+    vi.spyOn(f.service, "checkPermissions").mockReturnValueOnce(probe.pending);
+    const older = f.service.startObservationWithPermissions();
+    await f.service.startObservationWithPermissions();
+    if (outcome === "success") probe.grant({ ...granted, accessibility: false });
+    else probe.reject(new Error("late probe failure"));
+    await older;
+    expect(f.service.snapshot().observation).toMatchObject({ state: "running", permissions: granted, error: null });
+    await subscription.release();
+    expect(f.pid()).toBe(pid);
+    expect(intent(f.root)).toBe("running");
+  });
+
+  it.each(["success", "failure"])("isolates a late launch restore %s from the first authorized subscription", async outcome => {
+    const f = fixture();
+    const histories = path.join(f.root, "histories");
+    fs.mkdirSync(histories, { recursive: true });
+    fs.writeFileSync(path.join(histories, "recording-intent.json"), JSON.stringify({ state: "running" }));
+    const probe = deferredPermissions();
+    vi.spyOn(f.service, "checkPermissions").mockReturnValueOnce(probe.pending);
+    const restoring = f.service.restoreObservationOnLaunch();
+    const subscription = await f.service.acquireEventCapture();
+    const pid = f.pid();
+    if (outcome === "success") probe.grant(granted);
+    else probe.reject(new Error("late restore failure"));
+    await restoring;
+    expect(f.service.snapshot().observation).toMatchObject({ state: "stopped", error: null });
+    expect(f.pid()).toBe(pid);
+    expect(await subscription.checkpoint()).toMatchObject({ running: true, complete: true });
+    await subscription.release();
+    expect(f.pid()).toBeUndefined();
+    expect(intent(f.root)).toBe("stopped");
+  });
+
+  it("shares a newer History start with a pending first acquisition without publishing stale permissions", async () => {
+    const f = fixture();
+    const probe = deferredPermissions();
+    const read = vi.spyOn(f.service, "checkPermissions").mockReturnValueOnce(probe.pending);
+    const acquiring = f.service.acquireEventCapture();
+    await vi.waitFor(() => expect(read).toHaveBeenCalledOnce());
+    await f.service.startObservationWithPermissions();
+    const pid = f.pid();
+    probe.grant({ ...granted, inputMonitoring: false });
+    const subscription = await acquiring;
+    expect(f.service.snapshot().observation).toMatchObject({ state: "running", permissions: granted });
+    expect(await subscription.checkpoint()).toMatchObject({ running: true, complete: true });
+    await subscription.release();
+    expect(f.pid()).toBe(pid);
+    expect(intent(f.root)).toBe("running");
+  });
+
+  it("does not leave an intent override when first acquisition fails after a History stop", async () => {
+    const f = fixture();
+    const probe = deferredPermissions();
+    const read = vi.spyOn(f.service, "checkPermissions").mockReturnValueOnce(probe.pending);
+    const acquiring = f.service.acquireEventCapture();
+    await vi.waitFor(() => expect(read).toHaveBeenCalledOnce());
+    const stopped = f.service.stopObservation();
+    probe.grant({ ...granted, accessibility: false });
+    await expect(acquiring).rejects.toThrow("capture_permission_required");
+    expect((await stopped).observation.state).toBe("stopped");
+    expect(f.service.eventCaptureActive).toBe(false);
+    expect(f.pid()).toBeUndefined();
+    await f.service.startObservationWithPermissions();
+    expect(f.service.observationStatus().state).toBe("running");
+    expect(intent(f.root)).toBe("running");
+  });
+
+  it("cancels a shared History retry without interrupting subscription checkpoints", async () => {
+    const f = fixture();
+    const subscription = await f.service.acquireEventCapture();
+    const pid = f.pid();
+    const read = vi.spyOn(f.service, "checkPermissions")
+      .mockRejectedValueOnce(new Error("Timed out waiting for Memmy Computer Use.app agent to start."));
+    vi.useFakeTimers();
+    try {
+      const pending = f.service.startObservationWithPermissions();
+      await vi.advanceTimersByTimeAsync(100);
+      await f.service.stopObservation();
+      await pending;
+      await vi.advanceTimersByTimeAsync(1_000);
+      expect(read).toHaveBeenCalledOnce();
+    } finally {
+      vi.useRealTimers();
+    }
+    expect(f.pid()).toBe(pid);
+    expect(await subscription.checkpoint()).toMatchObject({ running: true, complete: true });
+    await subscription.release();
+    expect(f.pid()).toBeUndefined();
+  });
+
+  it("cancels a first subscription retry on shutdown without reporting a permission denial", async () => {
+    const f = fixture();
+    const read = vi.spyOn(f.service, "checkPermissions")
+      .mockRejectedValueOnce(new Error("Timed out waiting for Memmy Computer Use.app agent to start."));
+    vi.useFakeTimers();
+    try {
+      const acquiring = expect(f.service.acquireEventCapture()).rejects.toThrow("capture_shutting_down");
+      await vi.advanceTimersByTimeAsync(100);
+      await f.service.shutdown();
+      await acquiring;
+      await vi.advanceTimersByTimeAsync(1_000);
+      expect(read).toHaveBeenCalledOnce();
+      expect(f.service.eventCaptureActive).toBe(false);
+      expect(f.pid()).toBeUndefined();
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
   it("retains an earlier gap after recovery when a Mac boundary does not certify the interval", async () => {
     const f = fixture(true, ["observer_unavailable", "observer_ready", "heartbeat"], false);
     const subscription = await f.service.acquireEventCapture();

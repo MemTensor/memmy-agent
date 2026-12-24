@@ -383,7 +383,10 @@ class HttpLlmClient implements LlmClient {
       ? this.config.thinkingBudget
       : undefined;
     const agentRegion = resolveMemoryAgentRegion(this.config.sourceProvider);
-    const explicitResponseFormat = this.config.extraBody?.response_format;
+    const extraBody = { ...this.config.extraBody };
+    const useCompletionTokens = isOpenAiReasoningModel(modelSlug(model)) || extraBody.max_completion_tokens !== undefined;
+    if (useCompletionTokens) delete extraBody.max_tokens;
+    const explicitResponseFormat = extraBody.response_format;
     const automaticResponseFormat = options.jsonMode && !omitJsonMode && explicitResponseFormat === undefined
       ? this.openAiJsonResponseFormat
       : undefined;
@@ -406,7 +409,7 @@ class HttpLlmClient implements LlmClient {
           model: this.config.model,
           messages,
           ...(!omitTemperature ? { temperature: options.temperature ?? this.config.temperature } : {}),
-          max_tokens: options.maxTokens ?? this.config.maxTokens,
+          [useCompletionTokens ? "max_completion_tokens" : "max_tokens"]: options.maxTokens ?? this.config.maxTokens,
           stream: false,
           ...thinking.fields,
           ...(options.operation === "capture.summarize" && isMiniMaxM31FlashThinkingOnlyModel(model) && !memmyAccount
@@ -416,7 +419,7 @@ class HttpLlmClient implements LlmClient {
             : {}),
           ...(thinkingBudget !== undefined ? { thinking_budget: thinkingBudget } : {}),
           ...(responseFormat ? { response_format: { type: responseFormat } } : {}),
-          ...(this.config.extraBody ?? {})
+          ...extraBody
         }
       });
     let response: OpenAiChatResponse;

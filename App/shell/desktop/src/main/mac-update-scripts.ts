@@ -95,6 +95,12 @@ OPEN_AFTER_INSTALL="\${5:-1}"
 MARKER_PATH="\${6:-}"
 STAGED_APP_PATH="\${7:-}"
 STAGED_READY_PATH="\${8:-}"
+TOKEN="\${9:-}"
+LANGUAGE_CODE="\${10:-en-US}"
+SESSION_DIR=""
+NEW_PID=""
+PROTOCOL=""
+RESTORED=0
 REOPEN_AFTER_INSTALL="$OPEN_AFTER_INSTALL"
 SCRIPT_PATH="$0"
 MOUNT_POINT=""
@@ -110,14 +116,27 @@ exec >> "$LOG_PATH" 2>&1
 echo "[$(/bin/date -u +%Y-%m-%dT%H:%M:%SZ)] starting Memmy background update"
 
 cleanup() {
-  if [[ "$INSTALL_SUCCEEDED" != "1" && "$BACKUP_CREATED" == "1" && -d "$BACKUP_APP_PATH" ]]; then
+  set +e
+  local failed=0
+  if [[ "$LOCK_ACQUIRED" == "1" && "$INSTALL_SUCCEEDED" != "1" ]]; then
+    failed=1
+    echo "Memmy background update failed"
+    /bin/rm -f "$MARKER_PATH.failed" "$MARKER_PATH.notify"
+    print -r -- "$DMG_PATH" > "$MARKER_PATH.failed"
+    if [[ -f "$LOCK_DIR/reopen-requested" ]]; then REOPEN_AFTER_INSTALL=1; fi
+    if [[ "$REOPEN_AFTER_INSTALL" != "1" ]]; then
+      echo "failed" > "$MARKER_PATH.notify"
+    fi
+  fi
+  # Do not downgrade behind a live process or after a possible data migration.
+  if [[ "$failed" == "1" && -n "$NEW_PID" ]] && { [[ -f "$SESSION_DIR/data-started" ]] || /bin/kill -0 "$NEW_PID" 2>/dev/null; }; then
+    echo "automatic rollback unsafe; previous app preserved at $BACKUP_APP_PATH"
+  elif [[ "$INSTALL_SUCCEEDED" != "1" && "$BACKUP_CREATED" == "1" && -d "$BACKUP_APP_PATH" ]]; then
     # A failed replacement may already exist. Remove it before restoring the
     # exact original bundle, and keep the backup if restoration itself fails.
     if /bin/rm -rf "$DEST_APP_PATH" && [[ ! -e "$DEST_APP_PATH" && ! -L "$DEST_APP_PATH" ]] && /bin/mv "$BACKUP_APP_PATH" "$DEST_APP_PATH"; then
       echo "Memmy background update failed; previous app restored"
-      if [[ "$REOPEN_AFTER_INSTALL" == "1" ]]; then
-        /usr/bin/open -n "$DEST_APP_PATH" >/dev/null 2>&1 || true
-      fi
+      RESTORED=1
     else
       echo "Memmy background update rollback failed; original is at $BACKUP_APP_PATH"
     fi
@@ -130,9 +149,21 @@ cleanup() {
     /bin/rmdir "$MOUNT_POINT" 2>/dev/null || true
   fi
   if [[ "$LOCK_ACQUIRED" == "1" && -n "$LOCK_DIR" && -d "$LOCK_DIR" ]]; then
+    if [[ -n "$SESSION_DIR" ]]; then /bin/rm -rf "$SESSION_DIR"; fi
+    /bin/rm -f "$LOCK_DIR/accept-reopen" "$LOCK_DIR/reopen-requested" "$LOCK_DIR/owner"
     /bin/rmdir "$LOCK_DIR" 2>/dev/null || true
   fi
   /bin/rm -f "$SCRIPT_PATH" || true
+  if [[ "$failed" == "1" && "$REOPEN_AFTER_INSTALL" == "1" ]]; then
+    if [[ "$RESTORED" == "1" ]]; then
+      /usr/bin/open -n "$DEST_APP_PATH" || echo "could not reopen restored Memmy"
+    fi
+    if [[ "$LANGUAGE_CODE" == "zh-CN" ]]; then
+      /usr/bin/osascript -e 'display alert "Memmy 更新未完成" message "请重新打开 Memmy。若仍无法打开，请联系支持并提供 mac-update-install.log。" as warning'
+    else
+      /usr/bin/osascript -e 'display alert "Memmy update incomplete" message "Reopen Memmy. If it cannot open, contact support with mac-update-install.log." as warning'
+    fi
+  fi
 }
 trap cleanup EXIT
 
@@ -156,6 +187,25 @@ fi
 if [[ -e "$BACKUP_APP_PATH" || -L "$BACKUP_APP_PATH" ]]; then
   echo "Memmy update recovery is required; previous app preserved at $BACKUP_APP_PATH"
   exit 1
+fi
+if [[ "$LOCK_ACQUIRED" != "1" || ! "$TOKEN" =~ '^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$' ]]; then
+  echo "missing or invalid Memmy update session"
+  exit 1
+fi
+SESSION_DIR="$LOCK_DIR/session-$TOKEN"
+/bin/mkdir -m 700 "$SESSION_DIR"
+echo "$$" > "$LOCK_DIR/owner"
+echo "$TOKEN" > "$LOCK_DIR/accept-reopen"
+echo "$TOKEN" > "$SESSION_DIR/helper-started"
+if [[ "$CURRENT_APP_PID" =~ '^[0-9]+$' ]] && /bin/kill -0 "$CURRENT_APP_PID" 2>/dev/null; then
+  for _ in {1..60}; do
+    if [[ -f "$SESSION_DIR/handoff" && "$(<"$SESSION_DIR/handoff")" == "$TOKEN" ]]; then break; fi
+    /bin/sleep 0.05
+  done
+  if [[ ! -f "$SESSION_DIR/handoff" || "$(<"$SESSION_DIR/handoff")" != "$TOKEN" ]]; then
+    echo "Memmy update handoff not acknowledged"
+    exit 1
+  fi
 fi
 TMP_OWNED=1
 
@@ -217,16 +267,61 @@ fi
 /bin/mv "$TMP_APP_PATH" "$DEST_APP_PATH"
 validate_app_bundle "$DEST_APP_PATH"
 /usr/bin/xattr -dr com.apple.quarantine "$DEST_APP_PATH" >/dev/null 2>&1 || true
-if [[ -n "$MARKER_PATH" ]]; then
-  /bin/rm -f "$MARKER_PATH" >/dev/null 2>&1 || true
+# Only close the offer when we are about to commit to staying closed.
+if [[ "$REOPEN_AFTER_INSTALL" != "1" ]]; then
+  /bin/rm -f "$LOCK_DIR/accept-reopen"
+  if [[ -f "$LOCK_DIR/reopen-requested" ]]; then REOPEN_AFTER_INSTALL=1; fi
 fi
-/bin/rm -rf "$BACKUP_APP_PATH" >/dev/null 2>&1 || true
-INSTALL_SUCCEEDED=1
 if [[ "$REOPEN_AFTER_INSTALL" == "1" ]]; then
-  /bin/sleep 0.1
-  /usr/bin/open -n "$DEST_APP_PATH" >/dev/null 2>&1 || true
+  PLIST="$DEST_APP_PATH/Contents/Info.plist"
+  PROTOCOL="$(/usr/libexec/PlistBuddy -c 'Print :MemmyUpdateReadyProtocol' "$PLIST" 2>/dev/null || true)"
+  if [[ "$PROTOCOL" == "1" ]]; then
+    EXECUTABLE="$(/usr/libexec/PlistBuddy -c 'Print :CFBundleExecutable' "$PLIST")"
+    /usr/libexec/PlistBuddy -c 'Print :CFBundleShortVersionString' "$PLIST" > "$SESSION_DIR/target-version"
+    "$DEST_APP_PATH/Contents/MacOS/$EXECUTABLE" --memmy-update-ready-token "$TOKEN" </dev/null >/dev/null 2>&1 &
+    NEW_PID=$!
+    echo "waiting for Memmy app-ready from PID $NEW_PID"
+    SECONDS=0
+    while true; do
+      if ! /bin/kill -0 "$NEW_PID" 2>/dev/null; then
+        echo "Memmy PID $NEW_PID exited before app-ready"
+        exit 1
+      fi
+      if [[ -f "$SESSION_DIR/app-ready" && "$(<"$SESSION_DIR/app-ready")" == "$TOKEN" ]]; then
+        echo "Memmy app-ready confirmed"
+        break
+      fi
+      if (( SECONDS >= 60 )); then
+        echo "Memmy app-ready timeout for PID $NEW_PID"
+        /bin/kill -TERM "$NEW_PID" 2>/dev/null || true
+        for _ in {1..50}; do
+          /bin/kill -0 "$NEW_PID" 2>/dev/null || break
+          /bin/sleep 0.2
+        done
+        exit 1
+      fi
+      /bin/sleep 0.2
+    done
+  else
+    # Legacy apps cannot acknowledge startup and must not consume the pending update again.
+    if [[ -f "$MARKER_PATH" ]]; then /bin/mv "$MARKER_PATH" "$SESSION_DIR/pending"; fi
+    /bin/rm -f "$LOCK_DIR/accept-reopen" "$LOCK_DIR/reopen-requested"
+    if ! /usr/bin/open -n "$DEST_APP_PATH"; then
+      echo "Memmy legacy open failed"
+      if [[ -f "$SESSION_DIR/pending" ]]; then /bin/mv -n "$SESSION_DIR/pending" "$MARKER_PATH"; fi
+      exit 1
+    fi
+    echo "Memmy legacy open accepted; window unverified"
+  fi
+else
+  echo "Memmy installed without reopen"
 fi
-echo "[$(/bin/date -u +%Y-%m-%dT%H:%M:%SZ)] Memmy background update finished"
+INSTALL_SUCCEEDED=1
+/bin/rm -f "$MARKER_PATH" "$MARKER_PATH.failed" "$MARKER_PATH.notify" || echo "could not clear update markers"
+/bin/rm -rf "$BACKUP_APP_PATH" || echo "could not clear previous app backup"
+if [[ "$REOPEN_AFTER_INSTALL" != "1" || "$PROTOCOL" == "1" ]]; then
+  echo "[$(/bin/date -u +%Y-%m-%dT%H:%M:%SZ)] Memmy background update finished"
+fi
 `;
 }
 

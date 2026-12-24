@@ -32,6 +32,7 @@ export class NativeObserver {
   private readonly readiness = new Map<string, RecorderHealthSignal>();
   private lastHeartbeat = 0;
   private readonly waitingForHeartbeat = new Set<ChildProcessWithoutNullStreams>();
+  private readonly startingTeachWriters = new Set<ChildProcessWithoutNullStreams>();
   private observer?: ChildProcessWithoutNullStreams;
   // A native stream chooses a fresh challenge. A session ID copied from an
   // old manifest cannot open another stream. This file contains only a path.
@@ -43,9 +44,13 @@ export class NativeObserver {
   constructor(private readonly launch = launchObserver) {}
 
   attach(writer: ChildProcessWithoutNullStreams, recipient?: Recipient) {
+    // A consented Teach writer can still be opening its file when History
+    // disconnects. Keep the producer, but deliver nothing until "observe".
+    if (recipient?.kind === "teach") this.startingTeachWriters.add(writer);
     const detach = () => {
       this.waitingForHeartbeat.delete(writer);
-      if (!this.writers.delete(writer)) return;
+      const starting = this.startingTeachWriters.delete(writer);
+      if (!this.writers.delete(writer) && !starting) return;
       this.recipients.delete(writer);
       this.updateNativeScope();
       this.reconcile();
@@ -54,6 +59,7 @@ export class NativeObserver {
     writer.once("close", detach);
     writer.on("message", message => {
       if (message === "observe" && writer.connected && !this.writers.has(writer)) {
+        this.startingTeachWriters.delete(writer);
         this.writers.set(writer, 0);
         if (recipient) this.recipients.set(writer, recipient);
         this.updateNativeScope();
@@ -82,7 +88,7 @@ export class NativeObserver {
     this.transition = this.transition.then(async () => {
       if (!this.writers.size) {
         const child = this.observer;
-        if (!child) return;
+        if (!child || this.startingTeachWriters.size) return;
         this.clearBinding();
         this.observer = undefined;
         await new Promise<void>(resolve => {

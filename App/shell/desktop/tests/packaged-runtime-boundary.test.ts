@@ -683,7 +683,7 @@ describe("desktop packaged runtime boundaries", () => {
     expect(includeSource).toContain("CRCCheck off");
   });
 
-  it("uses the exact-image close-and-verify flow in both the installer and uninstaller", () => {
+  it("verifies the source and target before either upgrade shortcut and keeps the standalone uninstaller fallback", () => {
     const includeSource = readFileSync(winUnsignedInstallerIncludePath, "utf8");
     const installerOnlyStart = includeSource.indexOf("!ifndef BUILD_UNINSTALLER");
     const customCheckStart = includeSource.indexOf("!macro customCheckAppRunning");
@@ -698,6 +698,14 @@ describe("desktop packaged runtime boundaries", () => {
     expect(customCheckSource).toContain("!insertmacro _CHECK_APP_RUNNING");
     expect(customCheckSource).toContain('StrCpy $IsPowerShellAvailable "1"');
     expect(customCheckSource).toContain("!ifndef BUILD_UNINSTALLER");
+    const guard = customCheckSource.indexOf("!insertmacro MemmyCloseInstalledProcesses");
+    expect(guard).toBeGreaterThan(customCheckSource.indexOf("!ifndef BUILD_UNINSTALLER"));
+    expect(guard).toBeLessThan(customCheckSource.indexOf("StrCmp $MemmyIsRelayedUpgrade"));
+    expect(guard).toBeLessThan(customCheckSource.indexOf("StrCmp $MemmyStandardUpgradeSafe"));
+    expect(includeSource).toContain('-SourceDir "$R0" -TargetDir "$INSTDIR"');
+    expect(includeSource).toContain('StrCmp $0 "0" memmy_guard_done');
+    expect(includeSource).toContain('StrCmp $0 "10" 0 memmy_guard_failed');
+    expect(includeSource).toContain("File /oname=MemmyWindowsInstallGuard.ps1");
     expect(customCheckSource).toContain("Call MemmyPrepareDirectDataMigration");
   });
 
@@ -800,7 +808,7 @@ describe("desktop packaged runtime boundaries", () => {
     expect(relaySource).toContain("migration-completed");
     expect(relaySource).toContain("Resolve-MemmyLegacyHelperReopenIntent");
     expect(relaySource).toContain("Wait-MemmyInstallProcessesExit -TimeoutSeconds 20");
-    expect(relaySource).toContain("forcing remaining installed app processes to exit after timeout");
+    expect(relaySource).toContain("MemmyWindowsInstallGuard.ps1");
     expect(relaySource).toContain("if ($InstalledVersion)");
     expect(relaySource).toContain("data migration $Mode output:");
     expect(relaySource).toContain("$roamingMarkerPath");
@@ -847,7 +855,7 @@ describe("desktop packaged runtime boundaries", () => {
     const sourceBridge = 'StrCpy $appExe "$MemmyUpgradeSourceInstallDir\\${PRODUCT_FILENAME}.exe"';
     const targetRestore = 'StrCpy $appExe "$MemmyUpgradeTargetInstallDir\\${PRODUCT_FILENAME}.exe"';
     expect(customCheckSource).toContain(sourceBridge);
-    expect(customCheckSource.indexOf("!insertmacro _CHECK_APP_RUNNING")).toBeLessThan(
+    expect(customCheckSource.indexOf("!insertmacro MemmyCloseInstalledProcesses")).toBeLessThan(
       customCheckSource.indexOf(sourceBridge)
     );
     expect(uninstallCheckSource.match(new RegExp(targetRestore.replace(/[.*+?^${}()|[\]\\]/g, "\\$&"), "g"))).toHaveLength(2);
@@ -910,7 +918,7 @@ describe("desktop packaged runtime boundaries", () => {
     expect(customCheckSource).not.toContain('StrCpy $INSTDIR "$MemmyPreviousInstallDir"');
     expect(customCheckSource).not.toContain('StrCpy $INSTDIR "$R7"');
     expect(customCheckSource).toContain("Call MemmyPrepareDirectDataMigration");
-    expect(customCheckSource.indexOf("!insertmacro _CHECK_APP_RUNNING"))
+    expect(customCheckSource.indexOf("!insertmacro MemmyCloseInstalledProcesses"))
       .toBeLessThan(customCheckSource.indexOf("Call MemmyPrepareDirectDataMigration"));
     expect(customInitSource).not.toContain("Call MemmyPrepareDirectDataMigration");
     expect(customCheckSource.indexOf("Call MemmyPrepareDirectDataMigration"))
@@ -1937,7 +1945,7 @@ describe("desktop packaged runtime boundaries", () => {
     const rootPackage = readJson<PackageJson>(rootPackagePath);
     const scripts = rootPackage.scripts ?? {};
 
-    expect(packageMacSource).toContain("Usage: package-mac.sh --version <version> --arch <arm64|x64> --edition <cn|intl> --sign <signed|unsigned>");
+    expect(packageMacSource).toContain("Usage: package-mac.sh --version <version> --arch <arm64> --edition <cn|intl> --sign <signed|unsigned>");
     expect(packageMacSource).toContain("--version is required. Example: --version 0.0.1");
     expect(packageMacSource).toContain('export MEMMY_DESKTOP_VERSION="$VERSION"');
     expect(packageMacSource).toContain("export MEMMY_ACCOUNT_CHANNEL=phone");
@@ -1951,10 +1959,12 @@ describe("desktop packaged runtime boundaries", () => {
     expect(scripts["package:mac:arm64:cn:unsigned"]).toBe("bash scripts/package-mac.sh --version $npm_package_version --arch arm64 --edition cn --sign unsigned");
     expect(scripts["package:mac:arm64:intl:signed"]).toBe("bash scripts/package-mac.sh --version $npm_package_version --arch arm64 --edition intl --sign signed");
     expect(scripts["package:mac:arm64:intl:unsigned"]).toBe("bash scripts/package-mac.sh --version $npm_package_version --arch arm64 --edition intl --sign unsigned");
-    expect(scripts["package:mac:x64:cn:signed"]).toBe("bash scripts/package-mac.sh --version $npm_package_version --arch x64 --edition cn --sign signed");
-    expect(scripts["package:mac:x64:cn:unsigned"]).toBe("bash scripts/package-mac.sh --version $npm_package_version --arch x64 --edition cn --sign unsigned");
-    expect(scripts["package:mac:x64:intl:signed"]).toBe("bash scripts/package-mac.sh --version $npm_package_version --arch x64 --edition intl --sign signed");
-    expect(scripts["package:mac:x64:intl:unsigned"]).toBe("bash scripts/package-mac.sh --version $npm_package_version --arch x64 --edition intl --sign unsigned");
+    expect(scripts["package:mac"]).toContain("build-dmg.sh --arm64");
+    expect(scripts["package:mac:unsigned"]).toContain("build-dmg.sh --arm64");
+    const desktopScripts = readJson<PackageJson>(desktopPackagePath).scripts ?? {};
+    expect(desktopScripts["dist:mac"]).toContain("build-dmg.sh --arm64");
+    expect(desktopScripts["dist:mac:unsigned"]).toContain("build-dmg.sh --arm64");
+    expect(Object.keys(scripts).filter(name => name.startsWith("package:mac:x64"))).toEqual([]);
   });
 
   it("supports Windows signing through PFX files and SimplySign certificate store thumbprints", () => {

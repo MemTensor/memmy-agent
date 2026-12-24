@@ -3,12 +3,9 @@ import { execFileSync } from "node:child_process";
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
-import { fileURLToPath } from "node:url";
 import { test } from "vitest";
+import { recorderSource as source } from "./native-privacy-fixture.js";
 
-const source = fs.readFileSync(fileURLToPath(new URL(
-  "../../../../src/tools/computer-history/mac/human-recorder.swift", import.meta.url,
-)), "utf8");
 function production(start: string, end: string): string {
   const from = source.indexOf(start), to = source.indexOf(end, from + start.length);
   assert.ok(from >= 0 && to > from, `${start} → ${end}`);
@@ -24,12 +21,8 @@ function runNative(script: string): any {
   } finally { fs.rmSync(directory, { recursive: true, force: true }); }
 }
 
-test.runIf(process.platform === "darwin").each([
-  "../../../../src/tools/computer-history/mac/human-recorder.swift",
-  "../../../../../native-computer-use/apps/OpenComputerUse/Sources/MemmyComputerHistoryKit/HistoryRecorder.swift",
-])("recorder lifecycle and sampling survive an absent event tap: %s", (relativePath) => {
-  const recorder = fs.readFileSync(fileURLToPath(new URL(relativePath, import.meta.url)), "utf8");
-  const lifecycle = recorder.slice(recorder.indexOf("var historyRunLoopSource:"), recorder.indexOf("public func checkpointHistoryRecorder("));
+test.runIf(process.platform === "darwin")("recorder lifecycle and sampling survive an absent event tap", () => {
+  const lifecycle = production("var historyRunLoopSource:", "public func checkpointHistoryRecorder(");
   const result = runNative(`
 typealias CFRunLoopSource = Int
 enum NativeOption { case cgSessionEventTap, headInsertEventTap, listenOnly, commonModes }
@@ -70,13 +63,18 @@ let enrichmentScheduler = Scheduler()
 let emitLock = NSLock(), diagnosticLock = NSLock(), samplingLock = NSLock(), axStateLock = NSLock()
 var historyEventSink: ((String) -> Void)?, historySessionId: UInt64 = 0
 var historyNativeSessionId = "", historyNativeSequence: UInt64 = 0
-var historyScope = true, emitted: [[String: Any]] = []
-func setHistoryForegroundScope(history: Bool, teach: String) { historyScope = history }
-func emit(_ payload: [String: Any]) { emitted.append(payload) }
+var historyScope: Bool?, challenge: String?
+func setHistoryForegroundScope(history: Bool, teach: String) {
+  precondition(teach.isEmpty)
+  historyScope = history
+}
+func emit(_ payload: [String: Any]) {
+  precondition(payload["kind"] as? String == "foreground.challenge")
+  challenge = payload["nonce"] as? String
+}
 func recorderSession() -> UInt64 { historySessionId }
 var eventTap: Int?, dragOrigin: Int?, lastScrollSampleAt: Date?
-var diagnosticLastAt: [String: Date] = [:], diagnosticCounts: [String: Int] = [:]
-var diagnosticPendingAt: [String: Date] = [:]
+var diagnosticLastAt: [String: Date] = [:], diagnosticCounts: [String: Int] = [:], diagnosticPendingAt: [String: Date] = [:]
 var pendingDiagnostics: [String: Int] = [:], pendingDiagnosticOrder: [String] = []
 var registeredObserverNotifications: Set<String> = []
 var observerNotificationAttemptAt: [String: Date] = [:], observerNotificationFailures: [String: Int] = [:]
@@ -85,9 +83,13 @@ var focusedNotificationsAvailable = false, enrichmentStateSession: UInt64?
 func resetAXSamplingCache() {}
 ${lifecycle}
 var cases: [[String: Any]] = []
-for (allowed, available) in [(false, true), (true, false), (true, true)] {
+for (allowed, available, shared) in [
+  (false, true, false), (true, false, false), (true, true, false),
+  (false, true, true), (true, false, true), (true, true, true)
+] {
   monitoring = allowed; tapAvailable = available
-  try startHistoryRecorder { _ in }
+  historyScope = nil; challenge = nil
+  try startHistoryRecorder(shared: shared) { _ in }
   let session = recorderSession(), timer = historySamplingTimer!
   var duplicateRejected = false
   do { try startHistoryRecorder { _ in } } catch { duplicateRejected = true }
@@ -102,24 +104,18 @@ for (allowed, available) in [(false, true), (true, false), (true, true)] {
   historySamplingTick(expectedSession: session)
   NSWorkspace.shared.notificationCenter.post(name: NSWorkspace.didActivateApplicationNotification, object: nil)
   stopHistoryRecorder()
-  cases.append(["sampled": sampled, "switched": switched, "duplicateRejected": duplicateRejected, "inputStatusAccurate": inputStatusAccurate,
+  let scopeReady = historyScope == !shared && challenge == (shared ? historyNativeSessionId : nil)
+  cases.append(["scopeReady": scopeReady, "sampled": sampled, "switched": switched, "duplicateRejected": duplicateRejected, "inputStatusAccurate": inputStatusAccurate,
     "stopped": !historyRecording && !timer.isValid && historyEventSink == nil && historyWorkspaceObserver == nil
       && eventTap == nil && attached.isEmpty && samples.count == count])
 }
-monitoring = false
-try startHistoryRecorder(shared: true) { _ in }
-let sharedScoped = !historyScope && emitted.last?["kind"] as? String == "foreground.challenge"
-  && emitted.last?["nonce"] as? String == historyNativeSessionId
-stopHistoryRecorder()
-enrichmentQueue.sync {}
 print(String(data: try JSONSerialization.data(withJSONObject: ["cases": cases, "tapAttempts": tapAttempts,
-  "tapEnables": tapEnables, "sharedScoped": sharedScoped]), encoding: .utf8)!)
+  "tapEnables": tapEnables]), encoding: .utf8)!)
 `);
-  assert.equal(result.sharedScoped, true);
-  assert.equal(result.tapAttempts, 2);
-  assert.deepEqual(result.tapEnables, [true, false]);
-  assert.deepEqual(result.cases, Array.from({ length: 3 }, () => ({
-    sampled: true, switched: true, duplicateRejected: true, stopped: true, inputStatusAccurate: true,
+  assert.equal(result.tapAttempts, 4);
+  assert.deepEqual(result.tapEnables, [true, false, true, false]);
+  assert.deepEqual(result.cases, Array.from({ length: 6 }, () => ({
+    scopeReady: true, sampled: true, switched: true, duplicateRejected: true, stopped: true, inputStatusAccurate: true,
   })));
 }, 65_000);
 
@@ -240,7 +236,7 @@ func emitRecorderDiagnostic(code: String, count: Int? = nil, minimumInterval: Ti
 func withAXReadBudget<T>(_ seconds: TimeInterval, _ work: () -> T) -> T { work() }
 var dragOrigin: String? = "old drag", lastTreeKey: String? = "old window", lastTreeAt: Date? = Date()
 func resetAXSamplingCache() { lastTreeKey = nil; lastTreeAt = nil }
-${production("let enrichmentScheduler =", "struct FocusSnapshot {")}
+${production("let enrichmentScheduler =", "// MARK: - Browser privacy evidence")}
 enrichmentQueue.async { entered.signal(); release.wait() }; entered.wait()
 enqueueEnrichment { values.append(1000) }
 currentSession = 2
@@ -304,7 +300,7 @@ test.runIf(process.platform === "darwin")("AX budgets cover each attribute and s
   const result = runNative(`
 typealias CFString = String
 typealias CFTypeRef = Any
-enum AXError { case success, cannotComplete, attributeUnsupported }
+enum AXError { case success, cannotComplete, attributeUnsupported, noValue }
 final class AXUIElement {
   var fields: [String: Any], delay: TimeInterval, timeout: Float = 0.2
   init(_ title: String, delay: TimeInterval = 0, children: [AXUIElement] = []) {
@@ -318,6 +314,8 @@ var queries = 0
 func AXUIElementCopyAttributeValue(_ element: AXUIElement, _ attribute: String, _ value: inout Any?) -> AXError {
   queries += 1
   if element.delay > 0 { Thread.sleep(forTimeInterval: min(element.delay, Double(element.timeout))) }
+  if element.fields["fail"] as? String == attribute { return .cannotComplete }
+  if attribute == "description" { return .noValue }
   value = element.fields[attribute]; return value == nil ? .attributeUnsupported : .success
 }
 let emitLock = NSLock()
@@ -350,22 +348,46 @@ longField.fields["value"] = String(repeating: "a", count: 500)
 let longValueLength = (nodePayload(longField)["value"] as? String)?.count ?? 0
 let window = AXUIElement("public")
 resetAXSamplingCache()
-let first = axSnapshot(window: window, windowKey: "1:a", deduplicate: true) != nil
+let first = axSnapshot(window: window, windowKey: "1:a", eventId: "one", deduplicate: true) != nil
 lastTreeAt = nil
-let unchanged = axSnapshot(window: window, windowKey: "1:a", deduplicate: true) == nil
+var unchanged = false
+if case .unchanged("unchanged_complete", "one") = axSnapshot(window: window, windowKey: "1:a", eventId: "later", deduplicate: true) {
+  unchanged = true
+}
+func sample(_ node: AXUIElement, _ id: String) -> [String: Any] {
+  lastTreeAt = nil
+  guard case .snapshot(let value) = axSnapshot(window: node, windowKey: "1:a", eventId: id, deduplicate: true)
+  else { fatalError("missing snapshot") }
+  return value
+}
+window.fields["fail"] = "identifier"
+let partial = sample(window, "partial")
+window.fields["fail"] = nil
+let recovered = sample(window, "recovered")
+let emptyNode = AXUIElement("")
+emptyNode.fields["role"] = nil
+let empty = sample(emptyNode, "empty")
+let reserve = withAXReadBudget(0.48) { () -> [String: Any] in
+  let state = Thread.current.threadDictionary
+  let before = state[historyAXDeadlineKey] as! Date
+  let bounded = sample(slow, "bounded")
+  return ["sample": bounded, "restored": before == state[historyAXDeadlineKey] as? Date,
+    "remaining": before.timeIntervalSinceNow, "query": prepareAXQuery(window)]
+}
+let exhausted = withAXReadBudget(0.35) { sample(window, "exhausted") }
 window.fields["title"] = "updated"; lastTreeAt = nil
-let changed = axSnapshot(window: window, windowKey: "1:a", deduplicate: true) != nil
+let changed = axSnapshot(window: window, windowKey: "1:a", eventId: "one", deduplicate: true) != nil
 lastTreeAt = nil
-let otherWindow = axSnapshot(window: window, windowKey: "2:a", deduplicate: true) != nil
+let otherWindow = axSnapshot(window: window, windowKey: "2:a", eventId: "two", deduplicate: true) != nil
 lastTreeAt = nil; lastTreeDeliveredAt = Date().addingTimeInterval(-31)
-let refreshed = axSnapshot(window: window, windowKey: "2:a", deduplicate: true) != nil
+let refreshed = axSnapshot(window: window, windowKey: "2:a", eventId: "two", deduplicate: true) != nil
 resetAXSamplingCache()
 let cleared = lastTreeFingerprint == nil && lastTreeKey == nil && lastTreeDeliveredAt == nil
-let restored = axSnapshot(window: window, windowKey: "2:a", deduplicate: true) != nil
+let restored = axSnapshot(window: window, windowKey: "2:a", eventId: "two", deduplicate: true) != nil
 let wide = AXUIElement("wide", children: (0..<25).map { _ in AXUIElement("child") })
-_ = axTreeLines(window: wide)
+let wideSample = axTreeLines(window: wide)
 let many = AXUIElement("many", children: (0..<20).map { _ in AXUIElement("group", children: (0..<20).map { _ in AXUIElement("child") }) })
-let limitedLines = axTreeLines(window: many).count
+let limited = axTreeLines(window: many)
 emitRecorderDiagnostic(code: "enrichment_backlog", count: 1)
 diagnosticQueue.sync {}
 emitRecorderDiagnostic(code: "enrichment_backlog", count: 2)
@@ -380,7 +402,9 @@ print(String(data: try JSONSerialization.data(withJSONObject: ["elapsed": elapse
   "longValueLength": longValueLength,
   "budgetRestored": budgetRestored, "first": first, "unchanged": unchanged,
   "changed": changed, "otherWindow": otherWindow, "refreshed": refreshed, "cleared": cleared,
-  "restored": restored, "limitedLines": limitedLines, "diagnostics": diagnostics]), encoding: .utf8)!)
+  "restored": restored, "limitedLines": limited.lines.count,
+  "wide": wideSample.truncationReasons, "limited": limited.truncationReasons,
+  "partial": partial, "recovered": recovered, "empty": empty, "reserve": reserve, "exhausted": exhausted, "diagnostics": diagnostics]), encoding: .utf8)!)
 `);
   assert.ok(result.elapsed < 0.55, `budget elapsed ${result.elapsed}`);
   assert.ok(result.queries < 20);
@@ -392,6 +416,25 @@ print(String(data: try JSONSerialization.data(withJSONObject: ["elapsed": elapse
     assert.equal(result[name], true, name);
   }
   assert.ok(result.limitedLines <= 400);
+  assert.ok(result.wide.includes("child_limit"));
+  assert.ok(result.limited.includes("node_limit"));
+  assert.equal(result.partial.text, result.recovered.text);
+  assert.equal(result.partial.readFailures, 1);
+  assert.equal(result.recovered.readFailures, 0);
+  assert.equal(result.recovered.sampledNodeCount, 1);
+  assert.equal(result.recovered.truncated, false);
+  assert.deepEqual(result.recovered.budgets, { maxNodes: 400, maxChildrenPerNode: 24, maxDurationMs: 250 });
+  assert.equal(result.empty.text, "");
+  assert.equal(result.empty.readFailures, 1);
+  assert.equal(result.reserve.restored, true);
+  assert.equal(result.reserve.query, true);
+  assert.ok(result.reserve.remaining > 0.3);
+  assert.ok(result.reserve.sample.budgets.maxDurationMs <= 80);
+  assert.deepEqual(result.reserve.sample.truncationReasons, ["time_budget"]);
+  assert.equal(result.exhausted.sampledNodeCount, 0);
+  assert.equal(result.exhausted.budgets.maxDurationMs, 0);
+  assert.equal(result.exhausted.text, "");
+  assert.equal(result.exhausted.truncated, true);
   assert.ok(result.diagnostics.some((item: any) => item.code === "ax_snapshot_budget_exceeded"));
   assert.deepEqual(result.diagnostics.filter((item: any) => item.code === "enrichment_backlog").map((item: any) => item.count), [1, 5]);
   for (const item of result.diagnostics) {

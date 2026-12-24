@@ -16,6 +16,29 @@ afterEach(() => {
 });
 
 describe("ComputerHistoryDemoService", () => {
+  it("follows the saved sync setting when collecting evidence for Memory", async () => {
+    const root = fs.mkdtempSync(path.join(os.tmpdir(), "history-sync-settings-"));
+    temporaryDirectories.push(root);
+    const service = new ComputerHistoryDemoService({
+      historyDirectory: path.join(root, "histories"),
+      recordingDirectory: path.join(root, "recordings"),
+      workflowDirectory: path.join(root, "workflows"),
+      observationSettingsFile: path.join(root, "settings.json"),
+    });
+    const history = service as unknown as { memoryEvidence(): unknown[]; memoryAdapter: { flushNow(): Promise<void> } };
+    const list = vi.spyOn(history, "memoryEvidence").mockReturnValue([]);
+    try {
+      service.updateObservationSettings({ ...service.getObservationSettings(), memory: { syncEnabled: false } });
+      await history.memoryAdapter.flushNow();
+      expect(list).not.toHaveBeenCalled();
+      service.updateObservationSettings({ ...service.getObservationSettings(), memory: { syncEnabled: true } });
+      await history.memoryAdapter.flushNow();
+      expect(list).toHaveBeenCalled();
+    } finally {
+      await service.shutdown();
+    }
+  });
+
   it("uses the Windows icon reader for Windows History application IDs", async () => {
     vi.spyOn(process, "platform", "get").mockReturnValue("win32");
     vi.spyOn(os, "release").mockReturnValue("10.0.26100");

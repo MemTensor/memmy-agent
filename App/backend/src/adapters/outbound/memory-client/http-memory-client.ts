@@ -64,6 +64,12 @@ export interface MemoryLayerConfig {
 export interface CreateHttpMemoryClientOptions {
   /** Fetch impl. */
   fetchImpl?: typeof fetch;
+  /** Only allow fixed operation names and timing into the desktop startup log. */
+  onReadInterrupted?: (event: {
+    operation: "health" | "agentSources" | "agentSourceStatus";
+    reason: "timeout" | "cancelled";
+    elapsedMs: number;
+  }) => void;
   /** Refresh credentials for the pinned service before sending each request. */
   resolveToken?: () => string | undefined;
 }
@@ -182,7 +188,21 @@ export function createHttpMemoryClient(
         jitter: 0.2,
         shouldRetry: error => !signal?.aborted && !requestOptions.context?.signal?.aborted && shouldRetryMemoryLayerError(error)
       }
-    ).finally(() => {
+    ).catch(error => {
+      if (options.onReadInterrupted && (pathKey === "health" || pathKey === "agentSources" || pathKey === "agentSourceStatus")) {
+        const cancelled = callerSignal?.aborted;
+        if (cancelled || (error instanceof MemoryLayerError && isTimeoutError(error.cause))) {
+          try {
+            options.onReadInterrupted({
+              operation: pathKey,
+              reason: cancelled ? "cancelled" : "timeout",
+              elapsedMs: Math.round(performance.now() - startedAt)
+            });
+          } catch { /* Diagnostic failures must not replace the original error. */ }
+        }
+      }
+      throw error;
+    }).finally(() => {
       clearTimeout(timer);
       remainingBudget();
     });
@@ -193,9 +213,9 @@ export function createHttpMemoryClient(
   return {
     agentSources: {
       connectionState: (sourceId) => request("GET", "agentSourceConnectionState", z.object({ connectionState: z.enum(["connected", "disconnected"]).nullable(), connectionEvent: z.object({ id: z.string().min(1), revision: z.number().int().positive().max(Number.MAX_SAFE_INTEGER).optional(), state: z.enum(["connected", "disconnected"]), kind: z.enum(["skill", "plugin"]).optional() }).optional() }), { params: { sourceId }, maxRetries: 0 }),
-      list: () => request("GET", "agentSources", MemoryAgentSourceListSchema),
+      list: (signal) => request("GET", "agentSources", MemoryAgentSourceListSchema, { signal }),
       start: (input) => request("POST", "agentSourceScan", AgentSourceScanJobResponseSchema, { body: input, maxRetries: 0 }),
-      status: () => request("GET", "agentSourceStatus", MemoryAgentSourceScanStateSchema),
+      status: (signal) => request("GET", "agentSourceStatus", MemoryAgentSourceScanStateSchema, { signal }),
       results: (jobId, cursor = "0", limit = 100) => request("GET", "agentSourceResults", ScanResultPageSchema, { params: { jobId }, query: { cursor, limit } }),
       pause: (input) => request("POST", "agentSourcePause", MemoryScanControlResponseSchema, { body: input ?? {}, maxRetries: 0 }),
       cancel: (input) => request("POST", "agentSourceCancel", MemoryScanControlResponseSchema, { body: input ?? {}, maxRetries: 0 })

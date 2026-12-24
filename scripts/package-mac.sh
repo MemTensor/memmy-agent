@@ -4,7 +4,7 @@ set -euo pipefail
 ROOT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 source "$ROOT_DIR/scripts/internal/shared/package-logging.sh"
 
-ARCH=""
+ARCH="arm64"
 VERSION=""
 EDITION="cn"
 SIGN="unsigned"
@@ -12,36 +12,20 @@ PASSTHROUGH_ARGS=()
 
 usage() {
   cat <<'USAGE'
-Usage: package-mac.sh --version <version> --arch <arm64|x64> --edition <cn|intl> --sign <signed|unsigned> [electron-builder args...]
+Usage: package-mac.sh --version <version> --arch <arm64> --edition <cn|intl> --sign <signed|unsigned> [electron-builder args...]
 
 Examples:
   bash scripts/package-mac.sh --version 0.0.1 --arch arm64 --edition cn --sign signed
   bash scripts/package-mac.sh --version 0.0.1 --arch arm64 --edition intl --sign unsigned
-  bash scripts/package-mac.sh --version 0.0.1 --arch x64 --edition cn --sign signed
 
 Defaults:
-  --arch     current machine arch
+  --arch     arm64
   --edition  cn
   --sign     unsigned
 
 Required:
   --version  package version, for example 0.0.1
 USAGE
-}
-
-infer_arch() {
-  case "$(uname -m)" in
-    arm64|aarch64)
-      printf '%s\n' "arm64"
-      ;;
-    x86_64|amd64)
-      printf '%s\n' "x64"
-      ;;
-    *)
-      echo "Cannot infer macOS package arch from uname -m. Pass --arch arm64 or --arch x64." >&2
-      exit 1
-      ;;
-  esac
 }
 
 while [ "$#" -gt 0 ]; do
@@ -60,7 +44,7 @@ while [ "$#" -gt 0 ]; do
       ;;
     --arch)
       if [ "$#" -lt 2 ]; then
-        echo "--arch requires arm64 or x64" >&2
+        echo "--arch requires arm64" >&2
         exit 1
       fi
       ARCH="$2"
@@ -72,10 +56,6 @@ while [ "$#" -gt 0 ]; do
       ;;
     --arm64|arm64)
       ARCH="arm64"
-      shift
-      ;;
-    --x64|x64)
-      ARCH="x64"
       shift
       ;;
     --edition)
@@ -140,13 +120,22 @@ if [ -z "$VERSION" ]; then
   exit 1
 fi
 
-package_log_init "package-mac-$VERSION-${ARCH:-auto}-$EDITION-$SIGN" "$ROOT_DIR/App/shell/desktop/release/logs"
+if [ "$ARCH" != arm64 ]; then
+  echo "macOS desktop releases require arm64." >&2
+  exit 1
+fi
+
+package_log_init "package-mac-$VERSION-$ARCH-$EDITION-$SIGN" "$ROOT_DIR/App/shell/desktop/release/logs"
 package_install_error_trap
-package_log "Package request: platform=mac version=$VERSION arch=${ARCH:-auto} edition=$EDITION sign=$SIGN"
+package_log "Package request: platform=mac version=$VERSION arch=$ARCH edition=$EDITION sign=$SIGN"
 
 if [ "${#PASSTHROUGH_ARGS[@]}" -gt 0 ]; then
   for passthrough_arg in "${PASSTHROUGH_ARGS[@]}"; do
     case "$passthrough_arg" in
+      --x64|x64|--x64=*|*:x64|--universal|universal|--universal=*|*:universal|--no-arm64|--arm64=*|--arch|--arch=*)
+        echo "macOS desktop releases require arm64." >&2
+        exit 1
+        ;;
       --config|--config=*|--config.extraMetadata|--config.extraMetadata=*|--config.extraMetadata.version|--config.extraMetadata.version=*)
         echo "Desktop package configuration and version are managed by this wrapper and cannot be overridden." >&2
         exit 1
@@ -158,19 +147,6 @@ fi
 package_run_step "Verify package version metadata" \
   node "$ROOT_DIR/scripts/internal/shared/verify-package-version.mjs" --expected "$VERSION"
 export MEMMY_VERSION_SYNC_CHECK_ONLY=1
-
-if [ -z "$ARCH" ]; then
-  ARCH="$(infer_arch)"
-fi
-
-case "$ARCH" in
-  arm64|x64)
-    ;;
-  *)
-    echo "Unsupported macOS package arch: $ARCH" >&2
-    exit 1
-    ;;
-esac
 
 case "$EDITION" in
   cn)

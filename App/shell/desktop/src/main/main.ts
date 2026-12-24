@@ -1,6 +1,9 @@
 import { registerTeachingRecordingControls, unregisterTeachingRecordingControls } from "./teaching-recording-controls.js";
 import { bundledCliInstallDecision, HOMEBREW_CLI_BIN_DIRECTORY, MEMMY_CLI_LAUNCHER_MARKER, PACKAGED_MAC_CLI_COMMANDS, SYSTEM_CLI_BIN_DIRECTORY, USER_CLI_SHELL_PROFILES, memmyCliAppCandidates, renderMemmyCliLauncher } from './cli-auto-install.js';
 import { createMacDmgUpdateInstallScript, createMacDmgUpdateStageScript, type MacUpdateValidationOptions } from './mac-update-scripts.js';
+import {
+  beginMacUpdateSession, consumeMacUpdateWarning, macUpdateFailed, requestMacUpdateReopen, waitForMacUpdateHelper
+} from "./mac-update-session.js";
 import { createDesktopScreenCapture } from './desktop-screen-capture.js';
 import { compareVersionSegments, parseUpdatePackageVersion } from './version-compare.js';
 import { captureMemmyScreen, computerUseApp, memmyPermissionSnapshot, resolveComputerUseBinary, runHelperCommand } from './memmy-screen-permission.js';
@@ -331,6 +334,7 @@ let memoryServiceRestart: Promise<DesktopMemoryServiceRestartResult> | null = nu
 let packagedRendererServer: PackagedRendererStaticServer | null = null;
 let packagedRendererBaseUrl: string | null = null;
 let windowsDataLayout: WindowsDataLayout | null = null;
+let macUpdateSession: Awaited<ReturnType<typeof beginMacUpdateSession>> = null;
 const rendererReadyWebContentsIds = new Set<number>();
 const rendererReadyWaiters = new Map<number, (verified: boolean) => void>();
 const rendererRecoveries = new Map<number, ReturnType<typeof attachRendererRecovery>>();
@@ -1555,6 +1559,8 @@ async function startLocalApi(services: ManagedRuntimeServices | null): Promise<D
   memoryServiceControl = memoryControl;
   const desktopInstallFingerprint = app.isPackaged ? await resolveDesktopInstallFingerprint() : undefined;
   const desktopVersion = resolveDesktopAppVersion();
+  // A long outage can produce many retries. Record each interruption kind once per launch.
+  const reportedMemoryReads = new Set<string>();
   localBackend = await createLocalBackend({
     desktopVersion: desktopVersion === process.versions.electron ? undefined : desktopVersion,
     // databasePath: the desktop-side local SQLite database path.
@@ -1574,6 +1580,12 @@ async function startLocalApi(services: ManagedRuntimeServices | null): Promise<D
       ?? (app.isPackaged ? join(process.resourcesPath, "bundled-plugins") : undefined),
     memoryBaseUrl: memoryControl.baseUrl,
     memoryReady: services?.memory.ready,
+    onMemoryReadInterrupted(event) {
+      const key = `${event.operation}:${event.reason}`;
+      if (reportedMemoryReads.has(key)) return;
+      reportedMemoryReads.add(key);
+      void writePackagedStartupLog(`boot:memory-read:${JSON.stringify(event)}`);
+    },
     agentGatewayReady: services?.agentGatewayReady,
     personalToolsChanged: () => services?.syncPersonalTools() ?? Promise.resolve(),
     skipAgentMcpReload: Boolean(services),
@@ -1698,6 +1710,9 @@ function registerIpcHandlers(): void {
   ipcMain.on("memmy:renderer-ready", (event) => {
     const senderId = event.sender.id;
     rendererReadyWebContentsIds.add(senderId);
+    if (macUpdateSession && mainWindow && !mainWindow.isDestroyed() && event.sender === mainWindow.webContents) {
+      confirmMacUpdateWindow(mainWindow);
+    }
     rendererReadyWaiters.get(senderId)?.(true);
     rendererRecoveries.get(senderId)?.markReady();
     // 界面已能收邀请：把启动前排队的那几条发出去。
@@ -2305,6 +2320,26 @@ async function installPreparedRequiredUpdateBeforeBoot(): Promise<boolean> {
     return waitForWindowsPreparedRequiredUpdateBeforeBoot();
   }
 
+  const marker = resolvePreparedRequiredUpdatePath();
+  const lock = resolvePreparedRequiredUpdateLockPath();
+  // Handle the replacement before reading the old prepared marker or starting migrations.
+  macUpdateSession = await beginMacUpdateSession(process.argv, lock, resolveDesktopAppVersion());
+  if (macUpdateSession) return false;
+  if (await requestMacUpdateReopen(lock)) {
+    await writePackagedStartupLog("boot:mac-update-reopen-requested");
+    app.exit(0);
+    return true;
+  }
+  if (await consumeMacUpdateWarning(marker)) {
+    const chinese = resolveDefaultDesktopDisplayLanguage() === "zh-CN";
+    void dialog.showMessageBox({
+      type: "warning",
+      message: chinese ? "上次 Memmy 静默更新未完成" : "The last Memmy background update did not finish",
+      detail: chinese ? "请在设置中检查更新。若问题持续，请联系支持并提供 mac-update-install.log。"
+        : "Check for updates in Settings. If this continues, contact support with mac-update-install.log."
+    }).catch(error => console.warn("Mac update warning failed:", error));
+  }
+
   try {
     const preparedUpdate = await readPreparedRequiredUpdate();
     if (!preparedUpdate) {
@@ -2313,6 +2348,10 @@ async function installPreparedRequiredUpdateBeforeBoot(): Promise<boolean> {
       return false;
     }
 
+    if (await macUpdateFailed(marker, preparedUpdate.filePath)) {
+      await writePackagedStartupLog("boot:mac-update-awaiting-manual-retry");
+      return false;
+    }
     const targetVersion = preparedUpdate.latestVersion ?? "unknown";
     const attemptedVersion = await readPreparedRequiredUpdateAttempt();
     if (attemptedVersion !== null && attemptedVersion === targetVersion) {
@@ -2344,7 +2383,9 @@ async function installPreparedRequiredUpdateBeforeBoot(): Promise<boolean> {
     // Record the target version of this attempt; if this install still fails, the next launch uses
     // it to self-heal and open a window normally.
     await writePreparedRequiredUpdateAttempt(targetVersion);
-    const installResult = await openBackgroundUpdateInstaller(safeFilePath);
+    const installResult = await openBackgroundUpdateInstaller(safeFilePath, {
+      quitCurrentApp: true, openAfterInstall: true, expectedVersion: preparedUpdate.latestVersion
+    });
     return Boolean(installResult.willQuit);
   } catch (error) {
     console.warn("prepared required app update skipped:", error);
@@ -2741,7 +2782,9 @@ async function installPreparedRequiredUpdateOnQuit(): Promise<void> {
 
   try {
     const preparedUpdate = await readPreparedRequiredUpdate();
-    if (!preparedUpdate || (process.platform === "win32" && preparedUpdate.manualRetryOnly)) {
+    if (!preparedUpdate || (process.platform === "win32" && preparedUpdate.manualRetryOnly)) return;
+    if (process.platform === "darwin"
+        && (macUpdateSession || await macUpdateFailed(resolvePreparedRequiredUpdatePath(), preparedUpdate.filePath))) {
       return;
     }
 
@@ -2751,7 +2794,7 @@ async function installPreparedRequiredUpdateOnQuit(): Promise<void> {
     await writePackagedStartupLog(`quit:prepared-required-update ${preparedUpdate.latestVersion ?? "unknown"}`);
     const installOptions: BackgroundUpdateInstallOptions = {
       quitCurrentApp: false,
-      // Remain closed unless a Windows shortcut requests a reopen during this install.
+      // Remain closed unless the user requests a reopen during this install.
       openAfterInstall: false,
       showUpdatePrompt: preparedUpdate.showUpdatePrompt === true
     };
@@ -2766,10 +2809,7 @@ async function installPreparedRequiredUpdateOnQuit(): Promise<void> {
       }
       return;
     }
-    const installResult = await openBackgroundUpdateInstaller(safeFilePath, installOptions);
-    if (process.platform === "darwin" && installResult.background && !(await waitForPreparedRequiredUpdateLockStart())) {
-      await writePackagedStartupLog("quit:prepared-required-update lock-start-timeout");
-    }
+    await openBackgroundUpdateInstaller(safeFilePath, { ...installOptions, expectedVersion: preparedUpdate.latestVersion });
   } catch (error) {
     console.warn("prepared required app update on quit skipped:", error);
     if (isMissingFileError(error)) {
@@ -3117,11 +3157,11 @@ async function reopenInstalledAppAfterPreparedUpdate(): Promise<boolean> {
     }
 
     await writePackagedStartupLog(`boot:prepared-required-update reopen ${destinationAppPath}`);
-    const opener = spawn("/usr/bin/open", ["-n", destinationAppPath], {
-      detached: true,
-      stdio: "ignore"
+    await new Promise<void>((resolve, reject) => {
+      const opener = spawn("/usr/bin/open", ["-n", destinationAppPath], { stdio: "ignore" });
+      opener.once("error", reject);
+      opener.once("close", code => code === 0 ? resolve() : reject(new Error(`Memmy open failed (${code})`)));
     });
-    opener.unref();
     setTimeout(() => {
       app.exit(0);
     }, 100);
@@ -3541,7 +3581,8 @@ async function installMacDmgUpdateInBackground(
   if (!destinationAppPath) {
     throw new Error("Cannot resolve installed Memmy.app path for background update");
   }
-  const helperPath = join(updatesDirectory, `install-mac-update-${Date.now()}.zsh`);
+  const token = randomUUID();
+  const helperPath = join(updatesDirectory, `install-mac-update-${token}.zsh`);
   const logPath = join(updatesDirectory, "mac-update-install.log");
   const markerPath = resolvePreparedRequiredUpdatePath();
   const stagedAppPath = resolveStagedMacUpdateAppPath(filePath);
@@ -3551,10 +3592,20 @@ async function installMacDmgUpdateInBackground(
   await writeFile(helperPath, createMacDmgUpdateInstallScript(macUpdateValidationOptions(options.expectedVersion)), { mode: 0o700 });
   await chmod(helperPath, 0o700).catch(() => undefined);
 
-  const helper = spawn("/bin/zsh", [helperPath, filePath, destinationAppPath, logPath, String(process.pid), options.openAfterInstall ? "1" : "0", markerPath, stagedAppArg, stagedReadyArg], {
+  const helper = spawn("/bin/zsh", [helperPath, filePath, destinationAppPath, logPath, String(process.pid), options.openAfterInstall ? "1" : "0",
+    markerPath, stagedAppArg, stagedReadyArg, token, resolveDefaultDesktopDisplayLanguage()
+  ], {
     detached: true,
     stdio: "ignore"
   });
+  try {
+    await waitForMacUpdateHelper(helper, `${markerPath}.lock`, token);
+  } catch (error) {
+    if (!options.openAfterInstall) {
+      await writePackagedStartupLog(`quit:prepared-required-update lock-start-timeout-or-failure ${formatStartupError(error)}`);
+    }
+    throw error;
+  }
   helper.unref();
   isManagedUpdateInstallerRunning = true;
   if (options.quitCurrentApp) {
@@ -4511,6 +4562,15 @@ function watchStartupRenderer(targetWindow: BrowserWindow | null): void {
   targetWindow.webContents.on("render-process-gone", handleGone);
 }
 
+function confirmMacUpdateWindow(window: BrowserWindow): void {
+  if (!macUpdateSession || window !== mainWindow || isQuitting || isStartupFailureReported) return;
+  void macUpdateSession(window, rendererReadyWebContentsIds).then(confirmed => {
+    if (confirmed) macUpdateSession = null;
+  }).catch(error => {
+    void writePackagedStartupLog(`boot:mac-update-receipt-failed ${formatStartupError(error)}`);
+  });
+}
+
 function createInitialWindow(): BrowserWindow | null {
   if (resolveInitialWindowMode() === "pet") {
     setPetWindowMode(true);
@@ -4592,6 +4652,7 @@ function isWindowsDataMigrationConsistencyError(error: unknown): boolean {
  * @returns The window mode this launch should create.
  */
 function resolveInitialWindowMode(): DesktopWindowMode {
+  if (macUpdateSession) return "full";
   try {
     const settings = localBackend?.getAppSettings();
     if (!settings) {
@@ -4915,6 +4976,10 @@ function createMainWindow(target: RendererRouteTarget | null = null): BrowserWin
     webPreferences: { ...createWebPreferences(), webviewTag: true }
   });
   mainWindow = targetMainWindow;
+  if (macUpdateSession) {
+    targetMainWindow.on("show", () => confirmMacUpdateWindow(targetMainWindow));
+    targetMainWindow.on("restore", () => confirmMacUpdateWindow(targetMainWindow));
+  }
   attachShellRendererRecovery(targetMainWindow, "full");
 
   hideInWindowMenuBar(targetMainWindow);
