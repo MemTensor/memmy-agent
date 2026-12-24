@@ -175,14 +175,15 @@ export class ProjectMemoryScope {
     }
     // Old snapshots contain numeric binding IDs. Keep those valid and give
     // each linked grant its own key so moves cannot expand an in-flight turn.
-    const projects = (turn?: string, start = false) => {
-      if (!turn) return [...new Set(matches.map(m => m.project))];
+    const projects = (turn?: string, start = false, linkedOnly = false) => {
+      const eligible = linkedOnly ? matches.filter(m => links.get(m.project)) : matches;
+      if (!turn) return [...new Set(eligible.map(m => m.project))];
       const key = [account, s.source, s.conversation_id, turn];
       if (start) this.db.prepare("INSERT OR IGNORE INTO project_memory_turns(account,source,conversation,turn,bindings,started) VALUES(?,?,?,?,?,?)")
-        .run(...key, JSON.stringify(matches.map(m => m.key)), new Date().toISOString());
+        .run(...key, JSON.stringify(eligible.map(m => m.key)), new Date().toISOString());
       const row = this.db.prepare("SELECT bindings FROM project_memory_turns WHERE account=? AND source=? AND conversation=? AND turn=?").get(...key);
       const snapshot = new Set<string | number>(row ? JSON.parse(String(row.bindings)) : []);
-      return [...new Set(matches.filter(m => snapshot.has(m.key)).map(m => m.project))];
+      return [...new Set(eligible.filter(m => snapshot.has(m.key)).map(m => m.project))];
     };
     return { native, links, projects };
   }

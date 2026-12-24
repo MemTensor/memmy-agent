@@ -686,6 +686,26 @@ describe("LogsSubPage", () => {
     expect(html).toContain("filtered");
   });
 
+  it("labels project calls and never presents a receipt migration as a fresh upload", () => {
+    const logs = (["memory_add", "memory_search"] as const).map((toolName, id) => ({
+      id: id + 1, toolName, sourceAgent: "codex", success: true, durationMs: 42,
+      calledAt: id ? "2026-06-03T10:00:00.000Z" : "1970-01-01T00:00:00.000Z",
+      inputJson: JSON.stringify({ sessionId: "codex:session-1", projectIds: id ? ["space-a", "space-b"] : ["space-a"] }),
+      outputJson: JSON.stringify({ projectCall: true, status: id ? "success" : "accepted", count: 3, historical: !id })
+    }));
+    const html = renderToString(<I18nProvider language="zh-CN"><LogsSubPageView
+      state={{ status: "ready", data: { logs, total: 2, limit: 20, offset: 0, serverTime: logs[1]!.calledAt } }}
+      tool="" sourceAgent="" onToolChange={vi.fn()} onSourceAgentChange={vi.fn()}
+      onPageChange={vi.fn()} onRefresh={vi.fn()} onOpenDetail={vi.fn()} />
+    </I18nProvider>);
+    expect(html).toContain("项目记忆");
+    expect(html).toContain("写入已受理");
+    expect(html).toContain("检索返回 3 条");
+    expect(html).toContain("space-a, space-b");
+    expect(html).toContain("历史回执");
+    expect(html).not.toMatch(/1970|旧日志缺少/u);
+  });
+
   it("renders tool tags with distinct colors and no leading status dot", () => {
     const html = renderToString(
       <I18nProvider language="zh-CN">

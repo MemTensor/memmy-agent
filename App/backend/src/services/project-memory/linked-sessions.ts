@@ -2,6 +2,7 @@ import { readdir, readFile } from "node:fs/promises";
 import { join } from "node:path";
 import type { DatabaseSync } from "node:sqlite";
 import { z } from "zod";
+import { projectQuestionText, redactSecrets } from "@memmy/agent-source-core";
 import { currentSessionGroup, MAX_READ_MANY, type LocalSessionReader } from "../../adapters/outbound/agent-source/session-reference/local-session-reader.js";
 import { linkedSourceIds, sessionKey, type CollabLinks, type CollabService, type LinkCandidate } from "../collab-service.js";
 import { id, type Session } from "./contracts.js";
@@ -130,6 +131,54 @@ export class LinkedProjectMemory {
 
   sync(): Promise<void> {
     return this.running ??= this.scan().finally(() => { this.running = undefined; });
+  }
+
+  /** Collaboration access grants only explicitly associated threads, never personal memory or a bare cwd. */
+  async codexPrompt(input: { conversation_id: string; cwd?: string; turn_id: string; query: string }) {
+    const { memory } = this.options;
+    const account = memory.hookAccount();
+    if (!account) return [];
+    const session = { source: "codex", conversation_id: input.conversation_id, cwd: input.cwd };
+    const scopes = await this.resolveScopes(account.id, session);
+    if (![...scopes.values()].some(Boolean)) return [];
+    const query = redactSecrets(projectQuestionText(input.query)).trim();
+    if (!query) return [];
+    const result = await memory.search(account, {
+      ...session, native_conversation_id: session.conversation_id, turn_id: "project:" + input.turn_id, query, limit: 5
+    }, true);
+    // Only textual evidence may cross the hook boundary. No tool traces, attachments or raw gateway response.
+    const evidence: string[] = [];
+    for (const group of Object.values(result.project_mem)) {
+      for (const item of group) {
+        if (item.role === "tool") continue;
+        const text = [item.topic_name, item.content || item.topic_summary, item.task_intent]
+          .filter((v): v is string => typeof v === "string" && !!v.trim()).join(" ").trim();
+        if (text && !evidence.includes(text.slice(0, 1200))) evidence.push(text.slice(0, 1200));
+        if (evidence.length === 5) return evidence;
+      }
+    }
+    return evidence;
+  }
+
+  /** Stop is only a wakeup. Read completed native turns from the verified local transcript, never from stdin. */
+  async codexStop(input: { conversation_id: string; cwd?: string }) {
+    const { memory, reader } = this.options;
+    const account = memory.hookAccount();
+    if (!account) return false;
+    const session = { source: "codex", ...input };
+    const scopes = await this.resolveScopes(account.id, session);
+    if (![...scopes.values()].some(Boolean)) return false;
+    const batch = await reader.readMany({ sourceId: "codex", conversationIds: [input.conversation_id], projectMemory: true });
+    const local = batch.sessions.find(s => s.sourceId === "codex" && s.conversationId === input.conversation_id);
+    if (!local) return false;
+    const turns = local.turns.flatMap(t => t.projectMemory ? [t.projectMemory] : []);
+    if (!turns.length) return false;
+    let queued = false;
+    for (const [project, link] of scopes) {
+      if (!link || (link.groupId && link.groupId !== local.group?.id)) continue;
+      if (await memory.queueLinkedTurns(project, account.credential, session, turns, link.groupId)) queued = true;
+    }
+    return queued;
   }
 
   async restoreSelections(): Promise<void> {

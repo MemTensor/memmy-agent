@@ -14,6 +14,11 @@ export const session = z.object({
   native_conversation_id: id.optional(),
   workspace_roots: z.array(folder).optional()
 });
+export const codexHookSession = z.strictObject({
+  conversation_id: id.refine(value => value !== "default" && !isAbsolute(value) && !value.includes("\0")),
+  cwd: folder.optional()
+});
+export const codexHookPrompt = codexHookSession.extend({ turn_id: id, query: z.string().trim().min(1).max(8000) });
 export const index = session.extend({ size: z.number().int().min(1).max(50).default(8) });
 export const validateRecall = session.extend({ turn_ids: z.array(id).min(1).max(128) }).strict();
 export const search = session.extend({

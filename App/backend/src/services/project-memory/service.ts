@@ -4,6 +4,7 @@ import { redactSecrets } from "@memmy/agent-source-core";
 import { isStructuredProjectMemoryId } from "@memmy/local-api-contracts";
 import type { CloudClient } from "../../adapters/outbound/cloud-client/types.js";
 import { ProjectMemoryScope } from "./scope.js";
+import { recordProjectCall } from "./activity.js";
 import { ADD_TOKEN_LIMIT, linkedBatches, linkedEncoder } from "./linked-batches.js";
 import { record, records, type HistoryImport, type LinkedMemoryTurn, type ManualProjectAdd, type ProjectAdd, type ProjectSearch, type Session, type TurnRead, type WorkspaceRead } from "./contracts.js";
 
@@ -143,6 +144,10 @@ export class ProjectMemoryService {
     return account;
   }
 
+  hookAccount() {
+    return this.localOnly() ? null : this.current();
+  }
+
   private async request(account: Account, path: string, body?: Data) {
     if (this.localOnly()) throw error("forbidden", "Cloud memory is disabled in local-only mode");
     const active = this.current();
@@ -220,10 +225,11 @@ export class ProjectMemoryService {
     }) };
   }
 
-  async search(a: Account, s: ProjectSearch) {
+  async search(a: Account, s: ProjectSearch, linkedOnly = false) {
+    const started = Date.now();
     this.scope.open(a.id, s, true);
     const scope = await this.scope.resolve(a.id, s);
-    const ids = scope.projects(s.turn_id, true);
+    const ids = scope.projects(s.turn_id, true, linkedOnly);
     const wantIndex = s.include_index && this.scope.needsIndex(a.id, s);
     // Search and index share one snapshot and a single current membership
     // check after both reads. Never rescan the agent's stores for each hit.
@@ -232,12 +238,19 @@ export class ProjectMemoryService {
         query: s.query, limit: s.limit }, PROJECT_GROUPS),
       wantIndex ? this.readBatches(a, ids, "index", { size: 8 }, ["projects"]) : { lists: { projects: [] }, degraded: [] }
     ]);
-    const current = ids.length ? await this.scope.projects(a.id, s, s.turn_id) : [];
+    const current = ids.length ? (await this.scope.projects(a.id, s, s.turn_id)).filter(id => ids.includes(id)) : [];
     if (wantIndex && current.length && !index.degraded.length) this.scope.markIndex(a.id, s, false);
     const visible = (list: Data[]) => list.filter(item => this.current()?.id === a.id && current.includes(String(item.project_id)));
     const projectMemory = Object.fromEntries(PROJECT_GROUPS.map(group => [
       group, visible(found.lists[group]!).slice(0, s.limit)
     ]));
+    // Ordinary turn recall is already logged by Memory. A project-only hook has no local turn.
+    if (linkedOnly && current.length && this.current()?.credential === a.credential && !this.localOnly()) {
+      const count = PROJECT_GROUPS.reduce((sum, key) => sum + projectMemory[key]!.length, 0);
+      recordProjectCall(this.db, { account: a.id, source: s.source, conversation: conversationId(scope.native),
+        operation: "search:" + hash([s.source, scope.native.conversation_id, s.turn_id]), tool: "memory_search",
+        projects: current, count, started, status: found.degraded.length ? count ? "partial" : "failed" : "success" });
+    }
     const remember = this.db.prepare(`INSERT OR IGNORE INTO project_memory_references
       (account,source,conversation,turn,project,memory,origin,kind) VALUES(?,?,?,?,?,?,?,?)`);
     const saveReference = (project: unknown, memory: unknown, kind: string, origin = "") => {
@@ -558,6 +571,7 @@ export class ProjectMemoryService {
       return Promise.resolve(previous);
     }
     const { session, body, link } = JSON.parse(String(stored.request)) as Submission;
+    const started = Date.now();
     const unknown = { project_id: project, submission_id: submission, status: "acceptance_unknown" };
     const save = (result: Data) => {
       const row = { ...result, project_id: project, submission_id: submission };
@@ -566,6 +580,11 @@ export class ProjectMemoryService {
       const delay = Math.min(300_000, 5_000 * 2 ** Math.min(6, Number(stored.attempts)));
       this.db.prepare("UPDATE project_memory_submissions SET result=?, attempts=attempts+1, retry_at=CASE WHEN request IS NULL THEN NULL ELSE ? END, request=CASE WHEN ? THEN request ELSE NULL END WHERE account=? AND submission=? AND project=?")
         .run(JSON.stringify(row), retry ? Date.now() + delay : null, Number(retry), ...key);
+      if (link || session.source === "codex") {
+        recordProjectCall(this.db, { account: a.id, source: session.source, conversation: conversationId(session),
+          operation: "add:" + submission + ":" + project, projects: [project], tool: "memory_add", started, count: accepted(result) ? 1 : 0,
+          status: accepted(result) ? "accepted" : result.status === "failed" ? "failed" : "unknown" });
+      }
       return row;
     };
     // A confirmed ambiguous write must never be POSTed again. Keep its receipt and

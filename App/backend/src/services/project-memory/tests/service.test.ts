@@ -9,7 +9,8 @@ import { LinkedProjectMemory } from "../linked-sessions.js";
 import { ProjectMemoryService } from "../service.js";
 
 const schema = ["0031-project-memory.sql", "0032-project-memory-workspace-roots.sql", "0033-project-memory-references.sql",
-  "0034-project-memory-linked-submissions.sql", "0035-project-memory-linked-projects.sql", "0038-project-memory-native-sessions.sql"]
+  "0034-project-memory-linked-submissions.sql", "0035-project-memory-linked-projects.sql", "0038-project-memory-native-sessions.sql",
+  "0039-project-memory-activity.sql"]
   .map(name => readFileSync(new URL("../../../infrastructure/app-state-store/migrations/" + name, import.meta.url), "utf8"))
   .join("\n");
 const origin = { source: "codex", conversation_id: "s", cwd: "/work/repo/src" };
