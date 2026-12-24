@@ -217,12 +217,13 @@ export function AppRouter(props: { onRetry: () => void }) {
   useEffect(() => {
     if (resolveMainWindowActionRoute(currentPath) === "auth") setPreserveHomeBrowser(false);
   }, [currentPath]);
+  // Display fallbacks (email prefix or "Memmy User") are not saved nicknames.
+  const existingNickname = state.account.hasCloudNickname === false ? "" : state.account.nickname;
   useEffect(() => {
     if (workspaceGuidanceStep === "nickname") {
-      // Keep a returning user's existing nickname; only brand-new accounts get a random one.
-      setDeferredNickname((current) => current || state.account.nickname || randomNickname(language));
+      setDeferredNickname((current) => current || existingNickname || randomNickname(language));
     }
-  }, [workspaceGuidanceStep, language, state.account.nickname]);
+  }, [workspaceGuidanceStep, language, existingNickname]);
 
   useEffect(() => {
     if (!guidanceWorkspaceReady || deferredGuidanceStep !== "improvement") return;
@@ -272,7 +273,7 @@ export function AppRouter(props: { onRetry: () => void }) {
     // Persist nickname step before navigating so the path-change effect does not
     // re-read stale `product_tour` and remount the tour on /tools.
     writeDeferredGuidanceStep(storage, "nickname");
-    setDeferredNickname(state.account.nickname || randomNickname(language));
+    setDeferredNickname(existingNickname || randomNickname(language));
     dispatch(appActions.navigate("/main"));
   }
 

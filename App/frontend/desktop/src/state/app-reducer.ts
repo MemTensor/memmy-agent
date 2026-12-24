@@ -64,6 +64,7 @@ export interface AccountState {
   email: string;
   phoneNumber: string | null;
   nickname: string;
+  hasCloudNickname?: boolean;
   registeredAt: string | null;
 }
 
@@ -582,6 +583,7 @@ export function appReducer(state: AppState, action: AppAction): AppState {
           email: action.email ?? state.account.email,
           phoneNumber: Object.prototype.hasOwnProperty.call(action, "phoneNumber") ? (action.phoneNumber ?? null) : state.account.phoneNumber,
           nickname: action.nickname ?? state.account.nickname,
+          hasCloudNickname: action.hasCloudNickname ?? state.account.hasCloudNickname,
           registeredAt: Object.prototype.hasOwnProperty.call(action, "registeredAt") ? (action.registeredAt ?? null) : state.account.registeredAt
         }
       };
