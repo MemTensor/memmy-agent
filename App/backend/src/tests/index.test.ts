@@ -1611,7 +1611,7 @@ describe("local api", () => {
         memmyConfigPath
       });
 
-      expect(backend.skyDive?.account()).toBeNull();
+      expect(backend.sideDive?.account()).toBeNull();
       const loginResponse = await fetch(`${backend.runtimeConfig.baseUrl}/api/account/verify-code`, {
         method: "POST",
         headers: {
@@ -1651,13 +1651,13 @@ describe("local api", () => {
       });
 
       expect(loginResponse.status).toBe(200);
-      expect(backend.skyDive?.account()).toMatchObject({
+      expect(backend.sideDive?.account()).toMatchObject({
         accountId: "cloud-user-1",
         credential: "cloud.login.uuid",
         apiBase: "https://cloud.test.invalid/api/agentExternal/v1",
         asrUrl: `ws://127.0.0.1:${address.port}/api/agentAsr/stream`
       });
-      expect(await backend.skyDive?.byokSpeech()).toBeNull();
+      expect(await backend.sideDive?.byokSpeech()).toBeNull();
       expect(readFileSync(memmyConfigPath, "utf8")).toContain(
         "https://cloud.test.invalid/api/agentExternal/v1"
       );

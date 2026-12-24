@@ -12,14 +12,14 @@
     "pretypecheck": "npm run version:sync",
     "pretest": "npm run version:sync",
     "build": "npm run build -w @memmy/frontend-desktop && npm run build:main && node -e \"require('node:fs').cpSync('../../frontend/desktop/dist', 'dist/renderer', { recursive: true })\"",
-    "build:main": "npm run build -w @memmy/desktop-interface && npm run build -w @memmy/backend && node -e \"require('node:fs').rmSync('dist', { recursive: true, force: true })\" && tsc -p tsconfig.skydive.json && tsc -p tsconfig.json && node stage-main-assets.mjs && node native-pip/build.mjs && node build-sky-dive.mjs",
+    "build:main": "npm run build -w @memmy/desktop-interface && npm run build -w @memmy/backend && node -e \"require('node:fs').rmSync('dist', { recursive: true, force: true })\" && tsc -p tsconfig.sidedive.json && tsc -p tsconfig.json && node stage-main-assets.mjs && node native-pip/build.mjs && node build-side-dive.mjs",
     "build:runtime": "npm --prefix ../../.. run memory:build && npm --prefix ../../memmy-agent run build",
     "prepare:plugin-migration-state": "node ../../../scripts/internal/shared/prepare-plugin-migration-state.mjs dist/bundled-plugins",
     "dev": "npm run build:runtime && npm run build:main && npm run prepare:plugin-migration-state && node ../../../scripts/internal/shared/start-dev-desktop.mjs",
     "dist:mac": "bash ../../../scripts/internal/mac/build-dmg.sh --arm64",
     "dist:mac:unsigned": "MEMMY_SKIP_CODESIGN=1 bash ../../../scripts/internal/mac/build-dmg.sh --arm64",
     "test": "vitest run --reporter=dot --silent=true tests",
-    "typecheck": "npm run build -w @memmy/desktop-interface && npm run build -w @memmy/backend && tsc -p tsconfig.skydive.json && tsc -p tsconfig.json --noEmit"
+    "typecheck": "npm run build -w @memmy/desktop-interface && npm run build -w @memmy/backend && tsc -p tsconfig.sidedive.json && tsc -p tsconfig.json --noEmit"
   },
   "dependencies": {
     "@memmy/backend": "0.0.0",

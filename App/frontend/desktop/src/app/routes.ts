@@ -18,7 +18,7 @@ export type AppRoutePath =
   | "/pet"
   | "/plugins"
   | "/tools"
-  | "/sky-dive"
+  | "/side-dive"
   | "/memory"
   | "/knowledge"
   | "/collab"
@@ -79,7 +79,7 @@ export const routeTable: Record<AppRoutePath, AppRouteDefinition> = {
   "/scheduled-tasks": { path: "/scheduled-tasks", navKey: "home.skillMenu.cronTitle", requiresBootstrap: true },
   "/pet": { path: "/pet", navKey: "nav.pet", requiresBootstrap: true },
   "/plugins": { path: "/plugins", navKey: "nav.plugins", requiresBootstrap: true },
-  "/sky-dive": { path: "/sky-dive", navKey: "nav.skyDive", requiresBootstrap: true },
+  "/side-dive": { path: "/side-dive", navKey: "nav.sideDive", requiresBootstrap: true },
   "/tools": { path: "/tools", navKey: "nav.tools", requiresBootstrap: true },
   "/memory": { path: "/memory", navKey: "nav.memory", requiresBootstrap: true },
   "/knowledge": { path: "/knowledge", navKey: "nav.knowledge", requiresBootstrap: true },
@@ -401,13 +401,18 @@ export function readPetIntentOverride(search: string | undefined): "user" | null
   return new URLSearchParams(search).get("memmyPetIntent") === "user" ? "user" : null;
 }
 
+function restoredRoute(value: string | null): AppRoutePath | null {
+  if (value === "/sky-dive") return "/side-dive";
+  return isAppRoutePath(value) ? value : null;
+}
+
 export function readLaunchRouteOverride(search: string | undefined): AppRoutePath | null {
   if (!search) {
     return null;
   }
 
   const value = new URLSearchParams(search).get("memmyRoute");
-  return isAppRoutePath(value) ? value : null;
+  return restoredRoute(value);
 }
 
 export function readLaunchAgentChatId(search: string | undefined): string | null {
@@ -476,7 +481,7 @@ export function normalizeAgentChatId(value: string | null | undefined): string |
 
 export function readCurrentRoute(storage: Storage | undefined): AppRoutePath | null {
   const value = storage?.getItem(CURRENT_ROUTE_STORAGE_KEY) ?? null;
-  return isAppRoutePath(value) ? value : null;
+  return restoredRoute(value);
 }
 
 export function writeCurrentRoute(storage: Storage | undefined, path: AppRoutePath): void {
@@ -773,7 +778,7 @@ export function resolveSettingsExitRoute(history: readonly AppRoutePath[]): AppR
 }
 
 function isRestorableRoute(path: AppRoutePath): boolean {
-  return path === "/main" || path === "/pet" || path === "/tools" || path === "/sky-dive" || path === "/plugins" || path === "/memory" || path === "/memory-sources" || SETTINGS_ROUTES.has(path);
+  return path === "/main" || path === "/pet" || path === "/tools" || path === "/side-dive" || path === "/plugins" || path === "/memory" || path === "/memory-sources" || SETTINGS_ROUTES.has(path);
 }
 
 function isPostOnboardingRoute(path: AppRoutePath): boolean {

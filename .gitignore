@@ -50,3 +50,8 @@ local-keys/sky-dive
 sky-dive/connection.json*
 sky-dive/*/preferences.json*
 sky-dive/*/conversation.json*
+side-dive-diagnostics.jsonl*
+local-keys/side-dive
+side-dive/connection.json*
+side-dive/*/preferences.json*
+side-dive/*/conversation.json*

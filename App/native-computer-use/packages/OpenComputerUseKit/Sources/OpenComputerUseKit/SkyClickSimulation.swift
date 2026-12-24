@@ -179,7 +179,7 @@ func dispatchSkyClickEvents<Event>(
     try dispatchSkyClickSteps(steps, post: { step in
         let event = try makeEvent(step)
         if step.kind == .down && step.pointKind == .target {
-            try SkyDiveDispatchClock.post { try postToPid(event) }
+            try SideDiveDispatchClock.post { try postToPid(event) }
         } else {
             try postToPid(event)
         }

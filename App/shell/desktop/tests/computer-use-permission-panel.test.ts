@@ -210,7 +210,7 @@ describe('permission panel native file drag', () => {
     expect(event.returnValue).toBe(true);
   });
 
-  it.each([helperApp, '/Users/test/Library/Application Support/Memmy Sky Dive Local/desktop-runtime/Memmy Computer Use (Dev).app'])(
+  it.each([helperApp, '/Users/test/Library/Application Support/Memmy SideDive Local/desktop-runtime/Memmy Computer Use (Dev).app'])(
     'shows and drags the running source Memmy instead of %s', async devApp => {
     const host = '/Users/test/Library/Application Support/Memmy Development/Memmy.app';
     const original = process.execPath;
@@ -407,7 +407,7 @@ describe('permission panel native file drag', () => {
 
 it('follows the latest Settings control without taking input and clears the marker on lost focus or grant', () => {
   const state: PermissionPanelState = {
-    ...initial(), requiredPermission: 'accessibility', followSettings: true, skyDiveControl: true,
+    ...initial(), requiredPermission: 'accessibility', followSettings: true, sideDiveControl: true,
     permissions: { accessibility: 'required', screenRecording: 'granted' },
   };
   showPicker(state);

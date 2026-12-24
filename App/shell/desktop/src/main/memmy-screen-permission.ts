@@ -1,4 +1,4 @@
-import { usesSkyDiveFullControl } from './sky-dive/permission-policy.js';
+import { usesSideDiveFullControl } from './side-dive/permission-policy.js';
 import { execFile } from 'node:child_process';
 import { constants } from 'node:fs';
 import { access, realpath } from 'node:fs/promises';
@@ -6,9 +6,9 @@ import { basename, dirname, isAbsolute, join } from 'node:path';
 import { promisify } from 'node:util';
 import os from 'node:os';
 import type { ComputerUsePermissions } from '@memmy/local-api-contracts';
-import type { SkyDivePermissions } from '@memmy/desktop-interface';
+import type { SideDivePermissions } from '@memmy/desktop-interface';
 import type { HelperScreenShot } from './desktop-screen-capture.js';
-import { liveHelperEnvironment } from './sky-dive/helper-environment.js';
+import { liveHelperEnvironment } from './side-dive/helper-environment.js';
 
 const execFileAsync = promisify(execFile);
 const unsupportedMacOSMessage = '查看屏幕和操作应用需要 macOS 14 或更高版本。你仍可继续使用聊天。';
@@ -46,9 +46,9 @@ export function computerUseAgentEnvironment(binary: string): NodeJS.ProcessEnv {
     : process.env;
 }
 
-export function memmyPermissionSnapshot(stdout: string, skyDiveControl = false, requireFull = skyDiveControl && usesSkyDiveFullControl()): ComputerUsePermissions & {
+export function memmyPermissionSnapshot(stdout: string, sideDiveControl = false, requireFull = sideDiveControl && usesSideDiveFullControl()): ComputerUsePermissions & {
   inputMonitoring: 'granted' | 'required' | 'unknown';
-  controlStatus?: SkyDivePermissions['controlStatus'];
+  controlStatus?: SideDivePermissions['controlStatus'];
 } {
   const line = stdout.trim().split('\n').find(item => item.startsWith('{'));
   const flag = (value: unknown) => value === true ? 'granted' as const : value === false ? 'required' as const : 'unknown' as const;
@@ -61,8 +61,8 @@ export function memmyPermissionSnapshot(stdout: string, skyDiveControl = false, 
     // History retains general AX trust. Only SideDive probes its own live
     // process (or a fresh helper), so only it can rely on postEventAccess.
     let accessibility = flag(value.accessibility);
-    let controlStatus: SkyDivePermissions['controlStatus'];
-    if (skyDiveControl && accessibility === 'granted') {
+    let controlStatus: SideDivePermissions['controlStatus'];
+    if (sideDiveControl && accessibility === 'granted') {
       if (requireFull) {
         accessibility = flag(value.allApplications);
         if (accessibility === 'required') controlStatus = 'reset';
@@ -111,7 +111,7 @@ export async function runHelperCommand(binary: string, args: string[], signal?: 
   try {
     const result = await execFileAsync(binary, args, {
       timeout: 12_000, maxBuffer: 4 * 1024 * 1024, signal, windowsHide: true,
-      env: args[0] === "sky-dive-permissions" ? liveHelperEnvironment() : computerUseAgentEnvironment(binary),
+      env: args[0] === "side-dive-permissions" ? liveHelperEnvironment() : computerUseAgentEnvironment(binary),
     });
     return { stdout: String(result.stdout ?? ''), stderr: String(result.stderr ?? '') };
   } catch (error) {

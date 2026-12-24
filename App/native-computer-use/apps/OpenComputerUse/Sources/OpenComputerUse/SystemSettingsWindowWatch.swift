@@ -24,7 +24,7 @@ enum SystemSettingsWindowWatch {
     @MainActor static func run(watch: Bool) {
         let version = ProcessInfo.processInfo.operatingSystemVersion
         if watch, version.majorVersion == 27, version.minorVersion == 3,
-           let kind = ProcessInfo.processInfo.environment["MEMMY_SKY_DIVE_GUIDE"],
+           let kind = ProcessInfo.processInfo.environment["MEMMY_SIDE_DIVE_GUIDE"],
            ["control","screen"].contains(kind) {
             observeControls(kind)
             return
@@ -44,13 +44,13 @@ enum SystemSettingsWindowWatch {
     }
 
     @MainActor private static func observeControls(_ kind: String) {
-        let vision = kind == "control" ? SkyDiveGuideVision() : nil
+        let vision = kind == "control" ? SideDiveGuideVision() : nil
         if vision != nil { _ = NSApplication.shared.setActivationPolicy(.prohibited) }
         var previous = ""
         let encoder = JSONEncoder()
         encoder.outputFormatting = .sortedKeys
         var lastRead = 0.0
-        var axHint: SkyDiveSettingsGuide.Hint?
+        var axHint: SideDiveSettingsGuide.Hint?
         var lastBounds: Frame?
         while true {
             autoreleasepool {
@@ -63,13 +63,13 @@ enum SystemSettingsWindowWatch {
                     vision?.clear()
                 }
                 if let frame {
-                    var hint: SkyDiveSettingsGuide.Hint?
+                    var hint: SideDiveSettingsGuide.Hint?
                     if let app = NSWorkspace.shared.frontmostApplication, app.bundleIdentifier == "com.apple.systempreferences" {
                         let time = ProcessInfo.processInfo.systemUptime
                         let bounds = CGRect(x: frame.x, y: frame.y, width: frame.width, height: frame.height)
                         if time - lastRead >= 0.30 {
                             lastRead = time
-                            axHint = SkyDiveSettingsGuide.read(pid: app.processIdentifier, bounds: bounds, kind: kind)
+                            axHint = SideDiveSettingsGuide.read(pid: app.processIdentifier, bounds: bounds, kind: kind)
                         }
                         hint = axHint
                         if axHint == nil || (axHint?.step == "review" && axHint?.checked == nil) {

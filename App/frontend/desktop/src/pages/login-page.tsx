@@ -4,7 +4,7 @@ import { useEffect, useState } from "react";
 import { resolveDesktopAccountChannel } from "../app/account-channel.js";
 import { buildInvitationSignupEvent } from "../app/invitation-analytics.js";
 import { resolveInvitationToastKind } from "../app/invitation-result.js";
-import { hasSkyDive, resumeSkyDiveCloud } from "../app/sky-dive-entry.js";
+import { hasSideDive, resumeSideDiveCloud } from "../app/side-dive-entry.js";
 import { persistLoginModeSelection } from "../app/login-mode.js";
 import { useApiClients } from "../app/providers.js";
 import { buildAccountOnboardingStartPatch, resolvePostLoginRoute, shouldShowFirstEncounterReport } from "../app/routes.js";
@@ -26,7 +26,7 @@ import { useAppState } from "../state/app-state.js";
 /** Handles login page. */
 export function LoginPage() {
   const { state, dispatch } = useAppState();
-  const fromSkyDive = hasSkyDive() && state.navigation.history.at(-2) === "/sky-dive";
+  const fromSideDive = hasSideDive() && state.navigation.history.at(-2) === "/side-dive";
   const { clients } = useApiClients();
   const { track } = useAnalytics();
   const { t, language } = useTranslation();
@@ -116,8 +116,8 @@ export function LoginPage() {
       registeredAt: session.profile.registeredAt
     }));
 
-    if (fromSkyDive && state.bootstrap?.app.userMode === "byok") {
-      dispatch(appActions.navigate(resumeSkyDiveCloud("/main")));
+    if (fromSideDive && state.bootstrap?.app.userMode === "byok") {
+      dispatch(appActions.navigate(resumeSideDiveCloud("/main")));
       return;
     }
     const onboardingPatch: Partial<OnboardingStateDto> =
@@ -152,8 +152,8 @@ export function LoginPage() {
         onboarding: onboardingPatch
       });
       setPendingAccountOnboarding(null);
-      dispatch(appActions.navigate(fromSkyDive && (nextRoute === "/main" || nextRoute === "/pet")
-        ? resumeSkyDiveCloud(nextRoute)
+      dispatch(appActions.navigate(fromSideDive && (nextRoute === "/main" || nextRoute === "/pet")
+        ? resumeSideDiveCloud(nextRoute)
         : nextRoute));
     } catch (error) {
       console.error("persist account mode failed", error);
@@ -175,8 +175,8 @@ export function LoginPage() {
           <div className="flex justify-center mb-1">
             <Memmy pose="wave" size={118} className="memmy-wave" />
           </div>
-          {fromSkyDive ? <Button type="button" size="sm" className="sd-login-back" disabled={modePersistencePending || verificationCodeAuth.loginPending}
-            onClick={() => dispatch(appActions.navigate("/sky-dive"))}>
+          {fromSideDive ? <Button type="button" size="sm" className="sd-login-back" disabled={modePersistencePending || verificationCodeAuth.loginPending}
+            onClick={() => dispatch(appActions.navigate("/side-dive"))}>
             {t("common.cancel")}
           </Button> : <p className="text-sm font-semibold text-text-ink/60">{t("nav.login")}</p>}
           <h1 className="text-2xl font-extrabold text-text-ink mt-1">{t("login.title")}</h1>

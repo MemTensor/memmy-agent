@@ -6,12 +6,12 @@ export const COMPUTER_USE_HOST_PID = 'OPEN_COMPUTER_USE_APP_AGENT_HOST_PID';
 // SideDive invocation. The native listener alone assigns the live socket FD.
 export function ordinaryComputerUseEnvironment(): NodeJS.ProcessEnv {
   const env = { ...process.env };
-  delete env.OPEN_COMPUTER_USE_SKY_DIVE;
-  delete env.OPEN_COMPUTER_USE_SKY_DIVE_PANEL_ID;
+  delete env.OPEN_COMPUTER_USE_SIDE_DIVE;
+  delete env.OPEN_COMPUTER_USE_SIDE_DIVE_PANEL_ID;
   delete env.OPEN_COMPUTER_USE_LIVE_FD;
   return env;
 }
-import { liveHelperEnvironment } from "../sky-dive/helper-environment.js";
+import { liveHelperEnvironment } from "../side-dive/helper-environment.js";
 import { spawn, type ChildProcessWithoutNullStreams } from "node:child_process";
 
 // Only the main-owned MCP child leases an app agent. Screen capture, focus
@@ -24,8 +24,8 @@ export function computerUseMcpEnvironment(live: boolean, panelID?: number): Node
     if (value !== undefined) env[key] = value;
   }
   env.OPEN_COMPUTER_USE_VISUAL_CURSOR = "0";
-  env.OPEN_COMPUTER_USE_SKY_DIVE = "1";
-  env.OPEN_COMPUTER_USE_SKY_DIVE_PANEL_ID = String(panelID ?? "");
+  env.OPEN_COMPUTER_USE_SIDE_DIVE = "1";
+  env.OPEN_COMPUTER_USE_SIDE_DIVE_PANEL_ID = String(panelID ?? "");
   return env;
 }
 

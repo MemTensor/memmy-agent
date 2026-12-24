@@ -44,7 +44,7 @@ import {
   shouldExitPetLaunchForRoute,
   type MainWindowRouteTarget
 } from "./app/routes.js";
-import { hasSkyDive, skyDiveRestart } from "./app/sky-dive-entry.js";
+import { hasSideDive, sideDiveRestart } from "./app/side-dive-entry.js";
 import { createAppClients } from "./api/client-types.js";
 import { createEventsConnection } from "./api/events.js";
 import { MemmyAgentRequestError, type MemmyAgentClient } from "./api/memmy-agent-client.js";
@@ -239,7 +239,7 @@ function RuntimeApp() {
           modelConfig
         });
         const returnToWeChatSettings = isComputerHistorySupported() && await shouldReturnToWeChatSettings();
-        const permissionResumeRoute = hasSkyDive() && skyDiveRestart() ? "/sky-dive"
+        const permissionResumeRoute = hasSideDive() && sideDiveRestart() ? "/side-dive"
           : isComputerHistorySupported() && (readHistoryPermissionSetup() || returnToWeChatSettings) ? "/memory"
           : null;
         const initialPath = resolveLaunchInitialView({

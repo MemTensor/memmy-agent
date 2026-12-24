@@ -75,7 +75,7 @@ it('keeps actions visible during checking, disables duplicate actions, and resto
 });
 
 it('uses the recent requester and explains both control scopes without offering a drag', () => {
-  const next = { ...initial(), skyDiveControl: true, canContinue: false, appPicker: true, canDragHelper: true,
+  const next = { ...initial(), sideDiveControl: true, canContinue: false, appPicker: true, canDragHelper: true,
     appName: 'Memmy Computer Use (Dev)', deviceControlPane: '系统与 App 保护覆盖' };
   render(next);
   expect(button('settings').textContent).toBe('系统与 App 保护覆盖');
@@ -125,7 +125,7 @@ it.each([true, false])('keeps the action row in place when permissions are ready
 });
 
 it('limits SideDive artwork to the SideDive permission flow', () => {
-  render({ ...initial(), skyDiveControl: true });
+  render({ ...initial(), sideDiveControl: true });
   const guide = document.querySelector('.arrow.side-dive-guide')!;
   const shared = document.querySelector('.arrow.shared-guide')!;
   expect(getComputedStyle(guide).display).not.toBe('none');

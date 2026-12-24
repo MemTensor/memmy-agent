@@ -32,7 +32,7 @@ import { toCloudStreamUrl } from "./services/asr-stream-service.js";
 import { createPermissionManager } from "./permission/index.js";
 import { createLocalApiServer } from "./adapters/inbound/local-api/server.js";
 import { createBackendServices, createCatalogAgentTaskModelResolver, type BootstrapScenario } from "./services/index.js";
-import { createSkyDiveMemory, withMemoryInvalidation } from "./services/sky-dive-memory.js";
+import { createSideDiveMemory, withMemoryInvalidation } from "./services/side-dive-memory.js";
 import { migrateLegacyCollabInstructions } from "./services/collab-instructions-service.js";
 import { createCollabCloudRequest, createCollabService } from "./services/collab-service.js";
 import { createCollabAssistService } from "./services/collab-assist-service.js";
@@ -119,14 +119,14 @@ export interface CreateLocalBackendOptions {
 }
 
 /** Main-process only. These functions never become local API routes or renderer data. */
-export interface SkyDiveBackend {
-  memory?: ReturnType<typeof createSkyDiveMemory>["port"];
+export interface SideDiveBackend {
+  memory?: ReturnType<typeof createSideDiveMemory>["port"];
   account(): { accountId: string; credential: string; apiBase: string; asrUrl: string; region: string } | null;
   byokSpeech(): Promise<{ apiBase: string; apiKey: string; model: string } | null>;
 }
 
 export interface LocalBackend {
-  skyDive?: SkyDiveBackend;
+  sideDive?: SideDiveBackend;
   runtimeConfig: RuntimeConfig;
   getPersonalToolConfigs(): PersonalToolConfig[];
   /** Reads get app settings. */
@@ -193,7 +193,7 @@ export async function createLocalBackend(options: CreateLocalBackendOptions): Pr
       runtimeToken: options.localToken
     });
     const memoryClient = options.memoryClient ?? createDefaultMemoryClient(process.env, memmyConfigPath, options.onMemoryReadInterrupted);
-    const skyMemory = createSkyDiveMemory(memoryClient);
+    const sideDiveMemory = createSideDiveMemory(memoryClient);
     const memmyConfigWriter = createMemmyConfigWriter({
       configPath: memmyConfigPath,
       accountChannel: options.accountChannel
@@ -233,8 +233,8 @@ export async function createLocalBackend(options: CreateLocalBackendOptions): Pr
     const services = createBackendServices({
       appStateStore,
       agentAdapterRegistry,
-      memoryClient: withMemoryInvalidation(memoryClient, skyMemory.invalidate),
-      onAccountChanged: skyMemory.invalidate,
+      memoryClient: withMemoryInvalidation(memoryClient, sideDiveMemory.invalidate),
+      onAccountChanged: sideDiveMemory.invalidate,
       cloudClient,
       permissionManager,
       bootstrapScenario: options.bootstrapScenario,
@@ -599,8 +599,8 @@ export async function createLocalBackend(options: CreateLocalBackendOptions): Pr
     return {
       runtimeConfig,
       getPersonalToolConfigs: services.personalTools.forAgent,
-      skyDive: {
-        memory: skyMemory.port,
+      sideDive: {
+        memory: sideDiveMemory.port,
         account() {
           const current = getCloudAccount();
           if (!current) return null;
@@ -625,7 +625,7 @@ export async function createLocalBackend(options: CreateLocalBackendOptions): Pr
         return appStateStore.repositories.bootstrap.recordLastLaunchMode(mode);
       },
       async close() {
-        skyMemory.invalidate();
+        sideDiveMemory.invalidate();
         clearInterval(collabSyncTimer);
         collabAssistTimer?.();
         await stopMcpBridgeWrites();

@@ -32,12 +32,12 @@ export async function resolveNativeApp(binary: string, query: string, platform: 
 }
 
 /** Only used by the macOS display controller. Never accept a resolver mode from IPC or a model. */
-export async function resolveSkyDiveApp(binary: string, query: string): Promise<ResolvedNativeApp> {
-  return queryInstalledApp(binary, query, "darwin", "sky-dive-resolve-app");
+export async function resolveSideDiveApp(binary: string, query: string): Promise<ResolvedNativeApp> {
+  return queryInstalledApp(binary, query, "darwin", "side-dive-resolve-app");
 }
 
 async function queryInstalledApp(binary: string, query: string, platform: NodeJS.Platform,
-  command: "resolve-app" | "sky-dive-resolve-app"): Promise<ResolvedNativeApp> {
+  command: "resolve-app" | "side-dive-resolve-app"): Promise<ResolvedNativeApp> {
   const { stdout } = await promisify(execFile)(binary, [command, "--query", query], { timeout: 25_000, maxBuffer: 16_384, windowsHide: true });
   const result = JSON.parse(stdout) as Record<string, unknown>, app = result.app as Record<string, unknown> | undefined;
   if (result.platform === platform && (result.status === "ambiguous" || result.status === "blocked" ||

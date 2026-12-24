@@ -1,12 +1,12 @@
 # Running Memmy SideDive on macOS
 
-[Overview](../README.md) · [中文使用说明](sky-dive-mac.md) · [Experimental branch](https://github.com/MemTensor/memmy-agent/tree/sidedive-experimental)
+[Overview](../README.md) · [中文使用说明](sidedive-mac.md) · [Experimental branch](https://github.com/MemTensor/memmy-agent/tree/sidedive-experimental)
 
 ## First launch
 
 Follow [Run from source](../README.md#run-from-source) on an unlocked Mac. Close private windows and start with a blank test document.
 
-- `node scripts/internal/mac/sky-dive-local.mjs --build` compiles the workspaces, agent and Swift helper. Leave the terminal open while Memmy runs. Quit Memmy to return to the prompt.
+- `node scripts/internal/mac/side-dive-local.mjs --build` compiles the workspaces, agent and Swift helper. Leave the terminal open while Memmy runs. Quit Memmy to return to the prompt.
 - For later runs, double-click **启动 Memmy SideDive.command**. You can close the terminal once it reports that Memmy has started. Quit the development app and rerun the command with `--build` after changing code, branch or edition.
 - Set `MEMMY_APP_EDITION=intl` in the root `.env` for email sign-in, or `cn` for phone sign-in. A shell export takes precedence. Both editions use the same development profile. Sign out before changing editions.
 - Sign in or configure your own model during Memmy setup. Open **SideDive** in the sidebar to choose a model for computer control. Later, use the same page to change the shortcut, speed and panel position.
@@ -46,28 +46,33 @@ Press **⌘ D** to switch between speech and typing. Press **Esc twice** to stop
 Opening a configured SideDive page or panel can start a preference lookup. Spoken task summaries can miss a number or name, and a lookup can finish after a task starts. Changing models leaves the account's saved memories in place.
 
 - In Memmy's memory sources, review the **Clear memory database** dialog before confirming. This affects the local memory database, import deduplication cache and sync progress for more than the current task. It does not remove account, model or key settings.
-- To start with a fresh development profile, quit the source app and move `~/Library/Application Support/Memmy Sky Dive Local/` to a secure backup location. The next launch creates a new profile. Keep the old folder private. It can contain settings, login state, text records and developer recordings.
+- A new source build stores its profile in `~/Library/Application Support/Memmy SideDive Local/`. If only the previous `Memmy Sky Dive Local/` folder exists, the launcher keeps using it in place. If both exist, the new folder takes priority. The launcher never merges them.
+- To start fresh, quit the source app and move each existing profile folder to a separate secure backup location. Keep these backups private. They can contain login data, keys, text records and developer recordings.
 - Stopping a task or clearing local records cannot recall data already sent to a service. Revoke any keys you no longer need with the provider.
 
 ## Development and checks
 
 | Code | Responsibilities |
 | --- | --- |
-| [Desktop page](../App/frontend/desktop/src/pages/sky-dive-page.tsx) | Onboarding, model choice, permissions and settings |
-| [Main process](../App/shell/desktop/src/main/sky-dive/) | Panel, speech, screen capture, annotations, actions and interruption |
-| [Provider adapters](../App/shell/desktop/src/main/sky-dive-memmy/) | Codex, Omni, cloud, custom models and transcription |
-| [Memory service](../App/backend/src/services/sky-dive-memory.ts) | Look up preferences and save task summaries |
+| [Desktop page](../App/frontend/desktop/src/pages/side-dive-page.tsx) | Onboarding, model choice, permissions and settings |
+| [Main process](../App/shell/desktop/src/main/side-dive/) | Panel, speech, screen capture, annotations, actions and interruption |
+| [Provider adapters](../App/shell/desktop/src/main/side-dive-memmy/) | Codex, Omni, cloud, custom models and transcription |
+| [Memory service](../App/backend/src/services/side-dive-memory.ts) | Look up preferences and save task summaries |
 | [Native helper](../App/native-computer-use/) | Capture, input, permission checks and focus handling |
-| [Distribution checks](../App/shell/desktop/sky-dive-distribution.cjs) | Verify required files and remove development recording and diagnostic writers |
+| [Distribution checks](../App/shell/desktop/side-dive-distribution.cjs) | Verify required files and remove development recording and diagnostic writers |
 
-Source paths retain the internal name `sky-dive`. After building, run these checks from the repository root. Swift unit tests require the full Xcode installation with XCTest.
+Source paths use `side-dive` and type names use `SideDive`. After upgrading from an older checkout, run the launcher with `--build` to keep the desktop app and native helper in sync.
+
+Keep wire protocol fields, billing identifiers, memory source IDs and the cross-process input lock stable. Changing them can break connections, double-count retries, hide existing preferences or allow two versions to send input at once. Profile readers and packaging checks also recognize earlier names.
+
+After building, run these checks from the repository root. Swift unit tests require the full Xcode installation with XCTest.
 
 ```bash
-npm exec -w @memmy/desktop -- vitest run sky-dive
-npm exec -w @memmy/frontend-desktop -- vitest run sky-dive
-npm exec -w @memmy/backend -- vitest run sky-dive-memory
+npm exec -w @memmy/desktop -- vitest run side-dive
+npm exec -w @memmy/frontend-desktop -- vitest run side-dive
+npm exec -w @memmy/backend -- vitest run side-dive-memory
 npm run test:packaging-guards
-node scripts/internal/mac/check-sky-dive.mjs
+node scripts/internal/mac/check-side-dive.mjs
 swift test --package-path App/native-computer-use
 ```
 
@@ -90,11 +95,11 @@ On Node.js 25 with experimental Web Storage enabled, use `NODE_OPTIONS=--no-expe
 Diagnostics and developer recording are off by default. Quit the development app, then run one of the following commands. Enable recording only in a test environment where everyone involved has consented and no private material is visible or audible.
 
 ```bash
-MEMMY_SKY_DIVE_DIAGNOSTICS=1 node scripts/internal/mac/sky-dive-local.mjs
-MEMMY_SKY_DIVE_RECORDING_TOOLS=1 node scripts/internal/mac/sky-dive-local.mjs
+MEMMY_SIDE_DIVE_DIAGNOSTICS=1 node scripts/internal/mac/side-dive-local.mjs
+MEMMY_SIDE_DIVE_RECORDING_TOOLS=1 node scripts/internal/mac/side-dive-local.mjs
 ```
 
-The diagnostic log is `logs/sky-dive-diagnostics.jsonl` under the development profile. With recording enabled, showing the panel records all displays and the pointer. While listening, it also saves microphone audio. Close the panel to stop recording. Files are under `developer-recordings/`. If you previously opted in through `developer-recording.enabled`, set its contents to `0` and restart. Set `MEMMY_SKY_DIVE_RECORDING_TOOLS=0` to disable recording for one launch.
+The diagnostic log is `logs/side-dive-diagnostics.jsonl` under the development profile. With recording enabled, showing the panel records all displays and the pointer. While listening, it also saves microphone audio. Close the panel to stop recording. Files are under `developer-recordings/`. If you previously opted in through `developer-recording.enabled`, set its contents to `0` and restart. Set `MEMMY_SIDE_DIVE_RECORDING_TOOLS=0` to disable recording for one launch.
 
 ### Troubleshooting
 

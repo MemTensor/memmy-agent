@@ -1,6 +1,6 @@
 import { randomUUID } from "node:crypto";
 import { z } from "zod";
-import { skyDiveDiagnostic, skyDiveInputMeter } from "../sky-dive/diagnostics.js";
+import { sideDiveDiagnostic, sideDiveInputMeter } from "../side-dive/diagnostics.js";
 import { ModelError } from "./error.js";
 import type { RealtimeConnection } from "./managed-model.js";
 import { QwenRealtime } from "./qwen-realtime.js";
@@ -57,7 +57,7 @@ export function waitForTranscripts(items: readonly VoiceItem[], signal: AbortSig
       clearTimeout(timer);
       signal.removeEventListener("abort", finish);
       for (const listeners of pending) listeners.delete(update);
-      skyDiveDiagnostic("voice.qwen.transcript_wait", {
+      sideDiveDiagnostic("voice.qwen.transcript_wait", {
         utterance: latest.utterance, elapsedMs: Math.round(performance.now() - start),
         pending: pending.size, remaining, cancelled: signal.aborted || !!latest.withdrawn,
       }, latest.channel);
@@ -212,7 +212,7 @@ const recentReportLimit = 128;
 // decision. Only the provider chooses turn boundaries and starts generation.
 export class QwenLive<Picture> {
   private readonly channel: RealtimeChannel;
-  private readonly meter = skyDiveInputMeter();
+  private readonly meter = sideDiveInputMeter();
   // End an utterance acoustically. The live model has the dialogue and
   // can distinguish a short instruction, ambient speech and a correction.
   private readonly codec: QwenRealtime;
@@ -273,7 +273,7 @@ export class QwenLive<Picture> {
     // idle listening have no deadline here.
     this.responseProgress = setTimeout(() => {
       if (!this.ready || this.response !== response || this.closing) return;
-      skyDiveDiagnostic("voice.qwen.response_stalled", {
+      sideDiveDiagnostic("voice.qwen.response_stalled", {
         utterance: response.utterance, dispatched: !!response.dispatched,
       }, this.channel.diagnosticTrace);
       this.channel.close(new ModelError("timeout"));
@@ -337,7 +337,7 @@ export class QwenLive<Picture> {
               const asr = actual.input_audio_transcription as { model?: unknown } | undefined;
               this.transcribing = asr?.model === "qwen3-asr-flash-realtime";
               const detection = actual.turn_detection as { silence_duration_ms?: unknown };
-              skyDiveDiagnostic("voice.qwen.transcription", { enabled: this.transcribing,
+              sideDiveDiagnostic("voice.qwen.transcription", { enabled: this.transcribing,
                 silenceMs: typeof detection.silence_duration_ms === "number" ? detection.silence_duration_ms : undefined,
               }, this.channel.diagnosticTrace);
               this.ready = true;
@@ -399,7 +399,7 @@ export class QwenLive<Picture> {
     if (!this.meter) return;
     try {
       const level = pcm ? this.meter.add(pcm) : this.meter.flush();
-      if (level) skyDiveDiagnostic("voice.qwen.audio_level", {
+      if (level) sideDiveDiagnostic("voice.qwen.audio_level", {
         ...level, utterances: this.utteranceCount, speaking: this.speaking,
       }, this.channel.diagnosticTrace);
     } catch { /* Optional diagnostics must never interrupt audio. */ }
@@ -411,9 +411,9 @@ export class QwenLive<Picture> {
   private waitingForClose() {
     if (this.closeWait) return true;
     if (!this.channel.peerClosing) return false;
-    skyDiveDiagnostic("voice.qwen.waiting_for_close", { state: "closing" }, this.channel.diagnosticTrace);
+    sideDiveDiagnostic("voice.qwen.waiting_for_close", { state: "closing" }, this.channel.diagnosticTrace);
     this.closeWait = setTimeout(() => {
-      skyDiveDiagnostic("voice.qwen.close_timeout", undefined, this.channel.diagnosticTrace);
+      sideDiveDiagnostic("voice.qwen.close_timeout", undefined, this.channel.diagnosticTrace);
       this.channel.close(new ModelError("connection"));
     }, 500);
     this.closeWait.unref();
@@ -424,7 +424,7 @@ export class QwenLive<Picture> {
     if (!this.ready || this.channel.signal.aborted || this.waitingForClose()) return false;
     try {
       if (!pcm.length || pcm.length % 2 || pcm.length > 8192) {
-        skyDiveDiagnostic("voice.qwen.session.format", {
+        sideDiveDiagnostic("voice.qwen.session.format", {
           eventType: "input_audio_buffer.append", fault: "audio_length", bytes: pcm.length,
         }, this.channel.diagnosticTrace);
         throw new ModelError("format");
@@ -459,7 +459,7 @@ export class QwenLive<Picture> {
     // An unattributed rejection on an established connection follows the
     // same recovery path as relay close 4400. Invalid setup stays terminal.
     const reason = requestRejected ? "invalid_request" : failure.reason ?? "connection";
-    skyDiveDiagnostic("voice.qwen.session.error", { reason, providerCode }, this.channel.diagnosticTrace);
+    sideDiveDiagnostic("voice.qwen.session.error", { reason, providerCode }, this.channel.diagnosticTrace);
     throw new ModelError(reason);
   }
 
@@ -495,7 +495,7 @@ export class QwenLive<Picture> {
       else item.failed = true;
       settleASR(item);
       this.options.evidence?.(item);
-      skyDiveDiagnostic("voice.qwen.transcript", {
+      sideDiveDiagnostic("voice.qwen.transcript", {
         utterance: item.utterance, chars: item.transcript?.length, failed: item.failed, current: item === this.speech,
       }, this.channel.diagnosticTrace);
       // The recognizer can finish a preceding clause after the next
@@ -548,12 +548,12 @@ export class QwenLive<Picture> {
         if (this.options.desktopOwnsTask) pendingASR.set(speech, new Set());
       }
       this.options.evidence?.(speech);
-      skyDiveDiagnostic("voice.qwen.speech_start", {
+      sideDiveDiagnostic("voice.qwen.speech_start", {
         utterance: this.utteranceCount, activeTask: !!this.action, responding: !!this.response, preceding: this.preceding.length,
       }, this.channel.diagnosticTrace);
       this.deferSpeechReports();
       if (this.pendingSpeechResponse && !this.response) {
-        skyDiveDiagnostic("voice.qwen.speech_without_response", {
+        sideDiveDiagnostic("voice.qwen.speech_without_response", {
           utterance: this.utteranceCount - 1, activeTask: !!this.action,
         }, this.channel.diagnosticTrace);
       }
@@ -577,7 +577,7 @@ export class QwenLive<Picture> {
     // picture sent for this one without requiring a stop or commit to act.
     if (event.type === "input_audio_buffer.speech_stopped" && this.utterance && event.item_id === this.utterance) {
       if (this.utteranceStarted != null) {
-        skyDiveDiagnostic("voice.qwen.speech_end", {
+        sideDiveDiagnostic("voice.qwen.speech_end", {
           utterance: this.utteranceCount, elapsedMs: Math.round(performance.now() - this.utteranceStarted),
           activeTask: !!this.action,
         }, this.channel.diagnosticTrace);
@@ -606,7 +606,7 @@ export class QwenLive<Picture> {
               !this.pendingSpeechResponse || this.response || speech.outcome) return;
           this.awaitingSpeech = true;
           this.pendingSpeechResponse = false;
-          skyDiveDiagnostic("voice.qwen.speech_without_response", {
+          sideDiveDiagnostic("voice.qwen.speech_without_response", {
             utterance: speech.utterance, activeTask: !!this.action, transcribed: !!speech.transcript,
           }, this.channel.diagnosticTrace);
           this.interpretReply({ id: "", utterance: speech.utterance, picture, speech, source: "transcript" });
@@ -625,7 +625,7 @@ export class QwenLive<Picture> {
       if (this.speaking) this.audio.clear();
       this.speaking = false;
       this.pendingSpeechResponse = false;
-      skyDiveDiagnostic("voice.qwen.response", {
+      sideDiveDiagnostic("voice.qwen.response", {
         utterance: this.utteranceCount, responseID: wireResponseID(response.id), activeTask: !!this.action,
       }, this.channel.diagnosticTrace);
       if (this.response) this.recordTurn(this.response, "superseded");
@@ -722,7 +722,7 @@ export class QwenLive<Picture> {
       const parsed = functionItem.safeParse(event.item);
       if (!parsed.success) return this.rejectTurn(current, "function_item_invalid");
       current.item = parsed.data;
-      skyDiveDiagnostic("voice.qwen.tool_start", {
+      sideDiveDiagnostic("voice.qwen.tool_start", {
         utterance: current.utterance, responseID: wireResponseID(current.id),
       }, this.channel.diagnosticTrace);
       return;
@@ -732,7 +732,7 @@ export class QwenLive<Picture> {
     if (event.type === "response.function_call_arguments.delta" && current.item &&
         !current.argumentsStarted && event.item_id === current.item.id && event.call_id === current.item.call_id) {
       current.argumentsStarted = true;
-      skyDiveDiagnostic("voice.qwen.arguments_start", {
+      sideDiveDiagnostic("voice.qwen.arguments_start", {
         utterance: current.utterance, responseID: wireResponseID(current.id),
       }, this.channel.diagnosticTrace);
       return;
@@ -784,7 +784,7 @@ export class QwenLive<Picture> {
       question = speech.transcript;
       speech.singleInput = input;
     }
-    if (speech?.offersScope) skyDiveDiagnostic("voice.delegate.scope", { utterance: speech.utterance,
+    if (speech?.offersScope) sideDiveDiagnostic("voice.delegate.scope", { utterance: speech.utterance,
       singleInput: input, adopted: !!speech.singleInput }, this.channel.diagnosticTrace);
     this.dispatch(current, item.call_id, question);
     this.finishSpeech();
@@ -796,7 +796,7 @@ export class QwenLive<Picture> {
       response.speech.outcome = outcome;
       this.options.evidence?.(response.speech);
     }
-    skyDiveDiagnostic("voice.qwen.turn.result", {
+    sideDiveDiagnostic("voice.qwen.turn.result", {
       responseID: wireResponseID(response.id), utterance: response.utterance, outcome,
       source: response.source, chars: response.text?.length, activeTask: !!this.action,
     }, this.channel.diagnosticTrace);
@@ -811,7 +811,7 @@ export class QwenLive<Picture> {
     if (result.success) return result.data;
     const issue = result.error.issues[0];
     const key = issue?.path[0];
-    skyDiveDiagnostic("voice.qwen.session.format", {
+    sideDiveDiagnostic("voice.qwen.session.format", {
       eventType,
       fault: eventType === "input_audio_buffer.speech_started" ? "utterance_id"
         : key === "id" ? "id" : key === "model" ? "model" : "shape",
@@ -839,14 +839,14 @@ export class QwenLive<Picture> {
         (fault === "missing_arguments" || fault === "function_arguments_invalid" ||
           (fault === "terminal_incomplete" && reason === "incomplete"))) {
       this.pendingSpeechResponse = false;
-      skyDiveDiagnostic("voice.qwen.turn.reinterpreted", { fault, utterance: response.utterance,
+      sideDiveDiagnostic("voice.qwen.turn.reinterpreted", { fault, utterance: response.utterance,
         responseID: wireResponseID(response.id) }, this.channel.diagnosticTrace);
       return this.interpretReply(response);
     }
     this.finishSpeech(true);
     this.abortAction(response);
     this.recordTurn(response, "rejected");
-    skyDiveDiagnostic("voice.qwen.turn.rejected", { fault, reason, providerCode,
+    sideDiveDiagnostic("voice.qwen.turn.rejected", { fault, reason, providerCode,
       responseID: wireResponseID(response.id), dispatched: !!response.dispatched }, this.channel.diagnosticTrace);
     this.options.turnFailed?.(reason);
   }
@@ -868,7 +868,7 @@ export class QwenLive<Picture> {
 
   private logReport(report: ToolReport, outcome: "discarded" | "deferred" | "sent" | "acknowledged" | "rejected",
     reason?: "speech_started" | "superseded" | "response_unconfirmed") {
-    skyDiveDiagnostic("voice.qwen.tool.result", {
+    sideDiveDiagnostic("voice.qwen.tool.result", {
       ordinal: report.ordinal, outcome, waiting: this.reports.size, reason,
     }, this.channel.diagnosticTrace);
   }
@@ -973,7 +973,7 @@ export class QwenLive<Picture> {
     void decision.then(result => {
       if (!current()) return;
       const mode = result.mode;
-      skyDiveDiagnostic("voice.qwen.interpretation", {
+      sideDiveDiagnostic("voice.qwen.interpretation", {
         utterance: item.utterance, outcome: mode, chars: text.length,
       }, this.channel.diagnosticTrace);
       this.recordTurn(response, mode === "request" ? "delegate" : mode);

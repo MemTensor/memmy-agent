@@ -12,7 +12,14 @@ import { pathToFileURL } from "node:url";
 export const developmentId = "cn.memtensor.memmy.dev";
 const developmentDirectory = join(homedir(), "Library/Application Support/Memmy Development");
 export const sourceHelperDirectory = join(developmentDirectory, "desktop-runtime");
-export const localHelperApp = join(homedir(), "Library/Application Support/Memmy Sky Dive Local",
+// The launcher and permission checker must resolve the same helper and profile.
+export function sideDiveProfile(home = homedir()) {
+  const current = join(home, "Library/Application Support/Memmy SideDive Local");
+  const previous = join(home, "Library/Application Support/Memmy Sky Dive Local");
+  return !existsSync(current) && existsSync(previous) ? previous : current;
+}
+export const localProfile = sideDiveProfile();
+export const localHelperApp = join(localProfile,
   "desktop-runtime", "Memmy Computer Use (Dev).app");
 const root = resolve(import.meta.dirname, "../../..");
 export const desktop = join(root, "App/shell/desktop");

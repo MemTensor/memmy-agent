@@ -1,12 +1,12 @@
 import {
   composeModelProxyChatUrl, composeSessionModelProxyUrl, isRealtimeWorkstationModel, realtimeModelProxyUrl,
-  type EmployeeWorkstationConfig, type RealtimeProtocol,
+  NATIVE_REALTIME_PROTOCOL, type EmployeeWorkstationConfig, type RealtimeProtocol,
 } from "../model-platform/profile.js";
 import WebSocket from "ws";
 import type { IncomingMessage } from "node:http";
 import { RealtimeAdmission } from "./realtime-admission.js";
 import { ModelError } from "./error.js";
-import { skyDiveDiagnostic, skyDiveErrorFields } from "../sky-dive/diagnostics.js";
+import { sideDiveDiagnostic, sideDiveErrorFields } from "../side-dive/diagnostics.js";
 
 export type EmployeeTickets = {
   getTicket(): string | null;
@@ -26,7 +26,7 @@ export interface RealtimeConnection<P extends RealtimeProtocol = RealtimeProtoco
   readonly protocol: P;
   readonly model: string;
   /** The Memmy client negotiates SDP in-process, without a separate relay socket. */
-  negotiate?(sdp: string, signal: AbortSignal, bootstrap: import("../sky-dive/native-context.js").NativeBootstrap):
+  negotiate?(sdp: string, signal: AbortSignal, bootstrap: import("../side-dive/native-context.js").NativeBootstrap):
     Promise<{ sdp: string; sessionID: string }>;
   current(): boolean;
   open(signal?: AbortSignal): WebSocket | Promise<WebSocket>;
@@ -155,7 +155,7 @@ export function managedChat(access: ModelAccess, role?: string): ManagedChatConn
           method: "POST", redirect: "error", signal, body,
           headers: { "content-type": "application/json", "x-clawforce-model-mode": "auto", ...headers, authorization },
         });
-        skyDiveDiagnostic("transport.http.response", { status: response.status, refreshedTicket: refreshed, structured });
+        sideDiveDiagnostic("transport.http.response", { status: response.status, refreshedTicket: refreshed, structured });
         if (response.ok && !signal.aborted && access.current()) return response;
         const rejection = await requestRejection(response);
         await response.body?.cancel().catch(() => {});
@@ -228,7 +228,7 @@ export function managedRealtime(access: ModelAccess, binding: RealtimeBinding): 
     "x-clawforce-realtime-protocol": selected.realtimeProtocol,
     // Keep the SDP packet compatible with older signaling proxies. Only
     // a negotiated tool can produce a call in the native operator.
-    ...(selected.realtimeProtocol === "skydive-native" && { "x-clawforce-skydive-tools": "open_app" }),
+    ...(selected.realtimeProtocol === NATIVE_REALTIME_PROTOCOL && { "x-clawforce-skydive-tools": "open_app" }),
   };
   const base = proxyURL(config.modelProxy.baseUrl ?? null, "https:");
   const url = proxyURL(realtimeModelProxyUrl(base.href, agentId), "wss:");
@@ -255,9 +255,9 @@ export function managedRealtime(access: ModelAccess, binding: RealtimeBinding): 
         signal?.addEventListener("abort", abort, { once: true });
         let upgradeResolved = false;
         socket.once("error", error => {
-          if (!upgradeResolved) skyDiveDiagnostic("transport.upgrade.failure", {
+          if (!upgradeResolved) sideDiveDiagnostic("transport.upgrade.failure", {
             protocol: selected.realtimeProtocol, refreshedTicket: rejected, cancelled: signal?.aborted,
-            ...skyDiveErrorFields(error),
+            ...sideDiveErrorFields(error),
           });
           detach();
           if (!upgradeResolved) reject(new ModelError("connection"));
@@ -269,7 +269,7 @@ export function managedRealtime(access: ModelAccess, binding: RealtimeBinding): 
           const reason = (response.statusCode === 429 || response.statusCode === 409) &&
             response.headers?.["content-type"]?.toLowerCase().includes("application/json")
             ? await upgradeRejection(response, signal) : undefined;
-          skyDiveDiagnostic("transport.upgrade.rejected", {
+          sideDiveDiagnostic("transport.upgrade.rejected", {
             protocol: selected.realtimeProtocol, status: response.statusCode, refreshedTicket: rejected, reason,
           });
           if (reason) {
@@ -282,7 +282,7 @@ export function managedRealtime(access: ModelAccess, binding: RealtimeBinding): 
         socket.once("open", () => {
           upgradeResolved = true;
           detach();
-          skyDiveDiagnostic("transport.upgrade.open", { protocol: selected.realtimeProtocol, refreshedTicket: rejected });
+          sideDiveDiagnostic("transport.upgrade.open", { protocol: selected.realtimeProtocol, refreshedTicket: rejected });
           // A first event can share the upgrade packet. The consumer resumes
           // only after installing the current owner's listeners.
           if (gate) socket.once("close", code => {

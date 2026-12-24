@@ -2008,9 +2008,10 @@ export class RetrievalService {
     return Math.max(1, retrieval.tier1TopK + retrieval.tier2TopK + retrieval.tier3TopK);
   }
 
+  // Match the persisted adapter and preference tag across desktop versions.
   // Only a task-independent SideDive lookup may use the explicit preference
   // tag. The original user part of add is available before summary/embedding.
-  private skyDivePreferences(request: InternalMemorySearchRequest, userId: string) {
+  private sideDivePreferences(request: InternalMemorySearchRequest, userId: string) {
     const memories = this.deps.repos.memories.listForRecall({
       userId, agentId: "sky-dive", memoryLayer: "L1", status: "activated",
       tags: ["sky-dive", "sky-dive-preference"]
@@ -2103,7 +2104,7 @@ export class RetrievalService {
       : request.purpose === "preferences" && request.adapterId === "sky-dive" &&
         retrievalMode === "search" && semanticLayers.includes("L1") && !request.tags?.length &&
         !request.sessionId && !request.episodeId && !context.namespace.projectId
-      ? this.skyDivePreferences(request, context.userId) : undefined;
+      ? this.sideDivePreferences(request, context.userId) : undefined;
     // Capture uses these candidates to confirm or correct existing User Memory,
     // even when it must not be returned to an agent.
     const includeUserMemory = !direct && semanticLayers.includes("L1");

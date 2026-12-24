@@ -3,7 +3,7 @@ import { Readable } from "node:stream";
 import { setImmediate as tick } from "node:timers/promises";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { managedChat, managedRealtime } from "../src/main/model-platform/managed-model.js";
-import { managedModel, skyDiveDuplexVoice, skyDiveModel } from "../src/main/sky-dive/managed-model.js";
+import { managedModel, sideDiveDuplexVoice, sideDiveModel } from "../src/main/side-dive/managed-model.js";
 import { employeeAccess } from "./managed-model-fixture.js";
 
 const sockets: Upgrade[] = [];
@@ -39,7 +39,7 @@ describe("managed realtime grants", () => {
   it("advertises the desktop capability only on the managed native connection", async () => {
     const access = setup();
     access.config.systemModels = { sky_dive_model_id: { ...entry, realtimeProtocol: "skydive-native" } };
-    const opening = skyDiveModel(access).native!.open();
+    const opening = sideDiveModel(access).native!.open();
     await tick();
     expect(sockets[0].options.headers["x-clawforce-skydive-tools"]).toBe("open_app");
     sockets[0].emit("open");
@@ -54,7 +54,7 @@ describe("managed realtime grants", () => {
         id: "voice", name: "Voice", apiModelId: "native", realtimeProtocol: "vllm-venus-duplex" as const,
       } } : {}),
     };
-    const opening = skyDiveDuplexVoice(access)!.open();
+    const opening = sideDiveDuplexVoice(access)!.open();
     await tick();
     const wire = sockets[0];
     expect(wire.options.headers).not.toHaveProperty("x-clawforce-skydive-tools");
@@ -65,7 +65,7 @@ describe("managed realtime grants", () => {
     });
     wire.emit("open");
     expect(await opening).toBe(wire);
-    expect(skyDiveModel(access).realtime?.model).toBe(entry.apiModelId);
+    expect(sideDiveModel(access).realtime?.model).toBe(entry.apiModelId);
   });
 
   it.each(["openai-realtime", "qwen-omni-realtime"] as const)("binds %s to the signed-in employee and explicit purpose", async realtimeProtocol => {
@@ -91,9 +91,9 @@ describe("managed realtime grants", () => {
   });
 
   it("does not turn old Agent lists, names or launch-time personal keys into grants", () => {
-    vi.stubEnv("MEMMATE_SKY_DIVE_QWEN_KEY", "private-credential");
-    vi.stubEnv("MEMMATE_SKY_DIVE_QWEN_WORKSPACE", "ws-user");
-    vi.stubEnv("MEMMATE_SKY_DIVE_QWEN_OWNER", "local-user");
+    vi.stubEnv("MEMMATE_SIDE_DIVE_QWEN_KEY", "private-credential");
+    vi.stubEnv("MEMMATE_SIDE_DIVE_QWEN_WORKSPACE", "ws-user");
+    vi.stubEnv("MEMMATE_SIDE_DIVE_QWEN_OWNER", "local-user");
     const access = setup();
     access.config.agents[0].models = [entry];
     access.config.systemModels = {};
@@ -101,7 +101,7 @@ describe("managed realtime grants", () => {
     expect(() => managedRealtime(access, { modelId: entry.id } as never)).toThrow();
     expect(() => managedRealtime(access, { role: undefined } as never)).toThrow();
     expect(() => managedRealtime(access, undefined as never)).toThrow();
-    expect(skyDiveModel(access)).not.toHaveProperty("realtime");
+    expect(sideDiveModel(access)).not.toHaveProperty("realtime");
     expect(access.tickets.refreshTicket).not.toHaveBeenCalled();
     expect(sockets).toHaveLength(0);
   });
@@ -216,27 +216,27 @@ describe("managed realtime grants", () => {
     const access = setup();
     const send = vi.fn(async (_url: URL, _init: RequestInit) => Response.json({}));
     vi.stubGlobal("fetch", send);
-    await skyDiveModel(access).chat!.completions([], false, new AbortController().signal);
+    await sideDiveModel(access).chat!.completions([], false, new AbortController().signal);
     expect(send.mock.calls[0][1].headers).not.toHaveProperty("x-clawforce-model-id");
     expect(send.mock.calls[0][1].headers).not.toHaveProperty("x-clawforce-realtime-protocol");
     access.config.systemModels = { sky_dive_model_id: null };
-    expect(() => skyDiveModel(access)).toThrow();
+    expect(() => sideDiveModel(access)).toThrow();
     access.config.systemModels.sky_dive_model_id = { ...entry, realtimeProtocol: undefined, type: ["CHAT", "REALTIME_MULTIMODAL"] };
     expect(() => managedChat(access, "sky_dive_model_id")).toThrow();
     expect(managedModel(access.config)).toBeNull();
-    expect(() => skyDiveModel(access)).toThrow();
+    expect(() => sideDiveModel(access)).toThrow();
     access.config.systemModels.sky_dive_model_id = { ...entry, apiModelId: "   " };
     expect(managedModel(access.config)).toBeNull();
-    expect(() => skyDiveModel(access)).toThrow();
+    expect(() => sideDiveModel(access)).toThrow();
     access.config.systemModels.sky_dive_model_id = { ...entry, realtimeProtocol: undefined };
-    await skyDiveModel(access).chat!.completions([], false, new AbortController().signal);
+    await sideDiveModel(access).chat!.completions([], false, new AbortController().signal);
     expect(send.mock.calls[1][1].headers).toMatchObject({
       "x-clawforce-model-role": "sky_dive_model_id", "x-clawforce-model-id": "vision%2F1",
     });
     expect(send.mock.calls[1][1].headers).not.toHaveProperty("x-clawforce-realtime-protocol");
     access.config.systemModels.sky_dive_model_id = entry;
     expect(() => managedChat(access, "sky_dive_model_id")).toThrow();
-    expect(skyDiveModel(access).realtime?.protocol).toBe("qwen-omni-realtime");
+    expect(sideDiveModel(access).realtime?.protocol).toBe("qwen-omni-realtime");
     expect(send).toHaveBeenCalledTimes(2);
     expect(sockets).toHaveLength(0);
   });

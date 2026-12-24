@@ -11,7 +11,7 @@ type Request = typeof requestDesktopNativeControl;
 export function createNativeComputerUseRuntime(request: Request = requestDesktopNativeControl,
   options: { platform?: NodeJS.Platform; sessionOptions?: ConstructorParameters<typeof ManagedOcuSession>[4] } = {}) {
   const platform = options.platform ?? process.platform;
-  const focus = platform === "darwin" && process.env.MEMMATE_SKY_DIVE_WORKER === "1" ? new LiveFocus() : undefined;
+  const focus = platform === "darwin" && process.env.MEMMATE_SIDE_DIVE_WORKER === "1" ? new LiveFocus() : undefined;
   const pool = new ManagedOcuSessionPool((connectionId, appLeases) => new ManagedOcuSession(async () => {
     const owned = await request('computer-use-context');
     if (typeof owned?.binary === 'string') process.env.MEMMATE_COMPUTER_USE_BINARY = owned.binary;

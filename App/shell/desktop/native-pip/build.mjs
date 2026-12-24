@@ -15,7 +15,7 @@ if (!existsSync(join(include, 'node_api.h'))) {
 }
 const outputDirectory = join(root, 'dist', 'native');
 mkdirSync(outputDirectory, { recursive: true });
-for (const target of ['menu-bar-appearance', 'sky-dive-glass']) {
+for (const target of ['menu-bar-appearance', 'side-dive-glass']) {
   execFileSync('xcrun', [
     '--sdk', 'macosx', 'clang++', '-std=c++17', '-fobjc-arc',
     '-mmacosx-version-min=12.0',

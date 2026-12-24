@@ -80,7 +80,7 @@ enum InputSimulation {
     }
 
     static func stopIfUserIsOperatingTarget(pid: pid_t) throws {
-        if skyDiveSession { try SkyDiveGesture.checkLiveRequest() }
+        if sideDiveSession { try SideDiveGesture.checkLiveRequest() }
         guard pid > 0,
               NSWorkspace.shared.frontmostApplication?.processIdentifier == pid else {
             return
@@ -171,7 +171,7 @@ enum InputSimulation {
                 pressure: type == .leftMouseDown || type == .leftMouseDragged ? 1 : 0)?.cgEvent else {
             throw ComputerUseError.stateUnavailable("A window-targeted event could not be created.")
         }
-        try SkyDiveGesture.bindWindowPoint(event, at: point, local: local, id: id)
+        try SideDiveGesture.bindWindowPoint(event, at: point, local: local, id: id)
         event.flags = []
         return event
     }
@@ -196,7 +196,7 @@ enum InputSimulation {
             .scrollWheelEventPointDeltaAxis3, .scrollWheelEventScrollCount, .scrollWheelEventIsContinuous,
             .scrollWheelEventScrollPhase, .scrollWheelEventMomentumPhase]
         for field in fields { result.setIntegerValueField(field, value: wheel.getIntegerValueField(field)) }
-        try SkyDiveGesture.bindWindowPoint(result, at: point,
+        try SideDiveGesture.bindWindowPoint(result, at: point,
             local: CGPoint(x: point.x - bounds.minX, y: point.y - bounds.minY), id: id)
         guard NSEvent(cgEvent: result)?.windowNumber == Int(id) else {
             throw ComputerUseError.stateUnavailable("The scroll target window could not be bound.")
@@ -205,8 +205,8 @@ enum InputSimulation {
     }
 
     static func windowDrag(from start: CGPoint, to end: CGPoint, id: CGWindowID, bounds: CGRect,
-                           options: SkyDiveGesture.DragOptions = .init(),
-                           live: Bool = ProcessInfo.processInfo.environment["OPEN_COMPUTER_USE_SKY_DIVE"] == "1",
+                           options: SideDiveGesture.DragOptions = .init(),
+                           live: Bool = ProcessInfo.processInfo.environment["OPEN_COMPUTER_USE_SIDE_DIVE"] == "1",
                            check: () throws -> Void, post: (CGEvent) -> Void) throws {
         let number = dragGestureEventNumber() ?? 1
         let events: (down: NSEvent.EventType, move: NSEvent.EventType, up: NSEvent.EventType)
@@ -228,7 +228,7 @@ enum InputSimulation {
             throw ComputerUseError.stateUnavailable("Drag leaves the observed window.")
         }
         let timed = try (live ? options.speed : nil).map {
-            try SkyDiveDrag(start: start, targets: targets, speed: $0, pauses: options.pauses)
+            try SideDiveDrag(start: start, targets: targets, speed: $0, pauses: options.pauses)
         }
         var previous = start
         var sequence: [(CGEvent, CGEvent)] = []
@@ -251,7 +251,7 @@ enum InputSimulation {
         }
         func send(_ event: CGEvent) {
             event.timestamp = DispatchTime.now().uptimeNanoseconds
-            SkyDiveDispatchClock.post { post(event) }
+            SideDiveDispatchClock.post { post(event) }
         }
         try Task.checkCancellation()
         try check()
@@ -267,7 +267,7 @@ enum InputSimulation {
                     let move = try pointer(events.move, at: point)
                     let up = try pointer(events.up, at: point)
                     move.setIntegerValueField(.mouseEventNumber, value: number)
-                    SkyDiveDrag.motion(move, delta: delta)
+                    SideDiveDrag.motion(move, delta: delta)
                     try Task.checkCancellation()
                     try check()
                     send(move)
@@ -289,7 +289,7 @@ enum InputSimulation {
         } catch let yield as UserInputYield {
             throw UserInputYield(dispatched: true, activeElsewhere: yield.activeElsewhere)
         } catch {
-            throw SkyDiveUnconfirmed(message: "The drag was interrupted and released at its last point. Observe before any new input.",
+            throw SideDiveUnconfirmed(message: "The drag was interrupted and released at its last point. Observe before any new input.",
                                        attemptedMethod: "app_post_pointer", dispatched: true)
         }
     }
@@ -301,7 +301,7 @@ enum InputSimulation {
         }
 
         event.location = point
-        SkyDiveDispatchClock.post { event.postToPid(pid) }
+        SideDiveDispatchClock.post { event.postToPid(pid) }
         Thread.sleep(forTimeInterval: 0.1)
     }
 
@@ -311,7 +311,7 @@ enum InputSimulation {
         }
 
         event.location = point
-        SkyDiveDispatchClock.post { event.post(tap: .cghidEventTap) }
+        SideDiveDispatchClock.post { event.post(tap: .cghidEventTap) }
         Thread.sleep(forTimeInterval: 0.1)
     }
 
@@ -381,9 +381,9 @@ enum InputSimulation {
     }
 
     static func typeText(_ text: String, pid: pid_t, windowID: CGWindowID?,
-                         liveSheet: SkyDiveSheet.Keyboard.Binding? = nil, validateLive: ((Bool) throws -> Void)? = nil) throws {
+                         liveSheet: SideDiveSheet.Keyboard.Binding? = nil, validateLive: ((Bool) throws -> Void)? = nil) throws {
         if validateLive != nil {
-            try SkyDiveTextFailure.capture(.validation) { try stopIfUserIsOperatingTarget(pid: pid) }
+            try SideDiveTextFailure.capture(.validation) { try stopIfUserIsOperatingTarget(pid: pid) }
         } else {
             try stopIfUserIsOperatingTarget(pid: pid)
         }
@@ -394,7 +394,7 @@ enum InputSimulation {
                       let up = CGEvent(keyboardEventSource: nil, virtualKey: 0, keyDown: false) else {
                     let error = ComputerUseError.message("Failed to create keyboard event.")
                     if validateLive != nil {
-                        throw SkyDiveTextFailure(phase: .dispatch, code: .eventCreationFailed,
+                        throw SideDiveTextFailure(phase: .dispatch, code: .eventCreationFailed,
                                                  delivery: offset == 0 ? .notSent : .sent, underlying: error)
                     }
                     throw error
@@ -417,14 +417,14 @@ enum InputSimulation {
                         target = try liveSheet?.destination(pid: pid, windowID: windowID) ?? pid
                     } catch {
                         guard offset > 0 else { throw error }
-                        throw SkyDiveTextFailure(phase: .dispatch, code: .receiverChanged, delivery: .sent,
-                            underlying: SkyDiveUnconfirmed(message: "The destination changed after typing began.",
+                        throw SideDiveTextFailure(phase: .dispatch, code: .receiverChanged, delivery: .sent,
+                            underlying: SideDiveUnconfirmed(message: "The destination changed after typing began.",
                                                            attemptedMethod: "keyboard", dispatched: true))
                     }
-                    SkyDiveDispatchClock.post { down.postToPid(target) }
+                    SideDiveDispatchClock.post { down.postToPid(target) }
                     guard liveSheet?.trusted() != false else {
-                        throw SkyDiveTextFailure(phase: .dispatch, code: .receiverChanged, delivery: .sent,
-                            underlying: SkyDiveUnconfirmed(message: "The keyboard receiver changed during text input.",
+                        throw SideDiveTextFailure(phase: .dispatch, code: .receiverChanged, delivery: .sent,
+                            underlying: SideDiveUnconfirmed(message: "The keyboard receiver changed during text input.",
                                                            attemptedMethod: "keyboard", dispatched: true))
                     }
                     up.postToPid(target)
@@ -458,9 +458,9 @@ enum InputSimulation {
     /// clipboard can be put back afterwards without the app pasting that
     /// instead. Clipboard managers are asked not to record the temporary text.
     static func pasteText(_ text: String, pid: pid_t, windowID: CGWindowID?, readTimeout: TimeInterval = 2,
-                          liveSheet: SkyDiveSheet.Keyboard.Binding? = nil, validateLive: (() throws -> Void)? = nil) throws {
+                          liveSheet: SideDiveSheet.Keyboard.Binding? = nil, validateLive: (() throws -> Void)? = nil) throws {
         if validateLive != nil {
-            try SkyDiveTextFailure.capture(.validation) { try stopIfUserIsOperatingTarget(pid: pid) }
+            try SideDiveTextFailure.capture(.validation) { try stopIfUserIsOperatingTarget(pid: pid) }
         } else {
             try stopIfUserIsOperatingTarget(pid: pid)
         }
@@ -478,7 +478,7 @@ enum InputSimulation {
         guard pasteboard.writeObjects([item]) else {
             let error = ComputerUseError.message("The text could not be placed on the clipboard. No text was entered.")
             if validateLive != nil {
-                throw SkyDiveTextFailure(phase: .dispatch, code: .inputWithheld, delivery: .notSent, underlying: error)
+                throw SideDiveTextFailure(phase: .dispatch, code: .inputWithheld, delivery: .notSent, underlying: error)
             }
             throw error
         }
@@ -498,22 +498,22 @@ enum InputSimulation {
             if let liveSheet, let windowID, let validateLive {
                 let target = try liveSheet.destination(pid: pid, windowID: windowID)
                 try pasteIntoSheet(owner: pid, document: windowID, trusted: liveSheet.trusted,
-                    check: SkyDiveGesture.checkLiveRequest, validate: validateLive,
+                    check: SideDiveGesture.checkLiveRequest, validate: validateLive,
                     owns: { pasteboard.changeCount == temporaryChangeCount }, post: { $0.postToPid(target) })
             } else if let validateLive {
                 try validateLive()
                 guard pasteboard.changeCount == temporaryChangeCount else {
-                    throw SkyDiveInputWithheld("The clipboard changed before paste.")
+                    throw SideDiveInputWithheld("The clipboard changed before paste.")
                 }
-                try SkyDiveDispatchClock.post { try postKeyPress("cmd+v", pid: pid) }
+                try SideDiveDispatchClock.post { try postKeyPress("cmd+v", pid: pid) }
             } else {
                 try postKeyPress("cmd+v", pid: pid)
             }
             guard provider.waitUntilRead(timeout: readTimeout) else {
                 if validateLive != nil {
-                    throw SkyDiveTextFailure(phase: .dispatch, code: .pasteNotRead,
-                        delivery: SkyDiveDispatchClock.hasPostedEvent == true ? .sent : .unknown,
-                        underlying: SkyDiveUnconfirmed(message: "The app did not confirm reading the paste. Check the field before sending any more text.",
+                    throw SideDiveTextFailure(phase: .dispatch, code: .pasteNotRead,
+                        delivery: SideDiveDispatchClock.hasPostedEvent == true ? .sent : .unknown,
+                        underlying: SideDiveUnconfirmed(message: "The app did not confirm reading the paste. Check the field before sending any more text.",
                                                        attemptedMethod: "clipboard_paste"))
                 }
                 throw ComputerUseError.stateUnavailable("The app did not read the pasted text, so no text was entered. Click the intended text position in this window first, then type again.")
@@ -527,18 +527,18 @@ enum InputSimulation {
                                trusted: () -> Bool, check: () throws -> Void, validate: () throws -> Void,
                                owns: () -> Bool, post: (CGEvent) -> Void) throws {
         do {
-            try SkyDiveGesture.liveKey("cmd+v", durationMS: 0, pid: owner, windowID: document,
+            try SideDiveGesture.liveKey("cmd+v", durationMS: 0, pid: owner, windowID: document,
                 frontmostPID: owner, focus: focus, sameProcess: trusted, check: { beforeDown in
                     try check()
                     if beforeDown { try validate() }
                 }, beforePost: {
                     try check()
                     guard owns() else {
-                        throw SkyDiveInputWithheld("The clipboard changed before paste. The paste command was not sent.")
+                        throw SideDiveInputWithheld("The clipboard changed before paste. The paste command was not sent.")
                     }
                 }, post: post)
-        } catch let unknown as SkyDiveUnconfirmed {
-            throw SkyDiveUnconfirmed(message: unknown.message, attemptedMethod: "clipboard_paste",
+        } catch let unknown as SideDiveUnconfirmed {
+            throw SideDiveUnconfirmed(message: unknown.message, attemptedMethod: "clipboard_paste",
                                        dispatched: unknown.dispatched)
         }
     }
@@ -780,13 +780,13 @@ enum InputSimulation {
     }
 }
 
-extension SkyDiveSheet.Keyboard {
+extension SideDiveSheet.Keyboard {
     // Keep the owner and the observed receiving window together. The process
     // receiving AppKit events is not a new app target or a caller-supplied PID.
     struct Binding {
         private let owner: pid_t
         private let document: CGWindowID
-        private let keyboard: SkyDiveSheet.Keyboard
+        private let keyboard: SideDiveSheet.Keyboard
         private let stillBound: () -> Bool
         private let verifyResponder: () throws -> Void
 
@@ -840,8 +840,8 @@ extension SkyDiveSheet.Keyboard {
             AXWindowIdentity.copyElement(AXUIElementCreateApplication(pid), attribute: kAXFocusedWindowAttribute)
         }
 
-        private static func changed() -> SkyDiveInputWithheld {
-            SkyDiveInputWithheld("The attached keyboard receiver changed. Observe the active form.")
+        private static func changed() -> SideDiveInputWithheld {
+            SideDiveInputWithheld("The attached keyboard receiver changed. Observe the active form.")
         }
 
         func trusted() -> Bool { stillBound() }

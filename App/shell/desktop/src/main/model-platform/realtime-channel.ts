@@ -2,7 +2,7 @@ import { randomUUID } from "node:crypto";
 import type WebSocket from "ws";
 import type { RealtimeConnection } from "./managed-model.js";
 import { ModelError, omniRejection } from "./error.js";
-import { skyDiveDiagnostic, skyDiveErrorFields } from "../sky-dive/diagnostics.js";
+import { sideDiveDiagnostic, sideDiveErrorFields } from "../side-dive/diagnostics.js";
 
 export type RealtimeEvent = Record<string, unknown> & { type: string };
 export type CancelResponse = { type: "response.cancel"; response_id?: string };
@@ -75,7 +75,7 @@ export class RealtimeChannel {
 
   private attach(socket: WebSocket) {
     socket.on("error", error => {
-      skyDiveDiagnostic("transport.socket.error", { protocol: this.protocol, ...skyDiveErrorFields(error) }, this.diagnosticID);
+      sideDiveDiagnostic("transport.socket.error", { protocol: this.protocol, ...sideDiveErrorFields(error) }, this.diagnosticID);
       this.close();
     });
     // A ticket refresh may outlive the employee session or the request.
@@ -86,9 +86,9 @@ export class RealtimeChannel {
       return;
     }
     this.socket = socket;
-    skyDiveDiagnostic("transport.socket.open", { protocol: this.protocol }, this.diagnosticID);
+    sideDiveDiagnostic("transport.socket.open", { protocol: this.protocol }, this.diagnosticID);
     socket.once("close", (closeCode, reason) => {
-      skyDiveDiagnostic("transport.socket.close", {
+      sideDiveDiagnostic("transport.socket.close", {
         protocol: this.protocol, closeCode, endedLocally: !!this.failure,
         sent: this.sent, received: this.received, audioPackets: this.audioPackets, imagePackets: this.imagePackets,
       }, this.diagnosticID);
@@ -115,7 +115,7 @@ export class RealtimeChannel {
       } catch (error) {
         const failure = error instanceof ModelError ? error : new ModelError("format");
         if (failure.reason === "format") {
-          skyDiveDiagnostic("transport.socket.format", { protocol: this.protocol, boundary,
+          sideDiveDiagnostic("transport.socket.format", { protocol: this.protocol, boundary,
             eventType: eventType && diagnosticEventTypes.has(eventType) ? eventType : undefined,
             bytes: Buffer.isBuffer(raw) ? raw.byteLength : undefined, binary }, this.diagnosticID);
         }
@@ -132,7 +132,7 @@ export class RealtimeChannel {
       for (const item of event.rate_limits.slice(0, 12)) {
         const row = record(item);
         if (!row || (row.name !== "requests" && row.name !== "tokens")) continue;
-        skyDiveDiagnostic("transport.socket.rate", {
+        sideDiveDiagnostic("transport.socket.rate", {
           protocol: this.protocol, dimension: row.name, limit: counter(row.limit),
           remaining: counter(row.remaining), resetSeconds: counter(row.reset_seconds),
         }, this.diagnosticID);
@@ -141,7 +141,7 @@ export class RealtimeChannel {
     if (event.type === "response.function_call_arguments.done") {
       // Time the envelope separately from the provider's terminal event.
       // Never record tool arguments, user words, or a partial action.
-      skyDiveDiagnostic("transport.socket.arguments", {
+      sideDiveDiagnostic("transport.socket.arguments", {
         protocol: this.protocol, responseID: wireResponseID(event.response_id),
       }, this.diagnosticID);
     }
@@ -155,13 +155,13 @@ export class RealtimeChannel {
       if (event.type === "error" || status !== "completed") {
         const responseStatus = status === "failed" || status === "incomplete" || status === "cancelled" || status === "canceled"
           ? status : status == null ? "missing" : typeof status === "string" ? "unrecognized" : "invalid_type";
-        skyDiveDiagnostic("transport.socket.provider", {
+        sideDiveDiagnostic("transport.socket.provider", {
           protocol: this.protocol, eventType: event.type, responseID,
           providerCode: typeof code === "string" && providerCodes.has(code) ? code : undefined,
           responseStatus: event.type === "response.done" ? responseStatus : undefined,
         }, this.diagnosticID);
       } else if (status === "completed" && responseID) {
-        skyDiveDiagnostic("transport.socket.response", { protocol: this.protocol, responseID }, this.diagnosticID);
+        sideDiveDiagnostic("transport.socket.response", { protocol: this.protocol, responseID }, this.diagnosticID);
       }
     }
   }
@@ -180,7 +180,7 @@ export class RealtimeChannel {
       socket.send(data, error => { if (error) this.close(); });
       this.sent++;
       if (event.type === "response.create")
-        skyDiveDiagnostic("transport.socket.generate", { protocol: this.protocol }, this.diagnosticID);
+        sideDiveDiagnostic("transport.socket.generate", { protocol: this.protocol }, this.diagnosticID);
       if (event.type === "input_audio_buffer.append") this.audioPackets++;
       if (event.type === "input_image_buffer.append" || event.type === "input_video_buffer.append"
           || Array.isArray(event.video_frames)) this.imagePackets++;
@@ -193,8 +193,8 @@ export class RealtimeChannel {
   close(error?: unknown, cancel?: CancelResponse | { type: "input_audio_buffer.clear" }) {
     if (this.failure) return;
     const failure = this.failure = error instanceof ModelError ? error : new ModelError("connection");
-    if (error != null) skyDiveDiagnostic("transport.session.failure", {
-      protocol: this.protocol, ...skyDiveErrorFields(failure), sent: this.sent, received: this.received,
+    if (error != null) sideDiveDiagnostic("transport.session.failure", {
+      protocol: this.protocol, ...sideDiveErrorFields(failure), sent: this.sent, received: this.received,
     }, this.diagnosticID);
     this.controller.abort(failure);
     const socket = this.socket;

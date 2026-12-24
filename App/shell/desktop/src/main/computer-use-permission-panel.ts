@@ -1,6 +1,6 @@
 import { app, BrowserWindow, clipboard, ipcMain, nativeImage, screen, type IpcMainEvent, type NativeImage } from 'electron';
 import { createGuideMarker } from './permission-guide/marker.js';
-import { usesSkyDiveFullControl } from './sky-dive/permission-policy.js';
+import { usesSideDiveFullControl } from './side-dive/permission-policy.js';
 import { randomUUID } from 'node:crypto';
 import { stat } from 'node:fs/promises';
 import { basename, dirname, join } from 'node:path';
@@ -39,7 +39,7 @@ export function showComputerUsePermissionPanel(parent: BrowserWindow, initial: P
   if (current && !current.isDestroyed()) throw new Error('Permission panel already open');
   const area = screen.getDisplayMatching(parent.getBounds()).workArea;
   const { appPicker, deviceControlPane } = permissionGuideForMacOS();
-  const follow = initial.followSettings && usesSkyDiveFullControl() && initial.requiredPermission !== 'inputMonitoring';
+  const follow = initial.followSettings && usesSideDiveFullControl() && initial.requiredPermission !== 'inputMonitoring';
   const kind = follow ? initial.requiredPermission === 'screenRecording' ? 'screen' : 'control' : undefined;
   const marker = follow ? createGuideMarker() : undefined;
   let hint: SettingsHint | undefined;

@@ -1,4 +1,4 @@
-import { hasSkyDive } from "../app/sky-dive-entry.js";
+import { hasSideDive } from "../app/side-dive-entry.js";
 import { agentSourceLogoUrl } from "./agent-source-logos.js";
 import { isCreditsPreviewMode } from "../app/credits-preview-mode.js";
 /** Settings page for account, model, token usage, and desktop preferences. */
@@ -1999,7 +1999,7 @@ export function SettingsPageView(props: SettingsPageViewProps) {
           <div className="space-y-3">
             <div className="flex items-center flex-wrap gap-3">
               <span className="text-text-ink/70 font-mono text-xs">
-                {hasSkyDive() ? <>Memmy {update.appVersion} · {t("skyDive.version")}</> : <>Memmy v{update.appVersion}</>}
+                {hasSideDive() ? <>Memmy {update.appVersion} · {t("sideDive.version")}</> : <>Memmy v{update.appVersion}</>}
               </span>
               <button
                 type="button"

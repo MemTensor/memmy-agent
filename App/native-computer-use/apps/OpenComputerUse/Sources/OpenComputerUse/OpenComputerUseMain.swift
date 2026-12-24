@@ -25,28 +25,28 @@ enum MemmyComputerUseMain {
     @MainActor
     private static func run() throws {
         let arguments = Array(CommandLine.arguments.dropFirst())
-        if arguments.count == 3, arguments[0] == "sky-dive-resolve-app", arguments[1] == "--query" {
-            print(try skyDiveInstalledAppIdentityJSON(arguments[2]))
+        if arguments.count == 3, arguments[0] == "side-dive-resolve-app", arguments[1] == "--query" {
+            print(try sideDiveInstalledAppIdentityJSON(arguments[2]))
             return
         }
-        if arguments == ["sky-dive-watch"] {
-            SkyDiveWatch.run()
+        if arguments == ["side-dive-watch"] {
+            SideDiveWatch.run()
             return
         }
-        // Match sky-dive-watch's parent and launch mode without installing
+        // Match side-dive-watch's parent and launch mode without installing
         // event monitors, capturing a frame or asking for any new permission.
-        if arguments == ["sky-dive-permissions", "--request-accessibility"] {
+        if arguments == ["side-dive-permissions", "--request-accessibility"] {
             let version = ProcessInfo.processInfo.operatingSystemVersion
             if version.majorVersion == 27 && version.minorVersion == 3 {
                 // Only this explicit request may prompt. Passive reads never do.
-                _ = SkyDiveControlPermissions.payload(requestAccessibility: true) { _ in [:] }
+                _ = SideDiveControlPermissions.payload(requestAccessibility: true) { _ in [:] }
             } else {
                 PermissionSupport.requestAccessibilityPrompt()
             }
             return
         }
-        if arguments == ["sky-dive-permissions"] {
-            let data = try JSONSerialization.data(withJSONObject: SkyDiveControlPermissions.current())
+        if arguments == ["side-dive-permissions"] {
+            let data = try JSONSerialization.data(withJSONObject: SideDiveControlPermissions.current())
             FileHandle.standardOutput.write(data + Data([10]))
             return
         }

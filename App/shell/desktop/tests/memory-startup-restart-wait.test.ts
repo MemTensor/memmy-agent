@@ -178,7 +178,7 @@ it("detaches on desktop close without terminating a child preparing storage", as
 it("recovers an exited local SideDive Memory process while Desktop stays open", async () => {
   let restart: Promise<void> | undefined;
   const { startup, start } = await fixture(() => { restart = start(); });
-  vi.stubEnv("MEMMY_SKY_DIVE_LOCAL", "1");
+  vi.stubEnv("MEMMY_SIDE_DIVE_LOCAL", "1");
   vi.stubEnv("MEMMY_DEV_PROFILE_DIR", roots[0]!);
   vi.stubGlobal("fetch", async (url: string, init: RequestInit) => {
     if (!children.length) throw new Error("no listener yet");

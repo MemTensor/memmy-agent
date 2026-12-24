@@ -120,7 +120,7 @@ describe("Computer History permission IPC", () => {
     const full = JSON.stringify({ accessibility: true, allApplications: true, postEventAccess: true, screenRecording: true });
     const guide = vi.fn(async (reason: string, _: unknown, controls: GuideControls) => {
       expect(reason).toBe("accessibility");
-      expect(controls.skyDiveControl).toBe(true);
+      expect(controls.sideDiveControl).toBe(true);
       expect(await controls.observe!()).toMatchObject({ accessibility: "granted", controlStatus: "limited" });
       expect(await controls.check()).toMatchObject({ accessibility: "granted" });
       return true;
@@ -134,9 +134,9 @@ describe("Computer History permission IPC", () => {
       "runHelperCommand", "memmyPermissionSnapshot", body + "\nreturn guideMemmySystemPermission;")(
         { guide }, async () => binary, () => helper, { isPackaged: true }, { env: {} }, run, memmyPermissionSnapshot,
       );
-    await expect(open("skyDiveControl")).resolves.toBe(true);
-    const check = ["sky-dive-permissions"];
-    expect(run.mock.calls).toEqual([[binary, ["sky-dive-permissions", "--request-accessibility"]], [binary, check], [binary, check]]);
+    await expect(open("sideDiveControl")).resolves.toBe(true);
+    const check = ["side-dive-permissions"];
+    expect(run.mock.calls).toEqual([[binary, ["side-dive-permissions", "--request-accessibility"]], [binary, check], [binary, check]]);
     expect(memmyPermissionSnapshot(limited).accessibility).toBe("granted");
     expect(memmyPermissionSnapshot(limited).controlStatus).toBeUndefined();
   });

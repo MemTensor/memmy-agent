@@ -1,6 +1,6 @@
 # Memmy SideDive 2.0 实验版
 
-[English](https://github.com/MemTensor/memmy-agent/blob/sidedive-experimental/README.md) · **简体中文**　|　[从源码运行](#从源码运行) · [模型与费用](#模型与费用) · [开发与排查](docs/sky-dive-mac.md)
+[English](https://github.com/MemTensor/memmy-agent/blob/sidedive-experimental/README.md) · **简体中文**　|　[从源码运行](#从源码运行) · [模型与费用](#模型与费用) · [开发与排查](docs/sidedive-mac.md)
 
 在 Mac 上打开 SideDive，用语音或文字告诉 Memmy 你想做什么。它可以在当前画面上圈出目标，也可以替你点击和输入。操作过程中，你可以补充一句、改主意，或随时接手。
 
@@ -22,10 +22,10 @@ cd memmy-sidedive
 sed 's/^MEMMY_APP_EDITION=intl$/MEMMY_APP_EDITION=cn/' .env.example > .env
 npm ci
 npm ci --prefix App/memmy-agent
-node scripts/internal/mac/sky-dive-local.mjs --build
+node scripts/internal/mac/side-dive-local.mjs --build
 ```
 
-下次可以直接双击仓库里的 **启动 Memmy SideDive.command**。这个入口使用独立的开发数据目录。上面的命令选择国内版。要用邮箱登录，把 `.env` 中的 `MEMMY_APP_EDITION` 改为 `intl` 后，重新执行最后一条命令。[开发指南](docs/sky-dive-mac.md)列出了目录位置、其他启动方式和常见问题。
+下次可以直接双击仓库里的 **启动 Memmy SideDive.command**。这个入口使用独立的开发数据目录。上面的命令选择国内版。要用邮箱登录，把 `.env` 中的 `MEMMY_APP_EDITION` 改为 `intl` 后，重新执行最后一条命令。[开发指南](docs/sidedive-mac.md)列出了目录位置、其他启动方式和常见问题。
 
 ### 试试第一条指令
 
@@ -54,12 +54,12 @@ node scripts/internal/mac/sky-dive-local.mjs --build
 
 屏幕操作在 Mac 上执行。使用时，任务所需的画面、指令、声音或转写文字会发送给所选服务。请先关掉含密码、客户资料或私人消息的窗口，注意其他显示器上能看到的内容。
 
-Memmy 可以在本机保存任务文字、摘要和偏好。记忆加工和检索可能调用已配置的远程服务，相关片段也可能交给当前模型。关闭悬浮栏不会清空本地记忆。[数据范围、清理方式和权限说明](docs/sky-dive-mac.md#数据和清理)
+Memmy 可以在本机保存任务文字、摘要和偏好。记忆加工和检索可能调用已配置的远程服务，相关片段也可能交给当前模型。关闭悬浮栏不会清空本地记忆。[数据范围、清理方式和权限说明](docs/sidedive-mac.md#数据和清理)
 
 ## 开发与反馈
 
 多屏操作时，请核对实际收到输入的窗口。网络中断后，上一句可能需要重说。模型可能漏记细节，也可能误点。发送或提交前，请先核对收件人和内容。
 
-- [开发指南](docs/sky-dive-mac.md)包含代码位置、测试命令和排查步骤。
+- [开发指南](docs/sidedive-mac.md)包含代码位置、测试命令和排查步骤。
 - 在[仓库 Issues](https://github.com/MemTensor/memmy-agent/issues) 反馈时，请写明 `SideDive`、提交号、macOS 版本、所选模型、重现步骤和实际结果。请勿公开密钥、登录文件、原始录屏或含私人内容的日志。
 - 项目采用 [MIT 许可证](LICENSE)。原生电脑操作组件沿用[上游署名和许可](App/native-computer-use/LICENSE.upstream)。感谢 [open-codex-computer-use](https://github.com/iFurySt/open-codex-computer-use)、[OpenClaw](https://github.com/openclaw/openclaw)、[hermes-agent](https://github.com/NousResearch/hermes-agent)、[nanobot](https://github.com/HKUDS/nanobot) 和[所有贡献者](https://github.com/MemTensor/memmy-agent/graphs/contributors)。

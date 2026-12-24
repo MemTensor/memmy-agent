@@ -243,9 +243,9 @@ export class LiveFocus {
           // Preserve continuity only from our own attested floating panel,
           // never from another document, a sheet, or an unknown window.
           revealedFromPanel = settled && !sheetReturn && !!priorWindowId &&
-            process.env.MEMMATE_SKY_DIVE_WORKER === "1" && priorPid === process.ppid &&
-            process.env.MEMMATE_SKY_DIVE_PANEL_PID === String(priorPid) &&
-            process.env.MEMMATE_SKY_DIVE_PANEL_ID === String(priorWindowId);
+            process.env.MEMMATE_SIDE_DIVE_WORKER === "1" && priorPid === process.ppid &&
+            process.env.MEMMATE_SIDE_DIVE_PANEL_PID === String(priorPid) &&
+            process.env.MEMMATE_SIDE_DIVE_PANEL_ID === String(priorWindowId);
           return settled;
         },
       },

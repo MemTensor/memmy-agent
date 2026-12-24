@@ -1,7 +1,7 @@
 import { fork, type ChildProcess } from "node:child_process";
 import { randomUUID } from "node:crypto";
 import { join } from "node:path";
-import { liveHelperEnvironment } from "./sky-dive/helper-environment.js";
+import { liveHelperEnvironment } from "./side-dive/helper-environment.js";
 
 type LiveContext = {
   isCurrent(): boolean;
@@ -18,7 +18,7 @@ type LiveOptions = {
 };
 type Pending = { id: string; finish(result: object): void };
 
-export function skyDiveToolPath(name: string) {
+export function sideDiveToolPath(name: string) {
   return join(import.meta.dirname, "..", name).replace(/([\\/])app\.asar([\\/])/g, "$1app.asar.unpacked$2");
 }
 
@@ -40,7 +40,7 @@ export class DesktopToolsService {
     const panel = this.options.livePanelId;
     const panelId =
       panel && Number.isSafeInteger(panel) && panel > 0 && panel <= 0xffffffff ? String(panel) : "";
-    const file = this.options.workerPath ?? skyDiveToolPath("desktop-tools/sky-dive-worker.mjs");
+    const file = this.options.workerPath ?? sideDiveToolPath("desktop-tools/side-dive-worker.mjs");
     const child = (this.child = fork(file, [], {
       execPath: process.execPath,
       execArgv: [],
@@ -48,14 +48,14 @@ export class DesktopToolsService {
       stdio: ["ignore", "ignore", "ignore", "ipc"],
       env: {
         ...liveHelperEnvironment(),
-        MEMMATE_SKY_DIVE_WORKER: "1",
+        MEMMATE_SIDE_DIVE_WORKER: "1",
         MEMMATE_DESKTOP_IPC: "1",
         ELECTRON_RUN_AS_NODE: "1",
         MEMMY_DESKTOP_MANAGED_GATEWAY: "1",
         MEMMY_AGENT_DATA_DIR: this.options.dataRoot,
         MEMMY_AGENT_WORKSPACE: ctx.owner.workspaceRoot,
-        MEMMATE_SKY_DIVE_PANEL_PID: panelId ? String(process.pid) : "",
-        MEMMATE_SKY_DIVE_PANEL_ID: panelId,
+        MEMMATE_SIDE_DIVE_PANEL_PID: panelId ? String(process.pid) : "",
+        MEMMATE_SIDE_DIVE_PANEL_ID: panelId,
       },
     }));
     this.context = ctx;

@@ -14,13 +14,13 @@ if (!process.versions.electron) {
     join(sourceHelperDirectory, "Memmy Computer Use.app");
   const binary = process.env.MEMMY_DEV_COMPUTER_USE_BINARY ||
     join(helper, "Contents/MacOS/MemmyComputerUse");
-  if (!existsSync(binary) || !existsSync(join(desktop, "dist/main/sky-dive/watch.js")))
+  if (!existsSync(binary) || !existsSync(join(desktop, "dist/main/side-dive/watch.js")))
     throw Error("请先启动一次对应的 Memmy 源码版以构建桌面端和电脑操作组件");
   const profile = mkdtempSync(join(tmpdir(), "memmy-permission-"));
   try {
     const args = [desktop, "--memmy-permission-check", "--user-data-dir=" + profile];
     for (const flag of ["--frames", "--agent"]) if (process.argv.includes(flag)) args.push(flag);
-    const { liveHelperEnvironment } = await import(join(desktop, "dist/main/sky-dive/helper-environment.js"));
+    const { liveHelperEnvironment } = await import(join(desktop, "dist/main/side-dive/helper-environment.js"));
     const env = { ...liveHelperEnvironment(), MEMMY_DEV_COMPUTER_USE_BINARY: binary };
     const result = join(profile, "result.json");
     execFileSync("/usr/bin/open", ["-ngW", prepareMemmyApp(), "--args", ...args], { env, timeout: 60_000 });
@@ -53,11 +53,11 @@ if (!process.versions.electron) {
 
 async function inspect(report) {
   const { BrowserWindow, screen, systemPreferences, nativeImage } = await import("electron");
-  const { WindowWatch } = await import(join(desktop, "dist/main/sky-dive/watch.js"));
-  const { liveHelperEnvironment } = await import(join(desktop, "dist/main/sky-dive/helper-environment.js"));
-  const { desktopVision } = await import(join(desktop, "dist/main/sky-dive/desktop-vision.js"));
+  const { WindowWatch } = await import(join(desktop, "dist/main/side-dive/watch.js"));
+  const { liveHelperEnvironment } = await import(join(desktop, "dist/main/side-dive/helper-environment.js"));
+  const { desktopVision } = await import(join(desktop, "dist/main/side-dive/desktop-vision.js"));
   const binary = process.env.MEMMY_DEV_COMPUTER_USE_BINARY;
-  const request = JSON.parse(execFileSync(binary, ["sky-dive-permissions"], {
+  const request = JSON.parse(execFileSync(binary, ["side-dive-permissions"], {
     env: liveHelperEnvironment(), encoding: "utf8", timeout: 5500,
   }));
   report.screen = request.screenRecording;

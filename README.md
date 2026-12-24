@@ -22,7 +22,7 @@ cd memmy-sidedive
 cp .env.example .env
 npm ci
 npm ci --prefix App/memmy-agent
-node scripts/internal/mac/sky-dive-local.mjs --build
+node scripts/internal/mac/side-dive-local.mjs --build
 ```
 
 On subsequent runs, double-click **启动 Memmy SideDive.command** in the checkout. This launcher uses a separate development profile. The example above selects email sign-in. For phone sign-in, change `MEMMY_APP_EDITION` in `.env` to `cn` and rerun the last command.

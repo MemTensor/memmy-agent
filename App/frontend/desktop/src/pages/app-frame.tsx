@@ -91,7 +91,7 @@ import { CollabDemoGuideHost } from "../components/collab-demo-guide/collab-demo
 import { SearchPalette } from "../components/search-palette.js";
 import { SidebarMobileConnect } from "./remote/sidebar-mobile-connect.js";
 import { SideDiveNav } from "./side-dive-mark.js";
-import { hasSkyDive, hasVisitedSkyDive, subscribeSkyDiveVisits } from "../app/sky-dive-entry.js";
+import { hasSideDive, hasVisitedSideDive, subscribeSideDiveVisits } from "../app/side-dive-entry.js";
 import { SidebarResizeHandle, useCodexResizableSidebar } from "./sidebar-resize.js";
 import {
   Archive,
@@ -271,7 +271,7 @@ interface SidebarUpdateActionView {
 
 const navItems: NavItem[] = [
   { path: "/main", icon: <MessageSquarePlus size={16} /> },
-  { path: "/sky-dive", icon: <SideDiveNav /> },
+  { path: "/side-dive", icon: <SideDiveNav /> },
   { path: "/tools", icon: <Link2 size={16} /> },
   { path: "/knowledge", icon: <BookOpen size={16} /> },
   { action: "record", icon: <Mic size={16} />, labelKey: "recording.page.title" }
@@ -386,8 +386,8 @@ function resolveProductTourNavAnchor(path: AppRoutePath): string | undefined {
 /* Kept in state: the board's "continue task" needs it too, but not by importing across page modules */
 export { shouldCreateNewAgentDraft };
 
-function SkyDiveNewBadge({ userId }: { userId: string | null }) {
-  const visited = useSyncExternalStore(subscribeSkyDiveVisits, () => hasVisitedSkyDive(userId), () => false);
+function SideDiveNewBadge({ userId }: { userId: string | null }) {
+  const visited = useSyncExternalStore(subscribeSideDiveVisits, () => hasVisitedSideDive(userId), () => false);
   return visited ? null : <span className="sd-new">New</span>;
 }
 
@@ -1856,7 +1856,7 @@ export function AppFrame(props: AppFrameProps) {
         ) : (
         <nav className="space-y-0.5">
           {navItems.map((item) => {
-            if (item.path === "/sky-dive" && (!workspaceSessionReady || !hasSkyDive())) return null;
+            if (item.path === "/side-dive" && (!workspaceSessionReady || !hasSideDive())) return null;
             const key = item.path ?? item.action ?? "unknown";
             const active = item.action === "record" ? props.recordingActive === true : item.path
               ? state.navigation.currentPath === item.path && (item.path !== "/main"
@@ -1890,7 +1890,7 @@ export function AppFrame(props: AppFrameProps) {
               >
                 <span className="shrink-0">{item.icon}</span>
                 <span className="flex-1 text-left">{label}</span>
-                {item.path === "/sky-dive" && <SkyDiveNewBadge userId={state.account.userId} />}
+                {item.path === "/side-dive" && <SideDiveNewBadge userId={state.account.userId} />}
               </button>
             );
 

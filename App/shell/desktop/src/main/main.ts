@@ -6,7 +6,7 @@ import {
 } from "./mac-update-session.js";
 import { createDesktopScreenCapture } from './desktop-screen-capture.js';
 import { compareVersionSegments, parseUpdatePackageVersion } from './version-compare.js';
-import { MemmySkyDive } from './sky-dive-memmy/service.js';
+import { MemmySideDive } from './side-dive-memmy/service.js';
 import { captureMemmyScreen, computerUseApp, memmyPermissionSnapshot, resolveComputerUseBinary, runHelperCommand } from './memmy-screen-permission.js';
 import { desktopSaveFileName } from './save-file-name.js';
 import { saveCreditsCsv } from './credits-export.js';
@@ -195,26 +195,26 @@ let memmyPermissionOnboarding: ReturnType<typeof createComputerUseOnboarding> | 
 let pipScreenPermissionGuide: ReturnType<typeof createComputerUsePIPScreenPermissionGuide> | null = null;
 let petWindow: BrowserWindow | null = null;
 let localBackend: LocalBackend | null = null;
-let skyDive: MemmySkyDive | null = null;
-async function startSkyDive(backend: LocalBackend | null) {
-  if (process.platform !== "darwin" || !backend?.skyDive || skyDive) return;
+let sideDive: MemmySideDive | null = null;
+async function startSideDive(backend: LocalBackend | null) {
+  if (process.platform !== "darwin" || !backend?.sideDive || sideDive) return;
   const binary = await resolveComputerUseBinary(app.isPackaged, process.resourcesPath, process.env.MEMMY_DEV_COMPUTER_USE_BINARY);
   if (isQuitting) return;
-  skyDive = new MemmySkyDive({
-    userData: app.getPath("userData"), backend: backend.skyDive, binary,
-    manageControlPermissions: () => guideMemmySystemPermission("skyDiveControl"),
+  sideDive = new MemmySideDive({
+    userData: app.getPath("userData"), backend: backend.sideDive, binary,
+    manageControlPermissions: () => guideMemmySystemPermission("sideDiveControl"),
     microphone: getMicrophoneAccessStatus,
     language: () => resolveDisplayLanguage(backend.getAppSettings().language, resolveDefaultDesktopDisplayLanguage()),
     hostWindow: () => mainWindow && !mainWindow.isDestroyed() && mainWindow.isVisible() && !mainWindow.isMinimized()
       ? mainWindow.getMediaSourceId() : undefined,
     captureChanged: status => {
       if (mainWindow && !mainWindow.isDestroyed() && !mainWindow.webContents.isDestroyed())
-        mainWindow.webContents.send("memmy:sky-dive:capture-status", status);
+        mainWindow.webContents.send("memmy:side-dive:capture-status", status);
     },
     trusted: (event) => !!mainWindow && !mainWindow.isDestroyed() &&
       event.sender === mainWindow.webContents && event.senderFrame === mainWindow.webContents.mainFrame,
   });
-  void skyDive.restore();
+  void sideDive.restore();
 }
 let menuBarTray: Tray | null = null;
 let historyTrayIndicatorEnabled = false;
@@ -537,12 +537,12 @@ if (launchSession) {
 async function startPackagedRendererServerIfNeeded(): Promise<void> {
   // The isolated profile can also run against the workspace Vite server.
   // The standalone command still serves its built renderer without Vite.
-  const useVite = !app.isPackaged && (!isLocalSkyDive() || process.env.MEMMY_RENDERER_URL === DEV_RENDERER_URL);
+  const useVite = !app.isPackaged && (!isLocalSideDive() || process.env.MEMMY_RENDERER_URL === DEV_RENDERER_URL);
   if (useVite || packagedRendererServer) {
     return;
   }
 
-  const rendererRoot = isLocalSkyDive() ? resolve(import.meta.dirname, "../../../../frontend/desktop/dist") : join(import.meta.dirname, "../renderer");
+  const rendererRoot = isLocalSideDive() ? resolve(import.meta.dirname, "../../../../frontend/desktop/dist") : join(import.meta.dirname, "../renderer");
   packagedRendererServer = await startPackagedRendererStaticServer({ rootDirectory: rendererRoot });
   packagedRendererBaseUrl = packagedRendererServer.baseUrl;
 }
@@ -953,7 +953,7 @@ async function boot(): Promise<void> {
         isCanceled: () => isQuitting
       }) || isQuitting) return;
     }
-    await startSkyDive(localBackend);
+    await startSideDive(localBackend);
     if (isQuitting) return;
     bootStage = "renderer";
     void writePackagedStartupLog(`boot:stage:${JSON.stringify({ stage: bootStage, elapsedMs: Date.now() - bootStartedAt })}`);
@@ -1716,18 +1716,18 @@ function resolveShowItemInFolderPath(filePath: string): string | null {
  * Registers the IPC handlers the renderer uses to read the runtime config.
  * @returns Nothing.
  */
-async function guideMemmySystemPermission(request: "accessibility" | "inputMonitoring" | "screenRecording" | "skyDiveControl" | "skyDiveScreen",
+async function guideMemmySystemPermission(request: "accessibility" | "inputMonitoring" | "screenRecording" | "sideDiveControl" | "sideDiveScreen",
   readHostScreenGranted?: () => boolean): Promise<boolean> {
-  const skyDiveControl = request === "skyDiveControl";
-  const permission = skyDiveControl ? "accessibility" : request === "skyDiveScreen" ? "screenRecording" : request;
+  const sideDiveControl = request === "sideDiveControl";
+  const permission = sideDiveControl ? "accessibility" : request === "sideDiveScreen" ? "screenRecording" : request;
   const onboarding = memmyPermissionOnboarding;
   const binary = await resolveComputerUseBinary(app.isPackaged, process.resourcesPath, process.env.MEMMY_DEV_COMPUTER_USE_BINARY);
   const helper = binary ? computerUseApp(binary) : null;
   if (!onboarding || !helper || !binary) return false;
   // Request through the same helper the guide is about to show. On newer
   // macOS versions this makes the helper available under Recently Requested.
-  const args = skyDiveControl || permission === "screenRecording"
-    ? ["sky-dive-permissions"] : ["__memmy-history", "--permissions"];
+  const args = sideDiveControl || permission === "screenRecording"
+    ? ["side-dive-permissions"] : ["__memmy-history", "--permissions"];
   // Only the user-initiated SideDive request may ask for all applications.
   // The helper selects the scope for its own macOS version.
   if (permission === "accessibility") await runHelperCommand(binary, [...args, "--request-accessibility"]);
@@ -1739,11 +1739,11 @@ async function guideMemmySystemPermission(request: "accessibility" | "inputMonit
       try { return { accessibility: 'unknown', screenRecording: readHostScreenGranted() ? 'granted' : 'required' }; }
       catch { return { accessibility: 'unknown', screenRecording: 'unknown', failure: 'unavailable' }; }
     }
-    return memmyPermissionSnapshot((await runHelperCommand(binary, args)).stdout, skyDiveControl);
+    return memmyPermissionSnapshot((await runHelperCommand(binary, args)).stdout, sideDiveControl);
   };
   return onboarding.guide(reason, helper, {
-    skyDiveControl,
-    skyDiveScreen: request === "skyDiveScreen",
+    sideDiveControl,
+    sideDiveScreen: request === "sideDiveScreen",
     signal: AbortSignal.timeout(120_000),
     canContinue: false,
     check: readPermissions,
@@ -1969,7 +1969,7 @@ function registerIpcHandlers(): void {
       return true;
     }
     if (permission !== "accessibility" && permission !== "inputMonitoring" && permission !== "screenRecording"
-      && permission !== "skyDiveControl" && permission !== "skyDiveScreen") return false;
+      && permission !== "sideDiveControl" && permission !== "sideDiveScreen") return false;
     return guideMemmySystemPermission(permission);
   });
 
@@ -5914,12 +5914,12 @@ function flushPendingInviteCodes(target: WebContents): void {
  * <p>打包后由 electron-builder 写进 Info.plist / 注册表；开发态要手动指到 Electron 本体与本次入口，
  * 否则浏览器唤起的是另一个 Electron 应用。</p>
  */
-function isLocalSkyDive(): boolean {
-  return !app.isPackaged && process.env.MEMMY_SKY_DIVE_LOCAL === "1" && !!process.env.MEMMY_DEV_PROFILE_DIR;
+function isLocalSideDive(): boolean {
+  return !app.isPackaged && process.env.MEMMY_SIDE_DIVE_LOCAL === "1" && !!process.env.MEMMY_DEV_PROFILE_DIR;
 }
 
 function registerInviteProtocolClient(): void {
-  if (isLocalSkyDive() || localTestProfile) return;
+  if (isLocalSideDive() || localTestProfile) return;
   try {
     if (app.isPackaged) {
       app.setAsDefaultProtocolClient(INVITE_LINK_SCHEME);
@@ -6230,7 +6230,7 @@ function attachRendererShortcutGuards(targetWindow: BrowserWindow): void {
  */
 function resolveRendererUrl(mode: DesktopWindowMode, target: RendererRouteTarget | null = null): string {
   return resolveDesktopRendererUrl({
-    explicitUrl: isLocalSkyDive() && packagedRendererBaseUrl
+    explicitUrl: isLocalSideDive() && packagedRendererBaseUrl
       ? packagedRendererBaseUrl + "/index.html" : process.env.MEMMY_RENDERER_URL,
     isPackaged: app.isPackaged,
     mainDir: import.meta.dirname,
@@ -6888,8 +6888,8 @@ async function cleanupBeforeQuit(): Promise<void> {
   runtimeServices = null;
   memoryServiceControl = null;
   let recordingDrain: Promise<void> | undefined;
-  try { recordingDrain = skyDive?.dispose(); } catch { console.warn("[sky-dive] Could not finish cleanup"); }
-  skyDive = null;
+  try { recordingDrain = sideDive?.dispose(); } catch { console.warn("[side-dive] Could not finish cleanup"); }
+  sideDive = null;
   const backend = localBackend;
   localBackend = null;
   browserWebviewDownloads?.dispose();
@@ -6925,7 +6925,7 @@ async function cleanupBeforeQuit(): Promise<void> {
 }
 
 function readStopMemoryServiceOnExitSetting(): boolean {
-  if (isLocalSkyDive()) return true;
+  if (isLocalSideDive()) return true;
   try {
     // Windows updates and reboot handoffs cannot safely leave a detached
     // Memmy.exe memory-service behind: it shares the app executable and can

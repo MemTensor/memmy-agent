@@ -105,7 +105,7 @@ describe("desktop route table", () => {
       "/scheduled-tasks",
       "/pet",
       "/plugins",
-      "/sky-dive",
+      "/side-dive",
       "/tools",
       "/memory",
       "/knowledge",
@@ -703,6 +703,7 @@ describe("desktop route table", () => {
     expect(readPetIntentOverride("?memmyPetIntent=user")).toBe("user");
     expect(readPetIntentOverride("?memmyPetIntent=boot")).toBeNull();
     expect(readLaunchRouteOverride("?memmyRoute=%2Fsettings")).toBe("/settings");
+    expect(readLaunchRouteOverride("?memmyRoute=%2Fsky-dive")).toBe("/side-dive");
     expect(readLaunchRouteOverride("?memmyRoute=/pet")).toBe("/pet");
     expect(readLaunchRouteOverride("?memmyRoute=/unknown")).toBeNull();
     expect(readLaunchRouteOverride(undefined)).toBeNull();
@@ -929,10 +930,10 @@ describe("desktop route table", () => {
     (defaultPath) => {
       expect(resolveLaunchInitialView({
         defaultPath,
-        currentRoute: "/sky-dive",
-        launchRouteOverride: "/sky-dive",
+        currentRoute: "/side-dive",
+        launchRouteOverride: "/side-dive",
         launchModeOverride: null
-      })).toBe(defaultPath === "/main" ? "/sky-dive" : defaultPath);
+      })).toBe(defaultPath === "/main" ? "/side-dive" : defaultPath);
     }
   );
 
@@ -940,6 +941,8 @@ describe("desktop route table", () => {
     const storage = new MapStorage();
     writeCurrentRoute(storage, "/memory-sources");
     expect(readCurrentRoute(storage)).toBe("/memory-sources");
+    storage.setItem("memmy.currentRoute", "/sky-dive");
+    expect(readCurrentRoute(storage)).toBe("/side-dive");
     storage.setItem("memmy.currentRoute", "/unknown");
     expect(readCurrentRoute(storage)).toBeNull();
   });

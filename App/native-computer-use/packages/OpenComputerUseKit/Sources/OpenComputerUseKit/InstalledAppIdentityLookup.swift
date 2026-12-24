@@ -37,7 +37,7 @@ struct InstalledAppIdentityResolution {
 
 /// Display control resolves the same OS identity and validates the actual
 /// receiver at dispatch. A metadata lookup does not authorize an input.
-public func skyDiveInstalledAppIdentityJSON(_ query: String) throws -> String {
+public func sideDiveInstalledAppIdentityJSON(_ query: String) throws -> String {
     try InstalledAppIdentityLookup.lookup(query, spokenName: true).jsonText(forDesktopControl: true)
 }
 

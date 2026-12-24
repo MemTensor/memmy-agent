@@ -1,0 +1,31 @@
+import { expect, it } from "vitest";
+import { UnsentInstruction } from "../src/main/side-dive/unsent.js";
+
+it("can redeem only an explicitly retryable instruction once", () => {
+  const text = "never started";
+  const gate = new UnsentInstruction();
+  expect(gate.fail(text, "retry")).toBeUndefined();
+  gate.begin(text);
+  expect(gate.fail("other", "retry")).toBeUndefined();
+  expect(gate.fail(text)).toBeUndefined();
+  const edit = gate.fail(text, "edit")!;
+  expect(edit.action).toBe("edit");
+  expect(gate.retry(edit.id, true)).toBeUndefined();
+  expect(gate.fail(text, "retry")).toBeUndefined();
+  gate.begin(text);
+  const first = gate.fail(text, "retry")!;
+  expect(gate.retry(String(first.id), true)).toBeUndefined();
+  expect(gate.retry({ text, id: first.id }, true)).toBeUndefined();
+  expect(gate.retry(first.id, true)).toBe(text);
+  expect(gate.retry(first.id, true)).toBeUndefined();
+  gate.begin(text);
+  const second = gate.fail(text, "retry")!;
+  expect(first.id).not.toBe(second.id);
+  expect(gate.retry(first.id, true)).toBeUndefined();
+  expect(gate.retry(second.id, false)).toBeUndefined();
+  expect(gate.retry(second.id, true)).toBeUndefined();
+  gate.begin(text);
+  const third = gate.fail(text, "retry")!;
+  gate.clear();
+  expect(gate.retry(third.id, true)).toBeUndefined();
+});

@@ -163,7 +163,7 @@ it('finishes the SideDive guide as soon as the helper verifies access to selecte
     const observe = vi.fn().mockResolvedValue(partial);
     f.controls.check.mockResolvedValue(partial);
     const pending = f.guide.guide('accessibility', helper, {
-      ...f.controls, skyDiveControl: true, canContinue: false, observe,
+      ...f.controls, sideDiveControl: true, canContinue: false, observe,
     });
     await vi.advanceTimersByTimeAsync(1800);
     expect(observe).toHaveBeenCalledOnce();

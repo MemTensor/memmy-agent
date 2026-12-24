@@ -42,7 +42,7 @@ declare global {
 
   interface Window {
     memmy?: {
-      skyDive?: import("@memmy/desktop-interface").MemmySkyDiveBridge;
+      sideDive?: import("@memmy/desktop-interface").MemmySideDiveBridge;
       platform: string;
       osRelease: string;
       initialDisplayLanguage?: import("@memmy/desktop-interface").DesktopDisplayLanguage;
@@ -96,7 +96,7 @@ declare global {
       selectEmbeddedBrowserTab?(tabId: number | null): void;
       sendBrowserSidebarAction?(sessionKey: string, action: Pick<ComputerUseSurfaceAction, "action" | "x" | "y" | "deltaY" | "key" | "url">): Promise<boolean>;
       getComputerHistoryPermissionSessionId?(): Promise<string>;
-      guideMemmyPermission?(permission: "accessibility" | "inputMonitoring" | "screenRecording" | "skyDiveControl" | "skyDiveScreen" | "manageDeviceControl"): Promise<boolean>;
+      guideMemmyPermission?(permission: "accessibility" | "inputMonitoring" | "screenRecording" | "sideDiveControl" | "sideDiveScreen" | "manageDeviceControl"): Promise<boolean>;
       restartForComputerHistoryPermissions?(): Promise<void>;
       openComputerHistoryMarkdown(filePath: string): Promise<void>;
       openAgentTool(sourceId: string, prompt: string): Promise<{ opened: boolean }>;

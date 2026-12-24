@@ -68,7 +68,7 @@ enum MacOSAppAgentProxy {
                 "requestInputMonitoring": arguments.contains("--request-input-monitoring"),
                 "requestAccessibility": arguments.contains("--request-accessibility"),
             ]
-            if arguments.contains("--sky-dive-control") { request["skyDiveControl"] = true }
+            if arguments.contains("--side-dive-control") { request["sideDiveControl"] = true }
             let response = try client.request(request)
             let data = try JSONSerialization.data(withJSONObject: response)
             FileHandle.standardOutput.write(data + Data([10]))
@@ -128,7 +128,7 @@ enum MacOSAppAgentProxy {
            Bundle.main.bundleURL.standardizedFileURL == appURL.standardizedFileURL,
            let executable = Bundle.main.executableURL {
             // Keep the development agent in Memmy.app's responsible process
-            // chain, like sky-dive-watch. LaunchServices would give this
+            // chain, like side-dive-watch. LaunchServices would give this
             // ad-hoc signed helper a second, unrelated set of permissions.
             let agent = Process()
             agent.executableURL = executable
@@ -408,15 +408,15 @@ private final class AppAgentConnection: @unchecked Sendable {
                             requestAccessibility: prompt
                         )
                     }
-                    guard request["skyDiveControl"] as? Bool == true else { return history(requestAccessibility) }
-                    return SkyDiveControlPermissions.payload(requestAccessibility: requestAccessibility, history: history)
+                    guard request["sideDiveControl"] as? Bool == true else { return history(requestAccessibility) }
+                    return SideDiveControlPermissions.payload(requestAccessibility: requestAccessibility, history: history)
                 }
             case "mcp":
                 let line = request["line"] as? String ?? ""
                 var environment = request["environment"] as? [String: String] ?? [:]
                 // Never take a descriptor from a request. The accepted socket
                 // belongs to this one live MCP proxy. EOF cancels its gesture.
-                environment["OPEN_COMPUTER_USE_LIVE_FD"] = environment["OPEN_COMPUTER_USE_SKY_DIVE"] == "1"
+                environment["OPEN_COMPUTER_USE_LIVE_FD"] = environment["OPEN_COMPUTER_USE_SIDE_DIVE"] == "1"
                     ? String(fileDescriptor) : nil
                 let response = AppAgentEnvironment.withOverrides(environment) {
                     return server.handle(line: line)

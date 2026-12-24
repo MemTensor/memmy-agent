@@ -45,10 +45,10 @@ public final class ComputerUseToolDispatcher {
     }
 
     public func callTool(name: String, arguments: [String: Any]) throws -> ToolCallResult {
-        guard skyDiveSession else { return try standardTool(name: name, arguments: arguments) }
+        guard sideDiveSession else { return try standardTool(name: name, arguments: arguments) }
         if name != "press_key" { service.discardFileSelection() }
         defer { if name == "press_key" { service.discardFileSelection() } }
-        return try SkyDiveInputLease.perform(action: name) {
+        return try SideDiveInputLease.perform(action: name) {
             try dispatchTool(name: name, arguments: arguments)
         }
     }
@@ -56,8 +56,8 @@ public final class ComputerUseToolDispatcher {
     private func dispatchTool(name: String, arguments: [String: Any]) throws -> ToolCallResult {
         switch name {
         case "click":
-            let flags = try SkyDiveGesture.pointerModifiers(arguments["modifiers"])
-            let duration = try SkyDiveGesture.duration(arguments["duration_ms"])
+            let flags = try SideDiveGesture.pointerModifiers(arguments["modifiers"])
+            let duration = try SideDiveGesture.duration(arguments["duration_ms"])
             if !flags.isEmpty || duration > 0, let value = arguments["click_count"] {
                 guard let number = value as? NSNumber, CFGetTypeID(number) != CFBooleanGetTypeID(),
                       number.doubleValue == 1 else {
@@ -77,8 +77,8 @@ public final class ComputerUseToolDispatcher {
                 foreground: try optionalBool("foreground", in: arguments) ?? false,
                 modifierFlags: flags,
                 durationMS: duration,
-                probeSelection: FileSelectionPolicy.request(arguments["_memmate_sky_selection"],
-                    live: ProcessInfo.processInfo.environment["OPEN_COMPUTER_USE_SKY_DIVE"] == "1")
+                probeSelection: FileSelectionPolicy.request(arguments["_memmate_sidedive_selection"],
+                    live: ProcessInfo.processInfo.environment["OPEN_COMPUTER_USE_SIDE_DIVE"] == "1")
             )
         case "perform_secondary_action":
             return try service.performSecondaryAction(
@@ -89,9 +89,9 @@ public final class ComputerUseToolDispatcher {
                 action: requireString("action", in: arguments)
             )
         case "scroll":
-            let deltas = try SkyDiveGesture.scrollPixels(arguments,
-                live: ProcessInfo.processInfo.environment["OPEN_COMPUTER_USE_SKY_DIVE"] == "1")
-            return try service.skyDiveScroll(
+            let deltas = try SideDiveGesture.scrollPixels(arguments,
+                live: ProcessInfo.processInfo.environment["OPEN_COMPUTER_USE_SIDE_DIVE"] == "1")
+            return try service.sideDiveScroll(
                 app: requireString("app", in: arguments),
                 windowID: try normalizedWindowIDArgument(arguments["window_id"]),
                 observationID: try normalizedObservationIDArgument(arguments["observation_id"]),
@@ -103,8 +103,8 @@ public final class ComputerUseToolDispatcher {
                 pixels: deltas
             )
         case "drag":
-            let options = try SkyDiveGesture.DragOptions.parse(arguments,
-                live: ProcessInfo.processInfo.environment["OPEN_COMPUTER_USE_SKY_DIVE"] == "1")
+            let options = try SideDiveGesture.DragOptions.parse(arguments,
+                live: ProcessInfo.processInfo.environment["OPEN_COMPUTER_USE_SIDE_DIVE"] == "1")
             return try service.drag(
                 app: requireString("app", in: arguments),
                 windowID: try normalizedWindowIDArgument(arguments["window_id"]),
@@ -116,7 +116,7 @@ public final class ComputerUseToolDispatcher {
                 options: options
             )
         case "type_text":
-            let (app, window, observation, index, text, paste) = try SkyDiveTextFailure.capture(.validation) {
+            let (app, window, observation, index, text, paste) = try SideDiveTextFailure.capture(.validation) {
                 let index = optionalElementIndex(in: arguments)
                 if arguments["element_index"] != nil, index == nil {
                     throw ComputerUseError.invalidArguments("element_index must identify an observed element")
@@ -125,15 +125,15 @@ public final class ComputerUseToolDispatcher {
                         try normalizedObservationIDArgument(arguments["observation_id"]), index,
                         try requireString("text", in: arguments), try optionalBool("paste", in: arguments) ?? false)
             }
-            return try service.skyDiveType(app: app, windowID: window, observationID: observation,
+            return try service.sideDiveType(app: app, windowID: window, observationID: observation,
                                           elementIndex: index, text: text, paste: paste)
         case "press_key":
-            let transfer = arguments["_memmate_sky_transfer"]
+            let transfer = arguments["_memmate_sidedive_transfer"]
             if transfer != nil && (!(transfer is [String: Any]) || arguments["system_shortcut"] != nil) {
                 throw ComputerUseError.invalidArguments("Invalid clipboard operation.")
             }
             if arguments["system_shortcut"] != nil {
-                guard ProcessInfo.processInfo.environment["OPEN_COMPUTER_USE_SKY_DIVE"] == "1",
+                guard ProcessInfo.processInfo.environment["OPEN_COMPUTER_USE_SIDE_DIVE"] == "1",
                       arguments["duration_ms"] == nil, arguments["modifiers"] == nil,
                       try requireString("key", in: arguments) == "system_shortcut" else {
                     throw ComputerUseError.invalidArguments("Unexpected system shortcut.")
@@ -144,16 +144,16 @@ public final class ComputerUseToolDispatcher {
                     observationID: try normalizedObservationIDArgument(arguments["observation_id"]),
                     name: requireString("system_shortcut", in: arguments))
             }
-            return try service.skyDiveKey(
+            return try service.sideDiveKey(
                 app: requireString("app", in: arguments),
                 windowID: try normalizedWindowIDArgument(arguments["window_id"]),
                 observationID: try normalizedObservationIDArgument(arguments["observation_id"]),
                 key: requireString("key", in: arguments),
-                durationMS: try SkyDiveGesture.duration(arguments["duration_ms"]),
+                durationMS: try SideDiveGesture.duration(arguments["duration_ms"]),
                 transfer: transfer as? [String: Any]
             )
         case "set_value":
-            return try service.skyDiveSetValue(
+            return try service.sideDiveSetValue(
                 app: requireString("app", in: arguments),
                 windowID: try normalizedWindowIDArgument(arguments["window_id"]),
                 observationID: try normalizedObservationIDArgument(arguments["observation_id"]),
@@ -251,7 +251,7 @@ public final class ComputerUseToolDispatcher {
     }
 
     public func callToolAsResult(name: String, arguments: [String: Any]) -> ToolCallResult {
-        SkyDiveDispatchClock.measure(action: name, live: ProcessInfo.processInfo.environment["OPEN_COMPUTER_USE_SKY_DIVE"] == "1") {
+        SideDiveDispatchClock.measure(action: name, live: ProcessInfo.processInfo.environment["OPEN_COMPUTER_USE_SIDE_DIVE"] == "1") {
             resultForTool(name: name, arguments: arguments)
         }
     }
@@ -259,13 +259,13 @@ public final class ComputerUseToolDispatcher {
     private func resultForTool(name: String, arguments: [String: Any]) -> ToolCallResult {
         do {
             return try callTool(name: name, arguments: arguments)
-        } catch let error as SkyDiveTextFailure {
+        } catch let error as SideDiveTextFailure {
             return error.annotating(resultForError(error.underlying))
         } catch {
             let result = resultForError(error)
             // The input lease can refuse a call before dispatchTool is reached.
-            if skyDiveSession, name == "type_text", error is SkyDiveInputWithheld {
-                return SkyDiveTextFailure.classify(error, phase: .validation).annotating(result)
+            if sideDiveSession, name == "type_text", error is SideDiveInputWithheld {
+                return SideDiveTextFailure.classify(error, phase: .validation).annotating(result)
             }
             return result
         }
@@ -275,13 +275,13 @@ public final class ComputerUseToolDispatcher {
         switch failure {
         case let error as ObservationChanged: return error.toolResult
         case let error as TargetWindowUnavailable: return error.toolResult
-        case let error as SkyDiveInputWithheld: return error.toolResult
-        case let error as SkyClickDispatchFailure where skyDiveSession:
-            return SkyDiveUnconfirmed(message: error.localizedDescription, attemptedMethod: "sky_click").toolResult
-        case let error as AccessibilityActionUncertain where skyDiveSession:
-            return SkyDiveUnconfirmed(message: error.localizedDescription, attemptedMethod: "accessibility_action",
+        case let error as SideDiveInputWithheld: return error.toolResult
+        case let error as SkyClickDispatchFailure where sideDiveSession:
+            return SideDiveUnconfirmed(message: error.localizedDescription, attemptedMethod: "sky_click").toolResult
+        case let error as AccessibilityActionUncertain where sideDiveSession:
+            return SideDiveUnconfirmed(message: error.localizedDescription, attemptedMethod: "accessibility_action",
                                        dispatched: false).toolResult
-        case let error as SkyDiveUnconfirmed: return error.toolResult
+        case let error as SideDiveUnconfirmed: return error.toolResult
         case let error as ComputerUseError:
             return ToolCallResult.text(error.errorDescription ?? String(describing: error), isError: error.toolResultIsError)
         default:

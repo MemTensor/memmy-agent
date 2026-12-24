@@ -16,11 +16,11 @@
   ],
   "references": [
     {
-      "path": "./tsconfig.skydive.json"
+      "path": "./tsconfig.sidedive.json"
     }
   ],
   "exclude": [
-    "src/main/sky-dive/**/*.ts",
+    "src/main/side-dive/**/*.ts",
     "src/main/model-platform/**/*.ts",
     "src/main/native-controls/**/*.ts",
     "src/main/desktop-tools-service.ts",
@@ -29,7 +29,7 @@
     "src/main/speech-session.ts",
     "src/main/native-copy.ts",
     "src/main/menu-bar-tray.ts",
-    "src/preload/sky-dive*.ts",
-    "src/preload/sky-dive*.cts"
+    "src/preload/side-dive*.ts",
+    "src/preload/side-dive*.cts"
   ]
 }

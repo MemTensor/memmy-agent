@@ -1,4 +1,4 @@
-export * from "./sky-dive.js";
+export * from "./side-dive.js";
 export {
   RuntimeConfigSchema as DesktopRuntimeConfigSchema,
   type RuntimeConfig as DesktopRuntimeConfig

@@ -78,7 +78,7 @@ function showSteps(picker,required,appName){
   let confirm='';
   if(control){
     select='点按「＋」，在「最近请求」中选择 '+appName+'。找不到时，点「选取 App…」并使用下方的程序路径';
-    if(state.skyDiveControl){
+    if(state.sideDiveControl){
       scope='点「选取 App」，选择要让 SideDive 操作的应用。只允许部分 App 也可以使用 SideDive';
       confirm='如需控制整台 Mac，可选择「覆盖系统保护」，按系统提示确认';
     }
@@ -93,7 +93,7 @@ function render(){if(!state)return;
   const picker=state.appPicker===true;
   const pane=required==='accessibility'?(state.deviceControlPane||labels.accessibility):pickerPanes[required];
   panel.classList.toggle('picker',picker);
-  panel.classList.toggle('side-dive',Boolean(state.skyDiveControl));
+  panel.classList.toggle('side-dive',Boolean(state.sideDiveControl));
   ready=!state.permissions.failure&&state.permissions[required]==='granted';
   el('settings').textContent=ready?appName+' 的权限已就绪，可以继续':picker
     ? pane

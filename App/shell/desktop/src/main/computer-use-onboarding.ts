@@ -1,7 +1,7 @@
-import { usesSkyDiveFullControl } from './sky-dive/permission-policy.js';
+import { usesSideDiveFullControl } from './side-dive/permission-policy.js';
 import type { ChildProcess } from 'node:child_process';
 import { randomUUID } from 'node:crypto';
-import type { SkyDivePermissions } from '@memmy/desktop-interface';
+import type { SideDivePermissions } from '@memmy/desktop-interface';
 import { COMPUTER_USE_ONBOARDING_PREFIX as PREFIX, isComputerUseOnboardingRequest, isComputerUsePermissions,
   type ComputerUseGuideReason, type ComputerUseProbeTarget, type ComputerUsePermissions } from '@memmy/local-api-contracts';
 
@@ -9,19 +9,19 @@ export type MemmySystemPermission = 'accessibility' | 'screenRecording' | 'input
 export type PermissionPanelAction = MemmySystemPermission | 'recheck' | 'continue' | 'later' | 'copyPath' | 'returned';
 export type MemmyPermissionStatus = ComputerUsePermissions & {
   inputMonitoring?: ComputerUsePermissions['accessibility'];
-  controlStatus?: SkyDivePermissions['controlStatus'];
+  controlStatus?: SideDivePermissions['controlStatus'];
 };
 export type PermissionPanelState = {
   permissions: MemmyPermissionStatus; requiredPermission: MemmySystemPermission;
   helperApp: string; busy: boolean; canContinue: boolean; message: string;
-  skyDiveControl?: boolean;
+  sideDiveControl?: boolean;
   followSettings?: boolean;
   openFailed?: boolean;
 };
 export type PermissionPanel = { update(state: PermissionPanelState): void; close(): void };
 export type GuideControls = {
-  skyDiveControl?: boolean;
-  skyDiveScreen?: boolean;
+  sideDiveControl?: boolean;
+  sideDiveScreen?: boolean;
   check(): Promise<ComputerUsePermissions>;
   /** Reads TCC state only; must not capture a screen or restart the helper. */
   observe?(): Promise<ComputerUsePermissions>;
@@ -75,12 +75,12 @@ export function createComputerUseOnboarding(deps: {
           let observationTimer: ReturnType<typeof setTimeout> | undefined;
           let autoVerified = false;
           // SideDive has already checked this permission before opening the guide.
-          const followSettings = !!(controls.skyDiveControl || controls.skyDiveScreen) && usesSkyDiveFullControl();
-          let lastObservedReady: boolean | undefined = controls.skyDiveControl || followSettings ? false : undefined;
+          const followSettings = !!(controls.sideDiveControl || controls.sideDiveScreen) && usesSideDiveFullControl();
+          let lastObservedReady: boolean | undefined = controls.sideDiveControl || followSettings ? false : undefined;
           const requiredPermission = permissionFor(reason);
           let permissionGuideFinished: ((approved: boolean) => void) | undefined;
           const state: PermissionPanelState = {
-            helperApp, requiredPermission, skyDiveControl: controls.skyDiveControl, followSettings,
+            helperApp, requiredPermission, sideDiveControl: controls.sideDiveControl, followSettings,
             busy: false, canContinue: controls.canContinue, message: '',
             permissions: {
               accessibility: requiredPermission === 'screenRecording' ? 'granted' : requiredPermission === 'accessibility' ? 'required' : 'unknown',
@@ -167,7 +167,7 @@ export function createComputerUseOnboarding(deps: {
             // A screen-specific check may take a screenshot. Returning from
             // Settings must never trigger a check or another system prompt.
             if (action === 'returned') return;
-            if (action === 'recheck') { void check(controls.skyDiveControl || followSettings); return; }
+            if (action === 'recheck') { void check(controls.sideDiveControl || followSettings); return; }
             if (action === 'continue') { if (ready(state.permissions, state.requiredPermission)) void check(true); return; }
             if (action !== state.requiredPermission || state.permissions.failure === 'helperPauseFailed') return;
             const pane = SETTINGS_PANE[action];

@@ -28,8 +28,8 @@ final class ElementRecord {
 
     var controlDisabled = false
     var mayReportFocus = false
-    var numericValue: SkyDiveNumericValue?
-    var visibleMenuCommand: SkyDiveMenu.Command?
+    var numericValue: SideDiveNumericValue?
+    var visibleMenuCommand: SideDiveMenu.Command?
     var scrollThumb: CGRect?
     var scrollValue: Double?
     var visibleText: (start: Int, end: Int, excerpt: String)?
@@ -190,8 +190,8 @@ public struct AppSnapshot {
     var availableWindows: [ObservedAppWindow] = []
     // Only windows proved to belong to this AX root may accompany its live frame.
     var relatedWindowIDs: [CGWindowID] = []
-    var liveSheet: SkyDiveSheet? = nil
-    var sheetKeyboard: SkyDiveSheet.Keyboard = .document
+    var liveSheet: SideDiveSheet? = nil
+    var sheetKeyboard: SideDiveSheet.Keyboard = .document
     var observationID: String? = nil
     var focusedTextRange: CFRange? = nil
     var usesSelfReportedTextFocus = false
@@ -223,7 +223,7 @@ public struct AppSnapshot {
               let index = liveFocusMetadata(controls: controls)?["index"] as? String,
               let role = controls[index]?["role"] as? String, role == kAXTextFieldRole as String,
               !AXTextPrivacy.protected(field) else { return nil }
-        return SkyDiveSheet.saveName(index: index, depth: links.count, role: role,
+        return SideDiveSheet.saveName(index: index, depth: links.count, role: role,
             enabled: (controls[index]?["disabled"] as? Bool) == false,
             identifier: stringValue(of: field, attribute: kAXIdentifierAttribute))
     }
@@ -310,7 +310,7 @@ public enum SnapshotTextStyle {
     case actionResult
 }
 
-extension SkyDiveReveal {
+extension SideDiveReveal {
     // Only the read immediately before a possible raise can omit the document.
     // The dispatch read after a raise and all published states stay complete.
     final class Preview {
@@ -336,7 +336,7 @@ extension SkyDiveReveal {
             case .element(let id) where !verifyKey:
                 guard let index = Int(id), let record = source.elements[index],
                       record.element != nil, !record.isSyntheticText, !record.controlDisabled,
-                      record.visibleMenuCommand?.enabled == true || SkyDiveMenu.barTitle(record) != nil
+                      record.visibleMenuCommand?.enabled == true || SideDiveMenu.barTitle(record) != nil
                 else { return nil }
                 scope = .menu
             case .focusedInput where verifyKey:
@@ -375,7 +375,7 @@ extension SkyDiveReveal {
                       let index = source.focusedElementIndex, let previousRole = source.elements[index]?.role,
                       let role = stringValue(of: focus, attribute: kAXRoleAttribute), role == previousRole,
                       range == nil, !AXTextPrivacy.protected(focus),
-                      !SkyDiveFocus.describes(role: role, subrole: nil, traits: [], focusedRange: range)
+                      !SideDiveFocus.describes(role: role, subrole: nil, traits: [], focusedRange: range)
                 else { return false }
                 var writable = DarwinBoolean(false)
                 let status = AXUIElementIsAttributeSettable(focus, kAXValueAttribute as CFString, &writable)
@@ -384,7 +384,7 @@ extension SkyDiveReveal {
             }
             guard let above = CGWindowListCopyWindowInfo([.optionOnScreenAboveWindow, .excludeDesktopElements], id)
                     as? [[String: Any]] else { return false }
-            return SkyDiveReveal.obscured(bounds, by: above)
+            return SideDiveReveal.obscured(bounds, by: above)
         }
 
         // Errors expose the original capture and observation ID with its full
@@ -408,7 +408,7 @@ enum SnapshotBuilder {
         treeLimits: AccessibilityTreeLimits = .defaults,
         recoveryPolicy: SnapshotRecoveryPolicy = .allowActivation,
         requireScreenshot: Bool = false,
-        preview: SkyDiveReveal.Preview? = nil
+        preview: SideDiveReveal.Preview? = nil
     ) throws -> AppSnapshot {
         if app.name == FixtureBridge.appName, let fixtureState = try FixtureBridge.readState() {
             if let requestedWindowID {
@@ -495,16 +495,16 @@ enum SnapshotBuilder {
         treeLimits: AccessibilityTreeLimits,
         availableWindows: [ObservedAppWindow],
         relatedWindowIDs: [CGWindowID],
-        preview: SkyDiveReveal.Preview? = nil,
+        preview: SideDiveReveal.Preview? = nil,
         encodedCapture: Data? = nil
     ) -> AppSnapshot {
         let windowBounds = windowCapture.bounds
         let screenshotPNGData = encodedCapture ?? windowCapture.pngDataIfAvailable()
         let applicationFocus = preferredFocusedElement(appElement: appElement, appPID: app.pid,
             focusedApplication: focusedApplication, systemWide: systemWide)
-        let reportedFocus = applicationFocus ?? (skyDiveSession ? AXWindowIdentity.copyElement(rootElement, attribute: kAXFocusedUIElementAttribute) : nil)
+        let reportedFocus = applicationFocus ?? (sideDiveSession ? AXWindowIdentity.copyElement(rootElement, attribute: kAXFocusedUIElementAttribute) : nil)
         var focusedElement = reportedFocus.flatMap { AXWindowIdentity.contains($0, in: rootElement) ? $0 : nil }
-        var focusedTextRange = skyDiveSession ? focusedElement.flatMap(SkyDiveFocus.selectedRange(in:)) : nil
+        var focusedTextRange = sideDiveSession ? focusedElement.flatMap(SideDiveFocus.selectedRange(in:)) : nil
         let context = RenderContext(
             windowBounds: windowBounds,
             focusedElement: focusedElement,
@@ -514,10 +514,10 @@ enum SnapshotBuilder {
             screenshotPixelSize: screenshotPNGData.flatMap(pngPixelSize)
         )
 
-        let liveSheet = context.skyDiveMode ? SkyDiveSheet.capture(application: appElement, root: rootElement,
+        let liveSheet = context.sideDiveMode ? SideDiveSheet.capture(application: appElement, root: rootElement,
             owner: app.pid, id: windowCapture.windowID) : nil
         var renderer = TreeRenderer(context: context)
-        if let preview, context.skyDiveMode, liveSheet == nil, let screenshotPNGData, reportedFocus != nil,
+        if let preview, context.sideDiveMode, liveSheet == nil, let screenshotPNGData, reportedFocus != nil,
            preview.canDefer(window: rootElement, capture: windowCapture, app: app, title: windowTitle, context: context) {
             preview.renderDocument = {
                 buildAccessibilitySnapshot(app: app, appElement: appElement, rootElement: rootElement,
@@ -542,8 +542,8 @@ enum SnapshotBuilder {
             renderer.render(menuBar)
             // Reuse the selection bit read while rendering the bar. Closed
             // menus add no more AX traversals to an ordinary observation.
-            if renderer.hasSelectedBarItem, ProcessInfo.processInfo.environment["OPEN_COMPUTER_USE_SKY_DIVE"] == "1" {
-                renderer.appendMenu(SkyDiveMenu.commands(app: appElement, window: rootElement, pid: app.pid))
+            if renderer.hasSelectedBarItem, ProcessInfo.processInfo.environment["OPEN_COMPUTER_USE_SIDE_DIVE"] == "1" {
+                renderer.appendMenu(SideDiveMenu.commands(app: appElement, window: rootElement, pid: app.pid))
             }
         }
 
@@ -697,11 +697,11 @@ enum SnapshotBuilder {
 
     private static func preferredFocusedWindow(appElement: AXUIElement, appPID: pid_t, focusedApplication: AXUIElement?, systemWide: AXUIElement) -> AXUIElement? {
         // The first window in AXWindows need not be the sheet's document.
-        if ProcessInfo.processInfo.environment["OPEN_COMPUTER_USE_SKY_DIVE"] == "1",
+        if ProcessInfo.processInfo.environment["OPEN_COMPUTER_USE_SIDE_DIVE"] == "1",
            let key = AXWindowIdentity.copyElement(appElement, attribute: kAXFocusedWindowAttribute),
            stringValue(of: key, attribute: kAXRoleAttribute) == kAXSheetRole as String,
            let main = usableWindowElement(from: AXWindowIdentity.copyElement(appElement, attribute: kAXMainWindowAttribute)),
-           case .attached = SkyDiveSheet.capture(application: appElement, root: main,
+           case .attached = SideDiveSheet.capture(application: appElement, root: main,
                 owner: appPID, id: AXWindowIdentity.windowID(of: main), key: key) {
             return main
         }
@@ -834,7 +834,7 @@ private struct WindowCapture {
         }
 
         return boundedScreenshotPNGData(for: image,
-            liveWindow: ProcessInfo.processInfo.environment["OPEN_COMPUTER_USE_SKY_DIVE"] == "1")
+            liveWindow: ProcessInfo.processInfo.environment["OPEN_COMPUTER_USE_SIDE_DIVE"] == "1")
     }
 }
 
@@ -1080,7 +1080,7 @@ enum BlockingAsyncBridge {
 }
 
 private struct RenderContext {
-    let skyDiveMode = ProcessInfo.processInfo.environment["OPEN_COMPUTER_USE_SKY_DIVE"] == "1"
+    let sideDiveMode = ProcessInfo.processInfo.environment["OPEN_COMPUTER_USE_SIDE_DIVE"] == "1"
     let windowBounds: CGRect?
     let focusedElement: AXUIElement?
     let focusedTextRange: CFRange?
@@ -1163,7 +1163,7 @@ private struct TreeRenderer {
     var hasSelectedBarItem = false
     private var liveBatch: Bool
 
-    mutating func appendMenu(_ commands: [SkyDiveMenu.Command]) {
+    mutating func appendMenu(_ commands: [SideDiveMenu.Command]) {
         for command in commands {
             guard shouldContinueRendering(nextIndex: nextIndex, depth: 2, limits: context.treeLimits) else { break }
             let index = nextIndex
@@ -1189,7 +1189,7 @@ private struct TreeRenderer {
 
     init(context: RenderContext) {
         self.context = context
-        liveBatch = context.skyDiveMode
+        liveBatch = context.sideDiveMode
     }
 
     mutating func render(_ root: AXUIElement, depth: Int = 0, ancestors: [AXUIElement] = [],
@@ -1207,7 +1207,7 @@ private struct TreeRenderer {
 
         let readRole = stringValue(of: root, attribute: kAXRoleAttribute)
         let role = readRole ?? "AXUnknown"
-        let childPath = path.child(of: readRole, live: context.skyDiveMode)
+        let childPath = path.child(of: readRole, live: context.sideDiveMode)
         let subrole = stringValue(of: root, attribute: kAXSubroleAttribute)
         let baseRoleText = roleDescription(of: root, role: role, subrole: subrole)
         let fields = LiveRenderAttributes.read(enabled: &liveBatch) { names in
@@ -1233,7 +1233,7 @@ private struct TreeRenderer {
         let prettyActions = meaningfulActions(actions, role: role)
         let placeholder = placeholderValue(of: root, textLimit: context.textLimit, fields: fields)
         let isFocused = context.focusedElement.map { CFEqual($0, root) } ?? false
-        let passive = context.skyDiveMode && !protectedText && !isFocused && actions.isEmpty &&
+        let passive = context.sideDiveMode && !protectedText && !isFocused && actions.isEmpty &&
             !traits.contains("settable") && !traits.contains("selected")
         let webAreaDepth = path.depth(for: role, passive: passive) {
             self.webAreaDepth(role: role, ancestors: ancestors)
@@ -1371,11 +1371,11 @@ private struct TreeRenderer {
         let linePrefix = renderedRoleText.isEmpty ? "\(index)" : "\(index) \(renderedRoleText)"
 
         let focusedRange = isFocused ? context.focusedTextRange : nil
-        let liveEditor = context.skyDiveMode && !protectedText && SkyDiveFocus.describes(role: role,
+        let liveEditor = context.sideDiveMode && !protectedText && SideDiveFocus.describes(role: role,
             subrole: subrole, traits: traits, focusedRange: focusedRange)
-        let numericValue: SkyDiveNumericValue?
-        if !protectedText, SkyDiveNumericValue.handles(role, live: context.skyDiveMode) {
-            numericValue = SkyDiveNumericValue(raw: rawValue,
+        let numericValue: SideDiveNumericValue?
+        if !protectedText, SideDiveNumericValue.handles(role, live: context.sideDiveMode) {
+            numericValue = SideDiveNumericValue(raw: rawValue,
                 minimum: attributeValue(of: root, attribute: kAXMinValueAttribute, protectedText: false),
                 maximum: attributeValue(of: root, attribute: kAXMaxValueAttribute, protectedText: false),
                 writable: traits.contains("settable") && !traits.contains("disabled"))
@@ -1399,12 +1399,12 @@ private struct TreeRenderer {
         record.controlLabel = role == "AXSecureTextField" ? nil : (displayTitle ?? label ?? placeholder)
         // Only advertise the currently focused field. A title element can
         // point outside the active document, even inside the same process.
-        if context.skyDiveMode, isFocused, !protectedText, role == kAXTextFieldRole as String,
+        if context.sideDiveMode, isFocused, !protectedText, role == kAXTextFieldRole as String,
            record.controlLabel?.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty != false,
            let tree = nextAncestors.first {
             let owner = pid(of: tree)
             if let caption = AXWindowIdentity.copyElement(root, attribute: kAXTitleUIElementAttribute) {
-                record.controlLabel = SkyDiveSheet.caption(field: root, label: caption, tree: tree, owner: owner,
+                record.controlLabel = SideDiveSheet.caption(field: root, label: caption, tree: tree, owner: owner,
                     equal: { CFEqual($0, $1) }, process: { pid(of: $0) },
                     role: { stringValue(of: $0, attribute: kAXRoleAttribute) },
                     parent: { AXWindowIdentity.copyElement($0, attribute: kAXParentAttribute) },
@@ -1417,15 +1417,15 @@ private struct TreeRenderer {
             if record.controlLabel?.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty != false,
                owner > 1, pid(of: root) == owner,
                stringValue(of: tree, attribute: kAXRoleAttribute) == kAXSheetRole as String,
-               SkyDiveSheet.descends(root, from: tree, equal: { CFEqual($0, $1) },
+               SideDiveSheet.descends(root, from: tree, equal: { CFEqual($0, $1) },
                     owner: { pid(of: $0) == owner },
                     parent: { AXWindowIdentity.copyElement($0, attribute: kAXParentAttribute) }),
                let summary = stringValue(of: root, attribute: kAXRoleDescriptionAttribute) {
-                record.controlLabel = SkyDiveSheet.shortLabel(summary, context.textLimit)
+                record.controlLabel = SideDiveSheet.shortLabel(summary, context.textLimit)
             }
         }
         if !protectedText, (role == kAXScrollBarRole as String || (isFocused && role == kAXTextAreaRole as String)),
-           ProcessInfo.processInfo.environment["OPEN_COMPUTER_USE_SKY_DIVE"] == "1" {
+           ProcessInfo.processInfo.environment["OPEN_COMPUTER_USE_SIDE_DIVE"] == "1" {
             if role == kAXScrollBarRole as String, !traits.contains("disabled"),
                let number = (rawValue as? NSNumber)?.doubleValue, (0...1).contains(number) {
                 record.scrollValue = number
@@ -1453,7 +1453,7 @@ private struct TreeRenderer {
         records[index] = record
 
         if isFocused {
-            record.mayReportFocus = context.skyDiveMode && !protectedText
+            record.mayReportFocus = context.sideDiveMode && !protectedText
             focusedSummary = lineBody
             focusedElementIndex = index
         }
@@ -1541,11 +1541,11 @@ private struct TreeRenderer {
                 sourceValues = copyArray(element, attribute: attribute) ?? []
             }
 
-            if context.skyDiveMode && sourceValues.isEmpty { continue }
+            if context.sideDiveMode && sourceValues.isEmpty { continue }
             let values = attribute == kAXRowsAttribute ? visibleRows(in: sourceValues, parent: element) : sourceValues
 
             for child in values {
-                if shouldSkipChild(child, of: element, role: context.skyDiveMode ? role : nil) {
+                if shouldSkipChild(child, of: element, role: context.sideDiveMode ? role : nil) {
                     continue
                 }
 
@@ -2917,7 +2917,7 @@ extension CGRect {
 
 /// A sheet can own AXFocusedWindow while CG captures its document. Never
 /// substitute the service's window number or treat a matching PID as proof.
-enum SkyDiveSheet {
+enum SideDiveSheet {
     static func saveName(index: String, depth: Int, role: String, enabled: Bool, identifier: String?) -> String? {
         guard depth == 2, role == kAXTextFieldRole as String, enabled, identifier == "saveAsNameTextField",
               let i = Int(index), (0..<2500).contains(i), String(i) == index else { return nil }
@@ -2952,7 +2952,7 @@ enum SkyDiveSheet {
     }
 
     static func capture(application: AXUIElement, root: AXUIElement, owner: pid_t, id: CGWindowID?,
-                        key: AXUIElement? = nil) -> SkyDiveSheet? {
+                        key: AXUIElement? = nil) -> SideDiveSheet? {
         guard let key = key ?? AXWindowIdentity.copyElement(application, attribute: kAXFocusedWindowAttribute),
               !CFEqual(root, key), stringValue(of: key, attribute: kAXRoleAttribute) == kAXSheetRole as String
         else { return nil }
@@ -2979,7 +2979,7 @@ enum SkyDiveSheet {
         return .attached(links)
     }
 
-    static func same(_ first: SkyDiveSheet?, _ second: SkyDiveSheet?) -> Bool {
+    static func same(_ first: SideDiveSheet?, _ second: SideDiveSheet?) -> Bool {
         switch (first, second) {
         case (nil, nil): return true
         case let (.attached(before), .attached(after)):
@@ -3055,7 +3055,7 @@ enum SkyDiveSheet {
 
     func require(_ element: AXUIElement?, in snapshot: AppSnapshot) throws {
         guard let element, contains(element, owner: snapshot.app.pid), current(in: snapshot) else {
-            throw SkyDiveInputWithheld("Observe the active sheet and choose a control inside it.")
+            throw SideDiveInputWithheld("Observe the active sheet and choose a control inside it.")
         }
     }
 
@@ -3178,7 +3178,7 @@ enum SkyDiveSheet {
             return content.isSubset(of: hierarchy) ? .document : .unavailable
         }
 
-        static func resolve(_ sheet: SkyDiveSheet?, pid owner: pid_t, focus: AXUIElement?) -> Keyboard {
+        static func resolve(_ sheet: SideDiveSheet?, pid owner: pid_t, focus: AXUIElement?) -> Keyboard {
             guard let sheet else { return .document }
             guard case .attached(let links) = sheet, links.count >= 2, let key = links.last else { return .unavailable }
             var peers = Set<pid_t>(), content = Set<CGWindowID>()
@@ -3213,9 +3213,9 @@ enum SkyDiveSheet {
             guard peers.count == 1, let peer = peers.first, let stamp = verifiedPanel(peer),
                   let focus, sheet.contains(focus, owner: owner), !AXTextPrivacy.protected(focus),
                   stringValue(of: focus, attribute: kAXRoleAttribute) == kAXTextFieldRole as String,
-                  SkyDiveFocus.hasSelfReportedFocus(focus),
-                  let appFocus = SkyDiveFocus.focusedElement(pid: owner),
-                  let peerFocus = SkyDiveFocus.focusedElement(pid: peer),
+                  SideDiveFocus.hasSelfReportedFocus(focus),
+                  let appFocus = SideDiveFocus.focusedElement(pid: owner),
+                  let peerFocus = SideDiveFocus.focusedElement(pid: peer),
                   let window = AXWindowIdentity.copyElement(AXUIElementCreateApplication(peer), attribute: kAXFocusedWindowAttribute),
                   [owner, peer].contains(pid(of: window)),
                   let number = AXWindowIdentity.windowID(of: window) else { return .unavailable }
@@ -3253,12 +3253,12 @@ enum SkyDiveSheet {
             guard case .hosted = self, stillRunning, case .attached(let from) = snapshot.liveSheet,
                   let root = snapshot.targetWindowElement, let id = snapshot.targetWindowID,
                   NSWorkspace.shared.frontmostApplication?.processIdentifier == owner,
-                  let current = SkyDiveSheet.capture(application: AXUIElementCreateApplication(owner),
+                  let current = SideDiveSheet.capture(application: AXUIElementCreateApplication(owner),
                       root: root, owner: owner, id: id), case .attached(let to) = current,
                   Self.adjacent(from, to, equal: {
                       $0.id == $1.id && $0.frame == $1.frame && CFEqual($0.node, $1.node)
                   }),
-                  let focus = SkyDiveFocus.focusedElement(pid: owner),
+                  let focus = SideDiveFocus.focusedElement(pid: owner),
                   sameService(as: Self.resolve(current, pid: owner, focus: focus), owner: owner),
                   current.current(in: snapshot), stillRunning else { return false }
             return true
@@ -3267,7 +3267,7 @@ enum SkyDiveSheet {
         func requireCurrent(_ snapshot: AppSnapshot) throws {
             guard snapshot.liveSheet != nil else { return }
             guard stillRunning, self == Self.resolve(snapshot.liveSheet, pid: snapshot.app.pid, focus: snapshot.focusedElement)
-            else { throw SkyDiveInputWithheld("The active sheet's keyboard receiver changed.") }
+            else { throw SideDiveInputWithheld("The active sheet's keyboard receiver changed.") }
         }
     }
 }

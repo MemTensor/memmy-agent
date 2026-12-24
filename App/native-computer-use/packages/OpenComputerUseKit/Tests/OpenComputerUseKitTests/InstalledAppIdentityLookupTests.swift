@@ -177,11 +177,11 @@ final class InstalledAppIdentityLookupTests: XCTestCase {
         XCTAssertFalse(try identity.jsonText().contains("executablePath"))
     }
 
-    func testSkyDiveResolverSuppliesTheExecutableToDesktopControlWithoutLaunching() throws {
+    func testSideDiveResolverSuppliesTheExecutableToDesktopControlWithoutLaunching() throws {
         let url = URL(fileURLWithPath: "/System/Applications/Calculator.app")
         guard let bundle = Bundle(url: url) else { throw XCTSkip("System Calculator is not installed") }
         let expected = try XCTUnwrap(bundle.executableURL?.resolvingSymlinksInPath().standardizedFileURL.path)
-        let json = try skyDiveInstalledAppIdentityJSON("计算器")
+        let json = try sideDiveInstalledAppIdentityJSON("计算器")
         let payload = try XCTUnwrap(JSONSerialization.jsonObject(with: Data(json.utf8)) as? [String: Any])
         XCTAssertEqual(payload["status"] as? String, "resolved")
         let app = try XCTUnwrap(payload["app"] as? [String: String])

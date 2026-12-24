@@ -1,9 +1,11 @@
 // The panel receives a scoped model snapshot. The main process supplies the transport.
 import type { ManagedChatConnection, RealtimeConnection } from "./managed-model.js";
-export const SKY_DIVE_MODEL_ROLE = "sky_dive_model_id";
-export const SKY_DIVE_VOICE_MODEL_ROLE = "sky_dive_voice_model_id";
-export type RealtimeProtocol = "qwen-omni-realtime" | "openai-realtime" | "vllm-venus-duplex" | "skydive-native";
-export type SkyDiveModel = {
+// Model Proxy role IDs and protocol values are part of the wire contract.
+export const NATIVE_REALTIME_PROTOCOL = "skydive-native";
+export const SIDE_DIVE_MODEL_ROLE = "sky_dive_model_id";
+export const SIDE_DIVE_VOICE_MODEL_ROLE = "sky_dive_voice_model_id";
+export type RealtimeProtocol = "qwen-omni-realtime" | "openai-realtime" | "vllm-venus-duplex" | typeof NATIVE_REALTIME_PROTOCOL;
+export type SideDiveModel = {
   id: string; name: string; apiModelId?: string; type?: string | string[];
   realtimeProtocol?: RealtimeProtocol; speechMode?: string; formats?: readonly string[];
 };
@@ -11,7 +13,7 @@ export interface EmployeeWorkstationConfig {
   modelProxy: { baseUrl: string; chatPathTemplate: string };
   runtimeEngine?: string;
   agents: { id: string; name?: string; isDefault?: boolean; isMain?: boolean; runtimeEngine?: string }[];
-  systemModels?: Record<string,SkyDiveModel | null | undefined>;
+  systemModels?: Record<string,SideDiveModel | null | undefined>;
   transport?: {
     chat(current: () => boolean): ManagedChatConnection;
     realtime(current: () => boolean): RealtimeConnection;
@@ -29,7 +31,7 @@ function modelTypeNames(type: string | string[] | undefined): string[] {
   }
   return [trimmed.toUpperCase()];
 }
-export function isRealtimeWorkstationModel(model: SkyDiveModel) {
+export function isRealtimeWorkstationModel(model: SideDiveModel) {
   return !!model.realtimeProtocol || modelTypeNames(model.type).includes("REALTIME_MULTIMODAL");
 }
 export type DesktopSpeechAvailability =

@@ -50,8 +50,8 @@ import { PluginSurfacePage } from "../pages/plugin-surface-page.js";
 import { PetStartupScreen } from "../pages/pet-startup-screen.js";
 import { StartupScreen } from "../pages/startup-screen.js";
 import { TokenDetailPage } from "../pages/token-detail-page.js";
-import { SkyDivePage } from "../pages/sky-dive-page.js";
-import { hasSkyDive } from "./sky-dive-entry.js";
+import { SideDivePage } from "../pages/side-dive-page.js";
+import { hasSideDive } from "./side-dive-entry.js";
 import { WelcomePage } from "../pages/welcome-page.js";
 import { CreditsCheckinPage, CreditsSourceDetailPage } from "../pages/credits-in-app.js";
 import { CreditsPlansPage } from "../pages/credits-commerce.js";
@@ -89,7 +89,7 @@ export function AppRouter(props: { onRetry: () => void }) {
     guidanceDone: true,
   });
   const requestedPath = state.navigation.currentPath;
-  const currentPath = requestedPath === "/sky-dive" && !workspaceSessionReady
+  const currentPath = requestedPath === "/side-dive" && !workspaceSessionReady
     ? state.bootstrap?.app.userMode === "byok" ? "/api-key" : "/welcome"
     : requestedPath;
   const guidanceWorkspaceReady = workspaceSessionReady && state.navigation.windowVisible !== false && isWorkspacePromptSurfaceReady({
@@ -352,8 +352,8 @@ function renderRoute(path: AppRoutePath, creditsEnabled: boolean) {
       return <PluginsPage />;
     case "/tools":
       return <ToolsPage />;
-    case "/sky-dive":
-      return hasSkyDive() ? <SkyDivePage bridge={window.memmy!.skyDive!} /> : <WelcomePage />;
+    case "/side-dive":
+      return hasSideDive() ? <SideDivePage bridge={window.memmy!.sideDive!} /> : <WelcomePage />;
     case "/memory":
       return creditErrorScenario() === "memory" ? <CreditsMemoryPausedPage /> : <MemoryPage />;
     case "/scheduled-tasks":

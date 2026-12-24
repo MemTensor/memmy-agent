@@ -1,4 +1,4 @@
-import { liveHelperEnvironment } from './sky-dive/helper-environment.js';
+import { liveHelperEnvironment } from './side-dive/helper-environment.js';
 import { spawn, type ChildProcess } from 'node:child_process';
 import { createRequire } from 'node:module';
 import { basename, dirname, join, resolve } from 'node:path';
@@ -10,7 +10,7 @@ export type WindowFrame = { x: number; y: number; width: number; height: number 
 export function returnToSystemSettings(panel: BrowserWindow, target: 'window' | 'dialog'): boolean {
   if (process.platform !== 'darwin' || panel.isDestroyed() || !panel.isFocused()) return false;
   try {
-    const native = createRequire(import.meta.url)(join(import.meta.dirname, '../native/sky-dive-glass.node'));
+    const native = createRequire(import.meta.url)(join(import.meta.dirname, '../native/side-dive-glass.node'));
     const method = target === 'dialog' ? 'returnToSettingsDialog' : 'returnToSettings';
     return native[method](panel.getNativeWindowHandle()) === true;
   } catch {
@@ -80,7 +80,7 @@ export function watchSystemSettingsWindow(binary: string, onFrame: (frame: Windo
   let child: ChildProcess;
   try { child = start(binary, ['settings-window', '--watch'], {
     stdio: ['ignore', 'pipe', 'ignore'],
-    ...(kind && { env: { ...liveHelperEnvironment(), MEMMY_SKY_DIVE_GUIDE: kind } }),
+    ...(kind && { env: { ...liveHelperEnvironment(), MEMMY_SIDE_DIVE_GUIDE: kind } }),
   }); }
   catch { return () => undefined; }
   if (!child.stdout) { child.kill('SIGTERM'); return () => undefined; }

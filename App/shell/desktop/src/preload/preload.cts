@@ -40,7 +40,7 @@ interface DiagnosticsReportExportSuccess {
 type DiagnosticsReportExportResult = { canceled: true } | DiagnosticsReportExportSuccess;
 
 interface MemmyPreloadApi {
-  skyDive?: import("@memmy/desktop-interface").MemmySkyDiveBridge;
+  sideDive?: import("@memmy/desktop-interface").MemmySideDiveBridge;
   platform: string;
   osRelease: string;
   initialDisplayLanguage?: DesktopDisplayLanguage;
@@ -86,7 +86,7 @@ interface MemmyPreloadApi {
   onBrowserSidebarSurface(callback: (message: ComputerUseSurfaceMessage) => void): () => void;
   sendBrowserSidebarAction(sessionKey: string, action: BrowserSidebarAction): Promise<boolean>;
   getComputerHistoryPermissionSessionId?(): Promise<string>;
-  guideMemmyPermission?(permission: "accessibility" | "inputMonitoring" | "screenRecording" | "skyDiveControl" | "skyDiveScreen" | "manageDeviceControl"): Promise<boolean>;
+  guideMemmyPermission?(permission: "accessibility" | "inputMonitoring" | "screenRecording" | "sideDiveControl" | "sideDiveScreen" | "manageDeviceControl"): Promise<boolean>;
   restartForComputerHistoryPermissions?(): Promise<void>;
   openComputerHistoryMarkdown(filePath: string): Promise<void>;
   openAgentTool(sourceId: string, prompt: string): Promise<{ opened: boolean }>;
@@ -202,22 +202,22 @@ function readDisplayLanguageArgument(prefix: string): DesktopDisplayLanguage | u
 
 const memmyPreloadApi: MemmyPreloadApi = {
   ...(process.platform === "darwin" && {
-    skyDive: {
-      status: () => ipcRenderer.invoke("memmy:sky-dive:status"),
-      configure: patch => ipcRenderer.invoke("memmy:sky-dive:configure", patch),
-      open: hint => ipcRenderer.invoke("memmy:sky-dive:open", hint),
-      setup: () => ipcRenderer.invoke("memmy:sky-dive:setup"),
-      select: input => ipcRenderer.invoke("memmy:sky-dive:select", input),
-      cancelSelection: () => ipcRenderer.invoke("memmy:sky-dive:cancel-selection"),
-      permissions: () => ipcRenderer.invoke("memmy:sky-dive:permissions"),
-      activate: () => ipcRenderer.invoke("memmy:sky-dive:activate"),
+    sideDive: {
+      status: () => ipcRenderer.invoke("memmy:side-dive:status"),
+      configure: patch => ipcRenderer.invoke("memmy:side-dive:configure", patch),
+      open: hint => ipcRenderer.invoke("memmy:side-dive:open", hint),
+      setup: () => ipcRenderer.invoke("memmy:side-dive:setup"),
+      select: input => ipcRenderer.invoke("memmy:side-dive:select", input),
+      cancelSelection: () => ipcRenderer.invoke("memmy:side-dive:cancel-selection"),
+      permissions: () => ipcRenderer.invoke("memmy:side-dive:permissions"),
+      activate: () => ipcRenderer.invoke("memmy:side-dive:activate"),
       onCaptureStatus(callback) {
         const listener = (_event: IpcRendererEvent, status: unknown) =>
           callback(status === "verified" || status === "unavailable" ? status : undefined);
-        ipcRenderer.on("memmy:sky-dive:capture-status", listener);
-        return () => { ipcRenderer.removeListener("memmy:sky-dive:capture-status", listener); };
+        ipcRenderer.on("memmy:side-dive:capture-status", listener);
+        return () => { ipcRenderer.removeListener("memmy:side-dive:capture-status", listener); };
       },
-    } satisfies import("@memmy/desktop-interface").MemmySkyDiveBridge,
+    } satisfies import("@memmy/desktop-interface").MemmySideDiveBridge,
   }),
   platform: process.platform,
   osRelease: typeof process.getSystemVersion === "function" ? process.getSystemVersion() : "",
@@ -371,7 +371,7 @@ const memmyPreloadApi: MemmyPreloadApi = {
     return ipcRenderer.invoke("memmy:get-computer-history-permission-session");
   },
 
-  async guideMemmyPermission(permission: "accessibility" | "inputMonitoring" | "screenRecording" | "skyDiveControl" | "skyDiveScreen" | "manageDeviceControl"): Promise<boolean> {
+  async guideMemmyPermission(permission: "accessibility" | "inputMonitoring" | "screenRecording" | "sideDiveControl" | "sideDiveScreen" | "manageDeviceControl"): Promise<boolean> {
     return ipcRenderer.invoke("memmy:guide-memmy-permission", permission);
   },
 

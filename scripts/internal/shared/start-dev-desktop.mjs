@@ -13,10 +13,10 @@ if (process.platform !== "darwin") {
   const { launchMemmy } = await import("../mac/memmy-dev-app.mjs");
   const env = { ...process.env };
   delete env.ELECTRON_RUN_AS_NODE;
-  if (env.MEMMY_SKY_DIVE_LOCAL === "1" && env.MEMMY_DEV_PROFILE_DIR) {
+  if (env.MEMMY_SIDE_DIVE_LOCAL === "1" && env.MEMMY_DEV_PROFILE_DIR) {
     // Keep the signed app in its normal location. Only its child environment
     // uses the isolated home, just like the standalone SideDive launcher.
-    env.MEMMY_SKY_DIVE_ACCOUNT_HOME = env.HOME;
+    env.MEMMY_SIDE_DIVE_ACCOUNT_HOME = env.HOME;
     env.HOME = join(env.MEMMY_DEV_PROFILE_DIR, "home");
     env.MEMMY_RENDERER_URL = "http://127.0.0.1:19000";
   }

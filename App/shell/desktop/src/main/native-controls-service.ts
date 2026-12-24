@@ -1,12 +1,12 @@
 // SideDive uses the helper's live receiver/observation path only. Other Memmy
 // computer-use requests continue through their existing agent and approvals.
 import { existsSync } from "node:fs";
-import { skyDiveToolPath } from "./desktop-tools-service.js";
+import { sideDiveToolPath } from "./desktop-tools-service.js";
 import { employeeLocalOwnerKey, type EmployeeLocalOwner } from "./employee-local-owner.js";
 import { nativeExecutableTarget, resolveNativeApp, assertSameNativeApp, type NativeAuthorizationTarget, type ResolvedNativeApp, type NativeAppIdentity } from "./native-controls/native-app-resolution.js";
 import { NativeComputerUseClient } from "./native-controls/native-computer-use-client.js";
 import { NativeAppLeases } from "./native-controls/native-app-leases.js";
-import { LiveAccessDeniedError, LiveAppBinding } from "./sky-dive/binding.js";
+import { LiveAccessDeniedError, LiveAppBinding } from "./side-dive/binding.js";
 export type NativeControlsOwner = EmployeeLocalOwner & { unattended?: boolean };
 export interface NativeControlsServiceOptions {
   owner(): NativeControlsOwner | null;
@@ -59,7 +59,7 @@ export class NativeControlsService {
     const binary = this.options.computerUseBinary();
     if (!binary || !existsSync(binary)) throw new Error("Native Computer Use helper is not installed");
     const key = JSON.stringify([employeeLocalOwnerKey(owner), owner.sessionId, owner.turnId, connectionId,
-      ...(live ? ["sky-dive"] : [])]);
+      ...(live ? ["side-dive"] : [])]);
     let entry = this.clients.get(key);
     if (entry && entry.live !== live) throw Error("Native control owner changed");
     if (!entry) {
@@ -100,9 +100,9 @@ export class NativeControlsService {
   // Main-process only. The receiver comes from the signed helper's hit
   // test, never the planner. Dock items, menus and system overlays may
   // have no application catalog entry or conventional document window.
-  async withSkyDiveReceiver<T>(
+  async withSideDiveReceiver<T>(
     owner: NativeControlsOwner & { sessionId: string; turnId: string },
-    receiver: import("./sky-dive/display-input.js").Receiver,
+    receiver: import("./side-dive/display-input.js").Receiver,
     current: () => boolean, signal: AbortSignal, invoke: () => Promise<T>,
   ): Promise<T> {
     // A separate workflow's dialog is not an employee session change.
@@ -163,7 +163,7 @@ export class NativeControlsService {
       await this.validateHelper(owner, "invoke", isCurrent);
       live?.prefetch(query => this.resolveApplication(query));
       const binary = this.nativeBinary();
-      const focusGuard = skyDiveToolPath("native/sky-dive-focus-guard");
+      const focusGuard = sideDiveToolPath("native/side-dive-focus-guard");
       if (!existsSync(focusGuard)) throw Error("SideDive focus helper unavailable");
       return finish({ binary, focusGuard });
     }
@@ -252,11 +252,11 @@ export class NativeControlsService {
     if (live && name === "drag") {
       // Keep live timing out of the public schema and worker payload. Only
       // the panel's per-call preference can reach the bound native gesture.
-      delete args._memmate_sky_drag_speed;
-      delete args._memmate_sky_drag_pauses;
+      delete args._memmate_sidedive_drag_speed;
+      delete args._memmate_sidedive_drag_pauses;
       if (beforeInput && lease && live.dragSpeed) {
-        args._memmate_sky_drag_speed = live.dragSpeed;
-        if (live.dragPauses) args._memmate_sky_drag_pauses = live.dragPauses;
+        args._memmate_sidedive_drag_speed = live.dragSpeed;
+        if (live.dragPauses) args._memmate_sidedive_drag_pauses = live.dragPauses;
       }
     }
     const result = await client.invoke(name, args, signal).finally(() => { if (lease) this.appLeases.touch(lease, this.taskKey(owner)); });
