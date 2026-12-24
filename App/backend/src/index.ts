@@ -27,7 +27,7 @@ import {
   ensureMemoryScanPreferences
 } from "./infrastructure/memmy-config/agent-access.js";
 import { createPermissionManager } from "./permission/index.js";
-import { createLocalApiServer } from "./adapters/inbound/local-api/server.js";
+import { createLocalApiServer, type CreateLocalApiServerOptions } from "./adapters/inbound/local-api/server.js";
 import { createBackendServices, createCatalogAgentTaskModelResolver, type BootstrapScenario } from "./services/index.js";
 import { migrateLegacyCollabInstructions } from "./services/collab-instructions-service.js";
 import { createCollabCloudRequest, createCollabService } from "./services/collab-service.js";
@@ -90,6 +90,7 @@ export interface CreateLocalBackendOptions {
   bootstrapScenario?: BootstrapScenario;
   heartbeatIntervalMs?: number;
   memoryClient?: MemoryClient;
+  onSkillPageTiming?: CreateLocalApiServerOptions["onSkillPageTiming"];
   onMemoryReadInterrupted?: CreateHttpMemoryClientOptions["onReadInterrupted"];
   cloudClient?: CloudClient;
   agentAdapterRegistry?: AgentAdapterRegistry;
@@ -488,6 +489,7 @@ export async function createLocalBackend(options: CreateLocalBackendOptions): Pr
       composioMcpToken,
       timeZone: configuredTimeZone,
       heartbeatIntervalMs: options.heartbeatIntervalMs,
+      onSkillPageTiming: options.onSkillPageTiming,
       personalToolsChanged: options.personalToolsChanged,
       pluginCapabilitiesChanged: () => reloadAgentMcp(options.memmyAgentAdminClient)
     });

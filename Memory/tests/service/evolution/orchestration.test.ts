@@ -1094,7 +1094,10 @@ describe("MemoryService / evolution / orchestration", () => {
     expect(skillProperties.internal_info?.name).toBe("focused_pytest_migration_with_a_");
     expect(skillProperties.internal_info?.skill?.name).toBe("focused_pytest_migration_with_a_");
     expect(skillProperties.internal_info?.invocation_guide).toContain("# Focused pytest migration workflow");
-    expect(skillProperties.internal_info?.invocation_guide).toContain("Use a focused pytest check to diagnose sqlite migration regressions.");
+    const summary = "Use a focused pytest check to diagnose sqlite migration regressions.";
+    expect(skillProperties.internal_info?.procedure_json).toMatchObject({ summary });
+    expect(skillProperties.internal_info?.invocation_guide).not.toContain(summary);
+    expect(skillProperties.internal_info?.invocation_guide).toContain("**When to use**");
     expect(skillProperties.internal_info?.invocation_guide).toContain("**Preconditions**");
     expect(skillProperties.internal_info?.invocation_guide).toContain("- 42");
     expect(skillProperties.internal_info?.invocation_guide).toContain("Avoid blind pytest retries.");

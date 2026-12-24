@@ -236,6 +236,7 @@ export function createMockMemoryClient(options: CreateMockMemoryClientOptions = 
       };
     },
 
+    async retrySkillLearning() { return { status: "declined" }; },
     async archiveSkill(skillId) {
       failIfNeeded();
       return { ok: true as const, id: skillId, status: "archived" as const, serverTime: now() };

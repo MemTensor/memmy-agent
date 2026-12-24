@@ -27,6 +27,8 @@ export const MEMORY_WORKER_JOB_TYPES = [
   "skill_crystallization",
   "skill_cluster_assign",
   "skill_batch_evolve",
+  "skill_display",
+  "skill_guide_upgrade",
   "skill_trial_resolve",
   "work_memory_extract",
   "decision_repair",
@@ -88,6 +90,8 @@ export function jobTypeBudgetRoles(jobType: string): MemoryBudgetModelRole[] {
     case "skill_cluster_assign":
     case "skill_trial_resolve":
       return [];
+    case "skill_display":
+    case "skill_guide_upgrade":
     case "episode_title":
     case "trace_summary":
     case "episode_assignment":

@@ -1,6 +1,7 @@
+import { SkillPageTiming } from "./skill-page-timing.js";
 import {PanelLogsOutputSchema,PanelLogDetailOutputSchema,type PanelLogsInput,type PanelLogsOutput,type PanelLogDetailOutput} from "@memmy/local-api-contracts";
 import {PanelStatsOutputSchema,PanelOverviewStatsOutputSchema,type PanelStatsOutput,type PanelOverviewStatsOutput} from "@memmy/local-api-contracts";
-import { PanelBrowseClient } from "./panel-browse-client.js";
+import { PanelBrowseClient, type SkillBrowseEvents } from "./panel-browse-client.js";
 import { PanelBrowseOutputSchema } from "@memmy/local-api-contracts";
 import { PanelTaskSummariesOutputSchema, type PanelTaskSummariesOutput } from "@memmy/local-api-contracts";
 import {
@@ -11,6 +12,7 @@ import {
   AddMemoryInputSchema,
   AddMemoryOutputSchema,
   DeleteMemoryOutputSchema,
+  SkillLearningOutputSchema, type SkillLearningInput, type SkillLearningOutput,
   SkillArchiveStateOutputSchema,
   DeletePanelTaskOutputSchema,
   GetMemoryOutputSchema,
@@ -86,6 +88,7 @@ export const MEMORY_RUNTIME_ENDPOINTS = [
   "PATCH /api/v1/evidence/skills/:id",
   "POST /api/v1/memory/processing/status",
   "POST /api/v1/memory/:id/processing/retry",
+  "POST /api/v1/skills/learning/retry",
   "GET /api/v1/memory/:id",
   "DELETE /api/v1/memory/:id",
   "GET /api/v1/memory/recalls/:queryId",
@@ -133,6 +136,8 @@ export interface MemoryRuntimeClient {
   getPanelMemory?(id:string, signal?:AbortSignal):Promise<GetMemoryOutput>;
   deleteMemory(id: string): Promise<DeleteMemoryOutput>;
   approveObservedSkill?(id: string): Promise<{ id: string; status: "activated"; serverTime: string }>;
+  manageRecordedSkill?(id: string, action: "archive" | "reactivate" | "delete"): Promise<void>;
+  retrySkillLearning?(input: SkillLearningInput): Promise<SkillLearningOutput>;
   archiveSkill?(id: string): Promise<SkillArchiveState>;
   reactivateSkill?(id: string): Promise<SkillArchiveState>;
   updateObservedSkill?(id: string, input: { body: string; expectedVersion: number }): Promise<{ id: string; status: "activated"; version: number; serverTime: string }>;
@@ -142,7 +147,8 @@ export interface MemoryRuntimeClient {
   listMemoryLogs(input: MemoryApiLogsInput, signal?: AbortSignal): Promise<MemoryApiLogsOutput>;
   getPanelOverview(): Promise<PanelOverviewOutput>;
   getPanelAnalysis(): Promise<PanelAnalysisOutput>;
-  listPanelItems(input: PanelItemsInput, signal?: AbortSignal): Promise<PanelItemsOutput>;
+  countSkills?(input: PanelItemsInput, signal: AbortSignal): Promise<number>;
+  listPanelItems(input: PanelItemsInput, signal?: AbortSignal, events?: SkillBrowseEvents): Promise<PanelItemsOutput>;
   listPanelTaskSummaries?(input: PanelTasksInput, signal?: AbortSignal): Promise<PanelTaskSummariesOutput | PanelTasksOutput>;
   listPanelTasks(input: PanelTasksInput, signal?: AbortSignal): Promise<PanelTasksOutput>;
   deletePanelTask(id: string): Promise<DeletePanelTaskOutput>;
@@ -150,10 +156,16 @@ export interface MemoryRuntimeClient {
 
 export function createHttpMemoryRuntimeClient(config: RuntimeConfig): MemoryRuntimeClient {
   const panelQueue = new PanelRequestQueue(2, true);
-  const browse = new PanelBrowseClient((input, signal) => panelQueue.request(
+  const browse = new PanelBrowseClient((input, signal, trace) => panelQueue.request(
     `browse:${JSON.stringify(input)}`,
-    sharedSignal => requestJson({config,path:"/api/v1/panel/browse",schema:PanelBrowseOutputSchema,body:input,init:{signal:sharedSignal}}),
-    signal
+    (sharedSignal, span) => {
+      const send = (header?: string, received?: (response: Response) => void) => requestJson({
+        config, path: "/api/v1/panel/browse", schema: PanelBrowseOutputSchema, body: input, received,
+        init: { signal: sharedSignal, ...(header && { headers: { "x-memmy-skill-trace": header } }) }
+      });
+      return span ? span.send(input.op, sharedSignal, send) : send();
+    },
+    signal, trace
   ), isUnsupportedPanelRoute);
   const invalidatePanel = () => {
     // Retire old statistics/details before new-generation listeners subscribe.
@@ -169,8 +181,16 @@ export function createHttpMemoryRuntimeClient(config: RuntimeConfig): MemoryRunt
         layer:section as PanelItemsInput["layer"],page:1,
         ...(section === "UserMemory" ? {userSummary:true} : {})
       };
-      await browse.list(section,input,signal);
-      return true;
+      const timing = section === "Skill" ? new SkillPageTiming("prefetch", 0, 1) : undefined;
+      timing?.submit();
+      try {
+        const result = await browse.list(section,input,signal,timing ? { timing, recovering() {}, invalidate() {} } : undefined);
+        timing?.end("completed", result?.page);
+        return true;
+      } catch (error) {
+        timing?.end(signal?.aborted ? "cancelled" : "failed");
+        throw error;
+      }
     },
     listPanelLogs:(input,callerSignal)=>panelQueue.request(`panel:logs:${JSON.stringify(input)}`,signal=>requestJson({config,path:"/api/v1/panel/logs",schema:PanelLogsOutputSchema,body:input,init:{signal}}),callerSignal),
     getPanelLogDetail:(id,callerSignal)=>panelQueue.request(`panel:log:${id}`,signal=>requestJson({config,path:`/api/v1/panel/logs/${id}`,schema:PanelLogDetailOutputSchema,init:{signal}}),callerSignal),
@@ -253,6 +273,22 @@ export function createHttpMemoryRuntimeClient(config: RuntimeConfig): MemoryRunt
       return result;
     },
 
+    async manageRecordedSkill(id, action) {
+      await requestJson({config,path: "/api/v1/panel/recorded-skills/" + encodeURIComponent(id),
+        schema: z.object({ok:z.literal(true)}), body:{action}});
+      if (action === "delete") invalidatePanel();
+    },
+
+    async retrySkillLearning(input) {
+      return requestJson({
+        config,
+        path: "/api/v1/skills/learning/retry",
+        schema: SkillLearningOutputSchema,
+        body: input,
+        init: { signal: AbortSignal.timeout(8000) }
+      });
+    },
+
     async archiveSkill(id) {
       return requestJson({ config, path: `/api/v1/skills/${encodeURIComponent(id)}/archive`,
         schema: SkillArchiveStateOutputSchema, body: {} });
@@ -320,8 +356,17 @@ export function createHttpMemoryRuntimeClient(config: RuntimeConfig): MemoryRunt
       return requestJson({ config, path: "/api/v1/panel/analysis", schema: PanelAnalysisOutputSchema });
     },
 
-    async listPanelItems(input, signal) {
-      const page=await browse.list(input.layer ?? "L1",input,signal);
+    // Totals must not replace the active Skill browse view or cancel a page read.
+    async countSkills(input, signal) {
+      const path = withQuery("/api/v1/panel/items", PanelItemsInputSchema.parse({ ...input, layer: "Skill", page: 1 }));
+      const result = await panelQueue.request(path, shared => requestJson({
+        config, path, schema: PanelItemsOutputSchema, init: { signal: shared }
+      }), signal);
+      return result.total;
+    },
+
+    async listPanelItems(input, signal, events) {
+      const page=await browse.list(input.layer ?? "L1",input,signal,events);
       if(page) return {items:page.items??[],page:page.page,pageSize:page.pageSize,total:page.total,totalPages:page.totalPages,hasNext:page.hasNext,hasPrev:page.hasPrev,serverTime:page.serverTime};
       const path = withQuery("/api/v1/panel/items", PanelItemsInputSchema.parse(input));
       return panelQueue.request(path, (sharedSignal) => requestJson({ config, path, schema: PanelItemsOutputSchema, init: { signal: sharedSignal } }), signal);

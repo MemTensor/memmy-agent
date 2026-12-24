@@ -176,7 +176,7 @@ describe("MemoryService / embedding / processing", () => {
           return repos.runtime.enqueueEmbeddingRetry({ targetKind: "skill", targetId: memory.id,
             vectorField: "vec", sourceText: embeddingTextForMemory(memory), embedRole: "query", now: Date.now() - 1 });
         });
-        await service.runWorkerOnce(10);
+        await service.runWorkerOnce(10, { targetMemoryIds: retries.map(retry => retry.targetId) });
         expect(retries.map(retry => repos.runtime.getEmbeddingRetry(retry.id)?.status)).toEqual([
           "succeeded", "succeeded", "succeeded", "failed"
         ]);

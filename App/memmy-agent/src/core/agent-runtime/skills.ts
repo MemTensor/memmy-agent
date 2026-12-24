@@ -35,6 +35,12 @@ function singleLine(value: unknown, limit: number): string | null {
   return text.length > limit ? `${text.slice(0, limit - 1).trimEnd()}…` : text;
 }
 
+type SkillSnapshot = {
+  entries: SkillEntry[];
+  load: (name: string) => string | null;
+  metadata: (name: string) => Record<string, any> | null;
+};
+
 export class SkillsLoader {
   workspace: string;
   workspaceSkills: string;
@@ -85,7 +91,9 @@ export class SkillsLoader {
     return entries;
   }
 
-  listSkills(filterUnavailable = true): SkillEntry[] {
+  // One synchronous build owns this snapshot. Never put it on the loader:
+  // an invocation or the next prompt must recheck the active index and files.
+  snapshot(): SkillSnapshot {
     const skills = this.skillEntriesFromDir(this.workspaceSkills, "workspace");
     const knownNames = new Set(skills.map((entry) => entry.name));
     if (this.agentsSkills) {
@@ -98,14 +106,37 @@ export class SkillsLoader {
       skills.push(...builtins);
       for (const entry of builtins) knownNames.add(entry.name);
     }
-    if (this.pluginRoots) skills.push(...listPluginSkills(this.pluginRoots.skills, this.pluginRoots.data).filter(entry => !knownNames.has(entry.name)));
-    let filtered = skills.filter((skill) => {
+    const contents = new Map<string, string>();
+    if (this.pluginRoots) {
+      const plugins = listPluginSkills(this.pluginRoots.skills, this.pluginRoots.data, (name, text) => {
+        if (!knownNames.has(name) && !this.disabledSkills.has(name) && !contents.has(name)) contents.set(name, text);
+      });
+      skills.push(...plugins.filter(entry => !knownNames.has(entry.name)));
+    }
+    const entries = skills.filter((skill) => {
       if (skill.source === "builtin" && DEFAULT_DISABLED_BUILTIN_SKILLS.has(skill.name)) return false;
       if (skill.source === "builtin" && isBuiltinComputerHistoryUnavailable(skill.name)) return false;
       return !this.disabledSkills.has(skill.name);
     });
-    if (filterUnavailable) filtered = filtered.filter((skill) => this.checkRequirements(this.getSkillMeta(skill.name)));
-    return filtered.sort((a, b) => a.name.localeCompare(b.name));
+    entries.sort((a, b) => a.name.localeCompare(b.name));
+    const byName = new Map(entries.map(entry => [entry.name, entry]));
+    const load = (name: string) => {
+      const entry = byName.get(name);
+      if (!entry) return null;
+      if (entry.source !== "plugin" && !contents.has(name)) contents.set(name, fs.readFileSync(entry.path, "utf8"));
+      return contents.get(name) ?? null;
+    };
+    const parsed = new Map<string, Record<string, any> | null>();
+    const metadata = (name: string) => {
+      if (!parsed.has(name)) parsed.set(name, this.parseSkillMetadata(load(name)));
+      return parsed.get(name) ?? null;
+    };
+    return { entries, load, metadata };
+  }
+
+  listSkills(filterUnavailable = true, snapshot = this.snapshot()): SkillEntry[] {
+    if (!filterUnavailable) return snapshot.entries;
+    return snapshot.entries.filter(entry => this.checkRequirements(this.parseMemmyMetadata(snapshot.metadata(entry.name)?.metadata)));
   }
 
   loadSkill(name: string): string | null {
@@ -118,24 +149,25 @@ export class SkillsLoader {
     return this.disabledSkills.has(name) || !this.pluginRoots ? null : loadPluginSkill(name, this.pluginRoots.skills, this.pluginRoots.data);
   }
 
-  loadSkillsForContext(skillNames: string[]): string {
+  loadSkillsForContext(skillNames: string[], snapshot?: SkillSnapshot): string {
     const parts: string[] = [];
     for (const name of skillNames) {
-      const markdown = this.loadSkill(name);
+      const markdown = snapshot ? snapshot.load(name) : this.loadSkill(name);
       if (markdown) parts.push(`### Skill: ${name}\n\n${this.stripFrontmatter(markdown)}`);
     }
     return parts.join("\n\n---\n\n");
   }
 
-  buildSkillsSummary(exclude: Set<string> | string[] | null = null): string {
+  buildSkillsSummary(exclude: Set<string> | string[] | null = null, snapshot = this.snapshot()): string {
     const excluded = exclude == null ? new Set<string>() : new Set(exclude);
     const lines: string[] = [];
-    for (const entry of this.listSkills(false)) {
+    for (const entry of snapshot.entries) {
       if (excluded.has(entry.name)) continue;
-      const meta = this.getSkillMeta(entry.name);
+      const fields = snapshot.metadata(entry.name);
+      const meta = this.parseMemmyMetadata(fields?.metadata);
       if (meta.manualOnly) continue;
       const available = this.checkRequirements(meta);
-      const desc = this.getSkillDescription(entry.name);
+      const desc = this.description(entry.name, fields);
       if (available) lines.push(`- **${entry.name}** - ${desc}  \`${entry.path}\``);
       else {
         const missing = this.getMissingRequirements(meta);
@@ -159,7 +191,10 @@ export class SkillsLoader {
   }
 
   getSkillDescription(name: string): string {
-    const meta = this.getSkillMetadata(name);
+    return this.description(name, this.getSkillMetadata(name));
+  }
+
+  private description(name: string, meta: Record<string, any> | null): string {
     return typeof meta?.description === "string" && meta.description ? meta.description : name;
   }
 
@@ -192,10 +227,10 @@ export class SkillsLoader {
     return this.parseMemmyMetadata(rawMeta.metadata);
   }
 
-  getAlwaysSkills(): string[] {
-    return this.listSkills(true)
+  getAlwaysSkills(snapshot = this.snapshot()): string[] {
+    return this.listSkills(true, snapshot)
       .filter((entry) => {
-        const meta = this.getSkillMetadata(entry.name) ?? {};
+        const meta = snapshot.metadata(entry.name) ?? {};
         const memmy = this.parseMemmyMetadata(meta.metadata);
         return !memmy.manualOnly && Boolean(memmy.always || meta.always);
       })
@@ -212,10 +247,11 @@ export class SkillsLoader {
    */
   listUserInvocableSkills(): UserInvocableSkill[] {
     const result: UserInvocableSkill[] = [];
-    for (const entry of this.listSkills(true)) {
+    const snapshot = this.snapshot();
+    for (const entry of this.listSkills(true, snapshot)) {
       if (!INVOCABLE_SKILL_NAME_RE.test(entry.name)) continue;
-      const content = this.loadSkill(entry.name) ?? "";
-      const frontmatter = this.getSkillMetadata(entry.name) ?? {};
+      const content = snapshot.load(entry.name) ?? "";
+      const frontmatter = snapshot.metadata(entry.name) ?? {};
       const memmy = this.parseMemmyMetadata(frontmatter.metadata);
       if (memmy.manualOnly === true || memmy.userInvocable === false || frontmatter["user-invocable"] === false) continue;
       const heading = this.stripFrontmatter(content).match(/^#[ \t]+(.+)$/m)?.[1];
@@ -233,8 +269,8 @@ export class SkillsLoader {
     return result;
   }
 
-  findExplicitSkillNames(text: string): string[] {
-    const available = new Set(this.listSkills(true).map((entry) => entry.name));
+  findExplicitSkillNames(text: string, snapshot = this.snapshot()): string[] {
+    const available = new Set(this.listSkills(true, snapshot).map((entry) => entry.name));
     const matches = new Set<string>();
     for (const match of text.matchAll(/\$([a-z0-9][a-z0-9-]{0,63})(?![a-z0-9-])/gu)) {
       const name = match[1];
@@ -244,7 +280,10 @@ export class SkillsLoader {
   }
 
   getSkillMetadata(name: string): Record<string, any> | null {
-    const content = this.loadSkill(name);
+    return this.parseSkillMetadata(this.loadSkill(name));
+  }
+
+  private parseSkillMetadata(content: string | null): Record<string, any> | null {
     if (!content?.startsWith("---")) return null;
     const match = content.match(SKILL_FRONTMATTER_RE);
     if (!match) return null;

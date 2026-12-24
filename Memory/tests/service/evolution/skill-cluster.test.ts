@@ -166,17 +166,21 @@ describe("MemoryService / evolution / skill cluster", () => {
   });
 
   it.each(["Spreadsheet Transformation", "xlsx_python_transform", undefined])(
-    "uses the localized summary on the card and in the guide when the draft title is %s", async displayTitle => {
+    "keeps the invocation identifier and queues a separate title when the draft title is %s", async displayTitle => {
       const summary = "用 openpyxl 写入合计并保存工作簿。";
       const { service, repos } = await runDirectSkillEpisode({ userId: "skill-title-fallback", rTask: 1,
         config: { ...LEGACY_TEST_CONFIG, language: "zh-CN" }, displayTitle, summary });
       const [card] = service.panelItems({ layer: "Skill" }).items;
-      expect(card?.title).toBe(summary);
-      expect(service.getSkill(card!.id)).toMatchObject({ title: summary, name: "xlsx_python_transform" });
+      expect(card?.title).not.toBe(summary);
+      expect(card?.metadata?.choices).toMatchObject([{ pending: true }]);
+      expect(service.getSkill(card!.id)).toMatchObject({ name: "xlsx_python_transform" });
       const stored = repos.memories.get(card!.id)!;
       expect(stored.info.name).toBe("xlsx_python_transform");
-      expect(stored.memoryValue.split("\n")[0]).toBe(`# ${summary}`);
-      expect(stored.memoryValue).toContain("**When to use**");
+      expect(stored.memoryValue.split("\n")[0]).toBe("**适用场景**");
+      expect(stored.memoryValue).not.toContain(DIRECT_SKILL_JSON.retrieval_blurb);
+      expect(stored.memoryValue).not.toContain(summary);
+      expect(stored.properties.internal_info.skill).toMatchObject({ procedure_json: { retrievalBlurb: DIRECT_SKILL_JSON.retrieval_blurb } });
+      expect(stored.memoryValue).toContain("**适用场景**");
     }
   );
 
@@ -230,7 +234,7 @@ describe("MemoryService / evolution / skill cluster", () => {
     };
     expect(properties.internal_info?.source).toBe(DIRECT_SKILL_SOURCE);
     expect(properties.internal_info?.evidence_anchor_ids).toEqual([complete.episodeId]);
-    expect(skill!.memory_value.split("\n")[0]).toBe(`# ${DIRECT_SKILL_JSON.summary}`);
+    expect(skill!.memory_value.split("\n")[0]).toBe("**When to use**");
     expect(skill!.memory_value).toContain("openpyxl");
     expect(calls.map((item) => item.operation)).toContain("skill.batch_evolve.crystallize");
     expect(calls.map((item) => item.operation)).toContain("skill.batch_evolve.meta");

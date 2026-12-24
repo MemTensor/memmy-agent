@@ -443,6 +443,11 @@ export class PluginEventSessions {
       fs.writeFileSync(path.join(folder, "session.json"), JSON.stringify({ ...session,
         evidenceFiles: { events: "events.jsonl" }
       }, null, 2), { flag: "wx", mode: 0o600 });
+      if (owner === "teach-mode") {
+        writeJsonAtomic(path.join(source, "export-" + randomUUID() + ".json"), {
+          workspace: fs.realpathSync.native(root), scope, target: fs.realpathSync.native(folder)
+        });
+      }
       return { schema: "memmy.teaching-evidence-files/v1", sessionId: session.id,
         state: session.state, availability: session.availability, eventCount: session.eventCount,
         startedAt: session.startedAt, endedAt: session.endedAt, endReason: session.endReason,

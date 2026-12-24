@@ -30,7 +30,7 @@ describe("History Skill panel source", () => {
     const { db, service } = createTestService();
     for (const fixture of fixtures) {
       insertActiveSkillMemoryForTest(db, {
-        id: fixture.id, userId: "local-user", sessionId: "skill-source-session", agentId: fixture.agentId ?? "memmy",
+        id: fixture.id, name: fixture.id, userId: "local-user", sessionId: "skill-source-session", agentId: fixture.agentId ?? "memmy",
         profileId: "default",
       });
       if (!fixture.origin) continue;

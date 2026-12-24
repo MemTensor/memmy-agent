@@ -134,6 +134,7 @@ describe("HttpMemoryClient", () => {
       "/api/v1/models/embedding/infer",
       "/api/v1/memory/add",
       "/api/v1/agent-skills/reconcile",
+      "/api/v1/skills/learning/retry",
       "/api/v1/skills/archive",
       "/api/v1/skills/reactivate",
       "/api/v1/memory/:id",

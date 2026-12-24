@@ -1,3 +1,4 @@
+import { skillCount, skillMembers, skillPage } from "./skill-panel.js";
 import { ensurePanelCache, panelAnalysisLogs, panelMemoryStats, panelVisibleMemoryIds } from "../../storage/panel-cache.js";
 import type { MemoryRow } from "../../types.js";
 import { effectiveEpisodeMemoryIds } from "../../storage/memory-relations.js";
@@ -421,7 +422,7 @@ export class PanelReadModel {
       counts: {
         memories: memories.filter((memory) => memory.memoryLayer === "L1").length,
         userMemories: this.deps.repos.userMemories.countForPanel({ userId }),
-        skills: memories.filter((memory) => memory.memoryLayer === "Skill").length,
+        skills: skillCount(this.deps.repos.db, input),
         experiences: memories.filter((memory) => memory.memoryLayer === "L2").length,
         worldModels: memories.filter((memory) => memory.memoryLayer === "L3").length
       },
@@ -507,6 +508,16 @@ export class PanelReadModel {
     serverTime: string;
   } {
     const pageSize = normalizePanelItemsLimit(input.limit);
+    if (input.layer === "Skill") {
+      const ids = skillMembers(this.deps.repos.db,input);
+      const total = ids.length, totalPages = Math.max(1, Math.ceil(total/pageSize));
+      const page = Math.min(normalizePageNumber(input.page), totalPages);
+      const offset = normalizeOffsetCursor(input.cursor) ?? (page - 1) * pageSize;
+      const items = skillPage(this.deps.repos.db,ids.slice(offset,offset+pageSize),input);
+      return { items, page, pageSize, total, totalPages, hasNext: page < totalPages, hasPrev: page > 1,
+        etag: JSON.stringify(items.map(item => [item.id,item.version])), serverTime: this.now(),
+        nextCursor: offset + items.length < total ? String(offset + items.length) : undefined };
+    }
     if (input.layer === "UserMemory") {
       const userId = input.userId ?? input.namespace?.userId;
       const requestedPage = normalizePageNumber(input.page);
@@ -644,6 +655,7 @@ export class PanelReadModel {
   }
 
   panelMembers(input: Parameters<PanelReadModel["panelItems"]>[0] & {section?: "items" | "tasks"}): string[] {
+    if (input.layer === "Skill") return skillMembers(this.deps.repos.db,input);
     if (input.section === "tasks") return this.deps.repos.runtime.panelEpisodeIds(input.namespace?.userId, input.q, input.sourceAgent);
     if (input.layer === "UserMemory") {
       const userId = input.namespace?.userId ?? input.userId;
@@ -662,7 +674,8 @@ export class PanelReadModel {
         const item = userMemoryPanelItem(memory); return {...item, metadata: {...item.metadata, fullContentAvailable:true}};
       })};
     }
-    const visible = panelVisibleMemoryIds(this.deps.repos.db, ids, input.layer === "Skill");
+    if (input.layer === "Skill") return {items: skillPage(this.deps.repos.db,ids,input)};
+    const visible = panelVisibleMemoryIds(this.deps.repos.db, ids);
     return {items: this.displayItems(this.deps.repos.memories.getManyForPanel(ids.filter(id=>visible.has(id))),!input.namespace?.userId)};
   }
 
@@ -740,24 +753,41 @@ export class PanelReadModel {
       toolCallCount: previews.get(episode.id)?.toolCallCount ?? 0 }));
   }
 
-  private requireTask(id: string, input: RequestEnvelope) {
+  private requireTask(id: string, owner?: string) {
     const episode = this.deps.repos.runtime.getEpisode(id);
-    if (!episode || (input.namespace?.userId && episode.userId !== input.namespace.userId)) throw new MemoryServiceError("not_found", "Task is unavailable");
+    if (!episode || (owner && episode.userId !== owner)) throw new MemoryServiceError("not_found", "Task is unavailable");
     return episode;
   }
 
+  /** Skill drill-down needs the same conversation as the task drawer, one task at a time. */
+  skillTaskConversation(id: string, owner: string, offset: number) {
+    const episode = this.requireTask(id, owner);
+    const limit = 20;
+    const rows = this.deps.repos.runtime.visibleTaskTurns(episode, offset, limit + 1);
+    return {
+      task: {
+        id,
+        episode: this.deps.episodeRef(episode, false),
+        memoryIds: [],
+        updatedAt: episode.updatedAt,
+        turns: rows.slice(0, limit).map(this.deps.rawTurnSummary)
+      },
+      nextOffset: rows.length > limit ? offset + limit : undefined
+    };
+  }
+
   panelTaskCheck(id: string, input: RequestEnvelope) {
-    this.requireTask(id, input);
+    this.requireTask(id, input.namespace?.userId);
     return { latestTurnId: new PanelTaskReader(this.deps.repos.db,!input.namespace?.userId).latest(id)?.id, serverTime: this.now() };
   }
 
   panelTaskDetail(id: string, input: RequestEnvelope & { cursor?: string }) {
-    const episode = this.requireTask(id, input);
+    const episode = this.requireTask(id, input.namespace?.userId);
     return { task: this.taskSummaries([episode],input)[0]!, ...new PanelTaskReader(this.deps.repos.db,!input.namespace?.userId).turns(id, input.cursor), serverTime: this.now() };
   }
 
   panelTaskField(id: string, turnId: string, field: PanelTurnField, input: RequestEnvelope & { offset?: number; revision?: string; toolId?:string }) {
-    this.requireTask(id, input);
+    this.requireTask(id, input.namespace?.userId);
     return { ...new PanelTaskReader(this.deps.repos.db,!input.namespace?.userId).field(id, turnId, field, input.offset, input.revision, input.toolId), serverTime: this.now() };
   }
 
