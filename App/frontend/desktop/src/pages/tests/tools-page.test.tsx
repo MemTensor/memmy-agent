@@ -1,7 +1,7 @@
 /** Tools page tests. */
 import { renderToString } from "react-dom/server";
 import { describe, expect, it, vi } from "vitest";
-import type { ChannelsClient } from "../../api/channels-client.js";
+import type { ChannelsClient } from "../channels/api/channels-client.js";
 import type { IntegrationsClient } from "../../api/integrations-client.js";
 import { AppProviders } from "../../app/providers.js";
 import type { IntegrationConnection } from "../../integrations/connection-state.js";
@@ -76,7 +76,7 @@ describe("ToolsPageView", () => {
     const channelsHtml = renderView(initialToolsState, { section: "channels" });
     const catalog = getAllIntegrationMeta();
 
-    expect(catalog.filter((item) => item.isChannel)).toHaveLength(6);
+    expect(catalog.filter((item) => item.isChannel)).toHaveLength(7);
     expect(catalog.filter((item) => !item.isChannel)).toHaveLength(117);
     expect(html).not.toContain("Telegram");
     expect(html).not.toContain("WeChat");
@@ -205,7 +205,7 @@ describe("ToolsPageView", () => {
     const html = renderView(state);
 
     expect(html).toContain("Connect WeChat");
-    expect(html).toContain("Scan with WeChat to connect this message channel.");
+    expect(html).toContain("Scan the QR code with WeChat on your phone and confirm there. Memmy checks the connection automatically.");
     expect(html).not.toContain("This channel connection is coming soon; awaiting backend");
     expect(html).not.toContain("open a browser window");
   });
@@ -251,7 +251,6 @@ function renderView(
             connectionFilter={options.connectionFilter}
             marketplace={<div>Plugin catalog fixture</div>}
             onSearchChange={() => undefined}
-            onCategoryChange={() => undefined}
             onOpenIntegration={() => undefined}
             onModalClose={() => undefined}
             onConnectionsChanged={() => undefined}

@@ -156,6 +156,21 @@ describe("HomePage slash menu actions", () => {
     expect(app.state.agent.blankDraftActive).toBe(true);
   });
 
+  it("omits scheduled tasks and opens tools after New task without losing the draft", async () => {
+    const buttons = [...document.querySelectorAll<HTMLButtonElement>(".app-frame-nav-button")];
+    const labels = buttons.map(button => button.textContent);
+    expect(labels).not.toContain("定时任务");
+    expect(labels.slice(0, 2)).toEqual(["新任务", "连接与工具"]);
+    const tools = buttons[1]!;
+    setDraft("当前会话草稿");
+    await act(async () => tools.click());
+    expect(app.state.navigation.currentPath).toBe("/tools");
+    expect(app.state.agent.currentChatId).toBe(CHAT_ID);
+    expect(app.state.agent.composerDraftsByScope[CHAT_ID]).toBe("当前会话草稿");
+    expect(tools.classList.contains("app-frame-nav-button--active")).toBe(true);
+    expect(runtime.connection.submitMessage).not.toHaveBeenCalled();
+  });
+
   it("lists one flat menu for a bare slash", () => {
     setDraft("/");
 

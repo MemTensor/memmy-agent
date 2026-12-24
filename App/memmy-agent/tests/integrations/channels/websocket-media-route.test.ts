@@ -4,7 +4,7 @@ import os from "node:os";
 import path from "node:path";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { MessageBus } from "../../../src/core/runtime-messages/index.js";
-import { WebSocketChannel, b64urlDecode, b64urlEncode, normalizeConfigPath } from "../../../src/integrations/channels/websocket.js";
+import { WebSocketChannel, b64urlDecode, b64urlEncode, normalizeConfigPath } from "../../../src/integrations/channels/providers/websocket/channel.js";
 import { Session, SessionManager } from "../../../src/core/session/manager.js";
 
 const PNG_BYTES = Buffer.from([

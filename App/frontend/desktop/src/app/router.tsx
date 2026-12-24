@@ -86,6 +86,7 @@ const CreditsMemoryPausedPage = lazy(() => import("../pages/credits-error-previe
 const CreditsKnowledgeLimitPage = lazy(() => import("../pages/credits-error-previews.js").then(({ CreditsKnowledgeLimitPage }) => ({ default: CreditsKnowledgeLimitPage })));
 const MemoryPage = lazy(() => import("../pages/memory-page.js").then(({ MemoryPage }) => ({ default: MemoryPage })));
 const KnowledgePage = lazy(() => import("../pages/knowledge-page.js").then(({ KnowledgePage }) => ({ default: KnowledgePage })));
+const SchedulesPage = lazy(() => import("../pages/schedules-page.js").then(({ SchedulesPage }) => ({ default: SchedulesPage })));
 const CollabPage = lazy(() => import("../pages/collab-page.js").then(({ CollabPage }) => ({ default: CollabPage })));
 const SettingsPage = lazy(() => import("../pages/settings-page.js").then(({ SettingsPage }) => ({ default: SettingsPage })));
 const PluginsPage = lazy(() => import("../pages/plugins-page.js").then(({ PluginsPage }) => ({ default: PluginsPage })));
@@ -463,6 +464,8 @@ function renderRoute(path: AppRoutePath, creditsEnabled: boolean) {
       return <ToolsPage />;
     case "/memory":
       return creditErrorScenario() === "memory" ? <CreditsMemoryPausedPage /> : <MemoryPage />;
+    case "/scheduled-tasks":
+      return <SchedulesPage />;
     case "/knowledge":
       return creditErrorScenario() === "knowledge" ? <CreditsKnowledgeLimitPage /> : <KnowledgePage />;
     case "/collab":

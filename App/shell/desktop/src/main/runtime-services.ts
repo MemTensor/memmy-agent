@@ -7,6 +7,7 @@ import { bindComputerUseOnboardingIpc, type ComputerUseOnboarding } from './comp
 import { mutateRuntimeConfig } from "@memmy/migrations";
 import type { EmbeddedExecutorEventSink } from './embedded-browser-driver.js';
 import { resolveMemoryConnection, sameHttpOrigin } from "@memmy/local-api-contracts";
+import { PERSONAL_TOOLS_READY, PERSONAL_TOOLS_SYNC, PERSONAL_TOOLS_APPLIED, type PersonalToolConfig } from "@memmy/local-api-contracts";
 import { BROWSER_PROFILE_CLEAR_REQUEST, BROWSER_ACCESS_RESULT, BROWSER_DOWNLOAD_RESULT, BROWSER_CAPABILITY_RESULT, EMBEDDED_BROWSER_EVENT, EMBEDDED_BROWSER_RESULT, NATIVE_APP_ACCESS_RESULT,
   isBrowserAccessRequest, isBrowserDownloadRequest, isBrowserCapabilityRequest, isBrowserProfileClearResult, isComputerUseSurfaceAction, isComputerUseSurfaceMessage, isNativeAppAccessRequest, type AgentGatewayStartupIssue,
   type BrowserCapabilityRequest,
@@ -71,6 +72,7 @@ export interface ManagedRuntimeServices {
   isAgentGatewayExternal(): boolean;
   /** Starts browser preparation once, independently of the first window. */
   startBrowserPreparation(): PackagedBrowserPreparation | null;
+  syncPersonalTools(): Promise<void>;
   restartMemory(): Promise<void>;
   sendComputerUseSurfaceAction(action: ComputerUseSurfaceAction): boolean;
   clearBrowserData(): Promise<void>;
@@ -87,6 +89,7 @@ export interface StartPackagedRuntimeServicesOptions {
 }
 
 export interface StartManagedRuntimeServicesOptions extends StartPackagedRuntimeServicesOptions {
+  readPersonalTools?: () => PersonalToolConfig[];
   onMemoryStartup?: (state: DesktopMemoryStartupState) => void;
   /** Privacy-safe progress for startup diagnostics; never contains runtime paths or config values. */
   onStartupStage?: (stage: "migration-start" | "migration-ready" | "config-ready" | "data-ready" | "skills-ready" | "gateway-start" | "gateway-recovery" | "gateway-settled", elapsedMs: number) => void;
@@ -351,6 +354,7 @@ export async function startManagedRuntimeServices(
       agentGateway,
       agentGatewayReady: gatewaySupervisor.ready,
       startAgentGateway,
+      syncPersonalTools: () => gatewaySupervisor.syncPersonalTools(),
       isAgentGatewayExternal: () => gatewaySupervisor.ownership === "external",
       startBrowserPreparation,
       async restartMemory() {
@@ -1026,6 +1030,26 @@ export async function ensureMemoryService(
   );
 }
 
+// Windows can retain an old run-as-node child even after current.json has
+// advanced. Reconstruct only the immutable entry created by runtime-installer.
+function survivingWindowsMemoryEntry(
+  serviceHome: string,
+  installedVersion: string,
+  installed: ConfigRecord,
+  running: ConfigRecord
+): string | undefined {
+  const version = parseMemoryVersion(running.serviceVersion);
+  const target = installed.target;
+  if (!version || (target !== "windows-x64" && target !== "windows-arm64")) return undefined;
+  const build = running.buildId;
+  if (build !== undefined && (typeof build !== "string" || !/^[a-f0-9]{64}$/.test(build))) return undefined;
+  const difference = compareVersionSegments(version, installedVersion);
+  if (difference > 0) return undefined;
+  if (difference === 0 && (build === installed.buildId
+    || typeof installed.buildId !== "string" || !/^[a-f0-9]{64}$/.test(installed.buildId))) return undefined;
+  return join(serviceHome, "runtime", version, target, build ?? "", "dist/src/server/index.js");
+}
+
 /** Replace a Desktop-owned runtime when its version or build changes, after migrations finish. */
 async function stopOlderBundledMemoryRuntime(
   runtimeConfig: PackagedRuntimeConfig,
@@ -1054,9 +1078,14 @@ async function stopOlderBundledMemoryRuntime(
   const difference = compareVersionSegments(bundledVersion, installedVersion);
   const changedBuild = typeof bundled.buildId === "string" && /^[a-f0-9]{64}$/.test(bundled.buildId)
     && bundled.buildId !== installed.buildId;
-  if (difference < 0 || (difference === 0 && !changedBuild)
+  const survivor = (options.platform ?? process.platform) === "win32"
+    ? survivingWindowsMemoryEntry(serviceHome, installedVersion, installed, running)
+    : undefined;
+  if (difference < 0 || (difference === 0 && !changedBuild && !survivor)
     || (typeof bundled.schemaVersion === "number" && typeof installed.schemaVersion === "number"
       && bundled.schemaVersion < installed.schemaVersion)
+    || (survivor && typeof bundled.schemaVersion === "number" && typeof running.supportedSchemaVersion === "number"
+      && bundled.schemaVersion < running.supportedSchemaVersion)
     || bundled.protocolVersion !== SUPPORTED_MEMORY_PROTOCOL_VERSION
     || installed.protocolVersion !== SUPPORTED_MEMORY_PROTOCOL_VERSION) return false;
 
@@ -1073,28 +1102,38 @@ async function stopOlderBundledMemoryRuntime(
     || typeof running.configPath !== "string" || resolve(running.configPath) !== resolve(runtimeConfig.configPath)
     || typeof running.sqlitePath !== "string" || resolve(running.sqlitePath) !== resolve(runtimeConfig.memoryDatabasePath)
     || running.endpoint !== runtimeConfig.memoryBaseUrl
-    || running.serviceVersion !== installed.version
+    || (!survivor && running.serviceVersion !== installed.version)
     || running.protocolVersion !== SUPPORTED_MEMORY_PROTOCOL_VERSION
-    || !isPackagedMemoryServiceProcess(lock.pid, installed.entrypoint, serviceHome, options.runtimeExecutable)) return false;
+    || !isPackagedMemoryServiceProcess(lock.pid, survivor ?? installed.entrypoint, serviceHome, options.runtimeExecutable)) return false;
 
   const healthUrl = `${runtimeConfig.memoryBaseUrl}/api/v1/health`;
   const healthHeaders = {};
+  let health: unknown;
   try {
     const response = await fetch(healthUrl, { headers: healthHeaders, cache: "no-store", signal: AbortSignal.timeout(HTTP_TIMEOUT_MS) });
-    const health: unknown = await response.json();
-    if (!response.ok || !isRecord(health) || health.ok !== true
-      || health.protocolVersion !== SUPPORTED_MEMORY_PROTOCOL_VERSION
-      || health.serviceVersion !== installed.version) return false;
+    if (response.ok) health = await response.json();
   } catch {
+    // A transient failure cannot establish who is listening on this port.
+  }
+  if (!isRecord(health) || health.ok !== true || health.protocolVersion !== SUPPORTED_MEMORY_PROTOCOL_VERSION
+    || health.serviceVersion !== running.serviceVersion || (survivor && health.buildId !== running.buildId)) {
+    if (survivor) throw new Error("Memory endpoint ownership changed while checking the previous Windows runtime");
     return false;
   }
   if (shouldStop?.()) return false;
-  await stopPreviouslyRegisteredMemoryService(options.offlineMemoryRuntimeDirectory, runtimeConfig, options);
+  if (survivor) {
+    // The registered launcher now points elsewhere. Only ask the verified live
+    // service to release its database via the authenticated shutdown endpoint.
+    console.warn(`Replacing previous Windows Memory service (pid ${lock.pid}, version ${running.serviceVersion})`);
+  } else {
+    await stopPreviouslyRegisteredMemoryService(options.offlineMemoryRuntimeDirectory, runtimeConfig, options);
+  }
   const remainingLock = readLiveMemoryServerLock(runtimeConfig.memoryDatabasePath);
-  if (remainingLock && remainingLock.pid !== lock.pid) {
+  if (remainingLock && (remainingLock.pid !== lock.pid || remainingLock.startedAt !== lock.startedAt)) {
     throw new Error("Memory database ownership changed during bundled runtime upgrade");
   }
-  const probe = await probeMemoryService(healthUrl, healthHeaders);
+  // The survivor was just verified above. Only the CLI stop can change the endpoint here.
+  const probe = survivor ? "ready" : await probeMemoryService(healthUrl, healthHeaders);
   if (probe === "ready" && remainingLock?.pid === lock.pid) {
     await requestMemoryServiceShutdown({ baseUrl: runtimeConfig.memoryBaseUrl, token: runtimeConfig.memoryToken });
   } else if (probe !== "unreachable") {
@@ -1753,6 +1792,40 @@ export class AgentGatewaySupervisor {
     this.resolveReadyWaiters();
   }
 
+  /** Keep credentials on the owned child IPC channel, never in renderer or gateway HTTP responses. */
+  async syncPersonalTools(): Promise<void> {
+    const child = this.ownedChild;
+    if (this.stopping || !child?.process.connected) return;
+    const requestId = randomUUID();
+    let tools: PersonalToolConfig[] = [];
+    try {
+      tools = this.options.readPersonalTools?.() ?? [];
+    } catch {
+      console.warn("Personal tool config unavailable, clearing Agent tools");
+    }
+    await new Promise<void>(resolve => {
+      const finish = () => {
+        clearTimeout(timer);
+        child.process.off("message", receive);
+        child.process.off("exit", finish);
+        resolve();
+      };
+      const receive = (message: unknown) => {
+        if (message && typeof message === "object" && "type" in message && message.type === PERSONAL_TOOLS_APPLIED
+          && "requestId" in message && message.requestId === requestId) finish();
+      };
+      const timer = setTimeout(() => {
+        console.warn("Personal tool update was not acknowledged by the Agent");
+        finish();
+      }, 8_000);
+      child.process.on("message", receive);
+      child.process.once("exit", finish);
+      try {
+        child.process.send({ type: PERSONAL_TOOLS_SYNC, requestId, tools }, error => { if (error) finish(); });
+      } catch { finish(); }
+    });
+  }
+
   sendSurfaceAction(action: ComputerUseSurfaceAction): boolean {
     if (this.stopping || !isComputerUseSurfaceAction(action)) return false;
     const child = this.ownedChild;
@@ -1952,6 +2025,10 @@ export class AgentGatewaySupervisor {
         || this.ownedChild !== child
         || this.childGeneration !== generation
         || this.pendingRestartNotice?.childGeneration === generation) {
+        return;
+      }
+      if (message && typeof message === "object" && "type" in message && message.type === PERSONAL_TOOLS_READY) {
+        void this.syncPersonalTools();
         return;
       }
       if (isComputerUseSurfaceMessage(message)) {
@@ -2575,8 +2652,13 @@ export function matchesMemoryServiceCommandLine(
   exactEntryOnly = false
 ): boolean {
   const command = normalizeProcessPath(commandLine);
-  if (command.includes(normalizeProcessPath(resolve(memoryEntry)))) return true;
-  if (exactEntryOnly) return false;
+  const entry = normalizeProcessPath(resolve(memoryEntry));
+  if (exactEntryOnly) {
+    // A path prefix such as index.js.bak is not the server we intend to stop.
+    const padded = ` ${command} `;
+    return padded.includes(` ${entry} `) || padded.includes(` "${entry}" `);
+  }
+  if (command.includes(entry)) return true;
   const entryIndex = command.indexOf(MEMORY_SERVER_ENTRY_SUFFIX);
   const installedRoot = `${normalizeProcessPath(resolve(serviceHome, "runtime"))}/`;
   if (entryIndex > 0 && command.lastIndexOf(installedRoot, entryIndex) >= 0) return true;

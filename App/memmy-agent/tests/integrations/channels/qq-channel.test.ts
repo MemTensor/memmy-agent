@@ -5,7 +5,7 @@ import { pathToFileURL } from "node:url";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { OutboundMessage } from "../../../src/core/runtime-messages/events.js";
 import { MessageBus } from "../../../src/core/runtime-messages/queue.js";
-import { QQChannel, QQConfig } from "../../../src/integrations/channels/qq.js";
+import { QQChannel, QQConfig } from "../../../src/integrations/channels/providers/qq/channel.js";
 
 const qqSdkMock = vi.hoisted(() => {
   const api = {

@@ -4,6 +4,7 @@ import Fastify, { type FastifyInstance, type FastifyReply, type FastifyRequest }
 import { randomUUID } from "node:crypto";
 import { KnowledgeError, ManagedKnowledgeClient, parseEvidence, type ManagedKnowledgeOptions } from "@memmy/knowledge";
 import { registerKnowledgeRoutes } from "@memmy/knowledge/routes";
+import { RETRIEVAL_BUDGET_HEADER } from "../../../utils/retrieval-budget.js";
 import type { PermissionManager } from "../../../permission/index.js";
 import type { BackendServices } from "../../../services/index.js";
 import type { CollabService } from "../../../services/collab-service.js";
@@ -22,6 +23,7 @@ import { registerAsrRoutes } from "./routes/asr.js";
 import { registerByokTokenUsageRoutes } from "./routes/byok-token-usage.js";
 import { registerChannelRoutes } from "./routes/channels.js";
 import { registerComposioMcpRoutes } from "./routes/composio-mcp.js";
+import { registerPersonalToolRoutes } from "./routes/personal-tools.js";
 import { registerIntegrationRoutes } from "./routes/integrations.js";
 import { registerLocalDataRoutes } from "./routes/local-data.js";
 import { registerOnboardingInsightRoutes } from "./routes/onboarding-insight.js";
@@ -33,7 +35,7 @@ const DEFAULT_HEARTBEAT_INTERVAL_MS = 15_000;
 const LOCAL_API_SERVICE_NAME = "memmy-local-api";
 const RUNTIME_TOKEN_HEADER = "x-memmy-local-token";
 const CORS_ALLOWED_METHODS = "GET,POST,PUT,PATCH,DELETE,OPTIONS";
-const CORS_ALLOWED_HEADERS = `content-type,${RUNTIME_TOKEN_HEADER},x-memmy-time-zone`;
+const CORS_ALLOWED_HEADERS = `content-type,${RUNTIME_TOKEN_HEADER},x-memmy-time-zone,${RETRIEVAL_BUDGET_HEADER}`;
 const DEFAULT_ALLOWED_LOCAL_HOSTS = new Set(["127.0.0.1", "localhost", "::1", "[::1]"]);
 const OPAQUE_ORIGIN = "null";
 const FILE_ORIGIN = "file://";
@@ -64,6 +66,7 @@ export interface CreateLocalApiServerOptions {
   heartbeatIntervalMs?: number;
   allowedOrigins?: readonly string[];
   pluginCapabilitiesChanged?: () => Promise<void>;
+  personalToolsChanged?: () => Promise<void>;
 }
 
 interface EventsQuerystring {
@@ -151,6 +154,7 @@ export function createLocalApiServer(options: CreateLocalApiServerOptions): Fast
   });
   registerAppConfigRoutes(app, {
     appConfig: options.services.appConfig,
+    refreshAgentTools: options.personalToolsChanged,
     authenticateRuntimeToken
   });
   registerAccountRoutes(app, {
@@ -163,6 +167,7 @@ export function createLocalApiServer(options: CreateLocalApiServerOptions): Fast
     tokenQuota: options.services.tokenQuota,
     authenticateRuntimeToken
   });
+  registerPersonalToolRoutes(app, options.services.personalTools, authenticateRuntimeToken, options.personalToolsChanged);
   registerIntegrationRoutes(app, {
     integrations: options.services.integrations,
     authenticateRuntimeToken

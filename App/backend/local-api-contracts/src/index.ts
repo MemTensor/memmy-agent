@@ -26,6 +26,7 @@ export * from "./memory-l3-world-model.js";
 export * from "./endpoints.js";
 export * from "./cloud-service.js";
 export * from "./credits.js";
+export * from "./scheduled-tasks.js";
 export * from "./desktop-content.js";
 export * from "./desktop-runtime-manifest.js";
 export * from "./plugin.js";
@@ -745,7 +746,7 @@ export const AppBootstrapResponseSchema = z.object({
     tokenUsage: TokenUsageDtoSchema,
     health: z.object({
         localApi: z.literal("ok"),
-        memory: HealthStatusSchema,
+        memory: HealthStatusSchema.or(z.literal("checking")),
         cloud: HealthStatusSchema
     }),
     // Legal.
@@ -1693,11 +1694,11 @@ export const IntegrationToolResultSchema = z
 export type IntegrationToolResult = z.infer<typeof IntegrationToolResultSchema>;
 
 /** Schema for channel provider. */
-export const ChannelProviderSchema = z.enum(["telegram", "discord", "imessage", "wechat", "feishu", "dingtalk"]);
+export const ChannelProviderSchema = z.enum(["telegram", "discord", "imessage", "wechat", "feishu", "dingtalk", "wecom"]);
 export type ChannelProvider = z.infer<typeof ChannelProviderSchema>;
 
 /** Schema for channel runtime. */
-export const ChannelRuntimeSchema = z.enum(["telegram", "discord", "imessage", "weixin", "feishu", "dingtalk"]);
+export const ChannelRuntimeSchema = z.enum(["telegram", "discord", "imessage", "weixin", "feishu", "dingtalk", "wecom"]);
 export type ChannelRuntime = z.infer<typeof ChannelRuntimeSchema>;
 
 /** Schema for channel auth kind. */
@@ -1768,6 +1769,8 @@ export type ChannelConnectionsResponse = z.infer<typeof ChannelConnectionsRespon
 
 /** Schema for connect channel input. */
 export const ConnectChannelInputSchema = z.object({
+  botId: z.string().min(1).optional(),
+  secret: z.string().min(1).optional(),
   appId: z.string().min(1).optional(),
   appSecret: z.string().min(1).optional(),
   clientId: z.string().min(1).optional(),
@@ -1780,6 +1783,7 @@ export type ConnectChannelInput = z.infer<typeof ConnectChannelInputSchema>;
 export const ConnectChannelResponseSchema = z.object({
   status: ChannelStatusSchema,
   connectionId: z.string().min(1),
+  expiresAt: z.string().datetime().optional(),
   qrCodeDataUrl: z.string().min(1).optional(),
   pollToken: z.string().min(1).optional()
 });
@@ -1945,3 +1949,6 @@ export type MemoryAgentSourceList = z.infer<typeof MemoryAgentSourceListSchema>;
 export function agentSourceScanExecutionKey(scan: { jobId: string; attemptId?: string }): string {
     return scan.attemptId ? JSON.stringify([scan.jobId, scan.attemptId]) : scan.jobId;
 }
+
+export * from "./office-integrations.js";
+export * from "./personal-tools.js";

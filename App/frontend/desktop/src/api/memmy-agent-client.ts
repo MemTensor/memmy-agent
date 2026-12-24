@@ -7,6 +7,7 @@ import { isAgentCreditsError, requestCreditsExhaustedPrompt } from "../app/credi
  * bearer tokens and a WebSocket protocol owned by memmy-agent.
  */
 import { z } from "zod";
+import { ScheduledTaskListSchema, type ScheduledTaskSnapshot, type ScheduledTaskMutation } from "@memmy/local-api-contracts";
 import {
   ApplicationIconSchema,
   ComputerHistorySnapshotSchema,
@@ -59,6 +60,18 @@ export type AgentGoalControlResult = {
   requestId: string;
   warning?: "turn_cancel_failed";
 };
+
+const AgentSubagentTaskSchema = z.object({
+  taskId: z.string(), parentTurnId: z.string().nullable(), label: z.string(),
+  state: z.enum(["running", "complete", "failed", "cancelled", "interrupted"]),
+  startedAt: z.string(), updatedAt: z.string(),
+  pendingResult: z.boolean().optional(), resultTurnId: z.string().nullable().optional(),
+});
+export type AgentSubagentTask = z.infer<typeof AgentSubagentTaskSchema>;
+export function parseSubagentTasks(value: unknown): AgentSubagentTask[] | null {
+  const result = z.array(AgentSubagentTaskSchema).safeParse(value);
+  return result.success ? result.data : null;
+}
 
 export type AgentTaskPlanItemStatus = "pending" | "in_progress" | "completed" | "blocked";
 export type AgentTaskPlanStatus = "active" | "completed" | "blocked";
@@ -812,6 +825,7 @@ export type MemmyAgentWsEvent = {
   edits?: unknown;
   goal_state?: AgentGoalState;
   task_plan_state?: AgentTaskPlanState;
+  subagent_tasks?: AgentSubagentTask[];
   goal_id?: string;
   goal_outcome?: AgentGoalStatus;
   compaction_id?: string;
@@ -927,6 +941,8 @@ export interface MemmyAgentClient {
     expectedRevision: string
   ): Promise<WorkspaceEnvironmentState>;
   listSlashCommands(): Promise<MemmyAgentSlashCommand[]>;
+  listScheduledTasks(signal?: AbortSignal): Promise<ScheduledTaskSnapshot>;
+  mutateScheduledTask(input: ScheduledTaskMutation): Promise<ScheduledTaskSnapshot>;
   readSidebarState(): Promise<MemmyAgentSidebarState>;
   writeSidebarState(
     baseUpdatedAt: string | null,
@@ -1542,6 +1558,14 @@ class HttpMemmyAgentClient implements MemmyAgentClient {
       WorkspaceEnvironmentStateSchema,
       { method: "POST", body: { branch, expected_revision: expectedRevision, create: true } }
     );
+  }
+
+  async listScheduledTasks(signal?: AbortSignal): Promise<ScheduledTaskSnapshot> {
+    return this.request("/api/webui/scheduled-tasks", ScheduledTaskListSchema, { signal });
+  }
+
+  async mutateScheduledTask(input: ScheduledTaskMutation): Promise<ScheduledTaskSnapshot> {
+    return this.request("/api/webui/scheduled-tasks", ScheduledTaskListSchema, { method: "POST", body: input });
   }
 
   async listSlashCommands(): Promise<MemmyAgentSlashCommand[]> {

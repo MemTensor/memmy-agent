@@ -63,6 +63,25 @@ afterEach(() => {
 });
 
 describe("GUI transcript synchronization", () => {
+  it("skips empty progress from credit settlement but keeps structured activity", () => {
+    const { mirror } = fixture();
+    const turn = mirror.turn("wecom:chat", "turn-1", { kind: "im", channel: "wecom" })!;
+    const toolEvents = [{ phase: "end", call_id: "call-1", name: "spawn" }];
+    const agentUi = { task: { title: "Projected task" } };
+
+    mirror.progress(turn, "", { creditSettlement: { userId: "7", callId: "call-1", accountVersion: 1 } });
+    mirror.progress(turn, "  ", { toolHint: true, toolEvents: [] });
+    mirror.progress(turn, "", { reasoningEnd: true });
+    mirror.progress(turn, "", { toolEvents });
+    mirror.progress(turn, "", { agentUi });
+
+    expect(readTranscriptLines(`websocket:${turn.chatId}`)).toMatchObject([
+      { event: "reasoning_end" },
+      { event: "message", kind: "progress", tool_events: toolEvents },
+      { event: "message", kind: "progress", agent_ui: agentUi },
+    ]);
+  });
+
   it("establishes an allowed IM standalone binding before mirroring user output", () => {
     const { workspace, sessions, mirror } = fixture();
     const session = new Session({ key: "telegram:123" });

@@ -1,0 +1,87 @@
+// @vitest-environment happy-dom
+import { act } from "react";
+import { createRoot, type Root } from "react-dom/client";
+import { afterEach, beforeEach, expect, it, vi } from "vitest";
+import type { EnterpriseScheduleJob } from "@memmy/local-api-contracts";
+import type { AppClients } from "../../api/client-types.js";
+import { ApiClientsContext, AppProviders } from "../../app/providers.js";
+import { SchedulesPage } from "../schedules-page.js";
+
+(globalThis as typeof globalThis & { IS_REACT_ACT_ENVIRONMENT: boolean }).IS_REACT_ACT_ENVIRONMENT = true;
+
+const now = new Date().toISOString();
+const task: EnterpriseScheduleJob = {
+  id: "1", version: 12, name: "汇总", prompt: "汇总当天进展", status: "paused", system: false,
+  instanceId: "memmy", engineId: "memmy", modelMode: "auto", modelPresetId: null, model: null,
+  rule: { kind: "daily", time: "09:00" }, timeZone: "Asia/Shanghai", projectId: null,
+  nextRunAt: null, runningCount: 0, activeFrom: null, activeUntil: null, attachments: [],
+  source: { kind: "desktop", channel: null, actorLabel: null }, createdAt: now, updatedAt: now,
+  delivery: { enabled: false, channel: null, recipientLabel: null },
+};
+const snapshot = (...jobs: EnterpriseScheduleJob[]) => ({
+  jobs, runs: [], capabilities: { imBound: false, imChannel: null, imRecipientLabel: null, imTargets: [] },
+});
+const mutate = vi.fn();
+let root: Root;
+
+beforeEach(async () => {
+  const clients = { memmyAgent: {
+    listScheduledTasks: async () => snapshot(task, { ...task, id: "2", system: true, name: "dream" }),
+    mutateScheduledTask: mutate,
+  } } as unknown as AppClients;
+  root = createRoot(document.body.appendChild(document.createElement("div")));
+  await act(async () => root.render(<AppProviders>
+    <ApiClientsContext.Provider value={{ clients, setClients: () => undefined }}>
+      <SchedulesPage />
+    </ApiClientsContext.Provider>
+  </AppProviders>));
+});
+
+afterEach(() => {
+  act(() => root.unmount());
+  document.body.replaceChildren();
+  mutate.mockReset();
+});
+
+async function click(label: string, scope = ".schedule-page") {
+  const button = [...document.querySelectorAll<HTMLButtonElement>(scope + " button")]
+    .find(element => (element.getAttribute("aria-label") ?? element.textContent) === label);
+  expect(button, label).toBeDefined();
+  await act(async () => button!.click());
+}
+
+it("keeps protected jobs read-only, resumes and pauses, then confirms deletion in the editor", async () => {
+  const rows = document.querySelectorAll(".schedule-job-row");
+  expect(rows[1].textContent).toContain("只读");
+  expect(rows[1].querySelector(".schedule-job-actions")).toBeNull();
+  mutate.mockResolvedValueOnce(snapshot({ ...task, status: "active" }))
+    .mockResolvedValueOnce(snapshot(task)).mockResolvedValueOnce(snapshot());
+  await click("恢复");
+  expect(mutate).toHaveBeenCalledWith({ action: "batch", input: {
+    action: "resume", jobs: [{ id: "1", expectedVersion: 12 }], idempotencyKey: expect.any(String),
+  } });
+  await click("暂停");
+  expect(mutate.mock.lastCall?.[0].input.action).toBe("pause");
+  await act(async () => document.querySelector<HTMLButtonElement>(".schedule-job-row__main")!.click());
+  await click("删除");
+  expect(mutate).toHaveBeenCalledTimes(2);
+  await click("取消", '[role="dialog"]');
+  await click("删除");
+  await click("删除", '[role="dialog"]');
+  expect(mutate.mock.lastCall?.[0].input.action).toBe("delete");
+  expect(document.querySelector(".schedule-empty")).not.toBeNull();
+});
+
+it("creates a job from a translated template and exposes the run filters", async () => {
+  await click("从模板添加");
+  expect(document.querySelector(".schedule-template-modal")?.closest(".app-frame-main")).toBeNull();
+  await act(async () => document.querySelector<HTMLButtonElement>(".schedule-template-card")!.click());
+  expect(document.querySelector<HTMLInputElement>(".schedule-input")?.value).toBe("每日销售简报");
+  mutate.mockResolvedValueOnce(snapshot(task));
+  await click("保存");
+  expect(mutate.mock.lastCall?.[0]).toMatchObject({ action: "save", target: null,
+    definition: { name: "每日销售简报", engineId: "memmy", prompt: expect.any(String) } });
+  await click("运行记录");
+  await click("筛选运行记录");
+  expect(document.querySelector(".schedule-run-filter__button")?.getAttribute("aria-expanded")).toBe("true");
+});

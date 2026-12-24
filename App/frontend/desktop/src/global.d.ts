@@ -116,6 +116,8 @@ declare global {
       exportDiagnosticsReport(): Promise<MemmyDiagnosticsReportExportResult>;
       getLogLevel(): Promise<"error" | "warn" | "info" | "debug">;
       setLogLevel(level: "error" | "warn" | "info" | "debug"): Promise<void>;
+      getLockScreenRemote(): Promise<boolean>;
+      setLockScreenRemote(enabled: boolean): Promise<boolean>;
       getLaunchAtLogin(): Promise<boolean>;
       setLaunchAtLogin(enabled: boolean): Promise<boolean>;
       getMicrophoneAccessStatus(): Promise<MemmyMicrophoneAccessStatus>;

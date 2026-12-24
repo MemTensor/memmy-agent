@@ -3,7 +3,7 @@ import os from 'node:os';
 import path from 'node:path';
 import { afterEach, expect, it } from 'vitest';
 import { MessageBus } from '../../../src/core/runtime-messages/index.js';
-import { WebSocketChannel } from '../../../src/integrations/channels/websocket.js';
+import { WebSocketChannel } from '../../../src/integrations/channels/providers/websocket/channel.js';
 import { nativeAppApprovalStore } from '../../../src/tools/computer-use/native-app-approvals.js';
 
 const originalDataDir = process.env.MEMMY_AGENT_DATA_DIR;

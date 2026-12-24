@@ -1,3 +1,4 @@
+import type { ModelImageRequest } from "./model-request-budget.js";
 import type { BillingTurn } from "./billing-turn.js";
 import { SitModelAttempt } from "./sit-model-attempt.js";
 import { redactBrowserAuthArguments, redactBrowserAuthMetadata } from "../utils/browser-auth-privacy.js";
@@ -296,6 +297,7 @@ export abstract class LLMProvider {
     /** Host task context, consumed only by the account gateway transport. */
     taskType?: "literature-review";
     billingTurn?: BillingTurn;
+    modelImageRequest?: ModelImageRequest;
     billingOperation?: "GENERATE_TITLE" | "SESSION_DAG";
     messages: Record<string, any>[];
     tools?: Record<string, any>[] | null;

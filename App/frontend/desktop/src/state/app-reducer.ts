@@ -41,6 +41,8 @@ export interface AgentSourcesState {
   scanStateSyncRequireVersionAdvance: boolean;
   scanControl?: { control: "start" | "pause" | "resume" | "cancel"; token: string } | null;
   scanUnavailable: AgentSourceScanUnavailable | null;
+  sourcesStatus: "idle" | "pending" | "ready" | "stale";
+  sourcesRevision: number;
   items: AgentSourceView[];
   isLoading: boolean;
   isScanning: boolean;
@@ -124,7 +126,36 @@ const defaultModelConfig: ModelProviderConfig = {
   imageGen: null
 };
 
-/** Creates create initial app state. */
+function emptySourceData() {
+  return {
+    scanUnavailable: null,
+    items: [],
+    sourcesRevision: 0,
+    isLoading: false,
+    isScanning: false,
+    activeScanSourceId: null,
+    error: null,
+    scanProgress: null,
+    cancellingScanJobId: null,
+    lastFinishedScanJobId: null,
+    finishedScanJobIds: [],
+    recentScanCompletions: [],
+    scanStamp: undefined,
+    scanControl: null,
+    scanRequestGeneration: 0,
+    latestScanAttemptStartedAt: undefined
+  };
+}
+
+function resetAccountSources(sources: AgentSourcesState): AgentSourcesState {
+  return {
+    ...sources,
+    ...emptySourceData(),
+    sourcesStatus: "pending",
+    scanStateSyncGeneration: sources.scanStateSyncGeneration + 1
+  };
+}
+
 export function createInitialAppState(windowVisible = true): AppState {
   return {
     startup: {
@@ -152,17 +183,8 @@ export function createInitialAppState(windowVisible = true): AppState {
       scanStateSyncBaseVersion: null,
       scanStateSyncReason: null,
       scanStateSyncRequireVersionAdvance: false,
-      scanUnavailable: null,
-      items: [],
-      isLoading: false,
-      isScanning: false,
-      activeScanSourceId: null,
-      error: null,
-      scanProgress: null,
-      cancellingScanJobId: null,
-      lastFinishedScanJobId: null,
-      finishedScanJobIds: [],
-      recentScanCompletions: [],
+      ...emptySourceData(),
+      sourcesStatus: "idle",
       scanPreferences: defaultScanPreferences
     },
     account: {
@@ -192,7 +214,8 @@ export function appReducer(state: AppState, action: AppAction): AppState {
     case "startup/loading":
       return {
         ...state,
-        startup: { ...state.startup, status: "loading", message: null }
+        startup: { ...state.startup, status: "loading", message: null },
+        agentSources: { ...state.agentSources, sourcesStatus: "pending" }
       };
     case "startup/error":
       return {
@@ -320,20 +343,40 @@ export function appReducer(state: AppState, action: AppAction): AppState {
         ...state,
         agentSources: { ...state.agentSources, isLoading: true, error: state.agentSources.scanStamp?.status === "failed" ? state.agentSources.error : null }
       };
+    case "agentSources/manualAdded":
+    case "agentSources/refreshRequested": {
+      let items = state.agentSources.items;
+      if (action.type === "agentSources/manualAdded") {
+        if (action.generation !== state.agentSources.scanStateSyncGeneration || state.agentSources.scanStateSyncRequired) return state;
+        // A complete read may already have returned this source with fresher statistics.
+        if (!items.some(item => item.sourceId === action.source.sourceId)) items = [...items, action.source];
+      }
+      return { ...state, agentSources: { ...state.agentSources,
+        items,
+        sourcesRevision: state.agentSources.sourcesRevision + 1,
+        sourcesStatus: state.agentSources.sourcesStatus === "pending" ? "pending" : "stale" } };
+    }
     case "agentSources/loaded":
+      if (action.request.generation !== state.agentSources.scanStateSyncGeneration ||
+        action.request.revision !== state.agentSources.sourcesRevision || state.agentSources.scanStateSyncRequired) return state;
       return {
         ...state,
-        agentSources: { ...state.agentSources, items: action.sources, isLoading: false, error: state.agentSources.scanStamp?.status === "failed" ? state.agentSources.error : null }
+        agentSources: { ...state.agentSources, items: action.sources, sourcesStatus: "ready" as const, isLoading: false, error: state.agentSources.scanStamp?.status === "failed" ? state.agentSources.error : null }
       };
-    case "agentSources/refreshed":
-      return {
-        ...state,
-        agentSources: { ...state.agentSources, items: action.sources, isLoading: false, error: state.agentSources.scanStamp?.status === "failed" ? state.agentSources.error : null }
-      };
+    case "agentSources/backgroundScanStatus": {
+      if (state.agentSources.scanStateSyncRequired || action.generation !== state.agentSources.scanStateSyncGeneration) return state;
+      const current = state.agentSources;
+      if (action.requestGeneration !== (current.scanRequestGeneration ?? 0) && !action.status.version) return state;
+      const available = { ...state, agentSources: { ...current, scanUnavailable: action.status.unavailable ?? null } };
+      return action.status.unavailable ? available : appReducer(available, {
+        type: "agentSources/scanStatus", status: action.status, requestGeneration: action.requestGeneration
+      });
+    }
     case "agentSources/scanAvailability":
       return { ...state, agentSources: { ...state.agentSources, scanUnavailable: action.unavailable } };
     case "agentSources/restartStarted":
       return { ...state, agentSources: { ...state.agentSources, memoryServiceRestarting: true,
+        sourcesStatus: state.agentSources.sourcesStatus === "ready" ? "stale" : state.agentSources.sourcesStatus,
         scanStateSyncRequired: true, scanStateSyncGeneration: state.agentSources.scanStateSyncGeneration + 1,
         scanStateSyncBaseGeneration: action.baseGeneration, scanStateSyncBaseVersion: null, scanStateSyncReason: "restart",
         scanStateSyncRequireVersionAdvance: false } };
@@ -362,7 +405,7 @@ export function appReducer(state: AppState, action: AppAction): AppState {
       if (state.agentSources.scanStateSyncReason === "restart" && currentVersion && incomingIsStale) return state;
       const reconciled = incomingIsStale ? state : appReducer(state, { type: "agentSources/scanStatus", status: action.status });
       return { ...reconciled, agentSources: { ...reconciled.agentSources,
-        ...(action.sources ? { items: action.sources, isLoading: false } : {}),
+        ...(action.sources ? { items: action.sources, sourcesStatus: "ready" as const, isLoading: false } : {}),
         // A successful clear invalidates earlier completion feedback. Keep feedback
         // from scans completed at/after this snapshot (including newer SSE updates).
         ...(state.agentSources.scanStateSyncReason === "clear" && state.agentSources.scanStateSyncRequireVersionAdvance && incomingVersion
@@ -532,6 +575,8 @@ export function appReducer(state: AppState, action: AppAction): AppState {
     case "account/updated":
       return {
         ...state,
+        agentSources: action.userId !== undefined && action.userId !== state.account.userId
+          ? resetAccountSources(state.agentSources) : state.agentSources,
         account: {
           userId: action.userId ?? state.account.userId,
           email: action.email ?? state.account.email,
@@ -543,6 +588,7 @@ export function appReducer(state: AppState, action: AppAction): AppState {
     case "account/cleared":
       return {
         ...state,
+        agentSources: resetAccountSources(state.agentSources),
         account: {
           userId: null,
           email: "",

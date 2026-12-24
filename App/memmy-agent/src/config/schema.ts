@@ -125,6 +125,11 @@ export class Base {
   }
 }
 
+export function readChannelSection(channels: Dict | undefined, name: string): Dict | null {
+  const section = channels?.[name] ?? channels?.modelExtra?.[name];
+  return isRecord(section) ? section : null;
+}
+
 export class ChannelsConfig extends Base {
   modelExtra: Dict;
   sendProgress = true;
@@ -137,6 +142,8 @@ export class ChannelsConfig extends Base {
   constructor(init: Dict = {}) {
     super();
     const known = new Set([
+      // Rebuild this derived map from channel fields instead of restoring a stale saved copy.
+      "modelExtra",
       "sendProgress",
       "sendToolHints",
       "showReasoning",
@@ -377,7 +384,7 @@ export class AgentDefaults extends Base {
   temperature = 0.7;
   fallbackModels: FallbackCandidate[] = [];
   maxToolIterations = 200;
-  maxConcurrentSubagents = 1;
+  maxConcurrentSubagents = 5;
   maxToolResultChars = 16_000;
   toolResultCompressionEnabled = false;
   providerRetryMode = "standard";

@@ -275,7 +275,8 @@ func timestamp() -> String { "2026-10-09T00:00:00Z" }
 func nextEventId() -> String { "synthetic-event" }
 func applicationEnvelope(_ app: [String: Any]) -> [String: Any] { app }
 func emit(_ payload: [String: Any], expectedSession: UInt64? = nil) { emitted.append(payload) }
-func axSnapshot(window: AXUIElement, windowKey: String, deduplicate: Bool = false) -> [String: Any]? { nil }
+${production("enum AXSnapshotAttempt", "// A throttled call")}
+func axSnapshot(window: AXUIElement, windowKey: String, eventId: String, deduplicate: Bool = false) -> AXSnapshotAttempt? { nil }
 ${production("func emitEvent(", "func currentWindow(")}
 ${production("func resolveTarget(", "func modifierList(")}
 ${production("let callback:", "// MARK: - Entry point")}
@@ -431,10 +432,11 @@ func weChatRecipients() -> [String: String] { [:] }
 func excludesUnconsentedWeChat(_ app: [String: Any]) -> Bool { false }
 func applicationEnvelope(_ app: [String: Any]) -> [String: Any] { app }
 func emit(_ payload: [String: Any], expectedSession: UInt64? = nil) { emitted.append(payload) }
-func axSnapshot(window: AXUIElement, windowKey: String, deduplicate: Bool = false) -> [String: Any]? {
+${production("enum AXSnapshotAttempt", "// A throttled call")}
+func axSnapshot(window: AXUIElement, windowKey: String, eventId: String, deduplicate: Bool = false) -> AXSnapshotAttempt? {
   snapshotReads += 1; lastTreeKey = windowKey; lastTreeAt = Date()
   if switchAppDuringSnapshot { frontPid = 2 }
-  return ["mode": "fullTree", "text": "SYNTHETIC_TREE"]
+  return .snapshot(["mode": "fullTree", "text": "SYNTHETIC_TREE"])
 }
 typealias Context = (payload: [String: Any], element: AXUIElement?)
 var contexts: [Context] = []
@@ -455,6 +457,8 @@ for flag in ["privateBrowsing", "privateBrowsingUnknown"] {
   let blocked: [String: Any] = ["browser": true, "url": "https://public.example/", flag: true]
   scenario(flag, first: (blocked, a), latest: (normal, a))
   scenario(flag + "DuringRead", first: (normal, a), latest: (blocked, a))
+  let unclassified: [String: Any] = ["url": "https://public.example/", flag: true]
+  scenario(flag + "WithoutBrowserMarker", first: (normal, a), latest: (unclassified, a))
 }
 scenario("samePidOtherWindow", first: (normal, a), latest: (normal, b))
 scenario("navigation", first: (normal, a), latest: (["browser": true, "url": "https://other.example/"], a))
@@ -466,6 +470,7 @@ print(String(data: try JSONSerialization.data(withJSONObject: outcomes), encodin
   for (const flag of ["privateBrowsing", "privateBrowsingUnknown"]) {
     assert.deepEqual(result[flag], { emitted: 0, snapshotReads: 0, baselineCleared: true });
     assert.deepEqual(result[flag + "DuringRead"], { emitted: 0, snapshotReads: 1, baselineCleared: true });
+    assert.deepEqual(result[flag + "WithoutBrowserMarker"], { emitted: 0, snapshotReads: 1, baselineCleared: true });
   }
   for (const name of ["samePidOtherWindow", "navigation", "appSwitchDuringRead"]) {
     assert.equal(result[name].emitted, 0, name);

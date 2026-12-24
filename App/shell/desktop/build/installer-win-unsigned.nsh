@@ -28,23 +28,61 @@
   StrCpy $isForceCurrentInstall "1"
 !macroend
 
-; electron-builder omits its own $pid declaration whenever customCheckAppRunning exists, so this
-; declaration must be visible while compiling both the installer and the generated uninstaller.
-Var pid
+!ifdef BUILD_UNINSTALLER
+  ; Only the standalone uninstaller uses electron-builder's process macro.
+  Var pid
+!endif
 
-; Keep electron-builder's localized running-app prompt and its normal-then-forced termination
-; retries. Force the exact-image/current-user cmd fallback instead of the default $INSTDIR prefix
-; check: a custom-drive uninstaller can otherwise resolve a stale/default install directory, miss
-; the live Memmy process, and delete resources underneath the tray process. _CHECK_APP_RUNNING
-; aborts before file or shortcut cleanup if the process still exists after the forced retry.
+!macro MemmyCloseInstalledProcesses
+  InitPluginsDir
+  memmy_guard_check:
+    ClearErrors
+    File /oname=$PLUGINSDIR\MemmyWindowsInstallGuard.ps1 "${BUILD_RESOURCES_DIR}\MemmyWindowsInstallGuard.ps1"
+    IfErrors memmy_guard_failed
+    StrCpy $R0 "$MemmyPreviousInstallDir"
+    StrCmp $MemmyIsRelayedUpgrade "1" 0 +2
+    StrCpy $R0 "$MemmyUpgradeSourceInstallDir"
+    StrCmp $R0 "" 0 +2
+    StrCpy $R0 "$INSTDIR"
+
+    StrCpy $R1 ""
+    ${IfNot} ${isUpdated}
+    ${AndIfNot} ${Silent}
+      StrCpy $R1 "-CheckOnly"
+    ${EndIf}
+
+  memmy_guard_run:
+    nsExec::ExecToStack /TIMEOUT=45000 '"$SYSDIR\WindowsPowerShell\v1.0\powershell.exe" -NoProfile -NonInteractive -ExecutionPolicy Bypass -File "$PLUGINSDIR\MemmyWindowsInstallGuard.ps1" -SourceDir "$R0" -TargetDir "$INSTDIR" $R1'
+    Pop $0
+    Pop $1
+    DetailPrint "Memmy exit check ($0) $1"
+    StrCmp $0 "0" memmy_guard_done
+    StrCmp $0 "10" 0 memmy_guard_failed
+    StrCmp $R1 "-CheckOnly" 0 memmy_guard_failed
+    MessageBox MB_OKCANCEL|MB_ICONEXCLAMATION "$(appRunning)" /SD IDCANCEL IDCANCEL memmy_guard_cancel
+    DetailPrint "$(appClosing)"
+    StrCpy $R1 ""
+    Goto memmy_guard_run
+
+  memmy_guard_failed:
+    MessageBox MB_RETRYCANCEL|MB_ICONEXCLAMATION "$(appCannotBeClosed)" /SD IDCANCEL IDRETRY memmy_guard_check
+  memmy_guard_cancel:
+    SetErrorLevel 5
+    Quit
+  memmy_guard_done:
+!macroend
+
 !macro customCheckAppRunning
-  !insertmacro IS_POWERSHELL_AVAILABLE
-  StrCpy $IsPowerShellAvailable "1"
-  !insertmacro _CHECK_APP_RUNNING
+  !ifdef BUILD_UNINSTALLER
+    ; A standalone uninstaller can have a stale $INSTDIR. Preserve its current-user fallback.
+    !insertmacro IS_POWERSHELL_AVAILABLE
+    StrCpy $IsPowerShellAvailable "1"
+    !insertmacro _CHECK_APP_RUNNING
+  !endif
 
-  ; Data migration is an installer transaction. The uninstaller only performs the shared
-  ; close-and-verify flow above and must never prepare or mutate migration state.
   !ifndef BUILD_UNINSTALLER
+    ; Both the fast path and a relay child must verify exit before skipping migration.
+    !insertmacro MemmyCloseInstalledProcesses
     StrCmp $MemmyIsRelayedUpgrade "1" memmy_check_app_running_done
     StrCmp $MemmyStandardUpgradeSafe "1" memmy_check_app_running_done
     Call MemmyPrepareDirectDataMigration
@@ -260,6 +298,9 @@ Var pid
 !endif
 
 !ifndef BUILD_UNINSTALLER
+; PowerShell cold starts can exceed 10 s, especially on Windows ARM.
+!define MEMMY_RELAY_READY_TIMEOUT_MS 60000
+
 Function MemmyLogLaunchResult
   ; The Finish page closes immediately after this callback, so keep its result
   ; in a small per-user log instead of relying on the hidden NSIS details view.
@@ -771,6 +812,7 @@ Function MemmyRelayLegacyUpgrade
       StrCpy $MemmyRelayInstallerMode "Silent"
     ${EndIf}
 
+    StrCpy $R9 "staging"
     System::Call 'kernel32::GetCurrentProcessId() i .r2'
     StrCmp $2 "" memmy_relay_failed
     StrCmp $2 "0" memmy_relay_failed
@@ -810,6 +852,8 @@ Function MemmyRelayLegacyUpgrade
     ClearErrors
     CreateDirectory "$R1"
     SetOutPath "$R1"
+    File /oname=MemmyWindowsInstallGuard.ps1 "${BUILD_RESOURCES_DIR}\MemmyWindowsInstallGuard.ps1"
+    IfErrors memmy_relay_failed
     File /oname=MemmyWindowsUpgradeRelay.ps1 "${BUILD_RESOURCES_DIR}\MemmyWindowsUpgradeRelay.ps1"
     IfErrors memmy_relay_failed
     IfFileExists "$R3" 0 memmy_relay_failed
@@ -830,19 +874,35 @@ Function MemmyRelayLegacyUpgrade
     IfFileExists "$R4" 0 memmy_relay_failed
     IfFileExists "$R5" 0 memmy_relay_failed
     Delete "$R8"
+    Delete "$R8.accepted"
+    Delete "$R8.failed"
+    IfFileExists "$R8" memmy_relay_failed
+    IfFileExists "$R8.accepted" memmy_relay_failed
+    IfFileExists "$R8.failed" memmy_relay_failed
 
+    StrCpy $R9 "launch"
     ClearErrors
-    ExecShell "open" "$R5" '-NoProfile -NonInteractive -ExecutionPolicy Bypass -WindowStyle Hidden -File $\"$R3$\" -InstallerPath $\"$R4$\" -SourceInstallDir $\"$MemmyUpgradeSourceInstallDir$\" -TargetInstallDir $\"$MemmyUpgradeTargetInstallDir$\" -OriginalInstallerPid $2 -LegacyHelperPid $3 -ExpectedVersion $\"${VERSION}$\" -InstalledVersion $\"$MemmyPreviousInstalledVersion$\" -InstallerMode $MemmyRelayInstallerMode -ReopenAfterInstall $R6 -ReadyPath $\"$R8$\" -WorkDir $\"$R1$\" -LogPath $\"$R7$\"' SW_HIDE
+    ExecShell "open" "$R5" '-NoProfile -NonInteractive -ExecutionPolicy Bypass -WindowStyle Hidden -File $\"$R3$\" -InstallerPath $\"$R4$\" -SourceInstallDir $\"$MemmyUpgradeSourceInstallDir$\" -TargetInstallDir $\"$MemmyUpgradeTargetInstallDir$\" -RequireParentAck -OriginalInstallerPid $2 -LegacyHelperPid $3 -ExpectedVersion $\"${VERSION}$\" -InstalledVersion $\"$MemmyPreviousInstalledVersion$\" -InstallerMode $MemmyRelayInstallerMode -ReopenAfterInstall $R6 -ReadyPath $\"$R8$\" -WorkDir $\"$R1$\" -LogPath $\"$R7$\"' SW_HIDE
     IfErrors memmy_relay_failed
-    StrCpy $R9 "0"
+    System::Call 'kernel32::GetTickCount() i.r4'
 
   memmy_relay_wait_ready:
+    StrCpy $R9 "relay-error"
+    IfFileExists "$R8.failed" memmy_relay_failed
     IfFileExists "$R8" memmy_relay_ready
+    System::Call 'kernel32::GetTickCount() i.r5'
+    IntOp $5 $5 - $4
+    StrCpy $R9 "ready-timeout"
+    IntCmpU $5 ${MEMMY_RELAY_READY_TIMEOUT_MS} memmy_relay_failed 0 memmy_relay_failed
     Sleep 100
-    IntOp $R9 $R9 + 1
-    IntCmp $R9 100 memmy_relay_failed memmy_relay_wait_ready memmy_relay_failed
+    Goto memmy_relay_wait_ready
 
   memmy_relay_ready:
+    ; Only the parent can grant ownership. A late relay must never install after a timeout.
+    StrCpy $R9 "accept"
+    ClearErrors
+    Rename "$R8" "$R8.accepted"
+    IfErrors memmy_relay_failed
 
     ; The old 1.0.8 helper must not reopen the old executable while the relay owns the upgrade.
     StrCmp $MemmyRelayInstallerMode "Interactive" memmy_relay_interactive_parent_done
@@ -861,6 +921,15 @@ Function MemmyRelayLegacyUpgrade
     Return
 
   memmy_relay_failed:
+    CreateDirectory "$LOCALAPPDATA\Memmy\upgrade-logs"
+    ClearErrors
+    FileOpen $0 "$LOCALAPPDATA\Memmy\upgrade-logs\installer-relay.log" a
+    IfErrors memmy_relay_failed_done
+    FileSeek $0 0 END
+    ${GetTime} "" "L" $1 $2 $3 $4 $5 $6 $7
+    FileWrite $0 "$1-$2-$3 $5:$6:$7 version=${VERSION} pid=$MemmyInstallerPid stage=$R9 exit=2$\r$\n"
+    FileClose $0
+  memmy_relay_failed_done:
     SetOutPath "$INSTDIR"
     SetErrorLevel 2
     Quit
@@ -999,53 +1068,7 @@ Function MemmyInstallLaunchProxy
   FileWriteUTF16LE $1 "$INSTDIR\${PRODUCT_FILENAME}.exe"
   FileClose $1
 
-  ; Keep the upgrade/recovery script readable by Windows PowerShell 5.
-  FileOpen $1 "$0\MemmyLauncher.ps1" w
-  FileWriteByte $1 "255"
-  FileWriteByte $1 "254"
-  FileWriteUTF16LE $1 "$$ErrorActionPreference = 'SilentlyContinue'$\r$\n"
-  FileWriteUTF16LE $1 "$$appExe = [IO.File]::ReadAllText((Join-Path $$PSScriptRoot 'MemmyLauncher.path'), [Text.Encoding]::Unicode)$\r$\n"
-  FileWriteUTF16LE $1 "$$userDataRoot = Join-Path $$env:APPDATA 'Memmy'$\r$\n"
-  FileWriteUTF16LE $1 "$$legacyUserDataRoot = Join-Path (Split-Path -Parent $$appExe) 'data\Memmy'$\r$\n"
-  FileWriteUTF16LE $1 "$$powerShellPath = Join-Path $$env:SystemRoot 'System32\WindowsPowerShell\v1.0\powershell.exe'$\r$\n"
-  FileWriteUTF16LE $1 "$$promptPath = Join-Path $$PSScriptRoot 'MemmyUpdatePrompt.ps1'$\r$\n"
-  FileWriteUTF16LE $1 "$$recoveryPath = Join-Path $$PSScriptRoot 'MemmyWindowsUpgradeRecovery.ps1'$\r$\n"
-  FileWriteUTF16LE $1 "$$migrationRecoveryPath = Join-Path $$PSScriptRoot 'MemmyWindowsDataMigration.ps1'$\r$\n"
-  FileWriteUTF16LE $1 "$$migrationStatePath = Join-Path $$env:LOCALAPPDATA 'Memmy\data-migration\state.json'$\r$\n"
-  FileWriteUTF16LE $1 "$$migrationLogPath = Join-Path $$env:LOCALAPPDATA 'Memmy\upgrade-logs\data-migration.log'$\r$\n"
-  FileWriteUTF16LE $1 "$$upgradeLogPath = Join-Path $$env:LOCALAPPDATA 'Memmy\upgrade-logs\windows-upgrade.log'$\r$\n"
-  FileWriteUTF16LE $1 "$$languagePath = Join-Path $$userDataRoot 'update-prompt-language.txt'$\r$\n"
-  FileWriteUTF16LE $1 "$$markerPath = Join-Path $$userDataRoot 'prepared-required-update.json'$\r$\n"
-  FileWriteUTF16LE $1 "$$legacyMarkerPath = Join-Path $$legacyUserDataRoot 'prepared-required-update.json'$\r$\n"
-  FileWriteUTF16LE $1 "if (-not (Test-Path -LiteralPath $$markerPath -PathType Leaf) -and ((Test-Path -LiteralPath $$legacyMarkerPath -PathType Leaf) -or (Test-Path -LiteralPath ($$legacyMarkerPath + '.lock') -PathType Container))) {$\r$\n"
-  FileWriteUTF16LE $1 "  $$markerPath = $$legacyMarkerPath$\r$\n"
-  FileWriteUTF16LE $1 "  $$languagePath = Join-Path $$legacyUserDataRoot 'update-prompt-language.txt'$\r$\n"
-  FileWriteUTF16LE $1 "}$\r$\n"
-  FileWriteUTF16LE $1 "$$lockPath = $$markerPath + '.lock'$\r$\n"
-  FileWriteUTF16LE $1 "$$relayLockPath = Join-Path $$env:LOCALAPPDATA 'Memmy\upgrade-staging\active.lock'$\r$\n"
-  FileWriteUTF16LE $1 "if ((Test-Path -LiteralPath $$relayLockPath -PathType Container) -and (Test-Path -LiteralPath $$recoveryPath -PathType Leaf)) {$\r$\n"
-  FileWriteUTF16LE $1 "  & $$powerShellPath -NoProfile -NonInteractive -ExecutionPolicy Bypass -WindowStyle Hidden -File $$recoveryPath -InstallDir (Split-Path -Parent $$appExe) -LockPath $$relayLockPath -LogPath $$upgradeLogPath -DirectMigrationStatePath $$migrationStatePath -DirectMigrationScriptPath $$migrationRecoveryPath -DirectMigrationLogPath $$migrationLogPath | Out-Null$\r$\n"
-  FileWriteUTF16LE $1 "}$\r$\n"
-  FileWriteUTF16LE $1 "if (Test-Path -LiteralPath $$relayLockPath -PathType Container) {$\r$\n"
-  FileWriteUTF16LE $1 "  $$lockPath = $$relayLockPath$\r$\n"
-  FileWriteUTF16LE $1 "}$\r$\n"
-  ; A cancelled direct upgrade can leave the install-local marker lock behind. Run the
-  ; same age/process-aware recovery used for relay locks before treating it as an active lock.
-  FileWriteUTF16LE $1 "if ((Test-Path -LiteralPath $$lockPath -PathType Container) -and ($$lockPath.ToLowerInvariant() -ne $$relayLockPath.ToLowerInvariant()) -and (Test-Path -LiteralPath $$recoveryPath -PathType Leaf)) {$\r$\n"
-  FileWriteUTF16LE $1 "  & $$powerShellPath -NoProfile -NonInteractive -ExecutionPolicy Bypass -WindowStyle Hidden -File $$recoveryPath -InstallDir (Split-Path -Parent $$appExe) -LockPath $$lockPath -LogPath $$upgradeLogPath -DirectMigrationStatePath $$migrationStatePath -DirectMigrationScriptPath $$migrationRecoveryPath -DirectMigrationLogPath $$migrationLogPath | Out-Null$\r$\n"
-  FileWriteUTF16LE $1 "}$\r$\n"
-  FileWriteUTF16LE $1 "$$promptMarkerPath = $$markerPath + '.prompt'$\r$\n"
-  FileWriteUTF16LE $1 "if ((Test-Path -LiteralPath $$lockPath -PathType Container) -and (Test-Path -LiteralPath $$promptMarkerPath -PathType Leaf)) {$\r$\n"
-  FileWriteUTF16LE $1 "  if ((Test-Path -LiteralPath $$powerShellPath -PathType Leaf) -and (Test-Path -LiteralPath $$promptPath -PathType Leaf)) {$\r$\n"
-  FileWriteUTF16LE $1 "    & $$powerShellPath -STA -NoProfile -ExecutionPolicy Bypass -WindowStyle Hidden -File $$promptPath -LockPath $$lockPath -AppExe $$appExe -LanguagePath $$languagePath | Out-Null$\r$\n"
-  FileWriteUTF16LE $1 "  }$\r$\n"
-  FileWriteUTF16LE $1 "  exit 0$\r$\n"
-  FileWriteUTF16LE $1 "}$\r$\n"
-  FileWriteUTF16LE $1 "if ((Test-Path -LiteralPath $$lockPath -PathType Container) -or -not (Test-Path -LiteralPath $$appExe -PathType Leaf)) {$\r$\n"
-  FileWriteUTF16LE $1 "  exit 0$\r$\n"
-  FileWriteUTF16LE $1 "}$\r$\n"
-  FileWriteUTF16LE $1 "Start-Process -FilePath $$appExe -WorkingDirectory (Split-Path -Parent $$appExe)$\r$\n"
-  FileClose $1
+  File /oname=MemmyLauncher.ps1 "${BUILD_RESOURCES_DIR}\MemmyLauncher.ps1"
 
   SetOutPath "$INSTDIR"
 FunctionEnd
@@ -1080,7 +1103,7 @@ FunctionEnd
 
   StrCpy $3 "$newStartMenuLink"
   IfFileExists "$3" 0 memmy_point_desktop_shortcut
-  CreateShortCut "$3" "$SYSDIR\wscript.exe" "$\"$1$\"" "$2" 0 "" "" "${APP_DESCRIPTION}"
+  CreateShortCut "$3" "$SYSDIR\wscript.exe" "$\"$1$\" shortcut" "$2" 0 "" "" "${APP_DESCRIPTION}"
   ClearErrors
   StrCpy $4 "1"
 
@@ -1103,7 +1126,7 @@ FunctionEnd
 
   memmy_point_new_desktop_shortcut:
     StrCpy $3 "$newDesktopLink"
-    CreateShortCut "$3" "$SYSDIR\wscript.exe" "$\"$1$\"" "$2" 0 "" "" "${APP_DESCRIPTION}"
+    CreateShortCut "$3" "$SYSDIR\wscript.exe" "$\"$1$\" shortcut" "$2" 0 "" "" "${APP_DESCRIPTION}"
     ClearErrors
     StrCpy $4 "1"
 

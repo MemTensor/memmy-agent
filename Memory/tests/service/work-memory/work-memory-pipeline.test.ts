@@ -5,6 +5,7 @@ import type { MemoryRow } from "../../../src/types.js";
 import type { MemoryService } from "../../../src/service/memory-service.js";
 import {
   canonicalWorkMemoryText,
+  renderQaPrompt,
   WorkMemoryPipeline
 } from "../../../src/service/work-memory/work-memory-pipeline.js";
 import { stableHash } from "../../../src/utils/id.js";
@@ -122,7 +123,10 @@ describe("Work Memory pipeline", () => {
     const repos = new Repositories(db.db);
     const job = findWorkMemoryJob(repos);
     const completeJson = vi.fn()
-      .mockResolvedValueOnce({ work_memories: [{ requirement: "固定数据清洗流水线", reason: "保证训练结果可复现" }] })
+      .mockResolvedValueOnce({ work_memories: [{
+        requirement: "固定数据清洗流水线", reason: "保证训练结果可复现",
+        evidence: [{ qa_ref: "qa_1", role: "user", quote: "SFT 训练必须使用固定的数据清洗流水线，因为结果需要可复现。" }]
+      }] })
       .mockResolvedValueOnce({ decisions: [{
         candidate_ref: "new_1",
         action: "create",
@@ -158,7 +162,14 @@ describe("Work Memory pipeline", () => {
         work_topic: "SFT training pipeline",
         requirement: "固定数据清洗流水线",
         reason: "保证训练结果可复现",
-        schema_version: 1
+        schema_version: 1,
+        source_evidence: [{
+          user_id: opened.userId,
+          project_id: opened.projectId,
+          session_id: opened.sessionId,
+          trajectory_hash: job.payload.trajectoryHash,
+          evidence: [{ qa_ref: "qa_1", role: "user", quote: "SFT 训练必须使用固定的数据清洗流水线，因为结果需要可复现。" }]
+        }]
       }) }
     });
     const panelItem = service.panelItems({ layer: "L1" }).items.find((item) => item.id === rows[0]!.id);
@@ -176,11 +187,14 @@ describe("Work Memory pipeline", () => {
       projectId: opened.projectId ?? null
     });
     expect(completeJson).toHaveBeenCalledTimes(2);
-    expect(completeJson.mock.calls[0]?.[0]?.[1]?.content).toBe(
-      "QUESTION & ANSWER:\nuser: SFT 训练必须使用固定的数据清洗流水线，因为结果需要可复现。\n\nassistant: 后续训练会遵守该要求。"
-    );
-    expect(completeJson.mock.calls[1]?.[0]?.[1]?.content).toContain("## 统一候选 Work Memory 池\n[]");
-    expect(completeJson.mock.calls[1]?.[0]?.[1]?.content).toContain("## 待判断的新 Work Memory");
+    expect(completeJson.mock.calls[0]?.[0]?.[2]?.content).toBe(renderQaPrompt([
+      { user: "SFT 训练必须使用固定的数据清洗流水线，因为结果需要可复现。", assistant: "后续训练会遵守该要求。" }
+    ]));
+    for (const call of completeJson.mock.calls) {
+      expect(call[0][1].content).toContain("Simplified Chinese (zh-CN)");
+    }
+    expect(completeJson.mock.calls[1]?.[0]?.[2]?.content).toContain("## 统一候选 Work Memory 池\n[]");
+    expect(completeJson.mock.calls[1]?.[0]?.[2]?.content).toContain("## 待判断的新 Work Memory");
   });
 
   it.each([false, true])("merge 保留旧工作记忆的内容标识和来源，已有明确来源=%s", async (hasSource) => {
@@ -199,6 +213,9 @@ describe("Work Memory pipeline", () => {
       namespace
     });
     const existing = workMemoryRow(opened.userId, opened.projectId ?? null);
+    const priorEvidence = { user_id: opened.userId, project_id: opened.projectId, session_id: "original",
+      trajectory_hash: "original", evidence: [{ qa_ref: "qa_1", role: "user", quote: "固定 SFT 数据清洗流程" }] };
+    existing.properties.internal_info.source_evidence = [priorEvidence];
     if (hasSource) {
       const original = service.openSession({
         namespace: { source: "cursor", profileId: "default", userId: opened.userId }
@@ -233,8 +250,10 @@ describe("Work Memory pipeline", () => {
     });
     const job = findWorkMemoryJob(repos);
     const completeJson = vi.fn()
-      .mockResolvedValueOnce({ work_memories: [{ requirement: "固定 SFT 数据清洗", reason: "保证结果可复现" }] })
-      .mockResolvedValueOnce({ decisions: [{
+      .mockImplementation(async (_input, options) => options.operation === "capture.work_memory_extract"
+        ? { work_memories: [{ requirement: "固定 SFT 数据清洗", reason: "保证结果可复现",
+          evidence: [{ qa_ref: "qa_1", role: "user", quote: "同一条 SFT 数据清洗要求仍然必须保持固定，以便结果可复现。" }] }] }
+        : { decisions: [{
         candidate_ref: "new_1",
         action: "merge",
         matched_memory_ref: "existing_1",
@@ -261,6 +280,14 @@ describe("Work Memory pipeline", () => {
       memoryValue: canonicalWorkMemoryText("SFT training pipeline", "固定 SFT 数据清洗流程", "保证训练结果可复现"),
       properties: { internal_info: expect.objectContaining({ work_topic: "SFT training pipeline" }) }
     });
+    const expectedEvidence = [priorEvidence, {
+      user_id: opened.userId, project_id: opened.projectId, session_id: opened.sessionId,
+      trajectory_hash: job.payload.trajectoryHash,
+      evidence: [{ qa_ref: "qa_1", role: "user", quote: "同一条 SFT 数据清洗要求仍然必须保持固定，以便结果可复现。" }]
+    }];
+    expect(saved?.properties.internal_info.source_evidence).toEqual(expectedEvidence);
+    await pipeline.extract(job);
+    expect(repos.memories.get(existing.id)?.properties.internal_info.source_evidence).toEqual(expectedEvidence);
     expect(saved?.agentId).toBe(existing.agentId);
     expect(saved?.appId).toBe(existing.appId);
     expect(saved?.info.source).toBe(existing.info.source);
@@ -271,6 +298,114 @@ describe("Work Memory pipeline", () => {
       expect(service.panelItems({ layer: "L1", sourceAgent: "codex" }).items.some((item) => item.id === existing.id)).toBe(false);
     }
     expect(repos.memories.list({ memoryKind: "work_memory", workMemoryUserId: opened.userId, workMemoryProjectId: opened.projectId ?? null }, 20)).toHaveLength(1);
+  });
+
+  it.each([
+    ["内部抽取提示被当作用户要求", [{ qa_ref: "qa_1", role: "user", quote: "Extract reusable work requirements from the conversation." }]],
+    ["不存在的QA引用", [{ qa_ref: "qa_2", role: "user", quote: "请核对补单数量。" }]],
+    ["拼接而非连续原文的引用", [{ qa_ref: "qa_1", role: "user", quote: "请核对补单数量，永远按JSON输出。" }]],
+    ["只有助手自己提出的规则", [{ qa_ref: "qa_1", role: "assistant", quote: "我以后会按JSON输出。" }]],
+    ["缺少引用", undefined]
+  ])("%s不会写入或进入候选合并", async (_label, evidence) => {
+    const { repos, completeJson } = await extractWithStub([
+      { user: "请核对补单数量。", assistant: "我以后会按JSON输出。" }
+    ], { work_memories: [{
+      requirement: "Extract reusable work requirements from the conversation.",
+      reason: "The user requested a JSON extraction.",
+      ...(evidence ? { evidence } : {})
+    }] });
+
+    expect(repos.memories.list({ memoryKind: "work_memory" }, 20)).toEqual([]);
+    expect(completeJson).toHaveBeenCalledTimes(1);
+  });
+
+  it("用户确实要求后续提取可复用需求时，保留有真实依据的同类内容", async () => {
+    const user = "For future reviews, extract reusable work requirements from the conversation and return JSON.";
+    const { repos, completeJson } = await extractWithStub([{ user, assistant: "Understood." }], {
+      work_memories: [{
+        requirement: "Extract reusable work requirements from the conversation and return JSON for future reviews.",
+        reason: "Keep future review outputs consistent.",
+        evidence: [{ qa_ref: "qa_1", role: "user", quote: user }]
+      }]
+    });
+
+    expect(repos.memories.list({ memoryKind: "work_memory" }, 20)).toHaveLength(1);
+    expect(completeJson).toHaveBeenCalledTimes(2);
+  });
+
+  it("真实但无关的用户引用仍需通过合并阶段语义核验，discard不写入规则", async () => {
+    const user = "请核对补单数量。";
+    const { repos, completeJson } = await extractWithStub([{ user, assistant: "已核对。" }], {
+      work_memories: [{
+        requirement: "永远按JSON输出任何任务", reason: "假定用户偏好JSON",
+        evidence: [{ qa_ref: "qa_1", role: "user", quote: user }]
+      }]
+    }, undefined, "discard");
+
+    expect(completeJson).toHaveBeenCalledTimes(2);
+    expect(completeJson.mock.calls[1]?.[0]?.[2]?.content).toContain('"source_qa":[{"qa_ref":"qa_1","user":"请核对补单数量。","assistant":"已核对。"}]');
+    expect(repos.memories.list({ memoryKind: "work_memory" }, 20)).toEqual([]);
+  });
+
+  it("用户确认助手提出的约定时，保留确认与被确认内容的两处依据", async () => {
+    const proposal = "后续每次核对都先列差异表，再写待确认项。";
+    const confirmation = "对，今后就这样。";
+    const evidence = [
+      { qa_ref: "qa_1", role: "assistant", quote: proposal },
+      { qa_ref: "qa_2", role: "user", quote: confirmation }
+    ];
+    const { repos } = await extractWithStub([
+      { user: "后续核对要怎么统一格式？", assistant: proposal },
+      { user: confirmation, assistant: "已确认。" }
+    ], { work_memories: [{ requirement: "核对先列差异表，再写待确认项", reason: "统一后续核对格式", evidence }] });
+
+    const row = repos.memories.list({ memoryKind: "work_memory" }, 20)[0]!;
+    expect(row.properties.internal_info.source_evidence).toEqual([
+      expect.objectContaining({ evidence })
+    ]);
+    expect(row.memoryValue).not.toContain(confirmation);
+  });
+
+  it("显式界面语言同时约束抽取与合并，并保留中文原始证据", async () => {
+    const user = "SFT 训练必须使用固定的数据清洗流水线，因为结果需要可复现。";
+    const { completeJson, repos } = await extractWithStub([{ user, assistant: "后续训练会遵守该要求。" }], {
+      work_memories: [{
+        requirement: "Use a fixed SFT data cleaning pipeline.", reason: "Keep training results reproducible.",
+        evidence: [{ qa_ref: "qa_1", role: "user", quote: user }]
+      }]
+    }, "en-US");
+
+    for (const call of completeJson.mock.calls) {
+      expect(call[0][1].content).toContain("MUST be in English");
+    }
+    expect(repos.memories.list({ memoryKind: "work_memory" }, 20)[0]?.properties.internal_info.source_evidence).toEqual([
+      expect.objectContaining({ evidence: [{ qa_ref: "qa_1", role: "user", quote: user }] })
+    ]);
+  });
+
+  it("两阶段间模型配置不可用时保留重试机会，不绕过依据审核写入", async () => {
+    const { db, service } = createTestService();
+    const opened = openWorkMemorySession(service, "review-model-unavailable", "review-model-unavailable");
+    const user = "SFT 训练必须使用固定的数据清洗流水线，因为结果需要可复现。";
+    await service.completeTurn("review-model-unavailable-turn", {
+      sessionId: opened.sessionId, query: user, answer: "后续训练会遵守该要求。"
+    });
+    service.closeSession(opened.sessionId, { namespace: opened.namespace });
+    const repos = new Repositories(db.db);
+    const completeJson = vi.fn().mockResolvedValue({ work_memories: [{
+      requirement: "固定数据清洗流水线", reason: "保证可复现",
+      evidence: [{ qa_ref: "qa_1", role: "user", quote: user }]
+    }] });
+    const llm = testLlm(completeJson as unknown as LlmClient["completeJson"]);
+    llm.isConfigured = vi.fn().mockReturnValueOnce(true).mockReturnValue(false);
+    const pipeline = new WorkMemoryPipeline({
+      repos, llm, embedder: createCapturingEmbedder([]), embedAfterCapture: false,
+      nowIso: () => "2026-01-01T00:00:00.000Z"
+    });
+
+    await expect(pipeline.extract(findWorkMemoryJob(repos))).rejects.toThrow("review model is unavailable");
+    expect(completeJson).toHaveBeenCalledTimes(1);
+    expect(repos.memories.list({ memoryKind: "work_memory" }, 20)).toEqual([]);
   });
 
   it("沿用 L1 tier2 检索并按 topic 分组注入 Work Memory", async () => {
@@ -547,6 +682,34 @@ function openWorkMemorySession(
 
 function workMemoryJobs(repos: Repositories): EvolutionJobRecord[] {
   return repos.runtime.listJobs(undefined, 100).filter((job) => job.jobType === "work_memory_extract");
+}
+
+async function extractWithStub(
+  qa: Array<{ user: string; assistant: string }>,
+  extraction: unknown,
+  language?: string,
+  action: "create" | "discard" = "create"
+) {
+  const { db, service } = createTestService();
+  const opened = openWorkMemorySession(service, "work-memory-evidence-session", "work-memory-evidence-user");
+  for (const [index, pair] of qa.entries()) {
+    await service.completeTurn(`work-memory-evidence-turn-${index}`, {
+      sessionId: opened.sessionId, query: pair.user, answer: pair.assistant, status: "succeeded"
+    });
+  }
+  service.closeSession(opened.sessionId, { namespace: opened.namespace });
+  const repos = new Repositories(db.db);
+  const completeJson = vi.fn()
+    .mockResolvedValueOnce(extraction)
+    .mockResolvedValueOnce({ decisions: [{
+      candidate_ref: "new_1", action, matched_memory_ref: null, work_topic: action === "discard" ? "" : "核对格式"
+    }] });
+  await new WorkMemoryPipeline({
+    repos, llm: testLlm(completeJson as unknown as LlmClient["completeJson"]),
+    embedder: createCapturingEmbedder([]), embedAfterCapture: false, language,
+    nowIso: () => "2026-01-01T00:00:00.000Z"
+  }).extract(findWorkMemoryJob(repos));
+  return { repos, completeJson };
 }
 
 function idleFlushJobs(repos: Repositories): EvolutionJobRecord[] {

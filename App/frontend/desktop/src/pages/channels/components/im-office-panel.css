@@ -1,0 +1,47 @@
+.im-office-panel { border: 1px solid var(--color-border-stone); background: var(--color-canvas-oat); border-radius: 14px; padding: 14px; font-size: 13px; color: var(--color-text-ink); }
+.im-office-choice { display: flex; align-items: center; gap: 9px; cursor: pointer; font-weight: 600; }
+.im-office-choice input { margin: 0; }
+.im-office-description { margin: 7px 0 0; color: #63736f; line-height: 1.65; font-size: 12px; }
+.im-office-tool { margin: 8px 0 0; color: #778580; font-size: 11px; overflow-wrap: anywhere; }
+.im-office-heading { display: flex; align-items: center; justify-content: space-between; gap: 10px; flex-wrap: wrap; }
+.im-office-heading h3 { font-weight: 600; margin: 0; font-size: 13px; }
+.im-office-heading [role="status"] { font-size: 12px; color: #63736f; }
+.im-office-heading .im-office-ready { color: #258775; }
+.im-office-account { font-size: 12px; margin: 8px 0; color: #63736f; overflow-wrap: anywhere; }
+.im-office-capabilities { list-style: none; margin: 10px 0 0; padding: 0; }
+.im-office-capabilities li { display: flex; justify-content: space-between; gap: 10px; padding: 3px 0; font-size: 12px; }
+.im-office-capabilities li span:last-child { color: #63736f; }
+.im-office-actions { display: flex; flex-wrap: wrap; align-items: center; gap: 8px; margin-top: 10px; }
+.im-office-actions button { font: inherit; font-size: 12px; padding: 6px 9px; border-radius: 8px; border: 1px solid var(--color-border-stone); background: #fff; cursor: pointer; }
+.im-office-actions .im-office-primary { background: var(--color-action-sky); color: #fff; border-color: var(--color-action-sky); }
+.im-office-actions button:disabled { opacity: .5; cursor: default; }
+.im-office-link { color: #238c7c; font-size: 12px; margin-top: 9px; text-align: left; text-decoration: underline; }
+.im-office-qr { margin: 12px 0 0; text-align: center; }
+.im-office-qr img { display: block; width: 160px; height: 160px; object-fit: contain; margin: 0 auto; background: #fff; border-radius: 8px; }
+.im-office-qr figcaption { color: #63736f; font-size: 12px; margin-top: 6px; }
+.im-office-error { color: #b94355; margin: 8px 0 0; font-size: 12px; overflow-wrap: anywhere; }
+.im-channel-office-status { color: #6b7975; font-size: 11px; margin-top: 4px; }
+.im-connection-step { font-size: 13px; font-weight: 600; color: #405b52; margin: 0; }
+.im-office-device-code { margin-top: 12px; }
+.im-office-code-row { display: flex; justify-content: center; align-items: center; gap: 12px; }
+.im-office-code-value { display: block; flex-shrink: 0; }
+.im-office-device-code code { font-family: monospace; font-size: 24px; font-weight: 600; letter-spacing: 3px; line-height: 1.5; color: var(--color-text-ink); user-select: text; }
+.im-office-device-code button { min-width: 0; padding: 6px 9px; border-radius: 8px; border: 1px solid var(--color-border-stone); background: #fff; font-size: 12px; white-space: normal; cursor: pointer; }
+.im-office-device-code p { margin: 8px 0 0; text-align: center; color: #63736f; font-size: 12px; line-height: 1.6; }
+@media (max-width: 420px) {
+  .im-office-code-row { gap: 8px; }
+  .im-office-device-code code { font-size: 20px; letter-spacing: 1px; }
+  .im-office-device-code button { font-size: 11px; padding-inline: 8px; }
+}
+.im-office-permission-help { font-size: 12px; line-height: 1.65; color: #63736f; margin-top: 10px; }
+.im-office-permission-help p { margin: 0 0 4px; }
+.im-office-permission-help summary { color: #238c7c; cursor: pointer; width: fit-content; }
+.im-office-permission-help details[open] summary { margin-bottom: 5px; }
+.im-office-permission-help a { color: #238c7c; text-decoration: underline; }
+
+.im-connections-page .tools-icon-grid { grid-template-columns: repeat(auto-fit, minmax(min(112px, 100%), 1fr)); }
+.im-connections-page .integration-card { justify-content: flex-start; padding: 14px 10px; }
+.im-connections-page .integration-card-content { justify-content: flex-start; }
+.im-connections-page .integration-card-name { height: 2.5em; flex-shrink: 0; }
+.im-connections-page .integration-card-state-label { height: 2.5em; -webkit-line-clamp: 2; flex-shrink: 0; }
+.im-connections-page .im-channel-office-status { display: -webkit-box; overflow: hidden; -webkit-box-orient: vertical; -webkit-line-clamp: 2; height: 2.5em; line-height: 1.25; margin-top: 0; flex-shrink: 0; width: 100%; overflow-wrap: anywhere; }

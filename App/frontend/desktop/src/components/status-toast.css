@@ -1,0 +1,90 @@
+/* Shared appearance for short operation feedback and richer notification cards. */
+.status-toast-card {
+  --status-toast-accent: #3a9e82;
+  box-sizing: border-box;
+  gap: 11px;
+  border: 1px solid color-mix(in srgb, var(--color-border-stone) 68%, var(--color-background-paper));
+  border-radius: 12px;
+  padding: 13px 18px 13px 13px;
+  background: var(--color-background-paper);
+  box-shadow: 0 8px 30px rgb(28 61 48 / 0.13), 0 2px 6px rgb(28 61 48 / 0.04);
+  color: color-mix(in srgb, var(--color-text-ink) 78%, var(--status-toast-accent));
+  font-size: 13px;
+  font-weight: 400;
+  line-height: 20px;
+  overflow-wrap: anywhere;
+}
+
+.status-toast {
+  position: fixed;
+  left: 50%;
+  bottom: max(28px, env(safe-area-inset-bottom));
+  z-index: 10050;
+  display: flex;
+  width: max-content;
+  max-width: min(560px, calc(100vw - 32px));
+  max-height: min(240px, 40dvh);
+  align-items: center;
+  margin: 0;
+  transform: translateX(-50%);
+  overflow-y: auto;
+  animation: status-toast-in 180ms ease-out;
+}
+
+.status-toast--error {
+  --status-toast-accent: color-mix(in srgb, var(--color-status-error) 70%, var(--color-text-ink));
+}
+
+.status-toast__badge {
+  display: grid;
+  width: 26px;
+  height: 26px;
+  flex: 0 0 auto;
+  place-items: center;
+  border-radius: 8px;
+  color: var(--status-toast-accent);
+  background: color-mix(in srgb, var(--status-toast-accent) 9%, var(--color-background-paper));
+}
+
+.status-toast__message {
+  min-width: 0;
+  white-space: pre-wrap;
+}
+
+.status-toast__close {
+  display: grid;
+  width: 22px;
+  height: 22px;
+  flex: 0 0 auto;
+  place-items: center;
+  border: 0;
+  border-radius: 5px;
+  padding: 0;
+  background: transparent;
+  color: var(--color-text-muted);
+  cursor: pointer;
+}
+
+.status-toast__close:hover {
+  background: var(--color-canvas-oat);
+}
+
+.status-toast__spinner {
+  animation: status-toast-spin 900ms linear infinite;
+}
+
+@keyframes status-toast-spin {
+  to { transform: rotate(360deg); }
+}
+
+@keyframes status-toast-in {
+  from { opacity: 0; translate: 0 5px; }
+  to { opacity: 1; translate: 0 0; }
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .status-toast,
+  .status-toast__spinner {
+    animation: none;
+  }
+}

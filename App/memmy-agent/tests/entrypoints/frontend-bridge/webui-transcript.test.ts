@@ -14,7 +14,7 @@ import {
   toolTraceLinesFromEvents,
   webuiTranscriptPath,
 } from "../../../src/entrypoints/frontend-bridge/transcript.js";
-import { WebSocketChannel } from "../../../src/integrations/channels/websocket.js";
+import { WebSocketChannel } from "../../../src/integrations/channels/providers/websocket/channel.js";
 
 const WINDOWS_COMMAND_ERROR = "'node' 不是内部或外部命令，也不是可运行的程序\r\n或批处理文件。";
 
@@ -630,6 +630,26 @@ describe("webui transcript replay", () => {
     const assistantMessages = messages.filter((message) => message.role === "assistant" && message.kind !== "trace");
     expect(assistantMessages).toHaveLength(1);
     expect(assistantMessages[0].content).toBe("hello");
+  });
+
+  it.each([
+    { kind: "progress", text: "" },
+    { kind: "tool_hint", text: "  " },
+  ])("ignores legacy empty $kind between stream end and final answer", ({ kind, text }) => {
+    const answer = "zebra-A\nzebra-B";
+    const messages = replayTranscriptToUiMessages([
+      { event: "user", chat_id: "t-im", text: "q" },
+      { event: "delta", chat_id: "t-im", text: answer },
+      { event: "stream_end", chat_id: "t-im" },
+      { event: "message", chat_id: "t-im", kind, text, content: text },
+      { event: "message", chat_id: "t-im", text: answer, latency_ms: 42 },
+      { event: "turn_end", chat_id: "t-im" },
+    ]);
+
+    expect(messages).toMatchObject([
+      { role: "user" },
+      { role: "assistant", content: answer, latencyMs: 42 },
+    ]);
   });
 
   it("suppresses redundant stream after assistant media delivery", () => {

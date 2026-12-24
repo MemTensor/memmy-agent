@@ -1,3 +1,4 @@
+import { interactiveModelSignal } from "../../model/request-scope.js";
 import { setImmediate as yieldToIO } from "node:timers/promises";
 import { DEVICE_MEMORY_OWNER } from "../namespace/memory-owner.js";
 import { turnMigrationMemoryIds } from "../../storage/memory-relations.js";
@@ -62,6 +63,7 @@ import { newId,stableHash,stableStringify } from "../../utils/id.js";
 import { isRecord } from "../../utils/json.js";
 import { memoryCaptureQaHash, normalizeMemoryCaptureSource } from "../../utils/memory-capture-claim.js";
 import { isMemmyRecallToolName } from "../../utils/memmy-context-tags.js";
+import { pairedToolResults, toolObservationMetadata } from "../read-model/memory-provenance.js";
 import { clip } from "../../utils/text.js";
 import { nowIso } from "../../utils/time.js";
 import {
@@ -341,12 +343,11 @@ function rawTurnIsExcludedFromL1(rawTurn: RawTurnRecord): boolean {
   if (isUserMemoryQuestion(rawTurn.userText ?? "")) return true;
   if (isDynamicCurrentFactQuery(rawTurn.userText ?? "")) return true;
   const taskLinkedFeedback = isTaskLinkedUserFeedback(rawTurn.userText ?? "");
-  const hasOnlyRecalledMemoryEvidence = rawTurn.sourceMemoryIds.length > 0 && (
-    (rawTurn.toolCalls.length === 0 && rawTurn.toolResults.length === 0) ||
+  const hasOnlyRecalledMemoryEvidence =
+    (rawTurn.sourceMemoryIds.length > 0 && rawTurn.toolCalls.length === 0 && rawTurn.toolResults.length === 0) ||
     (rawTurn.toolCalls.length > 0 && rawTurn.toolCalls.every((call) =>
       isToolCallPayload(call) && isMemmyRecallToolName(call.name)
-    ))
-  );
+    ));
   if (
     !taskLinkedFeedback &&
     hasOnlyRecalledMemoryEvidence
@@ -371,8 +372,8 @@ function l1ObservationMetadata(
   internal: Record<string, unknown>;
 } {
   const text = rawTurn.userText ?? "";
-  const hasToolEvidence = rawTurn.toolCalls.length > 0 && rawTurn.toolResults.length > 0;
-  const deviceMemoryObservation = hasToolEvidence &&
+  const observations = pairedToolResults(rawTurn);
+  const deviceMemoryObservation = observations.length > 0 &&
     /(?:(?:电脑|计算机|设备|机器).{0,16}(?:内存|ram)|(?:内存|ram).{0,16}(?:电脑|计算机|设备|机器))|\b(?:computer|device|machine)\b.{0,24}\b(?:memory|ram)\b/i.test(text);
   if (deviceMemoryObservation) {
     const deviceId = stringFromMaybeRecord(session.meta, "device_id") ??
@@ -384,6 +385,7 @@ function l1ObservationMetadata(
     const claim = {
       key: "device.total_memory",
       source_role: "tool",
+      ...(observations.length === 1 ? { tool_call_id: observations[0]!.callId } : {}),
       evidence_status: "verified",
       observed_at: at,
       scope_key: scopeKey,
@@ -406,16 +408,7 @@ function l1ObservationMetadata(
       }
     };
   }
-  if (hasToolEvidence) {
-    return {
-      info: { observed_at: at, evidence_status: "verified" },
-      internal: {
-        observed_at: at,
-        evidence_status: "verified",
-        claims: [{ source_role: "tool", evidence_status: "verified", observed_at: at }]
-      }
-    };
-  }
+  if (observations.length) return toolObservationMetadata(observations, at);
   // With turn.judge.v1 the model decides whether an L1 is unverified.
   if (!options.modelJudgesUnverified && isQuestionLike(text) && !isTaskLinkedUserFeedback(text)) {
     return {
@@ -558,10 +551,14 @@ export class SessionTurnService {
     return this.deps.llm.isConfigured() ? undefined : this.ensureEpisode(session);
   }
 
+  private assignmentGeneration(raw: RawTurnRecord, turnJudge: boolean): string {
+    return stableHash({ user: raw.userText, assistant: raw.assistantText, tools: raw.toolResults, turnJudge });
+  }
+
   queueAssignment(raw: RawTurnRecord, turnJudge = false, requestedEpisodeId = raw.episodeId, captureOrigin?: "agent_source_scan"): EvolutionJobRecord[] {
     if (!this.deps.llm.isConfigured()) return [];
     const at = nowIso();
-    const generation = stableHash({ user: raw.userText, assistant: raw.assistantText, tools: raw.toolResults, turnJudge });
+    const generation = this.assignmentGeneration(raw, turnJudge);
     const previous = isRecord(raw.messagePayload?.episode_assignment) ? raw.messagePayload.episode_assignment : {};
     this.deps.repos.runtime.updateRawTurn({ ...raw, messagePayload: {
       ...raw.messagePayload, episode_assignment: previous.generation === generation ? previous : { status: "pending", turnJudge, requestedEpisodeId, generation }
@@ -777,6 +774,7 @@ export class SessionTurnService {
       this.deps.repos.runtime.updateRawTurn({ ...current, messagePayload: {
         ...current.messagePayload, episode_assignment: { ...latest, selection, status: "selected" }
       } });
+      if (latest.failedJobId) this.deps.repos.runtime.setConfirmationBlocked(current.id, String(latest.generation), false, nowIso());
     });
   }
 
@@ -1616,9 +1614,10 @@ export class SessionTurnService {
     });
     const [routeProposal, search] = await Promise.all([routeProposalPromise, searchPromise]);
     await this.writeTransaction(() => {
+      interactiveModelSignal()?.throwIfAborted();
       this.persistTurnStartRouteProposal(search.searchEventId, routeProposal);
       this.deps.repos.runtime.touchSession(session.id, nowIso());
-    });
+    }, interactiveModelSignal());
     const contextPacketId = turnContextPacketId(
       session.id,
       routeProposal.baseEpisodeId,
@@ -2731,6 +2730,7 @@ export class SessionTurnService {
               decideCapture: modelDecidesCapture,
               ...(turnJudge ? {
                 turnJudge: true,
+                assignmentGeneration: this.assignmentGeneration(sourceRawTurn, true),
                 promptVersion: TURN_JUDGE_PROMPT_VERSION,
                 // Judgments of one session run in turn order (see leaseQueuedJobs).
                 ...(stepRawTurnId !== rawTurn.id ? { turnJudgeCatchUp: true } : {}),

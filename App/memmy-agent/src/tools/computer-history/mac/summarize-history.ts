@@ -381,6 +381,9 @@ const captureFailureCodes = new Set<string>(RECORDER_HEALTH_CODES.filter((code) 
 /** Failures and unbound input are evidence of capture limits, not human activity. */
 export function isCaptureInterruptionRecord(record: JsonRecord): boolean {
   if (record.recordType === "capture_gap") return captureGapRecord(record) !== null;
+  if (record.recordType === "human_event" && record.eventType === "recording_checkpoint") {
+    return record.details?.boundaryIncomplete === true;
+  }
   return record.recordType === "capture_health" && captureFailureCodes.has(record.code)
     && typeof record.timestamp === "string" && /^\d{4}-\d{2}-\d{2}T/u.test(record.timestamp)
     && Number.isFinite(Date.parse(record.timestamp))

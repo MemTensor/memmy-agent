@@ -2,6 +2,7 @@ import { legacyHistoryUsageRecovery } from "../../../integrations/byok-token-usa
 import type { EventCaptureSubscription, CaptureCheckpoint, CaptureRange } from "../core/event-capture-source.js";
 import { CaptureCoverageGaps } from "../core/coverage-gaps.js";
 import { checkpointWriter, type RecorderFence } from "../core/writer-checkpoint.js";
+import { captureQualityFrontmatter, captureQualityFromMarkdown, summarizeCaptureQuality } from "./capture-quality.js";
 import { CAPTURE_ISSUE_CODES } from "./recorder-health.js";
 import { startEventWriter } from "../../desktop-capture/native-observer.js";
 import { CONTINUOUS_RECORDER_CAPABILITY, RECORDER_MARKER_REPAIR_EXIT, RecorderRotationDeclined, rotateRecorderOutput } from "../core/recorder-rotation.js";
@@ -44,6 +45,7 @@ import crypto from "node:crypto";
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
+import timers from "node:timers/promises";
 import { fileURLToPath } from "node:url";
 import { ApplicationIconReader } from "./application-icon.js";
 import { WindowsApplicationIconReader } from "../win/application-icon.js";
@@ -182,6 +184,8 @@ export interface ComputerHistoryCaptureHealth {
   lastEventAt: string | null;
   lastHeartbeatAt: string | null;
   issues: Array<{ code: string; count: number }>;
+  /** Recorder diagnostics since start, including recovered issues. */
+  diagnosticTotals: Array<{ code: string; count: number }>;
   limitations: string[];
 }
 
@@ -217,6 +221,7 @@ interface SegmentState {
 export type ObservationState = "running" | "paused" | "stopped" | "stopping" | "failed";
 
 const SEGMENT_DURATION_MS = 10 * 60 * 1000;
+const PERMISSION_START_RETRY_MS = 500;
 const RECORDER_RECONNECT_DELAYS_MS = [500, 1_500, 5_000] as const;
 const RECORDER_RECONNECT_STABLE_MS = 60_000;
 const RECORDER_EXIT_DRAIN_MS = 1_000;
@@ -432,8 +437,10 @@ function recorderUserStopReason(file: string, startedAtByte: number): string | n
   } catch { return null; }
 }
 
-function isHistoryStreamDisconnect(message: string): boolean {
-  return /(?:^|\n)Memmy (?:Computer (?:History stream disconnected unexpectedly|Use\.app closed the History connection)|Windows History stream disconnected unexpectedly)\.(?:\r?$)/m.test(message);
+function isRetryableHistoryConnectionFailure(message: string): boolean {
+  if (computerHistoryPermissionError(message)) return false;
+  return /(?:^|\n)Memmy (?:Computer (?:History stream disconnected unexpectedly|Use\.app closed the History connection)|Windows History stream disconnected unexpectedly)\.(?:\r?$)/m.test(message)
+    || /(?:^|\n)(?:human history recording failed: )?Timed out waiting for (?:the Memmy-owned native agent|Memmy Computer Use\.app agent to start)\.(?:\r?$)/m.test(message);
 }
 
 /** Whether the summary on disk has already been written by the model. */
@@ -454,14 +461,14 @@ function boundedInterval(value: string | undefined, fallback: number, minimum: n
 export class ComputerHistoryDemoService {
   private readonly eventSubscriptions = new Set<string>();
   private eventCaptureIntent: "running" | "paused" | "stopped" | null = null;
-  private eventCaptureBootstrap: "paused" | "stopped" | null = null;
-  private eventCaptureOperation: Promise<unknown> = Promise.resolve();
+  private eventCaptureStart: AbortController | null = null;
+  private eventCaptureOperation: Promise<unknown> | null = null;
   get eventCaptureActive(): boolean { return this.eventSubscriptions.size > 0; }
 
   /** A temporary capture subscription does not enable the ordinary History inputs. */
   private get backgroundHistoryRunning(): boolean {
     return this.observationState === "running"
-      && (this.eventCaptureIntent ?? this.eventCaptureBootstrap ?? "running") === "running";
+      && (this.eventCaptureIntent ?? "running") === "running";
   }
 
   private setSharedHistoryIntent(intent: "running" | "paused" | "stopped"): ComputerHistorySnapshot {
@@ -487,36 +494,63 @@ export class ComputerHistoryDemoService {
   acquireEventCapture(): Promise<EventCaptureSubscription> {
     return this.serializeEventCapture(async () => {
       if (this.shuttingDown) throw new ComputerHistoryApiError(409, "capture_shutting_down");
-      if (this.recorderTransition) await this.recorderTransition;
-      const prior = this.eventCaptureIntent ?? (this.observationState === "running" ? "running" : this.observationState === "paused" ? "paused" : "stopped");
-      if (this.observationState !== "running") {
-        this.eventCaptureBootstrap = prior === "running" ? null : prior;
-        try {
-          await this.startObservationWithPermissions(this.observationState === "paused", true);
-          if ((this.observationState as ObservationState) !== "running") throw new ComputerHistoryApiError(403, "capture_permission_required");
-        } finally { this.eventCaptureBootstrap = null; }
+      // A continuous rotation keeps the writer. Its next checkpoint waits
+      // for the file switch, but the subscription must hold the writer now.
+      if (this.recorderTransition && (this.recorderTransitionKind !== "rotation" || !this.segment?.child)) {
+        await this.recorderTransition;
       }
-      if (this.shuttingDown || this.observationState !== "running" || !this.segment?.child) throw new ComputerHistoryApiError(503, "capture_not_running");
-      this.eventCaptureIntent ??= prior;
-      this.saveRecordingIntent(this.eventCaptureIntent);
+      // Reserve History's intent before the first await for permissions. Stop
+      // can change that intent while the subscriber still needs its own start.
+      this.eventCaptureIntent ??= this.observationState === "running" ? "running"
+        : this.observationState === "paused" ? "paused" : "stopped";
+      try {
+        if (this.observationState !== "running") {
+          await this.startObservationWithPermissions(false, true);
+        }
+        if (this.shuttingDown) throw new ComputerHistoryApiError(409, "capture_shutting_down");
+        if (this.observationState !== "running") throw new ComputerHistoryApiError(403, "capture_permission_required");
+        if (!this.segment?.child) throw new ComputerHistoryApiError(503, "capture_not_running");
+        this.saveRecordingIntent(this.eventCaptureIntent);
+      } catch (error) {
+        if (!this.eventCaptureActive) {
+          // Failed acquisition must not leave a temporary recorder running.
+          if (this.observationState === "running") await this.restoreSharedHistoryIntent();
+          else this.eventCaptureIntent = null;
+        }
+        throw error;
+      }
       const id = crypto.randomUUID(); this.eventSubscriptions.add(id);
       let released = false;
       return {
         checkpoint: range => this.eventCheckpoint(() => released, range),
         release: () => this.serializeEventCapture(async () => {
           if (released) return; released = true; this.eventSubscriptions.delete(id);
-          if (this.eventSubscriptions.size) return;
-          const intent = this.eventCaptureIntent; this.eventCaptureIntent = null;
-          if (intent === "running" || this.shuttingDown) return;
-          if (intent === "paused" && this.observationState === "running") await this.pauseObservation();
-          else if (this.observationState !== "stopped") await this.stopObservation("subscription-release");
+          if (!this.eventCaptureActive) await this.restoreSharedHistoryIntent();
         })
       };
     });
   }
+
+  private async restoreSharedHistoryIntent(): Promise<void> {
+    // Pause needs an exclusive transition. Keep exposing the shared intent
+    // while the writer finishes rotating, then use the latest user choice.
+    if (this.eventCaptureIntent === "paused" && this.recorderTransition) await this.recorderTransition;
+    const intent = this.eventCaptureIntent;
+    this.eventCaptureIntent = null;
+    if (intent === "running" || this.shuttingDown) return;
+    if (intent === "paused" && this.observationState === "running") await this.pauseObservation();
+    else if (this.observationState !== "stopped") await this.stopObservation("subscription-release");
+  }
+
   private serializeEventCapture<T>(operation: () => Promise<T>): Promise<T> {
-    const next = this.eventCaptureOperation.catch(() => undefined).then(operation);
-    this.eventCaptureOperation = next; return next;
+    // An idle queue acquires synchronously, before a same-turn Stop can detach the writer.
+    const next = this.eventCaptureOperation
+      ? this.eventCaptureOperation.catch(() => undefined).then(operation)
+      : operation();
+    this.eventCaptureOperation = next;
+    return next.finally(() => {
+      if (this.eventCaptureOperation === next) this.eventCaptureOperation = null;
+    });
   }
   private async eventCheckpoint(released: () => boolean, range?: CaptureRange, attempt = 0,
     through = range?.through ?? new Date().toISOString()): Promise<CaptureCheckpoint> {
@@ -574,6 +608,7 @@ export class ComputerHistoryDemoService {
     // here would turn a recoverable snapshot error into a real recording stop.
     const current = this.segment?.child;
     const boundaryConfirmed = current === child && (fence.complete || (!!fence.watermark && !fence.issues?.includes("native_checkpoint_incomplete")));
+    if (!boundaryConfirmed) this.captureCoverageGaps.add("native_checkpoint_incomplete", Date.parse(fence.through));
     return { streams: streams.sort((a, b) => a.id.localeCompare(b.id)),
       running: !released() && this.observationState === "running" && !this.shuttingDown && !!current
         && current.exitCode === null && current.signalCode === null,
@@ -644,6 +679,7 @@ export class ComputerHistoryDemoService {
   private captureHealthGeneration = 0;
   private readonly captureHealthDrainingChildren = new Set<ChildProcessWithoutNullStreams>();
   private readonly captureIssues = new Map<string, { count: number; lastAt: number; active: boolean }>();
+  private readonly captureDiagnosticTotals = new Map<string, number>();
   private readonly observationSettings: ObservationSettingsStore;
   private readonly memoryAdapter: HistoryMemoryAdapter;
   private readonly skillGroupCache = new Map<string, { revision: string; group: HistorySkillGroup | null }>();
@@ -660,7 +696,7 @@ export class ComputerHistoryDemoService {
   private readonly markdownCache = new Map<string, Map<string, CachedEntry>>();
   private permissions: HistoryPermissions | undefined;
   private readonly permissionReader: typeof readHistoryPermissions;
-  private permissionStartVersion = 0;
+  private permissionStart: AbortController | null = null;
   private readonly weChatConsent: WeChatHistoryConsentStore;
   private weChatPollTimer: ReturnType<typeof setInterval> | null = null;
   private weChatPollInFlight = false;
@@ -721,7 +757,7 @@ export class ComputerHistoryDemoService {
     );
     this.memoryAdapter = new HistoryMemoryAdapter({
       historyDirectory: this.historyDirectory,
-      enabled: () => true,
+      enabled: () => this.observationSettings.read().memory.syncEnabled,
       listEvidence: onError => this.memoryEvidence(onError),
       chatConsentId: () => this.weChatConsent.read().consentId,
       onSummaries: (items, consentAtRequest, page) => this.applyL1Summaries(items, consentAtRequest, page),
@@ -832,12 +868,10 @@ export class ComputerHistoryDemoService {
       return;
     }
     if (intent !== "running") return;
-    try { await this.startObservationWithPermissions(); }
-    catch (error) { this.failObservation(error instanceof Error ? error.message : String(error)); }
+    await this.startWithPermissionPreflight(false, "restore");
   }
 
   private saveRecordingIntent(state: "running" | "paused" | "stopped"): void {
-    if (state === "running" && this.eventCaptureBootstrap) state = this.eventCaptureBootstrap;
     fs.mkdirSync(this.historyDirectory, { recursive: true });
     // A failed pause/stop write must still revoke the previous running intent.
     if (state !== "running") fs.rmSync(this.recordingIntentFile, { force: true });
@@ -1510,6 +1544,7 @@ export class ComputerHistoryDemoService {
         });
         return [{ id: sources.get(entry.id)!, historyId: entry.id, sourceDigest: entry.sourceDigest, title: entry.title.slice(0, 160), content: content.slice(0, 16_000),
           ...(entry.summaryWindow === "10min" ? { chatSource: access.source,
+            captureQuality: captureQualityFromMarkdown(entry.markdown),
             rawDigest: readFrontmatterValue(entry.markdown, "summary_input_sha256") ?? undefined } : {}),
           ...(access.requiresChat && consent.consentId ? { requiresWeChatConsent: consent.consentId } : {}),
           summary: legacy ? historyEvidenceSummary(entry.markdown, entry.description) : undefined,
@@ -2009,14 +2044,9 @@ export class ComputerHistoryDemoService {
       this.clearLiveSummaryTimer();
       this.clearRotationTimer();
       this.clearWeChatPolling();
-      const message = segment.output.trim() || `recorder exited with code ${code}`;
       const markerRepairFailed = !!target && code === RECORDER_MARKER_REPAIR_EXIT;
-      if ((!markerRepairFailed && !isHistoryStreamDisconnect(message)) || computerHistoryPermissionError(message)) {
-        this.observationError = message;
-        this.observationState = "failed";
-      }
-      // Exit can precede the last stderr chunk. Keep this child's output until
-      // close before deciding whether the native socket failure is retryable.
+      // Exit can precede the last stderr chunk. Keep capture health in
+      // reconnecting until close (or the drain limit) gives us a diagnosis.
       // A user transition can cancel this wait immediately: the writer exited,
       // so Stop/Pause need not wait for an inherited stdout/stderr descriptor.
       const version = this.recorderReconnectVersion;
@@ -2030,7 +2060,10 @@ export class ComputerHistoryDemoService {
         cancel();
         if (version !== this.recorderReconnectVersion || this.shuttingDown || this.segment?.child !== child) return;
         const completeMessage = segment.output.trim() || `recorder exited with code ${code}`;
-        if (!stopReason && (markerRepairFailed || isHistoryStreamDisconnect(completeMessage)) && !computerHistoryPermissionError(completeMessage)) {
+        const retryable = markerRepairFailed
+          ? !computerHistoryPermissionError(completeMessage)
+          : isRetryableHistoryConnectionFailure(completeMessage);
+        if (!stopReason && retryable) {
           this.scheduleRecorderReconnect(segment, completeMessage);
         } else {
           if (stopReason) this.saveRecordingIntent("stopped");
@@ -2097,13 +2130,16 @@ export class ComputerHistoryDemoService {
       }
     } else if (CAPTURE_ISSUE_CODES.has(code)) {
       if (count !== undefined && (!Number.isSafeInteger(count) || (count as number) < 1)) return;
+      const increment = typeof count === "number" ? count : 1;
+      this.captureDiagnosticTotals.set(code, Math.min(Number.MAX_SAFE_INTEGER,
+        (this.captureDiagnosticTotals.get(code) ?? 0) + increment));
       this.captureCoverageGaps.add(code, at);
       const previous = this.captureIssues.get(code);
       const readyAt = code === "input_monitoring_unavailable" ? this.captureInputReadyAt
         : code === "ax_snapshot_failed" ? this.captureSnapshotReadyAt
         : code === "observer_unavailable" || code === "observer_notifications_unavailable" ? this.captureObserverReadyAt : 0;
       this.captureIssues.set(code, {
-        count: Math.min(Number.MAX_SAFE_INTEGER, (previous?.count ?? 0) + (typeof count === "number" ? count : 1)),
+        count: Math.min(Number.MAX_SAFE_INTEGER, (previous?.count ?? 0) + increment),
         lastAt: Math.max(previous?.lastAt ?? 0, at),
         active: at <= readyAt ? (previous?.active ?? false)
           : previous && at <= previous.lastAt ? previous.active : true,
@@ -2142,6 +2178,7 @@ export class ComputerHistoryDemoService {
       : "healthy";
     return { status, lastEventAt: this.captureLastEventAt, lastHeartbeatAt: this.captureLastHeartbeatAt,
       issues: status === "inactive" ? [] : issues,
+      diagnosticTotals: Array.from(this.captureDiagnosticTotals, ([code, count]) => ({ code, count })),
       limitations: [windows ? "foreground_events_and_accessibility_only" : "foreground_accessibility_only",
         "screenshots_and_audio_not_recorded"] };
   }
@@ -2185,8 +2222,19 @@ export class ComputerHistoryDemoService {
     const current = () => version === this.recorderReconnectVersion && !this.shuttingDown
       && this.observationState === "running" && this.segment === previous && !previous.child;
     if (!current()) return;
-    const permissions = await this.checkPermissions();
+    let permissions: HistoryPermissions;
+    try {
+      permissions = await this.checkPermissions({ cache: false });
+    } catch (error) {
+      if (!current()) return;
+      const message = error instanceof Error ? error.message : String(error);
+      if (!isRetryableHistoryConnectionFailure(message)) throw error;
+      // Replacement permission probes spend the same reconnect budget as recorder exits.
+      this.scheduleRecorderReconnect(previous, message);
+      return;
+    }
     if (!current()) return;
+    this.permissions = permissions;
     if (!permissions.supported) throw new ComputerHistoryApiError(400, "Computer History recording requires macOS or Windows 11");
     if (!permissions.accessibility) {
       void this.finalizeSegment(previous);
@@ -2557,9 +2605,9 @@ export class ComputerHistoryDemoService {
   }
 
   startObservation(forEventSubscription = false): ComputerHistorySnapshot {
-    if (!forEventSubscription && this.eventCaptureBootstrap) { this.eventCaptureBootstrap = null; this.eventCaptureIntent = "running"; }
-    if (this.eventCaptureActive && this.observationState === "running") {
-      return this.setSharedHistoryIntent("running");
+    if (!forEventSubscription) this.cancelPermissionStart();
+    if (this.eventCaptureIntent && this.observationState === "running" && !this.shuttingDown) {
+      return forEventSubscription ? this.snapshot() : this.setSharedHistoryIntent("running");
     }
     this.assertNativeRecordingCompatibility();
     if (this.shuttingDown || this.recorderTransition || this.recorderExitDrain || this.observationState === "stopping") {
@@ -2570,6 +2618,8 @@ export class ComputerHistoryDemoService {
     }
     this.cancelRecorderReconnect();
     this.recorderReconnectAttempts = 0;
+    // Resuming starts a fresh recorder but continues the same capture session.
+    if (this.observationState !== "paused") this.captureDiagnosticTotals.clear();
     this.resetCaptureHealth();
     this.ensureObservationSettings();
     this.assertObservesSomething();
@@ -2583,6 +2633,11 @@ export class ComputerHistoryDemoService {
     this.observationStartedAt ??= new Date().toISOString();
     this.observationError = null;
     this.observationState = "running";
+    if (!forEventSubscription && this.eventCaptureIntent) {
+      // A concurrent History start supplied the recorder for the first subscriber.
+      this.eventCaptureStart?.abort();
+      this.eventCaptureIntent = "running";
+    }
     this.browserAuthoritySuspended = false;
     this.publishBrowserAuthority?.();
     try {
@@ -2591,20 +2646,20 @@ export class ComputerHistoryDemoService {
       this.failObservation(error instanceof Error ? error.message : String(error));
       throw error;
     }
-    this.saveRecordingIntent("running");
+    this.saveRecordingIntent(this.eventCaptureIntent ?? "running");
     this.startLiveSummaryTimer();
     this.startRotationTimer();
     this.startWeChatPolling();
     return this.snapshot();
   }
 
-  async checkPermissions(): Promise<HistoryPermissions> {
+  async checkPermissions({ cache = true } = {}): Promise<HistoryPermissions> {
     // Windows UI Automation needs a signed-in desktop, but no TCC-style grant.
     // The app's recording confirmation remains the explicit consent boundary.
     const status = isWindows11()
       ? { supported: true, accessibility: true, inputMonitoring: true }
       : await this.permissionReader();
-    this.permissions = status;
+    if (cache) this.permissions = status;
     return status;
   }
 
@@ -2616,22 +2671,65 @@ export class ComputerHistoryDemoService {
   }
 
   /** Missing consent is an onboarding state, before creating any recording. */
-  async startObservationWithPermissions(resume = false, forEventSubscription = false): Promise<ComputerHistorySnapshot> {
-    if (!forEventSubscription && this.eventCaptureBootstrap) { this.eventCaptureBootstrap = null; this.eventCaptureIntent = "running"; }
-    this.assertNativeRecordingCompatibility();
-    const version = ++this.permissionStartVersion;
-    const status = await this.checkPermissions();
-    if (version !== this.permissionStartVersion || this.shuttingDown) return this.snapshot();
-    if (!status.supported) throw new ComputerHistoryApiError(400, "Computer History recording requires macOS or Windows 11");
-    if (!status.accessibility) {
-      this.observationError = null;
-      if (this.observationState === "failed") {
-        if (this.segment) this.finalizeSegment(this.segment);
-        this.completeObservationStop();
+  startObservationWithPermissions(resume = false, forEventSubscription = false): Promise<ComputerHistorySnapshot> {
+    return this.startWithPermissionPreflight(resume, forEventSubscription ? "subscription" : "history");
+  }
+
+  private async startWithPermissionPreflight(
+    resume: boolean, source: "history" | "restore" | "subscription",
+  ): Promise<ComputerHistorySnapshot> {
+    if (this.shuttingDown) return this.snapshot();
+    // A first subscription also supersedes an older launch probe. Once
+    // reserved, its own startup survives changes to History's intent.
+    this.cancelPermissionStart();
+    const request = new AbortController();
+    if (source === "subscription") this.eventCaptureStart = request;
+    else this.permissionStart = request;
+    try {
+      this.assertNativeRecordingCompatibility();
+      let status: HistoryPermissions;
+      try {
+        status = await this.checkPermissions({ cache: false });
+      } catch (error) {
+        const message = error instanceof Error ? error.message : String(error);
+        if (request.signal.aborted || !isRetryableHistoryConnectionFailure(message)) throw error;
+        await timers.setTimeout(PERMISSION_START_RETRY_MS, undefined, { signal: request.signal });
+        if (request.signal.aborted) return this.snapshot();
+        status = await this.checkPermissions({ cache: false });
       }
+      // An explicit Stop can be finalizing the paused segment while a
+      // subscriber is bootstrapping. Start its new writer after that boundary.
+      if (source === "subscription" && this.recorderTransition) await this.recorderTransition;
+      if (request.signal.aborted) return this.snapshot();
+      if (source !== "subscription") this.permissions = status;
+      if (!status.supported) throw new ComputerHistoryApiError(400, "Computer History recording requires macOS or Windows 11");
+      if (!status.accessibility) {
+        this.observationError = null;
+        if (this.observationState === "failed") {
+          if (this.segment) this.finalizeSegment(this.segment);
+          this.completeObservationStop();
+        }
+        return this.snapshot();
+      }
+      if (source === "subscription") return this.startObservation(true);
+      this.permissionStart = null;
+      return resume ? this.resumeObservation() : this.startObservation();
+    } catch (error) {
+      if (request.signal.aborted) return this.snapshot();
+      if (source !== "restore") throw error;
+      this.failObservation(error instanceof Error ? error.message : String(error));
       return this.snapshot();
+    } finally {
+      if (this.permissionStart === request) this.permissionStart = null;
+      if (this.eventCaptureStart === request) this.eventCaptureStart = null;
     }
-    return resume ? this.resumeObservation(forEventSubscription) : this.startObservation(forEventSubscription);
+  }
+
+  private cancelPermissionStart(): boolean {
+    const request = this.permissionStart;
+    this.permissionStart = null;
+    request?.abort();
+    return request !== null;
   }
 
   private assertNativeRecordingCompatibility(): void {
@@ -2690,19 +2788,19 @@ export class ComputerHistoryDemoService {
 
   /** Keeps the current segment but stops writing to it. */
   async pauseObservation(): Promise<ComputerHistorySnapshot> {
-    if (this.eventCaptureActive && this.observationState === "running" && !this.shuttingDown) {
+    if (this.eventCaptureIntent && this.observationState === "running" && !this.shuttingDown) {
+      this.cancelPermissionStart();
       return this.setSharedHistoryIntent("paused");
     }
     if (this.recorderTransition || this.shuttingDown) {
       throw new ComputerHistoryApiError(409, "Computer History is finishing a recorder transition");
     }
-    const drainingExit = this.recorderExitDrain !== null;
-    if (this.observationState !== "running" && !(drainingExit && this.observationState === "failed")) {
+    if (this.observationState !== "running") {
       throw new ComputerHistoryApiError(409, "Computer History is not running");
     }
     this.browserAuthoritySuspended = true;
     this.clearBrowserAuthority();
-    ++this.permissionStartVersion;
+    this.cancelPermissionStart();
     this.cancelRecorderReconnect();
     this.clearLiveSummaryTimer();
     this.clearRotationTimer();
@@ -2722,8 +2820,8 @@ export class ComputerHistoryDemoService {
   }
 
   resumeObservation(forEventSubscription = false): ComputerHistorySnapshot {
-    if (this.eventCaptureActive && this.observationState === "running") {
-      return this.setSharedHistoryIntent("running");
+    if (this.eventCaptureIntent && this.observationState === "running") {
+      return this.startObservation(forEventSubscription);
     }
     if (this.observationState !== "paused") {
       throw new ComputerHistoryApiError(409, "Computer History is not paused");
@@ -2745,12 +2843,15 @@ export class ComputerHistoryDemoService {
   }
 
   async stopObservation(reason: "explicit" | "subscription-release" = "explicit"): Promise<ComputerHistorySnapshot> {
-    if (this.eventCaptureActive && this.observationState === "running" && !this.shuttingDown) {
-      return this.setSharedHistoryIntent("stopped");
+    const canceledStart = this.cancelPermissionStart();
+    if (this.eventCaptureIntent && !this.shuttingDown) {
+      if (this.observationState === "running" || this.observationState === "stopped") {
+        return this.setSharedHistoryIntent("stopped");
+      }
+      this.eventCaptureIntent = "stopped";
     }
     this.browserAuthoritySuspended = true;
     this.clearBrowserAuthority();
-    ++this.permissionStartVersion;
     this.cancelRecorderReconnect();
     // A stop also waits for an in-flight pause/rotation to release its child.
     // Concurrent stops share that work instead of clearing each other's state.
@@ -2758,7 +2859,9 @@ export class ComputerHistoryDemoService {
     if (transitioning && this.observationState !== "stopped") this.observationState = "stopping";
     while (this.recorderTransition) await this.recorderTransition;
     if (this.observationState === "stopped") {
-      if (transitioning) return this.snapshot();
+      // Stop must revoke a restored running intent even before a recorder exists.
+      if (canceledStart && !this.shuttingDown) this.saveRecordingIntent("stopped");
+      if (canceledStart || transitioning) return this.snapshot();
       throw new ComputerHistoryApiError(409, "Computer History is not running");
     }
     // Explicitly switching History off also switches its optional reader off.
@@ -2784,8 +2887,9 @@ export class ComputerHistoryDemoService {
 
   /** Called when the desktop app exits: recording does not outlive the app. */
   async shutdown(): Promise<void> {
-    ++this.permissionStartVersion;
     this.shuttingDown = true;
+    this.cancelPermissionStart();
+    this.eventCaptureStart?.abort();
     this.browserHistoryBridge?.close();
     this.browserHistoryBridge = null;
     this.browserAuthoritySuspended = true;
@@ -2918,10 +3022,13 @@ export class ComputerHistoryDemoService {
       const interrupted = closed && !recordingEnded(raw);
       const id = segment.id + "-10min-summary";
       const sourceId = recordingSourceId(id, segment.metadataFile) ?? evidenceSourceId(id, readText(segment.historyFile) ?? "");
-      const markdown = renderSummary({ file: segment.eventsFile, ...parsedRawRecords(raw), title: `Computer History ${segment.id}` })
+      const parsed = parsedRawRecords(raw);
+      const quality = summarizeCaptureQuality(parsed.records, parsed.malformedLines.length);
+      const markdown = renderSummary({ file: segment.eventsFile, ...parsed, title: `Computer History ${segment.id}` })
         .replace(/^source_type:\s*human_computer_history\s*$/m, "source_type: captured")
         .replace(/^status:.*$/m, `status: ${closed ? "completed" : "incomplete"}`)
         .replace(/^---\n/, "---\ncapture_policy: accessibility_events_and_page_urls_no_screenshots\n"
+          + captureQualityFrontmatter(quality)
           + sourceIdentityHeader(id, sourceId) + `capture_complete: ${closed}\nsummary_input_bytes: ${source.length}\nsummary_input_sha256: ${hashBytes(source)}\n`
           + (interrupted ? "capture_end_reason: interrupted\n" : ""));
       // Keep the bounded extraction input available after raw-event retention expires.
@@ -3057,10 +3164,13 @@ export class ComputerHistoryDemoService {
       }
       const raw = fs.readFileSync(segment.eventsFile, "utf8");
       if (!rawHasEvidence(raw)) return null;
-      const pending = renderSummary({ file: segment.eventsFile, ...parsedRawRecords(raw), title: `Computer History ${segment.id}` })
+      const parsed = parsedRawRecords(raw);
+      const quality = summarizeCaptureQuality(parsed.records, parsed.malformedLines.length);
+      const pending = renderSummary({ file: segment.eventsFile, ...parsed, title: `Computer History ${segment.id}` })
         .replace(/^source_type:\s*human_computer_history\s*$/mu, "source_type: captured")
         .replace(/^status:.*$/mu, "status: incomplete")
-        .replace(/^---\n/u, `---\ncapture_complete: false\nsummary_input_bytes: ${Buffer.byteLength(raw, "utf8")}\n`);
+        .replace(/^---\n/u, `---\ncapture_complete: false\nsummary_input_bytes: ${Buffer.byteLength(raw, "utf8")}\n`
+          + captureQualityFrontmatter(quality));
       const evidence = compactEventEvidence(raw.split("\n"));
       const markdown = evidence ? pending.replace("（尚未生成）", () => evidence) : pending;
       // A candidate can be constructed before its first timer tick. In that
@@ -3338,6 +3448,7 @@ export class ComputerHistoryDemoService {
         this.memoryAdapter.recordClear(this.segmentId(now) + "-10min-summary", instantId(sixHourWindowStart(now)) + "-6h-summary");
         for (const id of ids) this.removeStoredHistory(id);
         for (const id of ids) this.removeRollupsContaining(id);
+        this.captureDiagnosticTotals.clear();
         if (previous) {
           this.segment = null;
           this.resetCaptureHealth();

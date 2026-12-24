@@ -2,19 +2,19 @@ import type { MemoryDetailItem, MemoryProcessingRecord, MemoryRow } from "../../
 import { kindFromMemory } from "../../storage/repositories.js";
 import { displayFieldsForMemory, isTraceMemory, observedActivitySummary, storedBatchSkillTitle, storedTraceSummary } from "./display-fields.js";
 import { policyMetaFromMemory, skillMetaFromMemory, traceMetaFromMemory, worldModelMetaFromMemory } from "../../algorithm/plugin-algorithms.js";
-import { panelSourceForMemory, panelTagsForMemory } from "./panel.js";
+import { type MemorySourceSession, panelSourceForMemory, panelTagsForMemory } from "./panel.js";
 import { isRecord } from "../../utils/json.js";
 import { firstLine } from "../../utils/text.js";
 import { processingWithRetryAction } from "../import/processing-retry-policy.js";
 
-export function detailFromMemory(memory: MemoryRow, processing?: MemoryProcessingRecord): MemoryDetailItem {
+export function detailFromMemory(memory: MemoryRow, processing?: MemoryProcessingRecord, sourceSession?: MemorySourceSession): MemoryDetailItem {
   const processingView = processing ? processingWithRetryAction(memory, processing) : undefined;
   const sourceMemoryIds = memory.properties.internal_info.source_memory_ids;
   return { id: memory.id, kind: kindFromMemory(memory), memoryLayer: memory.memoryLayer, status: memory.status,
     title: detailTitleForMemory(memory), summary: detailSummaryForMemory(memory), tags: panelTagsForMemory(memory, processingView),
     ...displayFieldsForMemory(memory),
     updatedAt: memory.updatedAt, version: memory.version, processing: processingView, body: memory.memoryValue, createdAt: memory.createdAt,
-    sourceMemoryIds: stringArray(sourceMemoryIds), metadata: { source: panelSourceForMemory(memory), info: memory.info, properties: memory.properties } };
+    sourceMemoryIds: stringArray(sourceMemoryIds), metadata: { source: panelSourceForMemory(memory, sourceSession), info: memory.info, properties: memory.properties } };
 }
 
 export function detailTitleForMemory(memory: MemoryRow): string {

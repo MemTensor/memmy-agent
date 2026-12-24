@@ -54,6 +54,8 @@ export function statusForCode(code: ApiErrorBody["error"]["code"]): number {
     case "memory_layer_unavailable":
     case "memory_scan_upgrade_required":
       return 503;
+    case "memory_retrieval_deadline_exceeded":
+      return 504;
     default:
       return 500;
   }

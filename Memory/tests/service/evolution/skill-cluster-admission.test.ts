@@ -26,7 +26,7 @@ function harness() {
   const embeddingConfig = { ...config.embedding, provider: "openai_compatible" as const,
     endpoint: "https://embedding.test.invalid/v1", model: "embedding" };
   const evolutionProvider = providerDescriptor(modelConfig, controller.limits);
-  const embeddingProvider = providerDescriptor(embeddingConfig, controller.limits);
+  const embeddingProvider = providerDescriptor(embeddingConfig, controller.limits, "embedding");
   const llm: LlmClient = { config: modelConfig, isConfigured: () => true, complete: async () => "{}",
     completeJson: async <T extends Record<string, unknown>>(_messages: unknown, options: { operation: string }) => {
       if (options.operation !== "skill.batch_evolve.meta") throw new Error(`Unexpected operation ${options.operation}`);
@@ -49,7 +49,7 @@ function harness() {
       embedding: roles.includes("embedding"), run: operation => operation() };
   };
   const runner = new WorkerRunner({ repos, concurrency: controller, prepareExecution: prepare,
-    scheduling: { algorithm: "wrr" }, schedulingShadow: { enabled: false }, embedder: createCapturingEmbedder([]),
+    scheduling: { algorithm: "wrr" }, embedder: createCapturingEmbedder([]),
     capture: { embedAfterCapture: true }, embeddingRetryWorkerId: "cluster-review",
     memoryAddEnabled: () => true, memoryBudgetPaused: () => false, memoryBudgetJobConsumes: () => false,
     memoryBudgetModelSources: () => ({ embedding: { mode: "local" } }), memoryBudgetNextWakeAtMs: () => Date.now(),

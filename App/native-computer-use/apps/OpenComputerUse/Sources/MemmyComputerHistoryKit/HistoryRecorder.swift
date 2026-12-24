@@ -147,6 +147,7 @@ var diagnosticDraining = false
 let historyWorkSessionKey = "MemmyHistoryWorkSession"
 let historyAXDeadlineKey = "MemmyHistoryAXDeadline"
 let historyAXExceededKey = "MemmyHistoryAXExceeded"
+let historyAXTreeReadFailuresKey = "MemmyHistoryAXTreeReadFailures"
 
 func recorderSession() -> UInt64 {
   emitLock.lock(); defer { emitLock.unlock() }
@@ -229,11 +230,11 @@ func flushCheckpointDiagnostics(session: UInt64) -> [String] {
 // AX calls have an individual timeout, but a tree of individually slow calls
 // also needs a total budget. This thread-local deadline nests without widening
 // the event's budget and applies only to recorder enrichment, never the desktop.
-func withAXReadBudget<T>(_ seconds: TimeInterval, _ work: () -> T) -> T {
+func withAXReadBudget<T>(_ seconds: TimeInterval, reserving reserve: TimeInterval = 0, _ work: () -> T) -> T {
   let state = Thread.current.threadDictionary
   let previous = state[historyAXDeadlineKey] as? Date
   let deadline = Date().addingTimeInterval(seconds)
-  state[historyAXDeadlineKey] = previous.map { min($0, deadline) } ?? deadline
+  state[historyAXDeadlineKey] = previous.map { min($0.addingTimeInterval(-reserve), deadline) } ?? deadline
   let result = work()
   if let previous { state[historyAXDeadlineKey] = previous }
   else {
@@ -259,7 +260,15 @@ func prepareAXQuery(_ element: AXUIElement, timeout: TimeInterval = 0.05) -> Boo
 
 func copyAXAttribute(_ element: AXUIElement, _ attribute: CFString, _ value: inout CFTypeRef?) -> AXError {
   guard prepareAXQuery(element) else { return .cannotComplete }
-  return AXUIElementCopyAttributeValue(element, attribute, &value)
+  let result = AXUIElementCopyAttributeValue(element, attribute, &value)
+  // Unsupported/missing optional attributes are normal AX responses. Count
+  // transport/provider failures only while reading an actual sampled tree.
+  let state = Thread.current.threadDictionary
+  if result != .success && result != .attributeUnsupported && result != .noValue,
+     let failures = state[historyAXTreeReadFailuresKey] as? Int {
+    state[historyAXTreeReadFailuresKey] = failures + 1
+  }
+  return result
 }
 
 func modifierNames(_ flags: CGEventFlags) -> [String] {
@@ -946,26 +955,31 @@ func emitEvent(kind: String, occurredAt: Date = Date(), application: [String: An
       guard let actualWindow = context.element, CFEqual(expectedWindow, actualWindow),
             window["url"] as? String == expectedUrl else { return }
     }
+    let eventId = nextEventId()
     var payload: [String: Any] = [
-      "kind": kind, "id": nextEventId(), "timestamp": at, "occurredAtMs": Int64(occurredAt.timeIntervalSince1970 * 1000),
+      "kind": kind, "id": eventId, "timestamp": at, "occurredAtMs": Int64(occurredAt.timeIntervalSince1970 * 1000),
       "app": applicationEnvelope(source), "window": window,
     ]
-    // Read the URL from this event's actual window, including same-tab
-    // navigation. Never reuse an earlier URL when the lookup fails.
-    if let element = context.element,
-       window["privateBrowsing"] as? Bool != true,
-       window["privateBrowsingUnknown"] as? Bool != true {
+    // The mandatory latest-context check below authorizes the window, URL and
+    // privacy together before any tree or outcome is sent.
+    if let element = context.element {
       let windowKey = "\(pid):\(CFHash(element)):\(window["url"] as? String ?? "")"
-      if let ax = axSnapshot(window: element, windowKey: windowKey, deduplicate: kind == "sampling.changed") {
-        // Navigation during tree traversal must not attach the new page's
-        // contents to a previously allowed URL.
-        if browserBundleIds.contains(bundleId),
-           browserPage(window: element).url != window["url"] as? String {
-          resetAXSamplingCache()
-          return
+      if let attempt = axSnapshot(window: element, windowKey: windowKey, eventId: eventId,
+                                  deduplicate: kind == "sampling.changed") {
+        payload["axSnapshotAttempted"] = true
+        switch attempt {
+        case .snapshot(let snapshot):
+          payload["ax"] = snapshot
+        case .unchanged(let outcome, let baselineEventId):
+          payload["axSnapshotOutcome"] = outcome
+          payload["axSnapshotBaselineId"] = baselineEventId
         }
-        payload["ax"] = ax
       }
+    } else {
+      resetAXSamplingCache()
+      // An idle foreground app can have no window. Only an explicit event
+      // requesting its context reports this as an unavailable snapshot.
+      if kind != "sampling.changed" { payload["axSnapshotAttempted"] = true }
     }
     for (key, value) in extra { payload[key] = value }
     // AX reads can yield while another window of the same browser becomes
@@ -1124,8 +1138,11 @@ var lastTreeAt: Date?
 var lastTreeFingerprint: Int?
 var lastTreeDeliveredAt: Date?
 
+var lastTreeDeliveredEventId: String?
+
 func resetAXSamplingCache() {
   lastTreeKey = nil; lastTreeAt = nil; lastTreeFingerprint = nil; lastTreeDeliveredAt = nil
+  lastTreeDeliveredEventId = nil
 }
 
 func treeLine(_ payload: [String: Any]) -> String? {
@@ -1137,59 +1154,125 @@ func treeLine(_ payload: [String: Any]) -> String? {
   return ([role] + fields).joined(separator: "|")
 }
 
-func axTreeLines(window: AXUIElement) -> [String] {
-  withAXReadBudget(0.25) {
+// A fullTree is a standalone sample, not a promise that every AX node was read.
+let AX_TREE_MAX_CHILDREN = 24
+let AX_TREE_BUDGET_SECONDS: TimeInterval = 0.25
+// Optional tree enrichment shares the event's one-second hard deadline with
+// mandatory post-read window/URL/privacy validation. Reserve that validation's
+// work before sampling; never extend the hard deadline to rescue a stale event.
+let AX_EVENT_VALIDATION_RESERVE_SECONDS: TimeInterval = 0.4
+
+struct AXTreeSample {
+  var lines: [String]
+  var budgetMs: Int
+  var sampledNodeCount: Int
+  var readFailures: Int
+  var truncationReasons: [String]
+  var truncated: Bool { !truncationReasons.isEmpty }
+}
+
+func axTreeLines(window: AXUIElement) -> AXTreeSample {
+  withAXReadBudget(AX_TREE_BUDGET_SECONDS, reserving: AX_EVENT_VALIDATION_RESERVE_SECONDS) {
+    let state = Thread.current.threadDictionary
+    let deadline = state[historyAXDeadlineKey] as? Date
+    let budgetMs = max(0, Int(((deadline?.timeIntervalSinceNow ?? 0) * 1000).rounded()))
+    let previousExceeded = state[historyAXExceededKey] as? Bool
+    let previousFailures = state[historyAXTreeReadFailuresKey] as? Int
+    state.removeObject(forKey: historyAXExceededKey)
+    state[historyAXTreeReadFailuresKey] = 0
+    defer {
+      // This tree reports its own budget result once. Preserve earlier outer
+      // failures; later AX reads can independently set the outer flag again.
+      if let previousExceeded { state[historyAXExceededKey] = previousExceeded }
+      else { state.removeObject(forKey: historyAXExceededKey) }
+      if let previousFailures { state[historyAXTreeReadFailuresKey] = previousFailures }
+      else { state.removeObject(forKey: historyAXTreeReadFailuresKey) }
+    }
     var lines: [String] = []
     var queue: [AXUIElement] = [window]
     var visited = 0
-    var truncated = false
+    var childLimit = false
     while !queue.isEmpty && visited < AX_TREE_MAX_NODES {
       let current = queue.removeFirst()
-      guard prepareAXQuery(current) else { truncated = true; break }
+      guard prepareAXQuery(current) else { break }
       visited += 1
+      let failuresBeforeNode = state[historyAXTreeReadFailuresKey] as? Int ?? 0
       let payload = nodePayload(current)
+      // Role is required to interpret a node. Missing optional values are fine;
+      // an unidentifiable node must not silently establish complete quality.
+      if (payload["role"] as? String)?.isEmpty != false,
+         state[historyAXTreeReadFailuresKey] as? Int == failuresBeforeNode {
+        state[historyAXTreeReadFailuresKey] = failuresBeforeNode + 1
+      }
       if let line = treeLine(payload) { lines.append(line) }
       if payload["role"] as? String == "AXSecureTextField" || payload["subrole"] as? String == "AXSecureTextField" {
         continue
       }
       var childrenRef: CFTypeRef?
-      if copyAXAttribute(current, kAXChildrenAttribute as CFString, &childrenRef) == .success,
-         let children = childrenRef as? [AXUIElement] {
-        if children.count > 24 { truncated = true }
-        queue.append(contentsOf: children.prefix(24))
+      if copyAXAttribute(current, kAXChildrenAttribute as CFString, &childrenRef) == .success {
+        if let children = childrenRef as? [AXUIElement] {
+          if children.count > AX_TREE_MAX_CHILDREN { childLimit = true }
+          queue.append(contentsOf: children.prefix(AX_TREE_MAX_CHILDREN))
+        } else {
+          state[historyAXTreeReadFailuresKey] = (state[historyAXTreeReadFailuresKey] as? Int ?? 0) + 1
+        }
       }
     }
-    if !queue.isEmpty { truncated = true }
-    if truncated { emitRecorderDiagnostic(code: "ax_snapshot_budget_exceeded", count: 1) }
-    return lines
+    var reasons: [String] = []
+    if state[historyAXExceededKey] as? Bool == true { reasons.append("time_budget") }
+    if !queue.isEmpty && visited >= AX_TREE_MAX_NODES { reasons.append("node_limit") }
+    if childLimit { reasons.append("child_limit") }
+    // A bounded partial sample is useful evidence, with its limits carried on
+    // the snapshot. It is not a failed capture. Report a hard budget failure
+    // only when the budget prevented any readable tree content.
+    if !reasons.isEmpty && lines.isEmpty {
+      emitRecorderDiagnostic(code: "ax_snapshot_budget_exceeded", count: 1)
+    }
+    return AXTreeSample(lines: lines, budgetMs: budgetMs, sampledNodeCount: visited,
+      readFailures: state[historyAXTreeReadFailuresKey] as? Int ?? 0, truncationReasons: reasons)
   }
 }
 
-// Returns nil when the snapshot was taken recently enough that recomputing it
-// would cost more than the freshness is worth.
-func axSnapshot(window: AXUIElement, windowKey: String, deduplicate: Bool = false) -> [String: Any]? {
+enum AXSnapshotAttempt {
+  case snapshot([String: Any])
+  case unchanged(outcome: String, baselineEventId: String)
+}
+
+// A throttled call performs no tree traversal. A sampled tree still reports an
+// outcome when its contents are unchanged or the provider returns no text.
+func axSnapshot(window: AXUIElement, windowKey: String, eventId: String, deduplicate: Bool = false) -> AXSnapshotAttempt? {
   let now = Date()
   if windowKey == lastTreeKey, let lastTreeAt,
      now.timeIntervalSince(lastTreeAt) < AX_TREE_MIN_INTERVAL { return nil }
 
-  let lines = axTreeLines(window: window)
-  guard !lines.isEmpty else { return nil }
+  let sample = axTreeLines(window: window)
   var fingerprint = Hasher()
-  for line in lines { fingerprint.combine(line) }
+  for line in sample.lines { fingerprint.combine(line) }
+  fingerprint.combine(sample.truncated)
+  fingerprint.combine(sample.readFailures)
+  fingerprint.combine(sample.sampledNodeCount)
+  for reason in sample.truncationReasons { fingerprint.combine(reason) }
   let currentFingerprint = fingerprint.finalize()
-  // The native helper cannot see dynamic App/URL policy changes. Refresh a
-  // full sample occasionally so the policy owner can rebuild an authorized
-  // baseline after exclusion; it already suppresses unchanged disk records.
+  // A partial read and a later complete read may have identical text. Include
+  // their quality in the native deduplication key so recovery reaches disk.
   if deduplicate, windowKey == lastTreeKey, currentFingerprint == lastTreeFingerprint,
-     let delivered = lastTreeDeliveredAt, now.timeIntervalSince(delivered) < 30 {
+     let delivered = lastTreeDeliveredAt, now.timeIntervalSince(delivered) < 30,
+     let baselineEventId = lastTreeDeliveredEventId {
     lastTreeAt = now
-    return nil
+    let outcome = sample.lines.isEmpty ? "unchanged_empty"
+      : sample.truncated || sample.readFailures > 0 ? "unchanged_partial" : "unchanged_complete"
+    return .unchanged(outcome: outcome, baselineEventId: baselineEventId)
   }
   lastTreeKey = windowKey
   lastTreeAt = now
   lastTreeFingerprint = currentFingerprint
   lastTreeDeliveredAt = now
-  return ["mode": "fullTree", "windowKey": windowKey, "text": lines.joined(separator: "\n")]
+  lastTreeDeliveredEventId = eventId
+  return .snapshot(["mode": "fullTree", "windowKey": windowKey, "text": sample.lines.joined(separator: "\n"),
+    "truncated": sample.truncated, "readFailures": sample.readFailures,
+    "truncationReasons": sample.truncationReasons, "sampledNodeCount": sample.sampledNodeCount,
+    "budgets": ["maxNodes": AX_TREE_MAX_NODES, "maxChildrenPerNode": AX_TREE_MAX_CHILDREN,
+      "maxDurationMs": sample.budgetMs]])
 }
 
 let axObserverCallback: AXObserverCallback = { _, element, notification, _ in

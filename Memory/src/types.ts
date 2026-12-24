@@ -171,6 +171,8 @@ export interface MemoryStatsRow {
   memoryLayer: MemoryLayer;
   createdAt: IsoTime;
   updatedAt: IsoTime;
+  /** Final source from the panel projection, already normalized. */
+  displayedSource?: string;
   infoSource?: unknown;
   internalSource?: unknown;
 }

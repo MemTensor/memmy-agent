@@ -16,7 +16,7 @@ export function nativePrivacyFixture(directory: string): Record<string, any> {
   const focus = source.slice(source.indexOf("struct FocusSnapshot"), source.indexOf("func applicationEnvelope("));
   const resolver = source.slice(source.indexOf("func resolveTarget("), source.indexOf("func modifierList("));
   const callback = source.slice(source.indexOf("let callback:"), source.indexOf("// MARK: - Entry point"));
-  const snapshot = source.slice(source.indexOf("func axSnapshot("), source.indexOf("let axObserverCallback:"));
+  const snapshot = source.slice(source.indexOf("enum AXSnapshotAttempt"), source.indexOf("let axObserverCallback:"));
   const observer = source.slice(source.indexOf("let axObserverCallback:"), source.indexOf("let observedNotifications ="));
   const script = path.join(directory, "native-privacy.swift");
   fs.writeFileSync(script, `import Foundation
@@ -100,7 +100,12 @@ var lastTreeAt: Date?
 var lastTreeFingerprint: Int?
 var lastTreeDeliveredAt: Date?
 var fixtureLines: [String] = []
-func axTreeLines(window: AXUIElement) -> [String] { fixtureLines }
+var lastTreeDeliveredEventId: String?
+${source.slice(source.indexOf("let AX_TREE_MAX_CHILDREN"), source.indexOf("func axTreeLines("))}
+let AX_TREE_MAX_NODES = 400
+func axTreeLines(window: AXUIElement) -> AXTreeSample {
+  AXTreeSample(lines: fixtureLines, budgetMs: 250, sampledNodeCount: fixtureLines.count, readFailures: 0, truncationReasons: [])
+}
 ${sourcePolicy}
 ${classifier}
 let emitLock = NSLock()
@@ -119,14 +124,15 @@ let stable = (1...10).map { "AXStaticText||Stable " + String($0) + "|||" }
 func sample(_ content: String, windowKey: String = "1:windowA:https://example.com/") -> [String: Any] {
   lastTreeAt = nil
   fixtureLines = stable + ["AXStaticText||" + content + "|||"]
-  return axSnapshot(window: window, windowKey: windowKey)!
+  guard case .snapshot(let result) = axSnapshot(window: window, windowKey: windowKey, eventId: "fixture") else { fatalError() }
+  return result
 }
 let blocked = sample("SYNTHETIC_EXCLUDED_CUSTOMER_ID")
 let restored = sample("Public document")
 let unchanged = sample("Public document")
 let changed = sample("Public document updated")
 let otherWindow = sample("Another window", windowKey: "1:windowB:https://example.com/")
-let throttled = axSnapshot(window: window, windowKey: "1:windowB:https://example.com/") == nil
+let throttled = axSnapshot(window: window, windowKey: "1:windowB:https://example.com/", eventId: "throttled") == nil
 
 // Simulate a slow AX read ahead of a tap event, then focus moving to Search.
 let entered = DispatchSemaphore(value: 0), release = DispatchSemaphore(value: 0)

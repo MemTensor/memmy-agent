@@ -936,6 +936,32 @@ export function migrate(db: Database.Database): void {
       ).run();
 
       installQueueSchedulingSchema(db);
+      // Only unresolved turns participate in the ordering probe. Never walk completed
+      // sessions or parse every historical payload while previewing a candidate.
+      db.exec(`CREATE INDEX IF NOT EXISTS idx_pending_turn_order ON raw_turns(session_id, created_at)
+        WHERE deleted_at IS NULL AND redacted_at IS NULL
+        AND json_extract(message_payload_json, '$.episode_assignment.status') IN ('pending', 'selected', 'applying');
+        CREATE INDEX IF NOT EXISTS idx_active_turn_judgments ON evolution_jobs(session_id, CAST(json_extract(payload_json, '$.turnAt') AS TEXT))
+        WHERE job_type = 'trace_summary' AND status IN ('queued', 'leased', 'failed')
+          AND COALESCE(json_extract(payload_json, '$.turnJudge'), 0) = 1;
+        CREATE INDEX IF NOT EXISTS idx_active_scope_predecessors ON evolution_jobs(job_type, scope_key, scope_seq)
+        WHERE status IN ('queued', 'leased', 'failed') AND scope_key IS NOT NULL;
+        CREATE INDEX IF NOT EXISTS idx_turn_judge_history ON evolution_jobs(json_extract(payload_json,'$.rawTurnId'), created_at)
+          WHERE job_type='trace_summary' AND json_extract(payload_json,'$.turnJudge')=1;
+        CREATE INDEX IF NOT EXISTS idx_turn_recovery ON evolution_jobs(id)
+          WHERE (job_type='episode_finalize' AND status='queued')
+            OR (job_type IN ('episode_assignment','episode_finalize') AND status='dead_letter');
+        CREATE INDEX IF NOT EXISTS idx_pending_observations ON evolution_jobs(id)
+          WHERE job_type='observation_extract' AND status IN ('queued','failed');
+        CREATE INDEX IF NOT EXISTS idx_observation_aggregates ON memories(user_id)
+          WHERE memory_layer='L1' AND deleted_at IS NULL
+            AND json_array_length(properties_json, '$.internal_info.external_evidence.parentSourceRecordIds')>0;
+        CREATE INDEX IF NOT EXISTS idx_active_processing_repair ON memory_processing_state(memory_id)
+          WHERE state IN ('summary_pending','summarizing','embedding_pending','embedding');
+        CREATE INDEX IF NOT EXISTS idx_failed_extractions ON memory_processing_state(memory_id)
+          WHERE stage='summary' AND state='failed' AND error_code='invalid_model_request';
+        CREATE INDEX IF NOT EXISTS idx_credit_waiting ON evolution_jobs(id) WHERE status='queued'
+          AND json_extract(payload_json, '$.creditState') = 'PAUSED_CREDIT';`);
 
       // This boundary belongs to the Memory database and is shared by Hook and scanners.
       db.prepare(`INSERT INTO runtime_kv (key, value_json, updated_at)

@@ -683,7 +683,7 @@ describe("desktop packaged runtime boundaries", () => {
     expect(includeSource).toContain("CRCCheck off");
   });
 
-  it("uses the exact-image close-and-verify flow in both the installer and uninstaller", () => {
+  it("verifies the source and target before either upgrade shortcut and keeps the standalone uninstaller fallback", () => {
     const includeSource = readFileSync(winUnsignedInstallerIncludePath, "utf8");
     const installerOnlyStart = includeSource.indexOf("!ifndef BUILD_UNINSTALLER");
     const customCheckStart = includeSource.indexOf("!macro customCheckAppRunning");
@@ -698,7 +698,34 @@ describe("desktop packaged runtime boundaries", () => {
     expect(customCheckSource).toContain("!insertmacro _CHECK_APP_RUNNING");
     expect(customCheckSource).toContain('StrCpy $IsPowerShellAvailable "1"');
     expect(customCheckSource).toContain("!ifndef BUILD_UNINSTALLER");
+    const guard = customCheckSource.indexOf("!insertmacro MemmyCloseInstalledProcesses");
+    expect(guard).toBeGreaterThan(customCheckSource.indexOf("!ifndef BUILD_UNINSTALLER"));
+    expect(guard).toBeLessThan(customCheckSource.indexOf("StrCmp $MemmyIsRelayedUpgrade"));
+    expect(guard).toBeLessThan(customCheckSource.indexOf("StrCmp $MemmyStandardUpgradeSafe"));
+    expect(includeSource).toContain('-SourceDir "$R0" -TargetDir "$INSTDIR"');
+    expect(includeSource).toContain('StrCmp $0 "0" memmy_guard_done');
+    expect(includeSource).toContain('StrCmp $0 "10" 0 memmy_guard_failed');
+    expect(includeSource).toContain("File /oname=MemmyWindowsInstallGuard.ps1");
     expect(customCheckSource).toContain("Call MemmyPrepareDirectDataMigration");
+  });
+
+  it("allows slow Windows relay startup and acknowledges readiness before handing off", () => {
+    const installer = readFileSync(winUnsignedInstallerIncludePath, "utf8");
+    const relay = readFileSync(winUpgradeRelayScriptPath, "utf8");
+    const start = installer.indexOf("memmy_relay_wait_ready:");
+    const accept = installer.indexOf('Rename "$R8" "$R8.accepted"', start);
+    expect(installer).toContain("!define MEMMY_RELAY_READY_TIMEOUT_MS 60000");
+    expect(installer).toContain("-RequireParentAck -OriginalInstallerPid");
+    expect(start).toBeGreaterThan(-1);
+    expect(accept).toBeGreaterThan(start);
+    expect(installer.slice(start, accept)).toContain('IfFileExists "$R8.failed" memmy_relay_failed');
+    expect(installer.slice(start, accept)).toContain("IntCmpU $5 ${MEMMY_RELAY_READY_TIMEOUT_MS}");
+    expect(installer.indexOf("SetErrorLevel 1602", accept)).toBeGreaterThan(accept);
+    const wait = relay.indexOf("Wait-MemmyProcessExit -ProcessId $OriginalInstallerPid");
+    const check = relay.indexOf('Exists("$ReadyPath.accepted")', wait);
+    expect(wait).toBeGreaterThan(-1);
+    expect(check).toBeGreaterThan(wait);
+    expect(check).toBeLessThan(relay.indexOf("Wait-MemmyInstallProcessesExit -TimeoutSeconds 20"));
   });
 
   it("relays legacy in-app upgrades outside the installed data directory", () => {
@@ -781,7 +808,7 @@ describe("desktop packaged runtime boundaries", () => {
     expect(relaySource).toContain("migration-completed");
     expect(relaySource).toContain("Resolve-MemmyLegacyHelperReopenIntent");
     expect(relaySource).toContain("Wait-MemmyInstallProcessesExit -TimeoutSeconds 20");
-    expect(relaySource).toContain("forcing remaining installed app processes to exit after timeout");
+    expect(relaySource).toContain("MemmyWindowsInstallGuard.ps1");
     expect(relaySource).toContain("if ($InstalledVersion)");
     expect(relaySource).toContain("data migration $Mode output:");
     expect(relaySource).toContain("$roamingMarkerPath");
@@ -828,7 +855,7 @@ describe("desktop packaged runtime boundaries", () => {
     const sourceBridge = 'StrCpy $appExe "$MemmyUpgradeSourceInstallDir\\${PRODUCT_FILENAME}.exe"';
     const targetRestore = 'StrCpy $appExe "$MemmyUpgradeTargetInstallDir\\${PRODUCT_FILENAME}.exe"';
     expect(customCheckSource).toContain(sourceBridge);
-    expect(customCheckSource.indexOf("!insertmacro _CHECK_APP_RUNNING")).toBeLessThan(
+    expect(customCheckSource.indexOf("!insertmacro MemmyCloseInstalledProcesses")).toBeLessThan(
       customCheckSource.indexOf(sourceBridge)
     );
     expect(uninstallCheckSource.match(new RegExp(targetRestore.replace(/[.*+?^${}()|[\]\\]/g, "\\$&"), "g"))).toHaveLength(2);
@@ -891,7 +918,7 @@ describe("desktop packaged runtime boundaries", () => {
     expect(customCheckSource).not.toContain('StrCpy $INSTDIR "$MemmyPreviousInstallDir"');
     expect(customCheckSource).not.toContain('StrCpy $INSTDIR "$R7"');
     expect(customCheckSource).toContain("Call MemmyPrepareDirectDataMigration");
-    expect(customCheckSource.indexOf("!insertmacro _CHECK_APP_RUNNING"))
+    expect(customCheckSource.indexOf("!insertmacro MemmyCloseInstalledProcesses"))
       .toBeLessThan(customCheckSource.indexOf("Call MemmyPrepareDirectDataMigration"));
     expect(customInitSource).not.toContain("Call MemmyPrepareDirectDataMigration");
     expect(customCheckSource.indexOf("Call MemmyPrepareDirectDataMigration"))
@@ -978,43 +1005,25 @@ describe("desktop packaged runtime boundaries", () => {
     expect(includeSource).toContain('File /oname=Memmy.ico "${BUILD_RESOURCES_DIR}\\icon.ico"');
     expect(includeSource).toContain('File /oname=MemmyUpdatePrompt.ps1 "${BUILD_RESOURCES_DIR}\\MemmyUpdatePrompt.ps1"');
     expect(includeSource).toContain('File /oname=MemmyWindowsUpgradeRecovery.ps1 "${BUILD_RESOURCES_DIR}\\MemmyWindowsUpgradeRecovery.ps1"');
-    expect(includeSource).toContain('FileOpen $1 "$0\\MemmyLauncher.ps1" w');
+    expect(includeSource).toContain('File /oname=MemmyLauncher.ps1 "${BUILD_RESOURCES_DIR}\\MemmyLauncher.ps1"');
+    expect(includeSource).toContain('FileOpen $1 "$0\\MemmyLauncher.path" w');
     expect(includeSource).toContain('FileWriteByte $1 "255"');
     expect(includeSource).toContain('FileWriteByte $1 "254"');
     expect(includeSource).toContain("FileWriteUTF16LE $1");
-    expect(includeSource).toContain("$$promptPath = Join-Path $$PSScriptRoot 'MemmyUpdatePrompt.ps1'");
-    expect(includeSource).toContain("$$userDataRoot = Join-Path $$env:APPDATA 'Memmy'");
-    expect(includeSource).toContain("$$legacyUserDataRoot = Join-Path (Split-Path -Parent $$appExe) 'data\\Memmy'");
-    expect(includeSource).toContain("$$languagePath = Join-Path $$userDataRoot 'update-prompt-language.txt'");
-    expect(includeSource).toContain("$$markerPath = Join-Path $$userDataRoot 'prepared-required-update.json'");
-    expect(includeSource).toContain("$$relayLockPath = Join-Path $$env:LOCALAPPDATA 'Memmy\\upgrade-staging\\active.lock'");
-    expect(includeSource).toContain("$$recoveryPath = Join-Path $$PSScriptRoot 'MemmyWindowsUpgradeRecovery.ps1'");
-    expect(includeSource).toContain("if ((Test-Path -LiteralPath $$relayLockPath -PathType Container) -and (Test-Path -LiteralPath $$recoveryPath -PathType Leaf))");
-    expect(includeSource).toContain("if (Test-Path -LiteralPath $$relayLockPath -PathType Container) {");
-    expect(includeSource).toContain("$$lockPath = $$relayLockPath");
-    expect(includeSource).toContain("-and ($$lockPath.ToLowerInvariant() -ne $$relayLockPath.ToLowerInvariant())");
-    expect(includeSource).toContain("WindowsPowerShell\\v1.0\\powershell.exe");
-    expect(includeSource).toContain("$$promptMarkerPath = $$markerPath + '.prompt'");
-    expect(includeSource).toContain("if ((Test-Path -LiteralPath $$lockPath -PathType Container) -and (Test-Path -LiteralPath $$promptMarkerPath -PathType Leaf))");
-    expect(includeSource).toContain("if ((Test-Path -LiteralPath $$powerShellPath -PathType Leaf) -and (Test-Path -LiteralPath $$promptPath -PathType Leaf))");
-    expect(includeSource).toContain("if ((Test-Path -LiteralPath $$lockPath -PathType Container) -or -not (Test-Path -LiteralPath $$appExe -PathType Leaf))");
-    expect(includeSource).toContain("exit 0");
-    expect(includeSource).toContain("update-prompt-language.txt");
-    expect(includeSource).toContain("prepared-required-update.json");
-    expect(includeSource).toContain("-STA -NoProfile -ExecutionPolicy Bypass -WindowStyle Hidden -File");
-    expect(includeSource).toContain("-LockPath");
-    expect(includeSource).toContain("-AppExe");
-    expect(includeSource).toContain("-LanguagePath");
-    expect(includeSource).not.toContain("shell.Popup");
-    expect(includeSource).not.toContain("ChrW(&H6B63)");
-    expect(includeSource).not.toContain("Please open Memmy again in a moment.");
-    expect(includeSource).toContain("$$appExe = [IO.File]::ReadAllText((Join-Path $$PSScriptRoot 'MemmyLauncher.path'), [Text.Encoding]::Unicode)");
+    const guard = readFileSync(new URL("../build/MemmyLauncher.ps1", import.meta.url), "utf8");
+    expect(guard).toContain("[IO.File]::ReadAllText($pathFile, [Text.Encoding]::Unicode)");
+    expect(guard).toContain("MemmyWindowsUpgradeRecovery.ps1");
+    expect(guard).toContain("MemmyWindowsDataMigration.ps1");
+    expect(guard).toContain("MemmyUpdatePrompt.ps1");
+    expect(guard).toContain("upgrade-staging\\active.lock");
+    expect(guard).toContain("prepared-required-update.json.lock");
+    expect(guard).not.toContain(".prompt'");
     expect(includeSource).toContain('File /oname=MemmyLauncher.js "${BUILD_RESOURCES_DIR}\\MemmyLauncher.js"');
     expect(includeSource).toContain('StrCpy $3 "$newStartMenuLink"');
     const shortcutCommands = includeSource.split("!macro MemmyPointShortcutsToLaunchProxy")[1]!.split("!macroend")[0]!;
     expect(shortcutCommands).toContain('StrCpy $1 "$0\\MemmyLauncher.js"');
     expect(shortcutCommands.match(/CreateShortCut[^\n]+/g)).toEqual(Array(2).fill(
-      'CreateShortCut "$3" "$SYSDIR\\wscript.exe" "$\\"$1$\\"" "$2" 0 "" "" "${APP_DESCRIPTION}"'
+      'CreateShortCut "$3" "$SYSDIR\\wscript.exe" "$\\"$1$\\" shortcut" "$2" 0 "" "" "${APP_DESCRIPTION}"'
     ));
     expect(includeSource).toContain('Push "no-desktop-shortcut"');
     expect(includeSource).toContain('StrCmp $keepShortcuts "false" memmy_point_new_desktop_shortcut');
@@ -1047,19 +1056,18 @@ describe("desktop packaged runtime boundaries", () => {
     expect(includeSource).not.toContain("Memmy 将安装到当前用户目录");
     expect(updatePromptSource).toContain("function Resolve-MemmyPromptLanguage");
     expect(updatePromptSource).toContain("function Test-MemmyUpdatePromptDone");
-    expect(updatePromptSource).toContain("function Get-MemmyAppProcessIds");
-    expect(updatePromptSource).toContain("function Test-MemmyAppOpenedAfterPrompt");
     expect(updatePromptSource).toContain("function Enter-MemmyUpdatePromptSingleton");
     expect(updatePromptSource).toContain("function Exit-MemmyUpdatePromptSingleton");
     expect(updatePromptSource).toContain("System.Threading.Mutex");
     expect(updatePromptSource).toContain(".WaitOne(0)");
     expect(updatePromptSource).toContain("ReleaseMutex");
-    expect(updatePromptSource).toContain("$InitialAppProcessIds");
-    expect(updatePromptSource).toContain("$PromptMarkerPath");
+    expect(updatePromptSource.startsWith("\uFEFF")).toBe(true); // Windows PowerShell 5 reads localized text as UTF-8.
+    expect(updatePromptSource).toContain("Test-Path -LiteralPath $LockPath -PathType Container");
+    expect(updatePromptSource).not.toContain("Get-Process");
+    expect(updatePromptSource).not.toContain("$PromptMarkerPath");
     expect(updatePromptSource).toContain("System.Windows.MessageBox");
     expect(updatePromptSource).toContain("Stop-Process");
     expect(updatePromptSource).toContain("Start-Sleep -Milliseconds 500");
-    expect(updatePromptSource).toContain("0x6B63");
     expect(updatePromptSource).not.toContain("Start-Sleep -Seconds 30");
     expect(updatePromptSource).not.toContain("System.Windows.Forms");
     expect(updatePromptSource).not.toContain("DispatcherTimer");
@@ -1340,7 +1348,7 @@ describe("desktop packaged runtime boundaries", () => {
     expect(mainSource).toContain("const opener = spawn(process.execPath");
     expect(mainSource).toContain("boot:prepared-required-update waiting-for-lock");
     expect(mainSource).toContain("async function showWindowsUpdateInProgressMessage");
-    expect(mainSource).toContain("await showWindowsUpdateInProgressMessage()");
+    expect(mainSource).toContain("await showWindowsUpdateInProgressMessage(");
     expect(mainSource).toContain("type WindowsUpdatePromptLanguage");
     expect(mainSource).toContain('const WINDOWS_UPDATE_PROMPT_LANGUAGE_FILE = "update-prompt-language.txt"');
     expect(mainSource).toContain("function resolveWindowsUpdatePromptMarkerPath");

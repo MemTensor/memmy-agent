@@ -4,7 +4,7 @@ import { createPortal } from "react-dom";
 import { isIntegrationSetupDiagnosticError, logHiddenIntegrationSetupDiagnosticError } from "../api/integration-errors.js";
 import { ApiRequestError } from "../api/http.js";
 import type { IntegrationsClient } from "../api/integrations-client.js";
-import { deriveIntegrationState, type IntegrationConnection } from "../integrations/connection-state.js";
+import { deriveIntegrationState, TOOL_CONNECTION_CANCELLED_ERROR_CODE, type IntegrationConnection } from "../integrations/connection-state.js";
 import { IntegrationLogoBadge, type IntegrationMeta } from "../integrations/integration-meta.js";
 import type { MessageKey } from "../i18n/messages.js";
 import { useTranslation } from "../i18n/use-translation.js";
@@ -331,9 +331,6 @@ function deriveInitialModalPhase(connection: IntegrationConnection | undefined, 
 
   return "idle";
 }
-
-/** error_code when the user closes / aborts during QR or OAuth. */
-export const TOOL_CONNECTION_CANCELLED_ERROR_CODE = "cancelled";
 
 /** Stable message for a hidden Composio setup failure. The raw API text stays out of the UI. */
 const INTEGRATION_SETUP_UNAVAILABLE = "integration_setup_unavailable";

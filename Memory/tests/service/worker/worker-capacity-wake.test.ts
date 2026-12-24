@@ -13,7 +13,7 @@ describe("resource-specific worker wakeups", () => {
     { kind: "background", jobs: 3, held: { queueLane: "import" }, waiting: { queueLane: "import" } },
     { kind: "resource", key: "summary", options: { resourceLimits: { summary: 1 } } },
     { kind: "scope", key: "same-target", held: { scopeKeys: ["same-target"] }, waiting: { scopeKeys: ["same-target"] } },
-    { kind: "embedding_request", held: { resourceClass: "embedding", embedding: true }, waiting: { resourceClass: "embedding", embedding: true } },
+    { kind: "embedding_request", options: { embeddingRequestConcurrency: 1 }, held: { resourceClass: "embedding", embedding: true }, waiting: { resourceClass: "embedding", embedding: true } },
     { kind: "provider", key: "A", held: { providers: [{ key: "A", limit: 1 }] }, waiting: { providers: [{ key: "A", limit: 1 }, { key: "B", limit: 1 }] } }
   ] satisfies Array<{ kind: Parameters<typeof workerCapacityKey>[0]; key?: string; jobs?: number;
     options?: WorkerConcurrencyOptions; held?: Partial<WorkerRequirements>; waiting?: Partial<WorkerRequirements> }>)

@@ -1,5 +1,6 @@
 /** Runtime context module. */
 import type { FastifyReply, FastifyRequest } from "fastify";
+import { RETRIEVAL_BUDGET_HEADER, retrievalDeadlineAt } from "../utils/retrieval-budget.js";
 import { normalizeTimeZoneOffset } from "../utils/time-zone.js";
 
 /** Contract for runtime context. */
@@ -7,6 +8,7 @@ export interface RuntimeContext {
   adapterId: string;
   requestId?: string;
   signal?: AbortSignal;
+  retrievalDeadlineAt?: number;
   timeZone?: string;
   userId?: string;
 }
@@ -35,4 +37,12 @@ export function cancellableRuntimeContextFromRequest(request: FastifyRequest, re
   reply.raw.once("finish", cleanup);
   if (request.raw.aborted || reply.raw.destroyed) abort();
   return { ...runtimeContextFromRequest(request, timeZone), signal: controller.signal };
+}
+
+/** Charge gateway parsing and authentication to the same clock used by retries. */
+export function retrievalContextFromRequest(request: FastifyRequest, reply: FastifyReply, timeZone?: string): RuntimeContext {
+  return {
+    ...cancellableRuntimeContextFromRequest(request, reply, timeZone),
+    retrievalDeadlineAt: retrievalDeadlineAt(request.headers[RETRIEVAL_BUDGET_HEADER], reply.elapsedTime)
+  };
 }

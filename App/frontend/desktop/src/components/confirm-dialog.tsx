@@ -9,6 +9,7 @@ export type ConfirmDialogSizeValue = number | string;
 export type ConfirmDialogConfirmVariant = "primary" | "danger";
 
 export interface ConfirmDialogProps {
+  className?: string;
   open: boolean;
   message: ReactNode;
   cancelLabel?: string;
@@ -81,7 +82,7 @@ export function ConfirmDialog(props: ConfirmDialogProps) {
       closeContent={<X size={16} aria-hidden="true" />}
       ariaLabel={showTitle ? props.ariaLabel : accessibleLabel}
       ariaDescribedBy={descriptionId}
-      className={showTitle ? "confirm-dialog confirm-dialog--titled" : "confirm-dialog"}
+      className={["confirm-dialog", showTitle && "confirm-dialog--titled", props.className].filter(Boolean).join(" ")}
       bodyClassName="confirm-dialog__body"
       footerClassName="confirm-dialog__footer"
       style={dialogStyle}

@@ -17,7 +17,8 @@ export function persistMacCheckpoint(input: {
     eventType: "recording_checkpoint", timestamp: through, details: { checkpointId: native.id,
       nativeSessionId: native.nativeSessionId, nativeSequence: native.nativeSequence,
       // macOS has one ordered native stream, with no intermediate supervisor.
-      captureSequence: native.nativeSequence } });
+      captureSequence: native.nativeSequence,
+      ...(!native.complete ? { boundaryIncomplete: true } : {}) } });
   const fd = fs.openSync(input.file, "a");
   try {
     fs.writeFileSync(fd, JSON.stringify(record) + "\n");

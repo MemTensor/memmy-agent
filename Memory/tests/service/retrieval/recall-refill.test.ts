@@ -3,6 +3,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { sha256Hex } from "../../../src/contracts/index.js";
 import { stableHash } from "../../../src/utils/id.js";
+import { RetrievalDeadlineError, withInteractiveModelRequest } from "../../../src/model/request-scope.js";
 import { RetrievalService } from "../../../src/service/retrieval/retrieval-service.js";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { MemoryDb } from "../../../src/storage/db.js";
@@ -231,6 +232,57 @@ describe("recall source groups and quota refill", () => {
     expect(requests.every(filter=>(filter as {tags:string[]}).tags.includes("python"))).toBe(true);
   });
 
+  it.each(["abort", "deadline"] as const)("stops live L1 refill on %s before any new batch", async mode => {
+    const { service } = services.createTestService({ llm: createFailingLlm() });
+    const repos = (service as unknown as { repos: Repositories }).repos;
+    for (let i = 0; i < 30; i++) {
+      const row = memory(`pending-${i}`, undefined, { tags: ["agent-source"] });
+      repos.memories.insert(row);
+      repos.processing.save({ memoryId: row.id, state: "summary_pending", stage: "summary",
+        attemptCount: 0, manualRetryCount: 0, retryAction: "retry", updatedAt: row.updatedAt });
+    }
+    vi.spyOn(repos.memories, "hasVectorRows").mockReturnValue(false);
+    const controller = new AbortController();
+    const clock = vi.spyOn(performance, "now").mockReturnValue(10);
+    const read = repos.memories.searchFtsIds.bind(repos.memories);
+    const batches = vi.spyOn(repos.memories, "searchFtsIds").mockImplementation((...args) => {
+      const result = read(...args);
+      queueMicrotask(() => {
+        if (mode === "abort") controller.abort(new Error("stop refill"));
+        else clock.mockReturnValue(110);
+      });
+      return result;
+    });
+    const userReads = vi.spyOn(repos.userMemories, "hasRecallVectors");
+    try {
+      const search = withInteractiveModelRequest(() => service.search({
+        namespace: { userId: "owner-a", source: "codex", profileId: "default" },
+        query: "python specialterm", layers: ["L1"]
+      }), { timeoutMs: 100, signal: controller.signal });
+      await expect(search).rejects.toThrow(mode === "abort" ? "stop refill" : RetrievalDeadlineError);
+      expect(batches).toHaveBeenCalledOnce();
+      expect(userReads).not.toHaveBeenCalled();
+    } finally { clock.mockRestore(); }
+  });
+
+  it("stops user memory paging and later channels on the same cancellation", async () => {
+    const { service } = services.createTestService({ llm: createFailingLlm() });
+    const repos = (service as unknown as { repos: Repositories }).repos;
+    const controller = new AbortController();
+    const fts = vi.spyOn(repos.userMemories, "searchFtsIds").mockImplementation((_user, _text, limit) => {
+      queueMicrotask(() => controller.abort(new Error("stop user reads")));
+      return Array.from({ length: limit }, (_, i) => ({ id: `gone-${i}`, score: 1, channel: "fts" as const }));
+    });
+    const pattern = vi.spyOn(repos.userMemories, "searchPatternIds");
+    const result = withInteractiveModelRequest(() => service.search({
+      namespace: { userId: "owner-a", source: "codex", profileId: "default" },
+      query: "python specialterm AB-12", layers: ["L1"], limit: 2
+    }), { signal: controller.signal });
+    await expect(result).rejects.toThrow("stop user reads");
+    expect(fts).toHaveBeenCalledOnce();
+    expect(pattern).not.toHaveBeenCalled();
+  });
+
   it("fills the public MemoryService search quota and leaves historical rows unchanged", async () => {
     const config={...LEGACY_TEST_CONFIG,algorithm:{...LEGACY_TEST_CONFIG.algorithm,
       retrieval:{...LEGACY_TEST_CONFIG.algorithm.retrieval,tier2TopK:20,candidatePoolFactor:1,keywordTopK:20,
@@ -348,6 +400,102 @@ describe("recall source groups and quota refill", () => {
     expect(new Set(result.hits.map(hit=>hit.sourceTurnId)).size).toBe(20);
     expect(JSON.stringify(result)).not.toContain("archived-row");
     expect(repos.db.prepare("SELECT rowid,* FROM user_memories ORDER BY id").all()).toEqual(before);
+  });
+
+  it("runs text routes during embedding and retains original score slots regardless of completion order", async () => {
+    const {repos, pool} = fixture();
+    repos.memories.insert(memory("match"));
+    const events: string[] = [];
+    const pattern = repos.memories.searchPatternIds.bind(repos.memories);
+    vi.spyOn(repos.memories, "searchPatternIds").mockImplementation((...args) => {
+      events.push("text");
+      return pattern(...args);
+    });
+    vi.spyOn(repos.memories, "searchVectorIds").mockImplementation((_vector, field) => {
+      events.push(field);
+      return [{id:"match", channel:field, score:0.6}];
+    });
+    let resolve!: (vector: number[]) => void;
+    const pendingVector = new Promise<number[]>(done => { resolve = done; });
+    const pending = pool.indexedRetrievalCandidatePool({...input(), pendingVector});
+    await Promise.resolve();
+    expect(events).toEqual(["text"]);
+    resolve([1,0]);
+    const overlapped = await pending;
+    expect(events).toEqual(["text","vec_summary","vec_action"]);
+    const reference = await pool.indexedRetrievalCandidatePool({...input(), queryVector:[1,0]});
+    expect(overlapped.memories).toEqual(reference.memories);
+    expect(overlapped.channelScoresByMemory).toEqual(reference.channelScoresByMemory);
+    expect(overlapped.queryVector).toEqual([1,0]);
+  });
+
+  it.each(["deadline", "cancel", "failed"] as const)("keeps completed text results and ignores a %s vector", async mode => {
+    const {repos, pool} = fixture();
+    repos.memories.insert(memory("match"));
+    const vectors = vi.spyOn(repos.memories, "searchVectorIds");
+    const controller = new AbortController();
+    vi.useFakeTimers();
+    try {
+      let resolve!: (vector: number[] | undefined) => void;
+      const pendingVector = new Promise<number[] | undefined>(done => {resolve = done;});
+      const pending = pool.indexedRetrievalCandidatePool({...input(), pendingVector,
+        budget:{deadlineAt:Date.now()+50, signal:controller.signal}});
+      await Promise.resolve();
+      if (mode === "deadline") await vi.advanceTimersByTimeAsync(51);
+      if (mode === "cancel") controller.abort();
+      if (mode === "failed") resolve(undefined);
+      const result = await pending;
+      resolve([1,0]);
+      expect(result.queryVector).toBeUndefined();
+      expect(result.memories.map(m=>m.id)).toEqual(["match"]);
+      expect(vectors).not.toHaveBeenCalled();
+      expect(vi.getTimerCount()).toBe(0);
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  it("shares the embedding input and deadline across rewrites and never resets either on refill", async () => {
+    const {repos} = fixture();
+    repos.memories.insert(memory("match"));
+    const engine = new RetrievalService({
+      repos, config: LEGACY_TEST_CONFIG, queryRewriteEnabled: () => true, memoryHasImportPipeline: () => false
+    } as never) as unknown as {
+      planQueryRewrite(query:string):Promise<string[]>;
+      queryVector(text:string):Promise<number[]>;
+      retrieveSearchMemories(input:unknown):Promise<{refill:(n:number)=>Promise<unknown>}>;
+      candidatePool:IndexedCandidatePool;
+    };
+    vi.spyOn(engine,"planQueryRewrite").mockResolvedValue(["specialterm","python"]);
+    const embed = vi.spyOn(engine,"queryVector").mockResolvedValue([1,0]);
+    const calls = vi.spyOn(engine.candidatePool,"indexedRetrievalCandidatePool");
+    const clock = vi.spyOn(Date,"now").mockReturnValue(1000);
+    try {
+      const result = await engine.retrieveSearchMemories({userId:"owner-a", layers:["L1"], limit:5,
+        query:"specialterm", queryVectorText:"python", queryExtract:null, identifierSource:"specialterm", mode:"search"});
+      clock.mockReturnValue(2000);
+      await result.refill(1);
+      expect(embed).toHaveBeenCalledTimes(1);
+      expect(calls).toHaveBeenCalledTimes(4);
+      expect(calls.mock.calls.map(([request])=>request.budget?.deadlineAt)).toEqual([6000,6000,6000,6000]);
+      clock.mockReturnValue(6000);
+      await result.refill(1);
+      expect(calls).toHaveBeenCalledTimes(4);
+    } finally { clock.mockRestore(); }
+  });
+
+  it.each(["auto","on","off"] as const)("preserves explicit tags across %s vector routing", async tagFilter => {
+    const {repos,pool}=fixture();
+    repos.memories.insert(memory("allowed"));
+    repos.memories.insert(memory("other", "other", {tags:["other"]}));
+    const request=input(20,"vector");
+    request.compiledQuery.tags=["missing"];
+    const search=vi.spyOn(repos.memories,"searchVectorIds");
+    const result=await pool.indexedRetrievalCandidatePool({...request, tags:["python"], config:{...request.config,tagFilter}});
+    expect(result.memories.map(row=>row.id)).toEqual(tagFilter==="on" ? [] : ["allowed"]);
+    expect(search.mock.calls.map(call=>call[1])).toEqual(tagFilter==="auto" ?
+      ["vec_summary","vec_action","vec_summary"] : ["vec_summary","vec_action"]);
+    expect(search.mock.calls.every(call=>call[2]?.tags?.[0]==="python")).toBe(true);
   });
 
   it("does not broaden auto-tag vector fallback when one tagged field has results", async () => {
@@ -537,4 +685,52 @@ describe("recall source groups and quota refill", () => {
     expect(repos.db.prepare("SELECT rowid,* FROM raw_turns").all()).toEqual(before);
   });
 
+});
+
+describe("pending recall across async boundaries", () => {
+  it.each(["dispatch", "model"] as const)("does not leak a vector-only delta during %s", async stage => {
+    const config = structuredClone(LEGACY_TEST_CONFIG);
+    config.algorithm.enableQueryRewrite = false;
+    Object.assign(config.algorithm.retrieval, {
+      llmFilterEnabled:true, llmFilterMinCandidates:1, minRecallScore:0, relativeThresholdFloor:0
+    });
+    let hold!: () => void;
+    let held = false;
+    const prompts: string[] = [];
+    const llm = createFailingLlm();
+    llm.completeJson = async <T>(messages: unknown, options: {operation:string; onInputPrepared?: () => void}) => {
+      if (!options.operation.includes("filter")) return {queryVecText:"python specialterm",keywords:["specialterm"]} as T;
+      if (stage === "dispatch" && !held) hold();
+      options.onInputPrepared?.();
+      prompts.push(JSON.stringify(messages));
+      if (stage === "model" && !held) hold();
+      return {selected:[1,2]} as T;
+    };
+    const {service, db} = services.createTestService({config,llm});
+    const repos = new Repositories(db.db);
+    for (const id of ["healthy","blocked"]) {
+      const item = memory(id);
+      const trace = item.properties.internal_info.trace as Record<string,unknown>;
+      item.memoryValue = "python specialterm " + id + "-evidence";
+      trace.summary = trace.userText = trace.agentText = item.memoryValue;
+      repos.memories.insert(item);
+    }
+    hold = () => {
+      expect(db.db.inTransaction).toBe(false);
+      db.db.exec("INSERT INTO recall_pending_v1 VALUES('blocked',0)");
+      held = true;
+    };
+    const result = await service.search({
+      namespace:{userId:"owner-a",source:"codex",profileId:"default"},
+      query:"python specialterm",layers:["L1"],limit:5,includeInjectedContext:true
+    });
+    expect(held).toBe(true);
+    expect(prompts).toHaveLength(1);
+    expect(prompts[0]?.includes("blocked-evidence")).toBe(stage === "model");
+    expect(result.hits.map(hit => hit.id)).toEqual(["healthy"]);
+    expect(result.candidateMemoryIds).not.toContain("blocked");
+    expect(result.sourceMemoryIds).toEqual(["healthy"]);
+    expect(result.injectedContext.markdown).not.toContain("blocked-evidence");
+    expect(repos.runtime.getRecallEvent(result.searchEventId)?.candidateMemoryIds).not.toContain("blocked");
+  });
 });

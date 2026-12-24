@@ -1,5 +1,5 @@
 /** Src module. */
-import { RuntimeConfigSchema, type AccountChannel, type AppSettingsDto, type LastLaunchMode, type RuntimeConfig } from "@memmy/local-api-contracts";
+import { RuntimeConfigSchema, type PersonalToolConfig, type AccountChannel, type AppSettingsDto, type LastLaunchMode, type RuntimeConfig } from "@memmy/local-api-contracts";
 import { randomBytes } from "node:crypto";
 import { readFileSync } from "node:fs";
 import YAML from "yaml";
@@ -11,6 +11,7 @@ import { createAppStateStore } from "./infrastructure/app-state-store/index.js";
 import { createHttpCloudClient, type CloudClient } from "./adapters/outbound/cloud-client/index.js";
 import {
   createHttpMemoryClient,
+  type CreateHttpMemoryClientOptions,
   type MemoryClient,
   type MemoryLayerConfig
 } from "./adapters/outbound/memory-client/index.js";
@@ -83,11 +84,13 @@ const COLLAB_SYNC_INTERVAL_MS = 60_000;
 export interface CreateLocalBackendOptions {
   /** Agent gateway readiness for plugin Host lifecycle recovery. */
   agentGatewayReady?: Promise<void>;
+  personalToolsChanged?: () => Promise<void>;
   databasePath: string;
   localToken?: string;
   bootstrapScenario?: BootstrapScenario;
   heartbeatIntervalMs?: number;
   memoryClient?: MemoryClient;
+  onMemoryReadInterrupted?: CreateHttpMemoryClientOptions["onReadInterrupted"];
   cloudClient?: CloudClient;
   agentAdapterRegistry?: AgentAdapterRegistry;
   agentAdapterPluginDirectories?: string[];
@@ -113,6 +116,7 @@ export interface CreateLocalBackendOptions {
 
 export interface LocalBackend {
   runtimeConfig: RuntimeConfig;
+  getPersonalToolConfigs(): PersonalToolConfig[];
   /** Reads get app settings. */
   getAppSettings(): AppSettingsDto;
   /** Handles record launch mode. */
@@ -176,7 +180,7 @@ export async function createLocalBackend(options: CreateLocalBackendOptions): Pr
       appStateStore,
       runtimeToken: options.localToken
     });
-    const memoryClient = options.memoryClient ?? createDefaultMemoryClient(process.env, memmyConfigPath);
+    const memoryClient = options.memoryClient ?? createDefaultMemoryClient(process.env, memmyConfigPath, options.onMemoryReadInterrupted);
     const memmyConfigWriter = createMemmyConfigWriter({
       configPath: memmyConfigPath,
       accountChannel: options.accountChannel
@@ -227,6 +231,7 @@ export async function createLocalBackend(options: CreateLocalBackendOptions): Pr
       accountChannel: options.accountChannel,
       memmyAgentAdminClient: options.memmyAgentAdminClient,
       agentGatewayReady: options.agentGatewayReady,
+      personalToolsChanged: options.personalToolsChanged,
       memmyAgentAdminBootstrapSecret: await readAgentGatewayBootstrapSecret(memmyConfigPath),
       pluginRegistry: configuredPluginRegistry(process.env, bundledCatalog?.registry, (): Record<string, string> => {
         const cloudUuid = appStateStore.repositories.accountSession.getCloudUuid();
@@ -483,6 +488,7 @@ export async function createLocalBackend(options: CreateLocalBackendOptions): Pr
       composioMcpToken,
       timeZone: configuredTimeZone,
       heartbeatIntervalMs: options.heartbeatIntervalMs,
+      personalToolsChanged: options.personalToolsChanged,
       pluginCapabilitiesChanged: () => reloadAgentMcp(options.memmyAgentAdminClient)
     });
     await server.listen({ host: "127.0.0.1", port: 0 });
@@ -578,6 +584,7 @@ export async function createLocalBackend(options: CreateLocalBackendOptions): Pr
     pluginLifecycle?.startUpdates();
     return {
       runtimeConfig,
+      getPersonalToolConfigs: services.personalTools.forAgent,
       getAppSettings() {
         return appStateStore.repositories.bootstrap.getAppSettings();
       },
@@ -709,10 +716,15 @@ export function readMemoryLayerConfig(env: NodeJS.ProcessEnv, configPath = env.M
  * Memory is a process boundary: Desktop always talks to it over HTTP and never
  * reads the service-owned SQLite database.
  */
-function createDefaultMemoryClient(env: NodeJS.ProcessEnv, configPath: string): MemoryClient {
+function createDefaultMemoryClient(
+  env: NodeJS.ProcessEnv,
+  configPath: string,
+  onReadInterrupted?: CreateHttpMemoryClientOptions["onReadInterrupted"]
+): MemoryClient {
   const memoryLayerConfig = readMemoryLayerConfig(env, configPath);
   if (memoryLayerConfig) {
     return createHttpMemoryClient(memoryLayerConfig, {
+      onReadInterrupted,
       resolveToken: () => {
         const current = readMemoryLayerConfig(env, configPath);
         return current && sameHttpOrigin(memoryLayerConfig.baseUrl, current.baseUrl) ? current.token : undefined;

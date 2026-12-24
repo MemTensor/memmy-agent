@@ -1,3 +1,4 @@
+import { officeInstructions } from "../../integrations/office/runtime.js";
 import { getWorkspaceStatePath } from "../../config/paths.js";
 import fs from "node:fs";
 import os from "node:os";
@@ -180,6 +181,8 @@ export class ContextBuilder {
     const sections: SystemPromptSection[] = [];
     const identity = this.systemPrompt || this.getIdentity(channel, sessionWorkspace);
     if (identity) sections.push({ id: "identity", content: identity });
+    const office = officeInstructions();
+    if (office) sections.push({ id: "office-integrations", content: office });
     const languageSection = responseLanguageSection(normalizeAgentResponseLanguage(responseLanguage));
     if (languageSection) sections.push(languageSection);
     const bootstrap = this.loadBootstrapFiles();

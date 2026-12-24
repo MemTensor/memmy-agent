@@ -1,7 +1,7 @@
 import { describe, expect, it, vi } from "vitest";
 import { MessageBus } from "../../../src/core/runtime-messages/index.js";
 import { createChannelAdmin } from "../../../src/entrypoints/frontend-bridge/channels-api.js";
-import { BaseChannel } from "../../../src/integrations/channels/base.js";
+import { BaseChannel } from "../../../src/integrations/channels/runtime/base-channel.js";
 
 class FakeManager {
   sections: Record<string, any> = {};
@@ -24,6 +24,10 @@ class FakeManager {
 
   channelSection(name: string): any {
     return this.sections[name] ?? null;
+  }
+
+  setChannelSection(name: string, section: Record<string, any>): void {
+    this.sections[name] = section;
   }
 
   getChannel(name: string): BaseChannel | null {
@@ -96,6 +100,14 @@ describe("channel admin API", () => {
     );
   });
 
+  it("does not infer a WeCom connection from enabled credentials without a runtime record", async () => {
+    const manager = new FakeManager();
+    manager.sections.wecom = { enabled: true, botId: "bot", secret: "secret" };
+    const admin = createChannelAdmin(manager as any);
+    expect(admin.definitions().channels).toContainEqual(expect.objectContaining({ id: "wecom", authKind: "qrCode" }));
+    expect((await admin.status()).connections).toEqual([]);
+  });
+
   it("connects Telegram from the latest loaded bot token", async () => {
     const manager = new FakeManager();
     const loadChannelSection = vi.fn((name: string) => ({
@@ -113,13 +125,13 @@ describe("channel admin API", () => {
     expect(result).toEqual({ status: "connected", running: true });
   });
 
-  it("maps runtime status to product channel connections", () => {
+  it("maps runtime status to product channel connections", async () => {
     const manager = new FakeManager();
     manager.sections.feishu = { enabled: true, running: true };
     manager.sections.weixin = { enabled: true, running: false };
     const admin = createChannelAdmin(manager as any);
 
-    expect(admin.status().connections).toEqual([
+    expect((await admin.status()).connections).toEqual([
       expect.objectContaining({
         provider: "wechat",
         runtimeChannel: "weixin",

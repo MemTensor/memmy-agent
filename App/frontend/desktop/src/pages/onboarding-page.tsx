@@ -34,8 +34,7 @@ import { formatAgentSourceScanRequestError } from "./agent-source-scan-error.js"
 import { FirstEncounterReport } from "./first-encounter-report.js";
 import {
   firstEncounterFollowUpMode,
-  hasDetectedRelayAgents,
-  type RelayAgentOption
+  resolveReportRelayAgents
 } from "./first-encounter-relay-challenge.js";
 import {
   streamFirstEncounterReport,
@@ -95,12 +94,15 @@ export function OnboardingPage() {
   const guidanceCompleted = readGuidanceCompleted(typeof window === "undefined" ? undefined : window.localStorage);
   const firstEncounterReportPending = (onboarding?.firstEncounterReportStatus ?? "pending") === "pending";
   const effectiveGuidanceCompleted = guidanceCompleted && !firstEncounterReportPending;
+  const firstScanReady = state.agentSources.sourcesStatus === "ready" && Boolean(state.agentSources.scanStamp)
+    && !state.agentSources.scanUnavailable && !state.agentSources.scanStateSyncRequired;
+  const scanAuthorized = onboarding?.scanPermission === "scan_only" || onboarding?.scanPermission === "scan_and_write_skill";
   const shouldResumeFirstScan = Boolean(
     onboarding &&
     firstEncounterReportPending &&
     !onboarding.completed &&
     onboarding.currentStep === "scan_permission_required" &&
-    (onboarding.scanPermission === "scan_only" || onboarding.scanPermission === "scan_and_write_skill")
+    scanAuthorized
   );
   const resumedFirstScanStep: FirstScanStep | null = shouldResumeFirstScan
     ? onboarding?.scanPermission === "scan_and_write_skill"
@@ -165,6 +167,23 @@ export function OnboardingPage() {
       console.warn("resume first agent source scan failed", error);
     });
   }, [clients, firstScanStep, shouldResumeFirstScan]);
+
+  // The report samples locally. Only the durable import needs a current
+  // Memory snapshot. Observe scans started by Memory even while the list lags.
+  const { isScanning, scanStamp, scanControl, memoryDataClearing, memoryServiceRestarting } = state.agentSources;
+  useEffect(() => {
+    if (!clients || !firstScanStep || !scanAuthorized || onboarding?.completed || hasStartedAgentSourceScan.current) return;
+    if (isScanning || scanStamp?.status === "running" || scanStamp?.status === "paused" ||
+        (hasResumedFirstScan.current && scanStamp?.status === "completed")) {
+      hasStartedAgentSourceScan.current = true;
+      return;
+    }
+    if (!firstScanReady || memoryDataClearing || memoryServiceRestarting || scanControl) return;
+    void startFirstScanInBackground().catch((error) => {
+      console.warn("start first agent source scan failed", error);
+    });
+  }, [clients, firstScanStep, scanAuthorized, onboarding?.completed, firstScanReady, isScanning, scanStamp,
+    scanControl, memoryDataClearing, memoryServiceRestarting]);
 
   useEffect(() => {
     if (!shouldAdvancePastFirstReport || !clients) {
@@ -241,7 +260,7 @@ export function OnboardingPage() {
         } as const
       : { completed: false, currentStep: "scan_permission_required", scanPermission: permission } as const;
 
-    if (permissionSavingRef.current || !clients) return;
+    if (permissionSavingRef.current || !clients || (permission !== "none" && !firstScanReady)) return;
     permissionSavingRef.current = true;
     setPermissionSaving(true);
     setPermissionError(null);
@@ -273,9 +292,7 @@ export function OnboardingPage() {
                 console.warn("granting collab agent access failed", error);
               });
             }
-            void startFirstScanInBackground().catch((error) => {
-              console.warn("start first agent source scan failed", error);
-            });
+            startFirstReport(detectedFirstEncounterAgents(state.agentSources.items));
             const conflicts = await detectExistingMemoryPluginConflicts();
             if (conflicts.length > 0) {
               setPluginConflicts(conflicts);
@@ -284,7 +301,7 @@ export function OnboardingPage() {
               return;
             }
           }
-          await startFirstScanWithAnimation();
+          startFirstScanWithAnimation();
         } catch (error) {
           console.warn("start first agent source scan failed", error);
         }
@@ -299,9 +316,7 @@ export function OnboardingPage() {
 
     prepareFirstScanUi(onboarding?.scanPermission === "scan_and_write_skill" ? "checking_plugins" : "scanning");
     if (onboarding?.scanPermission === "scan_and_write_skill") {
-      void startFirstScanInBackground().catch((error) => {
-        console.warn("resume first agent source scan failed", error);
-      });
+      startFirstReport(detectedFirstEncounterAgents(state.agentSources.items));
       const conflicts = await detectExistingMemoryPluginConflicts();
       if (conflicts.length > 0) {
         setPluginConflicts(conflicts);
@@ -311,7 +326,7 @@ export function OnboardingPage() {
       }
     }
 
-    await startFirstScanWithAnimation();
+    startFirstScanWithAnimation();
   }
 
   function prepareFirstScanUi(step: FirstScanStep = "scanning") {
@@ -355,7 +370,7 @@ export function OnboardingPage() {
     setPluginConflictOpen(false);
     setPluginConflicts([]);
     void finishMemoryPluginConflictInstall(replace, conflicts);
-    await startFirstScanWithAnimation();
+    startFirstScanWithAnimation();
   }
 
   async function returnToScanPermission() {
@@ -403,7 +418,7 @@ export function OnboardingPage() {
             : clients.agentSources.installSkill(conflict.sourceId)
         )
       );
-      dispatch(appActions.agentSourcesRefreshed(await clients.agentSources.listSources()));
+      dispatch(appActions.agentSourcesRefreshRequested());
     } catch (error) {
       console.warn("resolve memory plugin conflict failed", error);
       dispatch(appActions.agentSourcesFailed(error instanceof Error ? error.message : String(error)));
@@ -412,25 +427,14 @@ export function OnboardingPage() {
     }
   }
 
-  async function startFirstScanWithAnimation() {
-    if (!clients || state.agentSources.memoryDataClearing || state.agentSources.scanStateSyncRequired) {
-      return;
-    }
-
+  function startFirstScanWithAnimation() {
     setFirstScanStep("scanning");
     setFirstScanAnimationStartedAt(Date.now());
-    await startFirstScanInBackground();
+    startFirstReport(detectedFirstEncounterAgents(state.agentSources.items));
   }
 
   async function startFirstScanInBackground() {
-    if (!clients || state.agentSources.memoryDataClearing || state.agentSources.scanStateSyncRequired) {
-      return;
-    }
-
-    startFirstReport(detectedFirstEncounterAgents(state.agentSources.items));
-    if (hasStartedAgentSourceScan.current) {
-      return;
-    }
+    if (!clients) return;
     hasStartedAgentSourceScan.current = true;
     try {
       await startAgentSourceScan({
@@ -452,7 +456,7 @@ export function OnboardingPage() {
   }
 
   function completeFirstScan(agents: DiscoveredAgent[]) {
-    if (pluginConflictOpen || firstScanStep === "plugin_conflict" || firstScanStep === "checking_plugins") {
+    if (!firstScanStep || pluginConflictOpen || firstScanStep === "plugin_conflict" || firstScanStep === "checking_plugins") {
       return;
     }
 
@@ -506,7 +510,7 @@ export function OnboardingPage() {
               payload.relayPrompt
             );
           }
-          setFirstScanAgents(payload.agents.length > 0 ? payload.agents : seedAgents);
+          setFirstScanAgents(payload.agents);
           firstScanVisualComplete.current = true;
           // Persist into a real chat as soon as the report exists, so later
           // navigation / WS timing cannot drop the generated content.
@@ -810,7 +814,7 @@ export function OnboardingPage() {
           payload={firstReportPayload}
           isStreaming={firstReportIsStreaming}
           simulateStreaming={firstReportShouldSimulate}
-          followUpMode={firstReportPayload.emptyHistory && followUpMode === "relay" ? null : followUpMode}
+          followUpMode={followUpMode === "relay" && (firstReportPayload.emptyHistory || !relayAgents.length) ? null : followUpMode}
           agents={relayAgents}
           onOpenAgent={openFirstEncounterRelayAgent}
           onVerifyMemory={verifyFirstEncounterRelayMemory}
@@ -878,7 +882,7 @@ export function OnboardingPage() {
               </button>
               <button
                 type="button"
-                disabled={permissionSaving}
+                disabled={permissionSaving || !firstScanReady}
                 onClick={() => void choosePermission("scan_only")}
                 className="flex-1 py-3 text-sm text-text-ink/70 bg-background-paper border border-border-stone rounded-btn hover:bg-canvas-oat/40 transition-colors cursor-pointer"
               >
@@ -886,7 +890,7 @@ export function OnboardingPage() {
               </button>
               <button
                 type="button"
-                disabled={permissionSaving}
+                disabled={permissionSaving || !firstScanReady}
                 onClick={() => void choosePermission("scan_and_write_skill")}
                 className="flex-1 py-3 text-sm text-white bg-action-sky rounded-btn hover:bg-action-sky-hover transition-colors font-semibold cursor-pointer shadow-md"
               >
@@ -909,40 +913,6 @@ function detectedFirstEncounterAgents(sources: readonly AgentSourceView[]): Disc
       name: source.displayName,
       conversations: source.messageCount
     }));
-}
-
-/** Prefer live scan sources; fall back to report agents so the relay card still renders in mock. */
-function resolveReportRelayAgents(
-  sources: Array<{
-    sourceId: string;
-    displayName?: string;
-    available: boolean;
-    builtin: boolean;
-    messageCount: number;
-    status: RelayAgentOption["status"];
-  }>,
-  reportAgents: DiscoveredAgent[]
-): RelayAgentOption[] {
-  const fromSources: RelayAgentOption[] = sources.map((source) => ({
-    sourceId: source.sourceId,
-    displayName: source.displayName,
-    available: source.available,
-    builtin: source.builtin,
-    messageCount: source.messageCount,
-    status: source.status
-  }));
-  if (hasDetectedRelayAgents(fromSources)) {
-    return fromSources;
-  }
-
-  return reportAgents.map((agent) => ({
-    sourceId: agent.sourceId,
-    displayName: agent.name,
-    available: true,
-    builtin: true,
-    messageCount: Math.max(1, agent.conversations ?? 1),
-    status: "not_connected" as const
-  }));
 }
 
 /** Handles to readable first report error. */

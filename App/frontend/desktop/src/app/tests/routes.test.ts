@@ -102,6 +102,7 @@ describe("desktop route table", () => {
       "/api-key-optional",
       "/onboarding",
       "/main",
+      "/scheduled-tasks",
       "/pet",
       "/plugins",
       "/tools",

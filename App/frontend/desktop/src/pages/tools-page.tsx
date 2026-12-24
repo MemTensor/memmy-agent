@@ -1,15 +1,15 @@
 import "./plugin-tools-layout.css";
 /** Tools page module. */
-import { useCallback, useEffect, useMemo, useState, type ReactNode } from "react";
-import { ChevronDown, Link2, MessageCircle, Puzzle, RefreshCw } from "lucide-react";
+import { useCallback, useEffect, useMemo, useRef, useState, type ReactNode } from "react";
+import { ArrowLeft, Link2, MessageCircle, Plus, Puzzle, Wrench } from "lucide-react";
 import { SearchField } from "../components/search-field.js";
 import { useApiClients } from "../app/providers.js";
 import { PRODUCT_TOUR_TOOLS_CONTENT_ANCHOR } from "../app/product-tour-layout.js";
-import type { ChannelsClient } from "../api/channels-client.js";
+import { createUnavailableChannelsClient, type ChannelsClient } from "./channels/api/channels-client.js";
 import type { IntegrationsClient } from "../api/integrations-client.js";
-import { ConnectChannelModal } from "../components/connect-channel-modal.js";
+import { ConnectChannelModal } from "./channels/components/connect-channel-modal.js";
 import { ConnectIntegrationModal } from "../components/connect-integration-modal.js";
-import { CATEGORY_TABS, getAllIntegrationMeta, type IntegrationCategoryTab, type IntegrationMeta } from "../integrations/integration-meta.js";
+import { getAllIntegrationMeta, type IntegrationMeta } from "../integrations/integration-meta.js";
 import { deriveIntegrationState } from "../integrations/connection-state.js";
 import { useTranslation } from "../i18n/use-translation.js";
 import { appActions, loadToolConnectionRecords, toolsActions } from "../state/app-actions.js";
@@ -20,6 +20,9 @@ import { AppFrame } from "./app-frame.js";
 import { PluginMarketplace } from "./plugin-marketplace.js";
 import { ConnectionCatalogSection } from "./connection-catalog-section.js";
 import "./plugin-marketplace.css";
+import { Button } from "../components/button.js";
+import { MyTools, usePersonalTools } from "./personal-tools-section.js";
+import type { PersonalToolsClient } from "../api/personal-tools-client.js";
 
 export type ToolsSection = "connections" | "channels" | "plugins";
 export type ConnectionCatalogFilter = "all" | "connected";
@@ -50,13 +53,13 @@ const CONNECTION_REFRESH_INTERVAL_MS = 5_000;
 
 /** Contract for tools page view props. */
 export interface ToolsPageViewProps {
+  personalTools?: PersonalToolsClient;
   tools: ToolsState;
   client?: IntegrationsClient;
   channelsClient?: ChannelsClient;
   search?: string;
   searchBySection?: Record<"connections" | "channels", string>;
   filterBySection?: Record<"connections" | "channels", ConnectionCatalogFilter>;
-  activeCategory?: IntegrationCategoryTab;
   section?: ToolsSection;
   connectionFilter?: ConnectionCatalogFilter;
   onConnectionFilterChange?: (filter: ConnectionCatalogFilter, section?: "connections" | "channels") => void;
@@ -66,10 +69,8 @@ export interface ToolsPageViewProps {
   onPluginFilterChange?: (filter: "all" | "installed") => void;
   pluginSearch?: string;
   onPluginSearchChange?: (value: string) => void;
-  onPluginRefresh?: () => void;
   onSectionChange?: (section: ToolsSection) => void;
   onSearchChange: (value: string, section?: "connections" | "channels") => void;
-  onCategoryChange: (category: IntegrationCategoryTab) => void;
   onOpenIntegration: (integration: IntegrationMeta) => void;
   onModalClose: () => void;
   onConnectionsChanged: () => void;
@@ -80,13 +81,14 @@ export function ToolsPage() {
   const { state, dispatch } = useAppState();
   const { clients } = useApiClients();
   const [searchBySection, setSearchBySection] = useState({ connections: "", channels: "" });
-  const [filterBySection, setFilterBySection] = useState<Record<"connections" | "channels", ConnectionCatalogFilter>>({ connections: "all", channels: "all" });
-  const [activeCategory, setActiveCategory] = useState<IntegrationCategoryTab>("All");
+  const [librarySearch, setLibrarySearch] = useState("");
+  const [filterBySection, setFilterBySection] = useState<Record<"connections" | "channels", ConnectionCatalogFilter>>(
+    () => ({ connections: typeof window !== "undefined" && window.location.hash === "#my-tools" ? "connected" : "all", channels: "all" })
+  );
   const [section, setSection] = useState<ToolsSection>(() => takeInitialToolsSection());
   const [pluginFilter, setPluginFilter] = useState<"all" | "installed">("all");
   const [pluginInstalledCount, setPluginInstalledCount] = useState(0);
   const [pluginSearch, setPluginSearch] = useState("");
-  const [pluginRefreshRequestId, setPluginRefreshRequestId] = useState(0);
 
   useEffect(() => {
     if (section === "plugins" || !clients || !shouldLoadConnectionsForPage(state.tools.status)) {
@@ -131,17 +133,20 @@ export function ToolsPage() {
     setSearchBySection((current) => ({ ...current, [target]: value }));
   }, []);
   const changeCatalogFilter = useCallback((value: ConnectionCatalogFilter, target: "connections" | "channels" = "connections") => {
+    if (target === "connections") setLibrarySearch("");
     setFilterBySection((current) => ({ ...current, [target]: value }));
   }, []);
+  const inLibrary = section === "connections" && filterBySection.connections === "connected";
   return (
     <ToolsPageView
+      key={JSON.stringify([state.bootstrap?.app.userMode, state.account.userId])}
+      personalTools={clients?.personalTools}
       tools={state.tools}
       client={clients?.integrations}
       channelsClient={clients?.channels}
       search={section === "plugins" ? "" : searchBySection[section]}
-      searchBySection={searchBySection}
+      searchBySection={inLibrary ? { ...searchBySection, connections: librarySearch } : searchBySection}
       filterBySection={filterBySection}
-      activeCategory={activeCategory}
       section={section}
       onSectionChange={(next) => {
         if (next === section) return;
@@ -155,12 +160,10 @@ export function ToolsPage() {
       onPluginFilterChange={setPluginFilter}
       pluginSearch={pluginSearch}
       onPluginSearchChange={setPluginSearch}
-      onPluginRefresh={() => setPluginRefreshRequestId((current) => current + 1)}
       marketplace={<PluginMarketplace showHeader={false} showToolbar={false} filter={pluginFilter}
-        search={pluginSearch} onSearchChange={setPluginSearch} refreshRequestId={pluginRefreshRequestId}
+        search={pluginSearch} onSearchChange={setPluginSearch}
         onFilterChange={setPluginFilter} onInstalledCountChange={setPluginInstalledCount} />}
-      onSearchChange={changeCatalogSearch}
-      onCategoryChange={setActiveCategory}
+      onSearchChange={inLibrary ? setLibrarySearch : changeCatalogSearch}
       onOpenIntegration={openIntegration}
       onModalClose={closeModal}
       onConnectionsChanged={refreshConnections}
@@ -182,7 +185,6 @@ export function shouldLoadConnectionsForPage(status: ToolsState["status"]): bool
 export function ToolsPageView(props: ToolsPageViewProps) {
   const { t } = useTranslation();
   const search = props.search ?? "";
-  const activeCategory = props.activeCategory ?? "All";
   const section = props.section ?? "connections";
   // Mount each catalog on its first visit, then retain its DOM and local state.
   const [visitedSections, setVisitedSections] = useState<Set<ToolsSection>>(() => new Set([section]));
@@ -203,6 +205,12 @@ export function ToolsPageView(props: ToolsPageViewProps) {
   const channelsSearch = props.searchBySection?.channels ?? search;
   const toolsFilter = props.filterBySection?.connections ?? connectionFilter;
   const channelsFilter = props.filterBySection?.channels ?? connectionFilter;
+  const inLibrary = section === "connections" && toolsFilter === "connected";
+  const { tools: personalTools, open: openEditor, addButton, modal: personalModal, loadError } = usePersonalTools(props.personalTools, inLibrary, () => {
+    if (toolsSearch) props.onSearchChange("", "connections");
+  });
+  const scrollRef = useRef<HTMLDivElement>(null);
+  const catalogScrollTop = useRef(0);
   // Reuse the catalog React nodes as well as their DOM when only the active tab changes.
   const connectionPanels = useMemo(() => {
     const isConnected = (item: IntegrationMeta) => deriveIntegrationState(selectConnectionForIntegration(props.tools, item)) === "connected";
@@ -211,40 +219,69 @@ export function ToolsPageView(props: ToolsPageViewProps) {
       const panelSearch = panel === "channels" ? channelsSearch : toolsSearch;
       const panelFilter = panel === "channels" ? channelsFilter : toolsFilter;
       const filtered = selectStatusPrioritizedIntegrations(
-        selectVisibleIntegrations(catalog, panelSearch, panel === "channels" ? "All" : activeCategory)
+        selectVisibleIntegrations(catalog, panelSearch, "All")
           .filter((item) => panelFilter !== "connected" || isConnected(item)), props.tools
       );
-      return [panel, <ConnectionCatalogSection
+      const results = <ConnectionCatalogSection
         showHeader={false}
         showToolbar={false}
+        emptyMessage={panel === "connections" && panelFilter === "connected" && !panelSearch.trim()
+          ? t("tools.personal.officialEmpty") : undefined}
         kind={panel === "channels" ? "channels" : "tools"}
-        items={filtered} tools={props.tools} loading={props.tools.status === "loading"} error={props.tools.loadError}
+        items={filtered} tools={props.tools} loading={props.tools.status === "loading"}
+        error={panel === "connections" && panelFilter === "connected" && loadError ? loadError : props.tools.loadError}
         search={panelSearch} onSearchChange={(value) => props.onSearchChange(value, panel)}
         filter={panelFilter} onFilterChange={(value) => props.onConnectionFilterChange?.(value, panel)}
         connectedCount={catalog.filter(isConnected).length}
         onOpenIntegration={props.onOpenIntegration} onRefresh={props.onConnectionsChanged}
-        activeCategory={activeCategory} onCategoryChange={panel === "connections" ? props.onCategoryChange : undefined}
-      />];
+      />;
+      if (panel === "channels" || panelFilter !== "connected") return [panel, results];
+      return [panel, <MyTools tools={personalTools} search={panelSearch} hasOfficialMatches={filtered.length > 0}
+        onOpen={openEditor}>{results}</MyTools>];
     }));
-  }, [allIntegrations, props.tools, toolsSearch, channelsSearch, toolsFilter, channelsFilter, activeCategory,
-    props.onSearchChange, props.onConnectionFilterChange, props.onOpenIntegration, props.onConnectionsChanged, props.onCategoryChange]);
+  }, [allIntegrations, personalTools, openEditor, loadError, props.tools, toolsSearch, channelsSearch, toolsFilter, channelsFilter,
+    props.onSearchChange, props.onConnectionFilterChange, props.onOpenIntegration, props.onConnectionsChanged, t]);
   const modalIntegration = getModalIntegration(props.tools, allIntegrations);
   const modalConnection = modalIntegration ? selectConnectionForIntegration(props.tools, modalIntegration) : undefined;
-  const statusFilter = section === "plugins" ? props.pluginFilter ?? "all" : section === "channels" ? channelsFilter : toolsFilter;
+  const libraryTitle = t("tools.personal.title");
+  const parentTitle = t("tools.connectionsTab");
+  const filterActive = section === "plugins" ? props.pluginFilter === "installed" : channelsFilter === "connected";
   const statusCount = section === "plugins" ? props.pluginInstalledCount ?? 0
-    : allIntegrations.filter((item) => item.isChannel === (section === "channels")
-      && deriveIntegrationState(selectConnectionForIntegration(props.tools, item)) === "connected").length;
+    : section === "channels" ? allIntegrations.filter(item => item.isChannel &&
+      deriveIntegrationState(selectConnectionForIntegration(props.tools, item)) === "connected").length : 0;
+
+  function navigateLibrary(enter: boolean) {
+    if (enter) catalogScrollTop.current = scrollRef.current?.scrollTop ?? 0;
+    props.onConnectionFilterChange?.(enter ? "connected" : "all", "connections");
+    if (!enter && window.location.hash === "#my-tools") {
+      window.history.replaceState(window.history.state, "", window.location.pathname + window.location.search);
+    }
+    requestAnimationFrame(() => {
+      const root = scrollRef.current;
+      if (!root) return;
+      root.scrollTop = enter ? 0 : catalogScrollTop.current;
+      root.querySelector<HTMLButtonElement>(enter ? ".tools-library-back" : ".tools-library-open")?.focus({ preventScroll: true });
+    });
+  }
 
   return (
     <AppFrame title={t("tools.hubTitle")} topBarInset={!isWindowsDesktopPlatform()} topBarInsetOffsetPx={-20}>
       <div
+        ref={scrollRef}
         className="app-frame-page-content h-full overflow-y-auto tools-page-content"
         style={{ paddingBottom: 24 }}
       >
         <div className="tools-page-navigation" data-window-drag-exclusion="tools-tabs" data-section={section}>
-        <div role="tablist" aria-label={t("tools.hubTitle")} className="plugin-marketplace-tabs">
-          {(["connections", "channels", "plugins"] as const).map((item) => (
-            <button key={item} type="button" role="tab" id={`tools-tab-${item}`}
+        {inLibrary ? <div className="tools-library-title">
+          <button type="button" className="tools-library-back" aria-label={t("tools.personal.back", { name: parentTitle })}
+            title={t("tools.personal.back", { name: parentTitle })} onClick={() => navigateLibrary(false)}>
+            <ArrowLeft size={16} aria-hidden="true" />
+          </button>
+          <h1>{libraryTitle}</h1>
+        </div> : <div role="tablist" aria-label={t("tools.hubTitle")} className="plugin-marketplace-tabs">
+          {(["connections", "channels", "plugins"] as const).map((item) => {
+            const label = t(item === "plugins" ? "tools.hubPluginsTab" : item === "channels" ? "tools.hubChannelsTab" : "tools.connectionsTab");
+            return <button key={item} type="button" role="tab" id={`tools-tab-${item}`}
               aria-selected={section === item} aria-controls={`tools-panel-${item}`}
               onClick={() => props.onSectionChange?.(item)}
               className="plugin-marketplace-section-button">
@@ -253,55 +290,54 @@ export function ToolsPageView(props: ToolsPageViewProps) {
                 : item === "channels"
                   ? <MessageCircle size={17} strokeWidth={1.8} aria-hidden="true" />
                   : <Puzzle size={17} strokeWidth={1.8} aria-hidden="true" />}
-              {t(item === "plugins" ? "tools.hubPluginsTab" : item === "channels" ? "tools.hubChannelsTab" : "tools.connectionsTab")}
-            </button>
-          ))}
-        </div>
+              <span className="tools-tab-label" data-label={label}>{label}</span>
+            </button>;
+          })}
+        </div>}
         <div className="tools-page-navigation-actions">
-          <SearchField className="extension-catalog-search" label={section === "plugins" ? t("plugins.ui.searchTaskPlugins")
+          <SearchField key={inLibrary ? "my-tools" : section} className="extension-catalog-search"
+              label={inLibrary ? t("tools.personal.search", { name: libraryTitle })
+              : section === "plugins" ? t("plugins.ui.searchTaskPlugins")
               : t(section === "channels" ? "connections.catalog.searchChatChannels" : "connections.catalog.searchAppTools")}
               value={section === "plugins" ? props.pluginSearch ?? "" : section === "channels" ? channelsSearch : toolsSearch}
               onChange={(value) => section === "plugins" ? props.onPluginSearchChange?.(value)
                 : props.onSearchChange(value, section)} />
-          {section === "connections" ? <label className="extension-catalog-category">
-            <span className="sr-only">{t("connections.catalog.toolCategory")}</span>
-            <select aria-label={t("connections.catalog.toolCategory")} value={activeCategory}
-              onChange={(event) => props.onCategoryChange(event.target.value as IntegrationCategoryTab)}>
-              {CATEGORY_TABS.map((category) => <option key={category} value={category}>{category === "All"
-                ? t("connections.catalog.allCategories") : category === "Chat" ? t("connections.catalog.chat")
-                  : category === "Productivity" ? t("connections.catalog.productivity")
-                    : category === "Tools & Automation" ? t("connections.catalog.toolsAutomation")
-                      : category === "Social" ? t("connections.catalog.social") : t("connections.catalog.platform")}</option>)}
-            </select>
-            <ChevronDown className="tools-page-category-chevron" size={15} aria-hidden="true" />
-          </label> : null}
-          <button type="button" aria-pressed={statusFilter !== "all"}
-            className={`memory-log-filter tools-page-status-filter${statusFilter !== "all" ? " memory-log-filter--active" : ""}`}
-            disabled={statusCount === 0 && statusFilter === "all"}
-            onClick={() => section === "plugins"
-              ? props.onPluginFilterChange?.(statusFilter === "all" ? "installed" : "all")
-              : props.onConnectionFilterChange?.(statusFilter === "all" ? "connected" : "all", section)}>
-            {`${t(section === "plugins" ? "memory.cliInstalled" : "settings.computerUse.connected")} (${statusCount})`}
-          </button>
-          <button type="button" className="memory-refresh-button tools-page-refresh"
-            aria-label={t("common.refresh")} title={t("common.refresh")}
-            disabled={section !== "plugins" && props.tools.status === "loading"}
-            onClick={() => section === "plugins" ? props.onPluginRefresh?.() : props.onConnectionsChanged()}>
-            <RefreshCw size={15} className={section !== "plugins" && props.tools.status === "loading" ? "animate-spin" : ""} aria-hidden="true" />
-          </button>
+          {section !== "connections" && (
+            <button type="button" aria-pressed={filterActive}
+              className={`memory-log-filter tools-page-status-filter${filterActive ? " memory-log-filter--active" : ""}`}
+              disabled={statusCount === 0 && !filterActive}
+              onClick={() => section === "plugins"
+                ? props.onPluginFilterChange?.(filterActive ? "all" : "installed")
+                : props.onConnectionFilterChange?.(filterActive ? "all" : "connected", "channels")}>
+              {`${t(section === "plugins" ? "memory.cliInstalled" : "settings.computerUse.connected")} (${statusCount})`}
+            </button>
+          )}
+          {section === "connections" && !inLibrary && (
+            <button type="button" className="tools-library-open" onClick={() => navigateLibrary(true)}>
+              <Wrench size={16} aria-hidden="true" />{libraryTitle}
+            </button>
+          )}
+          {inLibrary && (
+            <Button type="button" ref={addButton} size="sm" variant="primary" className="personal-tools-add"
+              onClick={event => openEditor(event.currentTarget)}>
+              <Plus size={14} aria-hidden="true" />{t("tools.personal.add")}
+            </Button>
+          )}
         </div>
         </div>
         {(["connections", "channels", "plugins"] as const).map((panel) => {
           if (panel !== section && !visitedSections.has(panel)) return null;
           return <div key={panel} className="extension-catalog-content"
             hidden={panel !== section}
-            data-tour-anchor={panel === section ? PRODUCT_TOUR_TOOLS_CONTENT_ANCHOR : undefined} role="tabpanel"
-            id={`tools-panel-${panel}`} aria-labelledby={`tools-tab-${panel}`}>
+            data-tour-anchor={panel === section ? PRODUCT_TOUR_TOOLS_CONTENT_ANCHOR : undefined}
+            role={inLibrary ? "region" : "tabpanel"} aria-label={inLibrary ? libraryTitle : undefined}
+            id={`tools-panel-${panel}`} aria-labelledby={inLibrary ? undefined : `tools-tab-${panel}`}>
             {panel === "plugins" ? props.marketplace : connectionPanels[panel]}
           </div>;
         })}
       </div>
 
+      {personalModal}
       {props.tools.modal.kind !== "closed" &&
         (modalIntegration?.surface === "channel" ? (
           <ConnectChannelModal
@@ -358,27 +394,6 @@ function createUnavailableIntegrationsClient(message: string): IntegrationsClien
     authorize: async () => unavailable(),
     listConnections: async () => unavailable(),
     deleteConnection: async () => unavailable(),
-    reportConnectionEvent: async () => unavailable()
-  };
-}
-
-/**
- * Creates a placeholder channels client for use before the client is initialized.
- *
- * @param message The initialization error text.
- * @returns A ChannelsClient that only throws an initialization error.
- */
-function createUnavailableChannelsClient(message: string): ChannelsClient {
-  const unavailable = () => {
-    throw Object.assign(new Error(message), { code: "internal" as const });
-  };
-
-  return {
-    listDefinitions: async () => unavailable(),
-    listConnections: async () => unavailable(),
-    connect: async () => unavailable(),
-    pollConnect: async () => unavailable(),
-    disconnect: async () => unavailable(),
     reportConnectionEvent: async () => unavailable()
   };
 }

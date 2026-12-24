@@ -12,15 +12,15 @@ import { createCapturingEmbedder } from "../../fixtures/memory-service-fixture.j
 
 const resources: Array<{ root: string; db: MemoryDb; runner: WorkerRunner; concurrency: WorkerConcurrencyController }> = [];
 const total = 200;
-function harness(maxActiveJobs = 4) {
+function harness(maxActiveJobs = 4, embeddingRequestConcurrency?: number) {
   const root = mkdtempSync(join(tmpdir(), "memmy-worker-event-loop-"));
   const db = new MemoryDb({ path: join(root, "memory.sqlite") });
-  const repos = new Repositories(db.db), concurrency = new WorkerConcurrencyController({ maxActiveJobs }, {});
+  const repos = new Repositories(db.db), concurrency = new WorkerConcurrencyController({ maxActiveJobs, embeddingRequestConcurrency }, {});
   const processed: string[] = [];
   let peakJobs = 0;
   const unexpected = () => { throw new Error("Unexpected model or startup operation"); };
   const deps: WorkerRunnerDeps = {
-    repos, concurrency, scheduling: { algorithm: "wrr" }, schedulingShadow: { enabled: false },
+    repos, concurrency, scheduling: { algorithm: "wrr" },
     embedder: createCapturingEmbedder([]), capture: { embedAfterCapture: false }, embeddingRetryWorkerId: "event-loop-test",
     memoryAddEnabled: () => true, memoryBudgetPaused: () => false, memoryBudgetJobConsumes: () => false,
     memoryBudgetModelSources: () => ({ embedding: { mode: "local" } }), memoryBudgetNextWakeAtMs: () => Date.now(),
@@ -390,7 +390,7 @@ describe("continuous worker event-loop fairness", () => {
   }, 120_000);
 
   it("re-admits a live arrival after its embedding permit is released without re-preparing Provider-blocked rows", async () => {
-    const h = harness(), backlog = blockedBacklog(h, 128), abort = new AbortController();
+    const h = harness(4, 1), backlog = blockedBacklog(h, 128), abort = new AbortController();
     h.db.db.prepare("DELETE FROM evolution_jobs WHERE id='late-database'").run();
     const liveIds = ["live-first", "live-second"] as const;
     for (const id of liveIds) h.job(id, "user_memory_embedding");

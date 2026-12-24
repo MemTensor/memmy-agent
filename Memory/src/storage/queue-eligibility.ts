@@ -22,7 +22,7 @@ export function mainQueueEligibility(at: string, options: QueueEligibilityOption
              AND failure_count < max_attempts
              AND COALESCE(json_extract(payload_json, '$.creditState'), '') != 'PAUSED_CREDIT'
              AND (available_at IS NULL OR available_at <= ?)
-             AND (blocked_reason IS NULL OR blocked_reason != 'configuration')
+             AND (blocked_reason IS NULL OR blocked_reason NOT IN ('configuration', 'dependency', 'dependency_failed'))
              AND ${includeDependencyBlocked ? "1=1" : `NOT (
                job_type = 'reward'
                AND json_extract(payload_json, '$.l1MemoryId') IS NOT NULL
@@ -105,7 +105,16 @@ export function mainQueueEligibility(at: string, options: QueueEligibilityOption
                    json_extract(r.message_payload_json, '$.episode_assignment.selection') IS NOT NULL
                    AND (COALESCE(json_extract(r.message_payload_json, '$.episode_assignment.turnJudge'), 0) = 0
                      OR json_extract(r.message_payload_json, '$.episode_assignment.judgment') IS NOT NULL
-                     OR json_extract(r.message_payload_json, '$.turn_judge.status') = 'skipped')
+                     OR json_extract(r.message_payload_json, '$.turn_judge.status') = 'skipped'
+                     OR (
+                       json_extract(r.message_payload_json, '$.episode_assignment.judgmentTerminal.generation')
+                         = json_extract(r.message_payload_json, '$.episode_assignment.generation')
+                       AND NOT EXISTS (
+                         SELECT 1 FROM evolution_jobs retry
+                         WHERE retry.target_memory_id = json_extract(r.message_payload_json, '$.episode_assignment.judgmentTerminal.memoryId')
+                           AND retry.job_type = 'trace_summary' AND retry.status IN ('queued','leased','failed')
+                       )
+                     ))
                  ))
              ))`}
              ${allowedJobTypes ? `AND job_type IN (${allowedJobTypes.map(() => "?").join(", ")})` : ""}
@@ -168,8 +177,8 @@ export function scopedJobReadySql(): string {
       job_type = 'l3_unit_update'
       AND EXISTS (
         SELECT 1
-        FROM l3_unit_batches AS unit_batch, json_each(unit_batch.l1_memory_ids_json) AS batch_l1
-        JOIN memory_processing_state AS l1_state ON l1_state.memory_id = batch_l1.value
+        FROM l3_unit_batches AS unit_batch CROSS JOIN json_each(unit_batch.l1_memory_ids_json) AS batch_l1
+        CROSS JOIN memory_processing_state AS l1_state ON l1_state.memory_id = batch_l1.value
         JOIN memories AS batch_memory ON batch_memory.id = l1_state.memory_id
         WHERE unit_batch.id = CAST(json_extract(evolution_jobs.payload_json, '$.batchId') AS TEXT)
           AND l1_state.state IN ('summary_pending', 'summarizing')
