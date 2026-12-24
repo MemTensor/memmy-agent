@@ -678,7 +678,17 @@ export function createAgentSourceExecutor(options: CreateAgentSourceExecutorOpti
         // their missing installations as before, but do not count them as synced Agents.
         if (request.sourceId === "all" && skillResult.rootStatus !== "present" && !skillResult.errorCount) {
           if (reusedFailedJob && skillResult.rootStatus === "missing" && adapter.scanDirectories?.length) {
-            store.retireMissingSource(sourceId, adapter.scanDirectories);
+            let directories = adapter.scanDirectories;
+            if (adapter.getRetirableScanDirectories) {
+              // Probe outside the transaction and discard observations made across a pause.
+              let generation: number;
+              do {
+                generation = pauseCount;
+                directories = await adapter.getRetirableScanDirectories();
+                await checkpoint();
+              } while (generation !== pauseCount);
+            }
+            if (directories.length) store.retireMissingSource(sourceId, directories);
           }
           continue;
         }

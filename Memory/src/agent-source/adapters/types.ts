@@ -29,6 +29,8 @@ export interface ScanResult {
 export interface SourceAdapter extends CoreSourceAdapter {
   /** Exact directory roots enumerated by scan(). Files and nested entries are not retry targets. */
   readonly scanDirectories?: readonly string[];
+  /** Override the retry targets when the missing skill root alone cannot identify a removed installation. */
+  getRetirableScanDirectories?(): Promise<readonly string[]>;
 }
 
 /** Contract for scan options. */

@@ -1,6 +1,7 @@
 import { access, stat } from "node:fs/promises";
 import { dirname, join, sep } from "node:path";
 import { resolveDeepseekHarnessHomeDirectory, resolveDeepseekHarnessSessionsDirectory, resolveDeepseekHarnessSessionDirectories } from "../../agent-paths.js";
+import { isConfirmedMissingDirectory } from "../read-directory.js";
 import { discoverSessionFile } from "../session-file-io.js";
 import { collectConversationWindow } from "../conversation-window.js";
 import { redactSecrets } from "../secret-redactor.js";
@@ -40,6 +41,14 @@ export function createDeepseekHarnessSourceAdapter(
   return {
     descriptor,
     scanDirectories: sessionsRoots,
+    async getRetirableScanDirectories() {
+      // Desktop sessions belong to the harness directory, independent of the CLI home.
+      const missing: string[] = [];
+      for (const directory of sessionsRoots) {
+        if (await isConfirmedMissingDirectory(dirname(directory))) missing.push(directory);
+      }
+      return missing;
+    },
     async detect() {
       for (const directory of sessionsRoots) {
         try { await access(directory); return true; }

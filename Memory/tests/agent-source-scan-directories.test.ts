@@ -57,7 +57,7 @@ it("covers every built-in, including both DeepSeek installations and database-on
   expect(registry.require("deepseek_harness").descriptor.dataPath).toBe(join(home, ".dsh", "sessions"));
 });
 
-it("honours configured locations and keeps an explicit DeepSeek profile exclusive", () => {
+it("honours configured locations and keeps an explicit DeepSeek profile exclusive", async () => {
   const home = isolateHome(fixture.createTestRoot());
   const custom = join(home, "other profile");
   for (const key of ["HERMES_HOME", "DSH_HOME", "CODEX_HOME", "PI_CODING_AGENT_DIR", "CLAUDE_CONFIG_DIR",
@@ -70,6 +70,7 @@ it("honours configured locations and keeps an explicit DeepSeek profile exclusiv
     expect(registry.require(id).scanDirectories).toEqual([join(custom, "projects")]);
   }
   expect(registry.require("openclaw").scanDirectories).toEqual([custom]);
+  expect(await registry.require("deepseek_harness").getRetirableScanDirectories!()).toEqual([join(custom, "sessions")]);
   vi.stubEnv("DSH_HOME", undefined);
   expect(createDeepseekHarnessSourceAdapter({ sessionsRoot: home }).scanDirectories).toEqual([home]);
 });
@@ -97,14 +98,18 @@ function setup() {
   return { root, home, registry, statePath, start, open };
 }
 
+async function savePriorFailure(open: ReturnType<typeof setup>["open"], sourceId: string, directory: string) {
+  const store = await open("prior");
+  try {
+    store.saveResult({ sourceId, conversationId: "scan", itemKey: "reader", error: `EACCES: permission denied, scandir '${directory}'` });
+    store.saveSourceState({ sourceId, mode: "full", phase: "failed", messageCount: 0, resultCount: 1,
+      errorCount: 1, updatedAt: "2026-12-01" });
+  } finally { store.close(); }
+}
+
 it.each(targets)("recognizes a persisted directory failure for %s on startup (#%#)", async (sourceId, resolveDirectory) => {
   const { home, start, open } = setup();
-  const directory = resolveDirectory(home);
-  const store = await open("prior");
-  store.saveResult({ sourceId, conversationId: "scan", itemKey: "reader", error: `EACCES: permission denied, scandir '${directory}'` });
-  store.saveSourceState({ sourceId, mode: "full", phase: "failed", messageCount: 0, resultCount: 1,
-    errorCount: 1, updatedAt: "2026-12-01" });
-  store.close();
+  await savePriorFailure(open, sourceId, resolveDirectory(home));
   const run = start();
   expect(await run()).toMatchObject({ jobId: "prior", status: "completed", results: [], error: null });
   const saved = await open("prior");
@@ -121,7 +126,6 @@ it.skipIf(process.platform === "win32" || process.getuid?.() === 0).each(targets
     mkdirSync(directory, { recursive: true });
     if (sourceId === "antigravity") mkdirSync(join(home, ".gemini", "config"), { recursive: true });
     if (sourceId === "cursor") mkdirSync(join(home, ".cursor"), { recursive: true });
-    if (sourceId === "deepseek_harness") mkdirSync(join(home, ".dsh"), { recursive: true });
     const progress = () => JSON.parse(readFileSync(statePath, "utf8")).sources[sourceId];
     const run = start();
     expect((await run()).status).toBe("completed");
@@ -160,6 +164,72 @@ it.skipIf(process.platform === "win32" || process.getuid?.() === 0).each(targets
     for (let i = 0; i < 2; i++) {
       expect(await run()).toMatchObject({ status: "completed", results: [{ sourceId, emittedMessages: 0 }] });
     }
+  }
+);
+
+it("keeps a prior desktop-only DeepSeek failure until its installation disappears", async () => {
+  const { root, start, open } = setup();
+  const desktop = resolveDeepseekHarnessSessionDirectories()[1]!;
+  const harness = dirname(desktop);
+  mkdirSync(harness, { recursive: true });
+  await savePriorFailure(open, "deepseek_harness", desktop);
+  const run = start();
+  for (let i = 0; i < 3; i++) {
+    expect(await run()).toMatchObject({ jobId: "prior", status: "failed",
+      results: [{ sourceId: "deepseek_harness", errorCount: 1 }] });
+  }
+  const store = await open("prior");
+  try {
+    expect(store.getSourceState("deepseek_harness")).toMatchObject({ phase: "failed", errorCount: 1 });
+    expect(store.conversationErrorCount("deepseek_harness")).toBe(1);
+  } finally { store.close(); }
+  renameSync(dirname(harness), join(root, "removed"));
+  expect(await run()).toMatchObject({ jobId: "prior", status: "completed", results: [] });
+});
+
+it("rechecks a desktop root restored while the directory probe is paused", async () => {
+  const { registry, start, open } = setup();
+  const desktop = resolveDeepseekHarnessSessionDirectories()[1]!;
+  await savePriorFailure(open, "deepseek_harness", desktop);
+  const adapter = registry.require("deepseek_harness");
+  const probe = adapter.getRetirableScanDirectories!;
+  adapter.getRetirableScanDirectories = async () => {
+    const directories = await probe();
+    adapter.getRetirableScanDirectories = probe;
+    await executor!.pauseScan();
+    return directories;
+  };
+  const run = start();
+  expect(await run()).toMatchObject({ jobId: "prior", status: "paused" });
+  mkdirSync(dirname(desktop), { recursive: true });
+  expect(await run()).toMatchObject({ jobId: "prior", status: "failed",
+    results: [{ sourceId: "deepseek_harness", errorCount: 1 }] });
+});
+
+it.skipIf(process.platform === "win32" || process.getuid?.() === 0)(
+  "retains a real DeepSeek desktop error across missing sessions and denied parent access until recovery", async () => {
+    const { root, start, open } = setup();
+    const desktop = resolveDeepseekHarnessSessionDirectories()[1]!;
+    mkdirSync(desktop, { recursive: true });
+    const run = start();
+    chmodSync(desktop, 0);
+    const first = await run().finally(() => chmodSync(desktop, 0o700));
+    expect(first.status).toBe("failed");
+    const moved = join(root, "moved");
+    renameSync(desktop, moved);
+    expect(await run()).toMatchObject({ jobId: first.jobId, status: "failed",
+      results: [{ sourceId: "deepseek_harness", errorCount: 1 }] });
+    chmodSync(dirname(desktop), 0);
+    const denied = await run().finally(() => chmodSync(dirname(desktop), 0o700));
+    expect(denied).toMatchObject({ jobId: first.jobId, status: "failed" });
+    const store = await open(first.jobId!);
+    try {
+      expect(store.errorDetails("deepseek_harness")).toContainEqual({
+        conversationId: "scan", reason: expect.stringContaining(`scandir '${desktop}'`)
+      });
+    } finally { store.close(); }
+    renameSync(moved, desktop);
+    expect(await run()).toMatchObject({ jobId: first.jobId, status: "completed", error: null });
   }
 );
 
