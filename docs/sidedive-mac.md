@@ -2,7 +2,7 @@
 
 [中文首页](../README.zh-CN.md) · [English guide](sidedive-mac.en.md) · [源码分支](https://github.com/MemTensor/memmy-agent/tree/sidedive-experimental)
 
-[参与贡献](sidedive-contributing.zh-CN.md) · [更新与恢复](sidedive-builds.zh-CN.md)
+[参与贡献](sidedive-contributing.zh-CN.md) · [更新](#更新)
 
 ## 第一次启动
 
@@ -64,6 +64,19 @@
 - 首次从源码启动时，开发数据保存在 `~/Library/Application Support/Memmy SideDive Local/`。升级时，如果只有旧目录 `Memmy Sky Dive Local/`，开发版会继续使用它。两个目录都存在时，开发版使用新目录，不会合并数据。
 - 如需重置开发环境，请先退出开发版，把上述实际存在的目录分别移到安全的备份位置。下次启动会创建新目录。备份可能包含账号、密钥、文字记录和开发录制，请勿上传。
 - 在本机清理数据或停止任务，无法撤回已经交给所选服务处理的内容。需要停用自备密钥时，请在对应服务商后台撤销。
+
+## 更新
+
+通过安装包使用 Memmy 时，可在「设置 → 关于」检查更新。SideDive 实验版沿用 Memmy 的更新服务。只有服务端向你的 Mac 提供更高版本时才会提示更新，请先阅读新版说明，确认需要的功能仍然可用。GitHub 上的源码提交不会触发安装包更新。
+
+从源码运行时，先退出开发版，保存自己的改动，确认当前分支为 `sidedive-experimental` 且工作区干净。在项目目录执行下列命令。如果本地分支已分叉，请先保留自己的提交，再处理分叉或从新目录构建。
+
+```bash
+git pull --ff-only origin sidedive-experimental
+npm ci
+npm ci --prefix App/memmy-agent
+node scripts/internal/mac/side-dive-local.mjs --build
+```
 
 ## 开发和验证
 
@@ -131,4 +144,4 @@ MEMMY_SIDE_DIVE_RECORDING_TOOLS=1 node scripts/internal/mac/side-dive-local.mjs
 
 [提交反馈](https://github.com/MemTensor/memmy-agent/issues)时请附上分支、`git rev-parse --short HEAD` 输出、系统版本、模型、复现步骤和实际结果。先删去个人信息、凭证、账号、路径和私人画面。
 
-[反馈示例、模型接入和提交改动](sidedive-contributing.zh-CN.md) · [版本与恢复](sidedive-builds.zh-CN.md)
+[反馈示例、模型接入和提交改动](sidedive-contributing.zh-CN.md)

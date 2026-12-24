@@ -44,7 +44,6 @@ function setup(language = "zh-CN", argv: string[] = []) {
     resolveWindowsUpdatePromptMarkerPath: () => marker + ".prompt",
     app: { exit }, runtimeServices: null, quitCleanupForceExitTimer: null, relaunchAfterQuitCleanupIfRequested: vi.fn(),
     setTimeout, clearTimeout, stageMacDmgUpdatePackageOrDiscard: vi.fn(),
-    usesManualSideDiveUpdates: () => false,
     shouldManageRequiredUpdates: () => true, resolvePreparedRequiredUpdateLockPath: () => marker + ".lock",
     localTestProfile: null, validateWindowsDownloadedUpdate: vi.fn(), shouldInstallMacDmgUpdateInBackground: () => false,
     shouldInstallWindowsUpdateInBackground: () => true, installWindowsUpdateInBackground: async () => ({ background: true, willQuit: true }),

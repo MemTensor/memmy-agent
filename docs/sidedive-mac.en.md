@@ -2,7 +2,7 @@
 
 [Overview](../README.md) · [中文使用说明](sidedive-mac.md) · [Experimental branch](https://github.com/MemTensor/memmy-agent/tree/sidedive-experimental)
 
-[Contribute](sidedive-contributing.md) · [Updates and recovery](sidedive-builds.md)
+[Contribute](sidedive-contributing.md) · [Updates](#updates)
 
 ## First launch
 
@@ -64,6 +64,19 @@ Opening a configured SideDive page or panel can start a preference lookup. Spoke
 - A new source build stores its profile in `~/Library/Application Support/Memmy SideDive Local/`. If only the previous `Memmy Sky Dive Local/` folder exists, the launcher keeps using it in place. If both exist, the new folder takes priority. The launcher never merges them.
 - To start fresh, quit the source app and move each existing profile folder to a separate secure backup location. Keep these backups private. They can contain login data, keys, text records and developer recordings.
 - Stopping a task or clearing local records cannot recall data already sent to a service. Revoke any keys you no longer need with the provider.
+
+## Updates
+
+If you installed Memmy from a disk image, use **Settings → About** to check for updates. The SideDive experimental build uses the same update service as Memmy. A newer release must be offered to your Mac before an update is available. Review the release notes to check whether the features you need are included. Source commits on GitHub do not trigger app updates.
+
+For a source checkout, quit the development app and save your work. Confirm you are on `sidedive-experimental` with a clean working tree, then run the commands below. If the branch has diverged, keep your local commits and reconcile them or start a fresh checkout.
+
+```bash
+git pull --ff-only origin sidedive-experimental
+npm ci
+npm ci --prefix App/memmy-agent
+node scripts/internal/mac/side-dive-local.mjs --build
+```
 
 ## Development and checks
 
@@ -131,4 +144,4 @@ The diagnostic log is `logs/side-dive-diagnostics.jsonl` under the development p
 
 When [reporting a problem](https://github.com/MemTensor/memmy-agent/issues), include the branch, output of `git rev-parse --short HEAD`, OS version, model, steps and observed result. Remove personal details, keys, sign-in data, paths and private screen content.
 
-[Reporting, adapters and pull requests](sidedive-contributing.md) · [Builds and recovery](sidedive-builds.md)
+[Reporting, adapters and pull requests](sidedive-contributing.md)
