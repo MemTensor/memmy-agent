@@ -26,7 +26,7 @@ Open a blank document and ask, â€œType Weekly plan here and stay on this line.â€
 - **Memmy Cloud**. Sign in to use the configured task model and speech service. The model version and credit usage depend on the service configuration.
 - **OpenAI-compatible model**. Use a Chat Completions endpoint that accepts images and streams responses. Reuse compatible realtime transcription settings or configure them separately. One example for mainland China is `qwen3-asr-flash-realtime` at `wss://dashscope.aliyuncs.com/api-ws/v1/realtime`. Match the endpoint and key to your region. A file-only transcription API cannot accept this live stream.
 
-For `qwen3.8-omni-flash-realtime`, use a workspace-specific endpoint from the [Model Studio real-time guide](https://help.aliyun.com/zh/model-studio/realtime). For Beijing, use `wss://WorkspaceId.cn-beijing.maas.aliyuncs.com/api-ws/v1/realtime` with your actual workspace ID in place of `WorkspaceId`. Use your own region and key. Enter the model ID in its own field. Replace any generic URL saved by an older build.
+The Omni form starts with a generic endpoint or shows your saved configuration. Check the endpoint for your model and region in the [Model Studio real-time guide](https://help.aliyun.com/zh/model-studio/realtime). Enter the model ID separately.
 
 <details>
 <summary>See the protocol options for your own model</summary>

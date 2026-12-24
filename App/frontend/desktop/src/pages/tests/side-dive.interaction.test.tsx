@@ -239,10 +239,6 @@ describe("SideDive setup", () => {
     await click("千问 Omni");
     expect(document.querySelector(".sd-dialog h2")?.textContent).toBe("配置千问 Omni");
     expect(document.querySelector(".sd-protocol, #sd-model fieldset, [role=alert]")).toBeNull();
-    const endpoint = document.querySelector<HTMLInputElement>('#sd-model input[type="url"]')!;
-    expect(endpoint.value).toBe("");
-    expect(endpoint.required).toBe(true);
-    expect(endpoint.placeholder).toContain("WorkspaceId");
     expect(document.querySelectorAll('#sd-model input[type="password"][required]')).toHaveLength(1);
     expect(bridge.select).not.toHaveBeenCalled();
     await click("返回");

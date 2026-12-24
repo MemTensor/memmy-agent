@@ -22,11 +22,11 @@
 [模型与费用](../README.zh-CN.md#models)列出了四种使用方式。点击第三张卡片会选择 Memmy 云服务。自备兼容模型时，请点卡片下方的「使用自定义模型」。
 
 - **本机 Codex**　先自行安装并登录 Codex。点击使用后，Memmy 通过本机的 Codex 程序检查登录及实时连接。连接检测用空白画面，不会为此读取当前桌面或麦克风。账号能登录不保证能建立 `sd-fast` 实时会话。此连接依赖所安装的客户端和账号能力，可能随服务变化。仓库不包含 Codex 程序。
-- **千问 Omni**　点击千问 Omni 卡片，或从「使用自定义模型」选择「千问 Omni 实时协议」。填写模型 ID、业务空间对应的 WebSocket 地址和同地域的 API 密钥。语音由同一个实时模型处理。
+- **千问 Omni**　点击千问 Omni 卡片，或从「使用自定义模型」选择「千问 Omni 实时协议」。核对模型 ID、WebSocket 地址和 API 密钥所属地域。语音由同一个实时模型处理。
 - **Memmy 云服务**　使用 Memmy 账号、任务模型和语音服务。具体任务模型和积分消耗取决于当前服务配置。
 - **自定义兼容模型**　选择 OpenAI 兼容协议，配置支持图片和流式响应的 Chat Completions 服务。还需要支持实时输入的语音识别，可以复用已有兼容配置。例如百炼中国内地的 `qwen3-asr-flash-realtime` 和 `wss://dashscope.aliyuncs.com/api-ws/v1/realtime`。请核对模型、地址和密钥是否属于同一地域。只支持上传录音文件的转写服务无法在这里使用。
 
-如果使用 `qwen3.8-omni-flash-realtime`，请按[百炼实时接入说明](https://help.aliyun.com/zh/model-studio/realtime)填写绑定业务空间的地址。北京地域示例为 `wss://WorkspaceId.cn-beijing.maas.aliyuncs.com/api-ws/v1/realtime`。将 `WorkspaceId` 换成实际业务空间 ID，模型 ID 单独填写。其他地域请使用对应地址。旧配置中的通用地址需要替换。
+首次配置千问 Omni 时，界面预填通用地址。已有配置会显示之前保存的值。具体型号支持的地址请查阅[百炼实时接入说明](https://help.aliyun.com/zh/model-studio/realtime)，模型 ID 单独填写。
 
 <details>
 <summary>查看自定义模型的协议选择</summary>
