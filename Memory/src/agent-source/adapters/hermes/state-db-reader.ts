@@ -19,15 +19,16 @@ export interface RawHermesStateDbMessage extends RawSourceMessage {
  * identity. Inactive rows are read too: compaction archives originals and can drop a
  * replayed user row, so an active-only view would lose whole turns.
  */
-export async function* readHermesStateDb(path: string, signal?: AbortSignal): AsyncIterable<RawHermesStateDbMessage> {
+export async function* readHermesStateDb(path: string, signal?: AbortSignal, wanted?: ReadonlySet<string>): AsyncIterable<RawHermesStateDbMessage> {
   const db = new Database(path, { readonly: true, fileMustExist: true });
   try {
     const source = createSource(db);
     if (!source) return;
-    const workspaces = new Map([...source.sessions()].map((session) => [session.id, session.cwd ?? null]));
+    const sessions = [...source.sessions()].filter(session => !wanted || wanted.has(session.id));
+    const workspaces = new Map(sessions.map((session) => [session.id, session.cwd ?? null]));
     // Hermes names each session itself; the title column is read here rather than through the turn parser.
     const titles = readSessionTitles(db);
-    for await (const message of readHermesSessions(source, signal)) {
+    for await (const message of readHermesSessions({ ...source, sessions: () => sessions }, signal)) {
       const cwd = workspaces.get(message.conversationId) ?? null;
       const sessionTitle = titles.get(message.conversationId);
       yield { ...message, workspacePath: cwd, gitRoot: cwd, ...(sessionTitle ? { sessionTitle } : {}) };

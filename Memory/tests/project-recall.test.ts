@@ -1,7 +1,7 @@
 import { expect, it, vi } from "vitest";
 import { DesktopProjectMemory, mixProjectRecall, awaitLocalRecall, prepareProjectRecall } from "../src/server/project-memory.js";
 import { countSummaryTokens } from "../src/model/llm.js";
-import { RECALLED_HISTORICAL_EVIDENCE } from "../src/service/retrieval/retrieval-service.js";
+import { FOLLOW_UP_MEMORY_TOOLS, RECALLED_HISTORICAL_EVIDENCE } from "../src/service/retrieval/retrieval-service.js";
 import type { InjectedContext } from "../src/types.js";
 const section: InjectedContext["sections"][number] = { id: "memory-trace_log", title: "trace_log", kind: "trace", memoryLayer: "L1", memoryIds: ["trace_log"], content: "local diagnosis" };
 const local = { hits: [], sourceMemoryIds: ["trace_log"], injectedContext: { sections: [section], markdown: "local diagnosis" } };
@@ -709,6 +709,23 @@ it("widens only the initial project pool, staying within the API cap in a single
   ]);
 });
 
+it("does one initial search even with explicit rules and incomplete or crowded evidence", async () => {
+  const client = new DesktopProjectMemory();
+  const call = vi.spyOn(client, "call");
+  const topic = { id: "t", project_id: "p", content: "Workspace access" };
+  const decisions = ["Rebuild `openPanel()`.", "Require approval.", "Record the owner."].map((content, i) =>
+    ({ project_id: "p", id: "d" + i, status: 0, content }));
+  for (const query of ["修改导出流程。遵循团队的最新规范。", "Add encrypted exports. Follow team privacy guidelines."]) {
+    for (const project_mem of [{ topics: [topic] }, { decisions }]) {
+      const result = { recall_scope: "grant", project_mem };
+      call.mockReset().mockResolvedValue(result);
+      expect(await client.searchTurn({ adapterId: "memmy-agent", sessionId: "s", query }, "t", 2)).toBe(result);
+      expect(call).toHaveBeenCalledTimes(1);
+      expect(call.mock.calls[0]![1]).toMatchObject({ query, include_index: true });
+    }
+  }
+});
+
 it("prefers independent requirements to a shared working directory or command line", async () => {
   const decisions = [{ id: "policy", project_id: "p", relativity: 0.92, content: "Sign all published files." }];
   const episodes = [{ id: "earlier", project_id: "p", relativity: 0.87,
@@ -930,6 +947,45 @@ it("orders only trusted, dated project statements and keeps local positions and 
   }
   expect((await run("Show original sources for this change")).projectMemory!.selectedIds)
     .toEqual(["m", "memory-trace_log", "past", "recent"]);
+});
+
+it("tells the native agent when to rephrase a search without changing recall or relying on query wording", async () => {
+  const cloud = { project_mem: { decisions: [{ id: "d", project_id: "p", content: "Require approval." }] } };
+  const run = (agentTurn: boolean, query: string, indices: number[], budget = 3000) =>
+    mixProjectRecall(local, cloud, query, { agentTurn, budget, limit: 3,
+      rank: async () => ({ indices, status: ["llm_filter:llm_filtered"] })
+    });
+  for (const query of ["导出流程", "What was agreed?", "Show original sources", "Update exports. Follow the latest policy."]) {
+    for (const indices of [[0], [0, 1]]) {
+      const base = await run(false, query, indices);
+      const changed = await run(true, query, indices);
+      const packet = changed.projectMemory!;
+      expect(packet.followUp).toContain("MUST call `memmy_memory_search` once");
+      expect(packet.followUp).toContain("current project rules");
+      expect(packet.followUp).toContain("may have changed");
+      expect(packet.followUp).toContain("missing, unclear or disputed");
+      expect(packet.followUp).toContain("`tool_search`");
+      expect(packet.followUp).toContain("fresh query");
+      expect(packet.followUp).toContain("Otherwise skip");
+      expect(packet.followUp).toContain("memmy_memory_get(id)");
+      expect(changed.injectedContext.markdown.endsWith(packet.followUp!)).toBe(true);
+      expect(packet.header).toEqual(base.projectMemory!.header);
+      expect(packet.blocks).toEqual(base.projectMemory!.blocks);
+      expect(changed.projectInjections).toEqual(base.projectInjections);
+      expect(changed.injectedContext.sections).toEqual(base.injectedContext.sections);
+      expect(changed.sourceMemoryIds).toEqual(base.sourceMemoryIds);
+      expect(changed.jointRanking).toEqual(base.jointRanking);
+      expect(base.projectMemory!.followUp).toBe(FOLLOW_UP_MEMORY_TOOLS);
+      const budget = base.projectMemory!.tokenEstimate;
+      const tight = await run(true, query, indices, budget);
+      expect(tight.projectMemory!.blocks).toEqual(packet.blocks);
+      expect(tight.projectMemory!.followUp).toContain("MUST call `memmy_memory_search` once");
+      expect(tight.projectMemory!.tokenEstimate).toBeLessThanOrEqual(budget);
+    }
+  }
+  for (const indices of [[], [1]]) {
+    expect(await run(true, "Fix exports", indices)).toEqual(await run(false, "Fix exports", indices));
+  }
 });
 
 it("distinguishes an implementation request from a request for a diagnostic artifact", async () => {

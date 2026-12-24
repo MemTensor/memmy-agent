@@ -4,9 +4,7 @@
  * 后台同步每分钟跑一次，而一次扫描要把每个存储里最近的会话文件读一遍（本机十个 Agent 合计约 10 秒）。
  * 绝大多数时候本机什么都没变，所以先花几毫秒确认「没变」，再决定要不要读盘。
  *
- * 摘要只做一件事：浅层走一遍目录，把每个文件的 mtime 和大小累加。新增、删除、追加写入都会让累加值变化，
- * 所以「摘要相同」可以当成「没有变化」。目录自身的 mtime 不参与：往既有会话文件里追加内容不会改父目录
- * 的 mtime，那正是最常见的写入方式。
+ * 文件路径、标识和变更时间都要参与摘要。会话移到另一目录时，文件大小和最后写入时间可能都不变。
  *
  * 唯一的例外是 sqlite 的 `-shm`：读一次带 WAL 的库就会把它重建一遍，算进去会让「扫完就变」自激，
  * 于是每分钟都重新扫。它不装数据（数据在 `-wal` 与库里，两者都参与摘要）。
@@ -18,9 +16,9 @@
  *
  * 路径根本不存在时给的是一个确定的值（这个 Agent 没装，就是没有会话），不必每分钟再试一次。
  *
- * 已知的盲区：内容变了但 mtime 与大小都没变（例如有人手动把 mtime 改回去，或存储写在网络盘上）。这类情况
- * 摘要看不出来，只能靠调用方自己的过期时间兜底。
+ * 存储以外的归属记录（如 Cursor 的全局数据库）由对应的分组逻辑另行核对。
  */
+import { createHash, type Hash } from "node:crypto";
 import { lstat, readdir } from "node:fs/promises";
 import type { Dirent, Stats } from "node:fs";
 import { join } from "node:path";
@@ -53,24 +51,28 @@ export function createStoreDigest(deps: StoreDigestDeps = {}): StoreDigest {
     } catch (error) {
       return isNodeError(error) && error.code === "ENOENT" ? ABSENT_STORE : null;
     }
-    // 单个文件的存储（opencode 一个 sqlite 库）：mtime 与大小就够。
+    // 链接本身的时间戳不能证明目标没变。
+    if (root.isSymbolicLink()) return null;
+    // OpenCode 的目录变更可能还在 WAL 里。
     if (!root.isDirectory()) {
-      return `file:${Math.floor(root.mtimeMs)}:${root.size}`;
+      const wal = await lstat(dataPath + "-wal").catch((error: unknown) =>
+        isNodeError(error) && error.code === "ENOENT" ? null : undefined);
+      if (wal === undefined) return null;
+      return `file:${root.ino}:${root.ctimeMs}:${root.mtimeMs}:${root.size}`
+        + (wal ? `:${wal.ino}:${wal.ctimeMs}:${wal.mtimeMs}:${wal.size}` : "");
     }
-    const tally: Tally = { entries: 0, files: 0, mtimeMs: 0, bytes: 0 };
+    const tally: Tally = { entries: 0, files: 0, hash: createHash("sha256") };
     if (!(await walk(dataPath, 0, tally, maxEntries, maxDepth))) {
       return null;
     }
-    return `dir:${tally.files}:${tally.mtimeMs}:${tally.bytes}`;
+    return `dir:${tally.files}:${tally.hash.digest("hex")}`;
   };
 }
 
 interface Tally {
   entries: number;
   files: number;
-  /** 所有文件 mtime 之和；上限个文件也远小于 2^53，整数加法是精确的。 */
-  mtimeMs: number;
-  bytes: number;
+  hash: Hash;
 }
 
 /** sqlite 的共享内存索引文件：只服务 WAL 读写，任何一次读取都会重建它，本身不装数据。 */
@@ -109,11 +111,10 @@ async function walk(dir: string, depth: number, tally: Tally, maxEntries: number
     const stats = await Promise.all(
       files.slice(index, index + STAT_BATCH).map((name) => lstat(join(dir, name)).catch(() => null))
     );
-    for (const stat of stats) {
+    for (const [offset, stat] of stats.entries()) {
       if (!stat) return false;
       tally.files += 1;
-      tally.mtimeMs += Math.floor(stat.mtimeMs);
-      tally.bytes += stat.size;
+      tally.hash.update(JSON.stringify([dir, files[index + offset], stat.ino, stat.mtimeMs, stat.ctimeMs, stat.size]));
     }
   }
   for (const name of directories) {

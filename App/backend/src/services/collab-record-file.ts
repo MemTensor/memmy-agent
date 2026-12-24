@@ -27,6 +27,8 @@ export type RecordReaderId = "pi" | "claude_code" | "codex" | "deepseek_harness"
 export interface RecordBinding {
   path: string;
   reader: RecordReaderId;
+  /** 文件被移走后，原路径可能被另一条会话复用。 */
+  identity?: string;
   /** 上次同步时文件的修改时间，用来判断要不要重读。 */
   mtimeMs: number;
 }

@@ -189,3 +189,49 @@ it("rechecks queued Codex group links on delivery and keeps explicit picks after
     rmSync(root, { recursive: true, force: true });
   }
 });
+
+it("shares a space across different agent folders and uses Claude's transcript ID for both writers", async () => {
+  const root = mkdtempSync(join(tmpdir(), "memmy-cross-agent-"));
+  const store = createAppStateStore({ databasePath: join(root, "app.sqlite") });
+  const gateway = vi.fn(async (_credential, _method, path, body) => path === "search"
+    ? { project_mem: { topics: body.project_ids.map((project_id: string) => ({ project_id, id: "topic" })) } }
+    : { task_id: "accepted" });
+  const memory = new ProjectMemoryService(store.db, () => ({ id: "local", credential: "test" }), { projectMemory: gateway });
+  const app = projectMemoryTestApp(memory);
+  const cwd = join(root, "claude");
+  const selected = { sourceId: "claude_code", conversationId: "picked", group: { id: cwd }, updatedAt: "2026-12-01T02:00:00.000Z" };
+  const messages = [{ role: "user", content: "Question", chat_time: selected.updatedAt }, { role: "assistant", content: "Answer" }];
+  const readMany = vi.fn().mockResolvedValue({ sessions: [
+    { ...selected, turns: [{ projectMemory: { id: "message-uuid", messages } }] }
+  ] });
+  const linked = new LinkedProjectMemory({
+    db: store.db, memory, getCollabAccount: () => ({ accountId: "member", credential: "test" }),
+    agentAccess: async () => ({ granted: true, disabledAgents: [] }),
+    reader: { readMany, read: vi.fn(), available: vi.fn(), codexAssignment: () => ({ groupId: "B" }) },
+    collab: { listLocalSessions: vi.fn().mockResolvedValue({ sessions: [selected] }),
+      getLinks: async () => ({ groups: [
+        { sourceId: "codex", groupId: "B", excluded: [] },
+        { sourceId: "claude_code", groupId: cwd, excluded: ["private"] }
+      ], sessions: [] }) }
+  });
+  try {
+    await linked.save("space");
+    const post = async (path: string, payload: object) => (await app.inject({
+      method: "POST", url: "/api/project-memory/" + path, headers: { "x-memmy-local-token": "local" }, payload
+    })).json();
+    const turn = { source: "claude_code", conversation_id: "picked", cwd, turn_id: "recall" };
+    expect((await post("search", { ...turn, query: "Question", conversation_id: "private" })).project_mem.topics).toEqual([]);
+    expect((await post("search", { ...turn, query: "Question", source: "codex", cwd: join(root, "B") }))
+      .project_mem.topics).toHaveLength(1);
+    expect((await post("search", { ...turn, query: "Question" })).project_mem.topics).toHaveLength(1);
+    expect((await post("add", { ...turn, submission_id: "prompt-id", messages })).submissions).toHaveLength(1);
+    await linked.sync();
+    await memory.retryPending();
+    expect(gateway.mock.calls.filter(c => c[2] === "add")).toHaveLength(1);
+    expect(gateway.mock.calls.at(-1)![3]).toMatchObject({ conversation_id: "claude_code:picked", project_ids: ["space"] });
+  } finally {
+    await app.close();
+    store.close();
+    rmSync(root, { recursive: true, force: true });
+  }
+});

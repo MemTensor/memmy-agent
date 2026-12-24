@@ -11,6 +11,7 @@ export const conversationRead = project.extend({ conversation_id: id }).strict()
 export const bindings = project.extend({ workspace_ids: z.array(id), folder_paths: z.array(folder) }).strict();
 export const session = z.object({
   source: id, conversation_id: id, workspace_id: id.optional(), cwd: folder.optional(),
+  native_conversation_id: id.optional(),
   workspace_roots: z.array(folder).optional()
 });
 export const index = session.extend({ size: z.number().int().min(1).max(50).default(8) });

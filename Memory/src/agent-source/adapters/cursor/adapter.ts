@@ -89,7 +89,8 @@ export function createCursorSourceAdapter(deps: CreateCursorSourceAdapterDeps = 
             ? streamCursorVscdb(
               target.stateDbPath,
               options.signal,
-              options.order === "recent_first" ? options.maxConversations : undefined
+              options.order === "recent_first" ? options.maxConversations : undefined,
+              options.conversationIds
             )
             : readCursorVscdb(target.stateDbPath, options.signal),
           options.since,

@@ -9,7 +9,7 @@ import { LinkedProjectMemory } from "../linked-sessions.js";
 import { ProjectMemoryService } from "../service.js";
 
 const schema = ["0031-project-memory.sql", "0032-project-memory-workspace-roots.sql", "0033-project-memory-references.sql",
-  "0034-project-memory-linked-submissions.sql"]
+  "0034-project-memory-linked-submissions.sql", "0035-project-memory-linked-projects.sql", "0038-project-memory-native-sessions.sql"]
   .map(name => readFileSync(new URL("../../../infrastructure/app-state-store/migrations/" + name, import.meta.url), "utf8"))
   .join("\n");
 const origin = { source: "codex", conversation_id: "s", cwd: "/work/repo/src" };
@@ -163,7 +163,7 @@ it("uses the joined project's registered workspace for new turns and drops it wh
     writeLink("joined", "member", "local-project");
     expect(svc.scope.bindings(account!, "joined").workspace_ids).toEqual(["local-project"]);
     expect(bind("joined", []).workspace_ids).toEqual(["local-project"]);
-    expect(svc.scope.workspaceProjects(account!, workspace)).toEqual(["joined"]);
+    expect(await svc.scope.workspaceProjects(account!, workspace)).toEqual(["joined"]);
     expect((await finish("before-binding")).json().submissions).toEqual([]);
 
     expect((await start("after-binding")).json().project_mem.topics).toEqual([expect.objectContaining({ id: "joined" })]);
@@ -653,7 +653,6 @@ it("discards stale queued bodies alongside accepted or protected receipts and ne
 });
 
 it("recovers a rejected image from an unchanged, still-linked session once without replaying its successful siblings", async () => {
-  db.exec(readFileSync(new URL("../../../infrastructure/app-state-store/migrations/0035-project-memory-linked-projects.sql", import.meta.url), "utf8"));
   const sessions = ["image", "other"].map(conversationId => ({
     sourceId: "codex", conversationId, updatedAt: "2026-12-23T03:35:00Z", group: null
   }));

@@ -35,10 +35,20 @@ function workspaceFolders() {
   return result;
 }
 
+// null means the source has a selection in this project but this thread is
+// outside it. Never let an overlapping workspace silently override that choice.
+export type LinkedScopes = Map<string, { groupId: string | null; revision: number } | null>;
+type ResolveLinks = (account: string, native: Session) => Promise<LinkedScopes>;
+
 export class ProjectMemoryScope {
   private collaborationWorkspaces?: (account: string) => ReadonlyMap<string, string>;
+  private resolveLinks?: ResolveLinks;
 
   constructor(private db: DatabaseSync) {}
+
+  setLinkedScopes(resolve: ResolveLinks) {
+    this.resolveLinks = resolve;
+  }
 
   setCollaborationWorkspaces(read: (account: string) => ReadonlyMap<string, string>) {
     this.collaborationWorkspaces = read;
@@ -75,8 +85,16 @@ export class ProjectMemoryScope {
     // Some hosts report their workspace on the first prompt, after session_start.
     if (!firstTurn && !s.cwd && !s.workspace_id && !s.workspace_roots?.length) return;
     const roots = !s.cwd && s.workspace_roots?.length ? [...new Set(s.workspace_roots.map(canonical))] : null;
-    this.db.prepare("INSERT OR IGNORE INTO project_memory_sessions(account,source,conversation,workspace,folder,workspace_roots) VALUES(?,?,?,?,?,?)")
-      .run(account, s.source, s.conversation_id, s.workspace_id ?? null, s.cwd ? canonical(s.cwd) : null, roots ? JSON.stringify(roots) : null);
+    // Agent group IDs may use the original spelling (e.g. /var vs /private/var).
+    // Only backfill it when it resolves to the previously pinned folder.
+    this.db.prepare(`INSERT INTO project_memory_sessions(account,source,conversation,workspace,folder,workspace_roots,native_conversation,native_folder)
+      VALUES(?,?,?,?,?,?,?,?) ON CONFLICT(account,source,conversation) DO UPDATE SET
+        native_conversation=coalesce(native_conversation,excluded.native_conversation),
+        native_folder=coalesce(native_folder,CASE WHEN folder=excluded.folder THEN excluded.native_folder END)
+      WHERE (native_conversation IS NULL AND excluded.native_conversation IS NOT NULL)
+         OR (native_folder IS NULL AND folder=excluded.folder)`)
+      .run(account, s.source, s.conversation_id, s.workspace_id ?? null, s.cwd ? canonical(s.cwd) : null,
+        roots ? JSON.stringify(roots) : null, s.native_conversation_id ?? null, s.cwd ?? null);
   }
 
   hasLocation(account: string, session: Session): boolean {
@@ -84,14 +102,13 @@ export class ProjectMemoryScope {
     return Boolean(location?.folder || location?.workspace || location?.workspace_roots);
   }
 
-  workspaceProjects(account: string, cwd: string, session?: Session): string[] {
-    const stored = session && this.location(account, session);
-    const location = stored?.folder || stored?.workspace || stored?.workspace_roots ? stored : { folder: canonical(cwd) };
-    return [...new Set(this.matchesLocation(account, location).map(row => String(row.project)))];
+  async workspaceProjects(account: string, cwd: string, session?: Session) {
+    if (session) return (await this.resolve(account, session, cwd)).projects();
+    return [...new Set(this.matchesLocation(account, { folder: canonical(cwd) }).map(row => String(row.project)))];
   }
 
   private location(account: string, s: Session) {
-    return this.db.prepare("SELECT workspace,folder,workspace_roots FROM project_memory_sessions WHERE account=? AND source=? AND conversation=?")
+    return this.db.prepare("SELECT workspace,folder,workspace_roots,native_conversation,native_folder FROM project_memory_sessions WHERE account=? AND source=? AND conversation=?")
       .get(account, s.source, s.conversation_id);
   }
 
@@ -138,16 +155,40 @@ export class ProjectMemoryScope {
     });
   }
 
-  projects(account: string, s: Session, turn?: string, start = false) {
-    const location = this.location(account, s);
-    const matches = location ? this.matchesLocation(account, location) : [];
-    if (!turn) return [...new Set(matches.map(row => String(row.project)))];
-    const key = [account, s.source, s.conversation_id, turn];
-    if (start) this.db.prepare("INSERT OR IGNORE INTO project_memory_turns(account,source,conversation,turn,bindings,started) VALUES(?,?,?,?,?,?)")
-      .run(...key, JSON.stringify(matches.map(row => row.binding_id)), new Date().toISOString());
-    const row = this.db.prepare("SELECT bindings FROM project_memory_turns WHERE account=? AND source=? AND conversation=? AND turn=?").get(...key);
-    const snapshot = new Set<number>(row ? JSON.parse(String(row.bindings)) : []);
-    return [...new Set(matches.filter(row => snapshot.has(Number(row.binding_id))).map(row => String(row.project)))];
+  async resolve(account: string, s: Session, fallbackFolder?: string) {
+    const stored = this.location(account, s);
+    const location = fallbackFolder && !(stored?.folder || stored?.workspace || stored?.workspace_roots)
+      ? { folder: canonical(fallbackFolder) } : stored;
+    const native: Session = {
+      source: s.source, conversation_id: String(stored?.native_conversation ?? s.conversation_id),
+      cwd: location?.folder ? String(stored?.native_folder ?? location.folder) : undefined,
+      workspace_roots: stored?.workspace_roots ? JSON.parse(String(stored.workspace_roots)) : undefined
+    };
+    const links: LinkedScopes = await this.resolveLinks?.(account, native) ?? new Map();
+    const matches: { project: string; key: string | number }[] = [];
+    if (location) for (const row of this.matchesLocation(account, location)) {
+      const project = String(row.project);
+      if (!links.has(project)) matches.push({ project, key: Number(row.binding_id) });
+    }
+    for (const [project, link] of links) {
+      if (link) matches.push({ project, key: JSON.stringify([project, link.revision, native.conversation_id, link.groupId]) });
+    }
+    // Old snapshots contain numeric binding IDs. Keep those valid and give
+    // each linked grant its own key so moves cannot expand an in-flight turn.
+    const projects = (turn?: string, start = false) => {
+      if (!turn) return [...new Set(matches.map(m => m.project))];
+      const key = [account, s.source, s.conversation_id, turn];
+      if (start) this.db.prepare("INSERT OR IGNORE INTO project_memory_turns(account,source,conversation,turn,bindings,started) VALUES(?,?,?,?,?,?)")
+        .run(...key, JSON.stringify(matches.map(m => m.key)), new Date().toISOString());
+      const row = this.db.prepare("SELECT bindings FROM project_memory_turns WHERE account=? AND source=? AND conversation=? AND turn=?").get(...key);
+      const snapshot = new Set<string | number>(row ? JSON.parse(String(row.bindings)) : []);
+      return [...new Set(matches.filter(m => snapshot.has(m.key)).map(m => m.project))];
+    };
+    return { native, links, projects };
+  }
+
+  async projects(account: string, s: Session, turn?: string, start = false) {
+    return (await this.resolve(account, s)).projects(turn, start);
   }
 
   markIndex(account: string, s: Session, needed: boolean) {

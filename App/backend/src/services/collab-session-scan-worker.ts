@@ -17,7 +17,7 @@ interface ScanRequest {
   sourceId: string;
   /** The store the reader thread wants read; this thread only reads the one it resolves for that source. */
   dataPath: string;
-  limit: number;
+  limit: number | null;
 }
 
 if (!parentPort) {
@@ -71,5 +71,5 @@ function isScanRequest(message: unknown): message is ScanRequest {
     && typeof request.id === "number"
     && typeof request.sourceId === "string"
     && typeof request.dataPath === "string"
-    && typeof request.limit === "number";
+    && (request.limit === null || typeof request.limit === "number");
 }

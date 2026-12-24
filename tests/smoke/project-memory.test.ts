@@ -10,7 +10,9 @@ import { createCollabService } from "../../App/backend/src/services/collab-servi
 import { registerProjectMemoryRoutes } from "../../App/backend/src/adapters/inbound/local-api/routes/project-memory.js";
 import { createAppStateStore } from "../../App/backend/src/infrastructure/app-state-store/index.js";
 import { ProjectMemoryService } from "../../App/backend/src/services/project-memory/service.js";
-import { openRuntimeSession } from "../../Memory/src/agent-source/integration/workspace-bridge/runtime.js";
+import { LinkedProjectMemory } from "../../App/backend/src/services/project-memory/linked-sessions.js";
+import { projectMemoryTestApp } from "../../App/backend/src/tests/project-memory-app.js";
+import { completeSourceTurn, openRuntimeSession, startRuntimeTurn } from "../../Memory/src/agent-source/integration/workspace-bridge/runtime.js";
 import { listenMemoryHttpServer, closeMemoryHttpServer } from "../../Memory/src/server/http.js";
 import { DesktopProjectMemory } from "../../Memory/src/server/project-memory.js";
 import { runCommand } from "../../Memory/src/cli/commands.js";
@@ -319,6 +321,69 @@ it("writes evaluation messages locally and to the configured project without a d
     await gateway.close();
   }
 });
+
+it("keeps a Codex hook's native identity through Memory v2, including exclusions and subsequent linked scans", async () => {
+  const { service, root } = fixture.createTestService({ config: LEGACY_TEST_CONFIG });
+  const state = createAppStateStore({ databasePath: join(root, "desktop.db") });
+  const gateway = vi.fn(async (_token, _method, path, body) => {
+    if (path === "add") return { task_id: "received" };
+    if (path === "index") return { projects: [{ project_id: "space", topics: [] }] };
+    return { project_mem: { topics: [{ project_id: "space", id: "topic_linked", topic_summary: "HTTP 409" }] } };
+  });
+  const memory = new ProjectMemoryService(state.db, () => ({ id: "test", credential: "test-only" }), { projectMemory: gateway });
+  const linked = new LinkedProjectMemory({
+    db: state.db, memory, getCollabAccount: () => ({ accountId: "test", credential: "test-only" }),
+    agentAccess: async () => ({ granted: true, disabledAgents: [] }),
+    reader: { codexAssignment: () => ({ groupId: "B" }), available: vi.fn(), read: vi.fn(), readMany: vi.fn() },
+    collab: { getLinks: async () => ({ groups: [{ sourceId: "codex", groupId: "B", excluded: ["private"] }], sessions: [] }),
+      listLocalSessions: vi.fn() }
+  });
+  const desktop = projectMemoryTestApp(memory);
+  const baseUrl = await desktop.listen({ host: "127.0.0.1", port: 0 });
+  const config = join(root, "desktop-runtime.json");
+  writeFileSync(config, JSON.stringify({ baseUrl, localToken: "local" }));
+  vi.stubEnv("MEMMY_RUNTIME_CONFIG_PATH", config);
+  const { url, server } = await listenMemoryHttpServer({ service, apiKey: "memory-test", port: 0, startAgentSourceAutomation: false });
+  try {
+    const workspaceRoot = join(root, "Local_Cloud_Co");
+    mkdirSync(workspaceRoot);
+    memory.scope.replace("test", "space", [], [join(root, "memos项目协作")]);
+    await linked.save("space");
+    const configUrl = pathToFileURL(join(root, "hook-config.json"));
+    writeFileSync(configUrl, JSON.stringify({ memmy_config_path: join(root, "missing.yaml"), endpoint: url,
+      token: "memory-test", workspaceHostId: "a".repeat(64) }));
+    for (const conversationId of ["private", "new"]) {
+      const session = await openRuntimeSession({ configUrl, source: "codex", adapterId: "memmy-codex-hook",
+        sessionKey: "codex-memory-" + conversationId, workspaceRoot, transition: "allow_legacy_rollover" });
+      expect(session?.protocol).toBe("v2");
+      const query = "HTTP 409", answer = "Check status before retry.";
+      const turnId = "native-" + conversationId;
+      const start = await startRuntimeTurn(session!, "recall-" + conversationId, query);
+      const result = await completeSourceTurn({ configUrl, sessionId: session!.sessionId, recallTurnId: String(start.turnId),
+        turn: { source: "codex", profileId: "default", conversationId, turnId, query, answer, status: "succeeded",
+          toolCalls: [], toolResults: [], startedAt: "2099-01-01T10:00:00.000Z", completedAt: "2099-01-01T10:01:00.000Z",
+          sequence: 1, completionEvidence: "final_answer:" + turnId } });
+      if (conversationId === "private") {
+        expect(gateway).not.toHaveBeenCalled();
+        continue;
+      }
+      expect(start.projectMemory).toMatchObject({ selectedIds: expect.arrayContaining(["topic_linked"]) });
+      expect(result.projectMemory).toMatchObject({ submissions: [{ task_id: "received" }] });
+      await memory.queueLinkedTurns("space", "test-only", { source: "codex", conversation_id: conversationId },
+        [{ id: turnId, messages: [{ role: "user", content: query }, { role: "assistant", content: answer }] }], "B");
+      await memory.retryPending();
+      for (const path of ["search", "add"]) {
+        const requests = gateway.mock.calls.filter(call => call[2] === path);
+        expect(requests).toHaveLength(1);
+        expect(requests[0]![3]).toMatchObject({ conversation_id: "codex:new", project_ids: ["space"] });
+      }
+    }
+  } finally {
+    await closeMemoryHttpServer(server);
+    await desktop.close();
+    state.close();
+  }
+}, 30000);
 
 it("captures a Memmy turn, recalls it from Codex, and routes a native completion to both projects", async () => {
   const { service, root } = fixture.createTestService({
