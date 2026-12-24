@@ -6,6 +6,7 @@ import {
 } from "./mac-update-session.js";
 import { createDesktopScreenCapture } from './desktop-screen-capture.js';
 import { compareVersionSegments, parseUpdatePackageVersion } from './version-compare.js';
+import { sideDiveManualUpdates } from './side-dive/update-channel.js';
 import { MemmySideDive } from './side-dive-memmy/service.js';
 import { captureMemmyScreen, computerUseApp, memmyPermissionSnapshot, resolveComputerUseBinary, runHelperCommand } from './memmy-screen-permission.js';
 import { desktopSaveFileName } from './save-file-name.js';
@@ -2241,6 +2242,7 @@ function getDesktopAppInfo(): DesktopAppInfo {
     arch: process.arch,
     isPackaged: app.isPackaged,
     isWindowsStore: Boolean((process as NodeJS.Process & { windowsStore?: boolean }).windowsStore),
+    ...(usesManualSideDiveUpdates() ? { sideDiveManualUpdates: true } : {}),
     ...(updateManifestUrl ? { updateManifestUrl } : {})
   };
 }
@@ -2896,7 +2898,7 @@ function hideMacDockForPreparedUpdateInstall(): void {
  * @returns True when it is a packaged app and the current platform supports background install.
  */
 function shouldManageRequiredUpdates(): boolean {
-  if (!app.isPackaged || localTestProfile) {
+  if (!app.isPackaged || localTestProfile || usesManualSideDiveUpdates()) {
     return false;
   }
 
@@ -3291,6 +3293,7 @@ async function downloadUpdate(
   progressTarget?: WebContents
 ): Promise<DesktopUpdateInstallResult> {
   if (localTestProfile) throw new Error('Updates are disabled in the isolated test profile');
+  if (usesManualSideDiveUpdates()) throw new Error("SideDive updates are manual");
   if (update.status !== "available" || !update.downloadUrl) {
     throw new Error("no update package is available");
   }
@@ -3506,6 +3509,7 @@ async function removeFileIfExists(filePath: string): Promise<void> {
  */
 async function openUpdateInstaller(filePath: string): Promise<DesktopUpdateInstallResult> {
   if (localTestProfile) throw new Error('Updates are disabled in the isolated test profile');
+  if (usesManualSideDiveUpdates()) throw new Error("SideDive updates are manual");
   const safeFilePath = resolveDownloadedUpdatePath(filePath);
   await validateWindowsDownloadedUpdate(safeFilePath);
   if (shouldInstallMacDmgUpdateInBackground(safeFilePath)) {
@@ -4284,6 +4288,7 @@ function resolveDownloadedUpdatePath(filePath: string): string {
  * @returns A usable manifest URL; null when it is not configured.
  */
 function resolveUpdateManifestUrl(): string | null {
+  if (usesManualSideDiveUpdates()) return null;
   const url = new URL(normalizeHttpUrl(DEFAULT_UPDATE_MANIFEST_URL));
   url.searchParams.set("platformType", resolveCurrentDesktopPlatformType());
   url.searchParams.set("version", resolveDesktopAppVersion());
@@ -5906,6 +5911,10 @@ function acceptInviteLink(raw: unknown): void {
 function flushPendingInviteCodes(target: WebContents): void {
   if (!pendingInviteCodes.length) return;
   for (const code of pendingInviteCodes.splice(0)) target.send(INVITE_LINK_CHANNEL, code);
+}
+
+function usesManualSideDiveUpdates(): boolean {
+  return process.platform === "darwin" && (app.isPackaged ? sideDiveManualUpdates : isLocalSideDive());
 }
 
 /**

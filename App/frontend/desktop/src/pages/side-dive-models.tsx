@@ -219,7 +219,7 @@ export function ChooseProtocol({
 const realtime = "wss://dashscope.aliyuncs.com/api-ws/v1/realtime";
 const defaults = {
   openai: { model: "deepseek-v4.1-flash-1214", url: "https://dashscope.aliyuncs.com/compatible-mode/v1" },
-  omni: { model: "qwen3.8-omni-flash-realtime", url: realtime },
+  omni: { model: "qwen3.8-omni-flash-realtime", url: "" },
   speech: { model: "qwen3-asr-flash-realtime", url: realtime },
 };
 function Fields({
@@ -256,7 +256,7 @@ function Fields({
           maxLength={2048}
           spellCheck={false}
           value={value.url}
-          placeholder={defaults[kind].url}
+          placeholder={kind === "omni" ? "wss://<WorkspaceId>.cn-beijing.maas.aliyuncs.com/api-ws/v1/realtime" : defaults[kind].url}
           onChange={(e) => change({ ...value, url: e.target.value })}
         />
       </label>

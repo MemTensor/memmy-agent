@@ -31,6 +31,8 @@ try {
   assert.throws(() => beforePack.verify(entries, read), /Unstripped/);
   await beforePack({ packager: { projectDir: temporary } });
   beforePack.verify(entries, read);
+  const channel = await import(pathToFileURL(join(dist, "main/side-dive/update-channel.js")).href);
+  assert.equal(channel.sideDiveManualUpdates, true);
   const diagnostics = await import(pathToFileURL(join(dist, "main/side-dive/diagnostics.js")).href);
   assert.ok(diagnostics.voiceEvidence instanceof WeakMap && diagnostics.voiceRequestTrace instanceof WeakMap);
   assert.equal(diagnostics.sideDiveInputMeter(), undefined);

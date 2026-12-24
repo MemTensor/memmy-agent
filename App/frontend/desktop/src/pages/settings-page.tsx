@@ -2001,15 +2001,22 @@ export function SettingsPageView(props: SettingsPageViewProps) {
               <span className="text-text-ink/70 font-mono text-xs">
                 {hasSideDive() ? <>Memmy {update.appVersion} · {t("sideDive.version")}</> : <>Memmy v{update.appVersion}</>}
               </span>
-              <button
-                type="button"
-                onClick={() => void update.requestPrimaryAction()}
-                disabled={isUpdateBusy(update.phase)}
-                className="shrink-0 flex items-center gap-1.5 px-3 py-1.5 text-xs text-action-sky border border-action-sky/30 rounded-btn hover:bg-action-sky/8 transition-colors cursor-pointer disabled:opacity-60 disabled:cursor-not-allowed"
-              >
-                {isUpdateBusy(update.phase) && <Loader2 size={12} className="animate-spin" />}
-                {resolveUpdateButtonLabel(update.phase, t)}
-              </button>
+              {update.sideDiveManualUpdates ? (
+                <LinkButton label={t("sideDive.updates")} onClick={() => {
+                  const guide = language === "zh-CN" ? "sidedive-builds.zh-CN.md" : "sidedive-builds.md";
+                  void openExternalUrl(`https://github.com/MemTensor/memmy-agent/blob/sidedive-experimental/docs/${guide}`);
+                }} />
+              ) : (
+                <button
+                  type="button"
+                  onClick={() => void update.requestPrimaryAction()}
+                  disabled={isUpdateBusy(update.phase)}
+                  className="shrink-0 flex items-center gap-1.5 px-3 py-1.5 text-xs text-action-sky border border-action-sky/30 rounded-btn hover:bg-action-sky/8 transition-colors cursor-pointer disabled:opacity-60 disabled:cursor-not-allowed"
+                >
+                  {isUpdateBusy(update.phase) && <Loader2 size={12} className="animate-spin" />}
+                  {resolveUpdateButtonLabel(update.phase, t)}
+                </button>
+              )}
               <LinkButton label={t("settings.about.terms")} onClick={() => void openExternalUrl(getLegalLinkUrl("terms", language, bootstrap?.legal))} />
             </div>
             {update.feedback && (
