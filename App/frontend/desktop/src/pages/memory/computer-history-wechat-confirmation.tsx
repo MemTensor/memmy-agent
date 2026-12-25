@@ -16,6 +16,7 @@ const MACOS_FULL_DISK_ACCESS_URL = "x-apple.systempreferences:com.apple.preferen
 
 export function ComputerHistoryWeChatConfirmation(props: {
   open: boolean;
+  restoreDiskAccess?: "needed" | "error" | null;
   busy: boolean;
   connection: WeChatGuideConnection | null;
   phase: string | null;
@@ -102,6 +103,11 @@ export function ComputerHistoryWeChatConfirmation(props: {
       startedConnection.current = false;
       return;
     }
+    if (props.restoreDiskAccess) {
+      // A saved connection only needs permission repair, never login or consent.
+      setDiskAccess(props.restoreDiskAccess);
+      return;
+    }
     let cancelled = false;
     const version = dialogVersion.current;
     const check = windows ? undefined : window.memmy?.getFullDiskAccessStatus;
@@ -118,10 +124,10 @@ export function ComputerHistoryWeChatConfirmation(props: {
       if (!cancelled && version === dialogVersion.current && openRef.current) setDiskAccess("error");
     });
     return () => { cancelled = true; };
-  }, [props.open, windows]);
+  }, [props.open, props.restoreDiskAccess, windows]);
 
   useEffect(() => {
-    if (!props.open || diskAccess !== "needed" || !settingsOpened) return;
+    if (!props.open || (diskAccess !== "needed" && diskAccess !== "error") || !settingsOpened) return;
     let cancelled = false;
     const recheck = () => {
       if (document.visibilityState === "hidden") return;
@@ -313,7 +319,7 @@ export function ComputerHistoryWeChatConfirmation(props: {
           ) : null}
           {body ? <p className="ch-wechat-consent__body" style={{ whiteSpace: "pre-line" }}>{body}</p> : null}
           {step === "disk" && diskAccess !== "idle" && diskAccess !== "checking" ? (
-            <p className="ch-wechat-consent__body">{t("computerHistory.wechat.guideDiskReturn")}</p>
+            <p className="ch-wechat-consent__body">{t(props.restoreDiskAccess ? "computerHistory.wechat.guideDiskResume" : "computerHistory.wechat.guideDiskReturn")}</p>
           ) : null}
           {permissionError ? <p className="ch__error" role="alert">{t("computerHistory.wechat.guideDiskActionFailed")}</p> : null}
         </div>

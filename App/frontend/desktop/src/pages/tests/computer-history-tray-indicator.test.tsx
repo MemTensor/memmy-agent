@@ -4,7 +4,7 @@ import { act } from "react";
 import { createRoot } from "react-dom/client";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import type { MemmyAgentClient } from "../../api/memmy-agent-client.js";
-import { useComputerHistoryTrayIndicator, writeComputerHistoryTrayIndicator } from "../../app/computer-history-tray-indicator.js";
+import { refreshComputerHistoryTrayIndicator, useComputerHistoryTrayIndicator, writeComputerHistoryTrayIndicator } from "../../app/computer-history-tray-indicator.js";
 
 (globalThis as typeof globalThis & { IS_REACT_ACT_ENVIRONMENT: boolean }).IS_REACT_ACT_ENVIRONMENT = true;
 
@@ -43,15 +43,38 @@ describe("Computer History menu bar indicator", () => {
     expect(publish).toHaveBeenLastCalledWith({ enabled: false, recording: false });
     expect(client.getComputerHistoryObservationStatus).toHaveBeenCalledOnce();
   });
-  it("persists opt-out when stopped outside the History page", async () => {
+  it("hides the recording signal without changing preferences when stopped outside History", async () => {
     const publish = vi.fn();
     Object.defineProperty(window, "memmy", { configurable: true, value: {
       platform: "darwin", setComputerHistoryTrayIndicator: publish,
     } });
     const client = { getComputerHistoryObservationStatus: vi.fn().mockResolvedValue({ state: "stopped" }) } as unknown as MemmyAgentClient;
     await act(async () => root.render(<Indicator client={client} />));
-    expect(window.localStorage.getItem("memmy.computerHistory.trayIndicatorEnabled")).toBe("false");
-    expect(publish).toHaveBeenLastCalledWith({ enabled: false, recording: false });
+    expect(window.localStorage.getItem("memmy.computerHistory.trayIndicatorEnabled")).toBeNull();
+    expect(publish).toHaveBeenLastCalledWith({ enabled: true, recording: false });
   });
 
+  it("ignores an old running result after stop and applies the saved choice on restart", async () => {
+    const publish = vi.fn();
+    Object.defineProperty(window, "memmy", { configurable: true, value: {
+      platform: "darwin", setComputerHistoryTrayIndicator: publish,
+    } });
+    let finish!: (result: { state: "running" }) => void;
+    const getStatus = vi.fn()
+      .mockReturnValueOnce(new Promise(resolve => { finish = resolve; }))
+      .mockResolvedValueOnce({ state: "stopped" })
+      .mockResolvedValueOnce({ state: "stopped" })
+      .mockResolvedValue({ state: "running" });
+    const client = { getComputerHistoryObservationStatus: getStatus } as unknown as MemmyAgentClient;
+    await act(async () => root.render(<Indicator client={client} />));
+    await act(async () => refreshComputerHistoryTrayIndicator());
+    await act(async () => finish({ state: "running" }));
+    expect(publish).toHaveBeenCalledExactlyOnceWith({ enabled: true, recording: false });
+    await act(async () => writeComputerHistoryTrayIndicator(false));
+    expect(publish).toHaveBeenLastCalledWith({ enabled: false, recording: false });
+    await act(async () => writeComputerHistoryTrayIndicator(true));
+    expect(publish).toHaveBeenLastCalledWith({ enabled: true, recording: false });
+    await act(async () => refreshComputerHistoryTrayIndicator());
+    expect(publish).toHaveBeenLastCalledWith({ enabled: true, recording: true });
+  });
 });

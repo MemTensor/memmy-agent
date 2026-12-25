@@ -124,8 +124,10 @@ describe("shared browser extension entry in Computer History", () => {
 
   it("separates browser connection from History capture across stop, pause and resume", async () => {
     const f = fixture("darwin"); f.connect("chrome");
-    await render(<ComputerHistoryBrowserEnhancement client={f.client} captureState="inactive" />);
+    await render(<ComputerHistoryBrowserEnhancement client={f.client} captureState="recording" />);
     await act(async () => host.querySelector<HTMLButtonElement>(".ch__browser-enhancement-heading")!.click());
+    await render(<ComputerHistoryBrowserEnhancement client={f.client} captureState="inactive" />);
+    expect(host.querySelector(".ch__browser-enhancement")?.hasAttribute("inert")).toBe(true);
     expect(browserRow("Google Chrome").textContent).toContain("History 当前未记录，不采集网页活动");
     await render(<ComputerHistoryBrowserEnhancement client={f.client} captureState="paused" />);
     expect(browserRow("Google Chrome").textContent).toContain("History 已暂停，不采集网页活动");

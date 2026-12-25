@@ -274,24 +274,25 @@ describe("Computer History capture subscriptions", () => {
     expect(f.service.snapshot().observation.state).toBe("running"); expect(f.pid()).toBe(firstPid);
     await f.service.stopObservation();
   });
-  it("revokes History browser and WeChat access immediately when a subscriber keeps the recorder alive", async () => {
+  it("stops History and WeChat polling but keeps consent while another subscriber is active", async () => {
     const f = fixture();
     await f.service.startObservationWithPermissions();
     const subscription = await f.service.acquireEventCapture();
     const consent = new WeChatHistoryConsentStore(path.join(f.root, "consent.json"));
-    consent.grant();
+    const saved = consent.grant();
     expect(consent.read().enabled).toBe(true);
     const captured = f.service.getBrowserCaptureIntent();
     expect(captured.enabled).toBe(true);
     await f.service.stopObservation();
     expect(f.service.getBrowserCaptureIntent().enabled).toBe(false);
-    expect(consent.read().enabled).toBe(false);
+    expect(consent.read()).toEqual(saved);
+    expect(Reflect.get(f.service, "weChatPollTimer")).toBeNull();
     expect(await subscription.checkpoint()).toMatchObject({ running: true, complete: true });
     f.service.startObservation();
     const resumed = f.service.getBrowserCaptureIntent();
     expect(resumed.enabled).toBe(true);
     expect(resumed.generation).not.toBe(captured.generation);
-    expect(consent.read().enabled).toBe(false);
+    expect(consent.read()).toEqual(saved);
     await subscription.release();
   });
   it("temporarily starts an off History and restores the persisted background intent after its last subscriber", async () => {

@@ -481,11 +481,7 @@ export class ComputerHistoryDemoService {
       // The shared child keeps its health generation across this consent boundary.
       this.browserCaptureId = crypto.randomUUID();
       this.clearBrowserAuthority();
-      if (intent === "stopped" && (this.weChatConsent.read().enabled || this.weChatConnectionChild)) {
-        this.disableWeChatChatAccess();
-      } else {
-        this.clearWeChatPolling();
-      }
+      this.clearWeChatPolling();
     }
     return this.snapshot();
   }
@@ -539,7 +535,7 @@ export class ComputerHistoryDemoService {
     this.eventCaptureIntent = null;
     if (intent === "running" || this.shuttingDown) return;
     if (intent === "paused" && this.observationState === "running") await this.pauseObservation();
-    else if (this.observationState !== "stopped") await this.stopObservation("subscription-release");
+    else if (this.observationState !== "stopped") await this.stopObservation();
   }
 
   private serializeEventCapture<T>(operation: () => Promise<T>): Promise<T> {
@@ -701,6 +697,8 @@ export class ComputerHistoryDemoService {
   private weChatPollTimer: ReturnType<typeof setInterval> | null = null;
   private weChatPollInFlight = false;
   private weChatPollGeneration = 0;
+  // A saved cursor can predate a manual stop. Never import messages from that gap.
+  private weChatCaptureSince?: number;
   private weChatReadFailures = 0;
   private weChatError: string | null = null;
   private weChatConnectionChild: ChildProcessWithoutNullStreams | null = null;
@@ -860,7 +858,11 @@ export class ComputerHistoryDemoService {
       const parsed: unknown = JSON.parse(fs.readFileSync(this.recordingIntentFile, "utf8"));
       if (parsed && typeof parsed === "object" && !Array.isArray(parsed)) {
         const state = (parsed as { state?: unknown }).state;
-        if (state === "running" || state === "paused") intent = state;
+        if (state === "running" || state === "paused") {
+          intent = state;
+          const since = (parsed as { weChatCaptureSince?: unknown }).weChatCaptureSince;
+          if (typeof since === "number" && Number.isSafeInteger(since) && since > 0) this.weChatCaptureSince = since;
+        }
       }
     } catch { /* Missing or damaged intent fails closed. */ }
     if (intent === "paused") {
@@ -877,7 +879,7 @@ export class ComputerHistoryDemoService {
     if (state !== "running") fs.rmSync(this.recordingIntentFile, { force: true });
     const temporary = `${this.recordingIntentFile}.${crypto.randomUUID()}.tmp`;
     try {
-      fs.writeFileSync(temporary, JSON.stringify({ state }), { encoding: "utf8", mode: 0o600, flag: "wx" });
+      fs.writeFileSync(temporary, JSON.stringify({ state, weChatCaptureSince: this.weChatCaptureSince }), { encoding: "utf8", mode: 0o600, flag: "wx" });
       fs.renameSync(temporary, this.recordingIntentFile);
     } finally { fs.rmSync(temporary, { force: true }); }
   }
@@ -1069,6 +1071,7 @@ export class ComputerHistoryDemoService {
       return new WeChatMessageBatchReader({
         databaseRoot: account.databaseRoot, keyFile, cursorFile,
         sqlcipherLibrary: library, consent: this.weChatConsent,
+        captureSince: this.weChatCaptureSince,
         ...(typeof account.baselineSince === "number" ? { baselineSince: account.baselineSince } : {}),
         python,
         pythonArgs: windowsPython?.args ?? ["-B"],
@@ -1965,7 +1968,7 @@ export class ComputerHistoryDemoService {
       ...(process.platform === "win32" ? ["--browser-authority", this.browserAuthorityPath] : []),
     ], { continuousOutput: true, recipient: { kind: "history", since: Date.now(), permits: (subject, consentId, occurredAt) => {
       const consent = this.weChatConsent.read();
-      return consent.enabled && consent.consentId === consentId && occurredAt > Date.parse(consent.consentedAt ?? "")
+      return this.backgroundHistoryRunning && consent.enabled && consent.consentId === consentId && occurredAt > Date.parse(consent.consentedAt ?? "")
         && evaluateObservation(readRecorderPolicy(this.observationSettings.filePath, occurredAt), { ...subject, weChatChatAccess: true }).observe;
     } } });
     segment.child = child;
@@ -2604,8 +2607,11 @@ export class ComputerHistoryDemoService {
     }, "rotation").catch((error) => this.failObservation(error instanceof Error ? error.message : String(error)));
   }
 
-  startObservation(forEventSubscription = false): ComputerHistorySnapshot {
+  startObservation(forEventSubscription = false, restoring = false): ComputerHistorySnapshot {
     if (!forEventSubscription) this.cancelPermissionStart();
+    if (!forEventSubscription && !restoring && (this.eventCaptureIntent ?? this.observationState) === "stopped") {
+      this.weChatCaptureSince = this.weChatConsent.read().enabled ? Math.ceil(Date.now() / 1000) : undefined;
+    }
     if (this.eventCaptureIntent && this.observationState === "running" && !this.shuttingDown) {
       return forEventSubscription ? this.snapshot() : this.setSharedHistoryIntent("running");
     }
@@ -2713,7 +2719,7 @@ export class ComputerHistoryDemoService {
       }
       if (source === "subscription") return this.startObservation(true);
       this.permissionStart = null;
-      return resume ? this.resumeObservation() : this.startObservation();
+      return resume ? this.resumeObservation() : this.startObservation(false, source === "restore");
     } catch (error) {
       if (request.signal.aborted) return this.snapshot();
       if (source !== "restore") throw error;
@@ -2842,7 +2848,7 @@ export class ComputerHistoryDemoService {
     if (!this.shuttingDown) this.saveRecordingIntent("stopped");
   }
 
-  async stopObservation(reason: "explicit" | "subscription-release" = "explicit"): Promise<ComputerHistorySnapshot> {
+  async stopObservation(): Promise<ComputerHistorySnapshot> {
     const canceledStart = this.cancelPermissionStart();
     if (this.eventCaptureIntent && !this.shuttingDown) {
       if (this.observationState === "running" || this.observationState === "stopped") {
@@ -2864,11 +2870,7 @@ export class ComputerHistoryDemoService {
       if (canceledStart || transitioning) return this.snapshot();
       throw new ComputerHistoryApiError(409, "Computer History is not running");
     }
-    // Explicitly switching History off also switches its optional reader off.
-    // App shutdown preserves preferences for the next launch.
-    if (reason === "explicit" && !this.shuttingDown && (this.weChatConsent.read().enabled || this.weChatConnectionChild)) {
-      this.disableWeChatChatAccess();
-    }
+    // Stop collection, not consent. Only the WeChat switch revokes the saved connection.
     const segment = this.segment;
     this.observationState = "stopping";
     this.clearLiveSummaryTimer();
