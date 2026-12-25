@@ -155,7 +155,7 @@ import { HomeStarterActions } from "./home-starter-actions.js";
 import { LlmProviderLogo } from "./llm-provider-logo.js";
 import { Mic, Pause, Plus, Send } from "./memory/memory-prototype-icons.js";
 import { resolveWorkspaceEnvironmentScope, useWorkspaceEnvironment } from "./use-workspace-environment.js";
-import { ArrowDown, AtSign, Check, Folder, MessageSquare, PanelRight, Plus as LucidePlus, RotateCw, Search, Target, X } from "lucide-react";
+import { ArrowDown, AtSign, Check, Folder, Loader2, MessageSquare, PanelRight, Plus as LucidePlus, RotateCw, Search, Target, X } from "lucide-react";
 
 export { agentChatScopeKey, updateComposerDraftForScope };
 export { hydrateAgentThreadInBackground };
@@ -178,7 +178,6 @@ export function updateAgentComposerOverlayHeight(
   panel.style.setProperty("--agent-composer-overlay-height", `${nextHeight}px`);
   return nextHeight;
 }
-const COMPOSER_SINGLE_LINE_HEIGHT_PX = 76;
 const COMPOSER_GOAL_COMMAND = "/goal" as const;
 const GOAL_MODE_AUXILIARY_COMMANDS = new Set(["/status"]);
 const AGENT_CONVERSATION_BOTTOM_EPSILON_PX = 4;
@@ -406,15 +405,6 @@ export function requestAgentStop(input: RequestAgentStopInput): boolean {
     input.stopRequestLocks.delete(chatId);
     throw error;
   }
-}
-
-export function isSingleLineComposerInput(element: HTMLTextAreaElement): boolean {
-  const style = window.getComputedStyle(element);
-  const lineHeight = Number.parseFloat(style.lineHeight);
-  const paddingTop = Number.parseFloat(style.paddingTop) || 0;
-  const paddingBottom = Number.parseFloat(style.paddingBottom) || 0;
-  const singleLineHeight = (Number.isFinite(lineHeight) ? lineHeight : element.clientHeight) + paddingTop + paddingBottom;
-  return element.scrollHeight <= singleLineHeight + COMPOSER_HEIGHT_EPSILON;
 }
 
 export function isAgentConversationAtBottom(element: Pick<HTMLElement, "scrollTop" | "scrollHeight" | "clientHeight">): boolean {
@@ -1053,7 +1043,6 @@ export function HomePage(props: { hiddenSurface?: boolean } = {}) {
   const [firstEncounterRelayReadyChatId, setFirstEncounterRelayReadyChatId] = useState<string | null>(() => (
     readFirstEncounterRelayReadyChat(typeof window === "undefined" ? undefined : window.sessionStorage)
   ));
-  const [isComposerSingleLine, setIsComposerSingleLine] = useState(true);
   const composerDrafts = state.agent.composerDraftsByScope;
   const pendingAttachmentsByScope = state.agent.composerPendingAttachmentsByScope;
   const inputRef = useRef<HTMLTextAreaElement | null>(null);
@@ -1599,12 +1588,7 @@ export function HomePage(props: { hiddenSurface?: boolean } = {}) {
     demoPrefillNonceRef.current = prefill.nonce;
     demoPrefillScopeRef.current = chatScopeKey;
     setCurrentComposerDraft(prefill.text);
-    window.requestAnimationFrame(() => {
-      const element = inputRef.current;
-      if (!element) return;
-      resizeComposerInput(element);
-      element.focus();
-    });
+    window.requestAnimationFrame(() => inputRef.current?.focus());
   }, [demoGuide.prefill, chatScopeKey]);
 
   /**
@@ -2381,8 +2365,11 @@ export function HomePage(props: { hiddenSurface?: boolean } = {}) {
     : state.agent.recoveryKind === "reconnect"
       ? "reconnecting"
       : state.agent.connectionStatus;
+  const startupIssue = gatewayStartupIssue ?? clients?.runtimeConfig.agentGateway?.startupIssue;
+  const showHomePreparation = !startupIssue && (state.agent.recoveryKind === "initial" ||
+    (!state.agent.hasConnectedSinceStartup && (displayConnectionStatus === "bootstrapping" || displayConnectionStatus === "connecting")));
   const statusText = agentStatusText(displayConnectionStatus, state.agent.modelName, t, {
-    startupIssue: gatewayStartupIssue ?? clients?.runtimeConfig.agentGateway?.startupIssue,
+    startupIssue,
     hasConnected: state.agent.hasConnectedSinceStartup
   });
   const operationErrorNotice = state.agent.operationErrorNotice;
@@ -3072,30 +3059,6 @@ export function HomePage(props: { hiddenSurface?: boolean } = {}) {
   }
 
   /**
-   * Automatically shrinks or expands the input box height.
-   *
-   * @param element The textarea whose height should be adjusted.
-   */
-  function resizeComposerInput(element: HTMLTextAreaElement) {
-    const scrollTop = element.scrollTop;
-    element.style.height = "auto";
-    const isSingleLine = isSingleLineComposerInput(element);
-    setIsComposerSingleLine(isSingleLine);
-    element.style.height = isSingleLine
-      ? `${COMPOSER_SINGLE_LINE_HEIGHT_PX}px`
-      : `${element.scrollHeight}px`;
-    // Resizing a draft must not scroll away from an edit in the middle.
-    element.scrollTop = scrollTop;
-  }
-
-  useLayoutEffect(() => {
-    if (!inputRef.current) {
-      return;
-    }
-    resizeComposerInput(inputRef.current);
-  }, [input, hasActiveConversation]);
-
-  /**
    * Entering an empty draft with a project puts the cursor into the composer: the landing panel can be typed into right away.
    * It applies to project drafts only, and other ways of entering /main stay as they are: focus keeps following the person's actions.
    */
@@ -3106,23 +3069,12 @@ export function HomePage(props: { hiddenSurface?: boolean } = {}) {
     return () => window.cancelAnimationFrame(frame);
   }, [draftProjectId, hasActiveConversation]);
 
-  /**
-   * Resets the input box height after sending, so the next empty input does not inherit the previous height.
-   */
-  function resetComposerHeight() {
-    if (inputRef.current) {
-      inputRef.current.style.height = "auto";
-    }
-    setIsComposerSingleLine(true);
-  }
-
   function stageComposerForSend(scopeKey: string) {
     setSelectedComposerCommandForScope(scopeKey, null);
     setComposerDraftForScope(scopeKey, "");
     dispatch(agentActions.composerMentionsUpdated(scopeKey, []));
     setPendingAttachmentsForScope(scopeKey, []);
     resetTransientConversationUi();
-    resetComposerHeight();
   }
 
   function restoreComposerAfterFailedSend(
@@ -3146,10 +3098,7 @@ export function HomePage(props: { hiddenSurface?: boolean } = {}) {
     setPendingAttachmentsForScope(scopeKey, restoredAttachments);
     if (mentions.length) dispatch(agentActions.composerMentionsUpdated(scopeKey, mentions));
     window.requestAnimationFrame(() => {
-      if (scopeKey === chatScopeKey && inputRef.current) {
-        resizeComposerInput(inputRef.current);
-        inputRef.current.focus();
-      }
+      if (scopeKey === chatScopeKey) inputRef.current?.focus();
     });
   }
 
@@ -3465,12 +3414,7 @@ export function HomePage(props: { hiddenSurface?: boolean } = {}) {
       voiceInputRef.current = null;
       setSlashMenuDismissed(false);
       setSelectedCommandIndex(NO_SELECTED_COMMAND);
-      if (scopeKey === chatScopeKey) window.requestAnimationFrame(() => {
-        if (inputRef.current) {
-          resizeComposerInput(inputRef.current);
-          inputRef.current.focus();
-        }
-      });
+      if (scopeKey === chatScopeKey) window.requestAnimationFrame(() => inputRef.current?.focus());
     } catch (error: unknown) {
       if (voiceInputRef.current !== capture) return;
       voiceInputRef.current = null;
@@ -3910,6 +3854,12 @@ export function HomePage(props: { hiddenSurface?: boolean } = {}) {
           </section>
         ) : !hasActiveConversation ? (
         <section className="app-frame-page-content home-empty-screen h-full">
+          {showHomePreparation && (
+            <div className="home-preparing-notice" role="status">
+              <Loader2 size={15} className="animate-spin" aria-hidden="true" />
+              {t("home.agent.preparing")}
+            </div>
+          )}
           <div className="home-empty-brand text-center">
             <div className="conversation-feature-cards agent-confirmation-dock">{features.cards}</div>
             <div className="home-empty-brand-mascot flex justify-center">
@@ -3983,12 +3933,11 @@ export function HomePage(props: { hiddenSurface?: boolean } = {}) {
                   leadingToken={composerLeadingToken}
                   rows={3}
                   readOnly={demoAskComposerLocked}
-                  className="w-full px-5 pt-4 pb-12 text-sm resize-none focus:outline-none rounded-card-lg bg-background-paper placeholder:text-text-ink/40"
+                  className="block w-full px-5 text-sm resize-none focus:outline-none rounded-card-lg bg-background-paper placeholder:text-text-ink/40"
                   onChange={(event) => {
                     setComposerCaret(event.target.selectionStart ?? 0);
                     setComposerSelectionEnd(event.target.selectionEnd ?? 0);
                     updateComposerInput(event.target.value, event.target.selectionStart ?? 0);
-                    if (inputRef.current) resizeComposerInput(inputRef.current);
                   }}
                   onSelectionChange={(start, end) => {
                     setComposerCaret(start);
@@ -4099,7 +4048,7 @@ export function HomePage(props: { hiddenSurface?: boolean } = {}) {
             </div>
           </div>
           <div className="home-empty-column home-empty-footer">
-            {statusText && <p className="home-empty-connection-status" role="status">{statusText}</p>}
+            {!showHomePreparation && statusText && <p className="home-empty-connection-status" role="status">{statusText}</p>}
             <input ref={fileInputRef} type="file" accept={AGENT_MEDIA_ACCEPT} multiple hidden className="hidden" onChange={(event) => void selectMedia(event)} />
           </div>
         </section>
@@ -4299,15 +4248,14 @@ export function HomePage(props: { hiddenSurface?: boolean } = {}) {
                       inlineTokens={commandTokenCatalog.byCommand}
                       value={composerInput}
                       placeholder={composerPlaceholder}
-                      rows={isComposerSingleLine ? 1 : 3}
+                      rows={3}
                       leadingToken={composerLeadingToken}
                       readOnly={demoAskComposerLocked}
-                      className={`${isComposerSingleLine ? "agent-composer-input--single " : ""}agent-composer-input--conversation block w-full pl-4 py-3 text-sm rounded-card-lg bg-background-paper`}
+                      className="agent-composer-input--conversation block w-full pl-4 text-sm rounded-card-lg bg-background-paper"
                       onChange={(event) => {
                         setComposerCaret(event.target.selectionStart ?? 0);
                         setComposerSelectionEnd(event.target.selectionEnd ?? 0);
                         updateComposerInput(event.target.value, event.target.selectionStart ?? 0);
-                        if (inputRef.current) resizeComposerInput(inputRef.current);
                       }}
                       onSelectionChange={(start, end) => {
                         setComposerCaret(start);

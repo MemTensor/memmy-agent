@@ -63,6 +63,22 @@ afterEach(async () => {
 });
 
 describe("Windows update handoff recovery at startup", () => {
+  it("shows progress after a manual handoff and keeps the restart independent of UI failures", async () => {
+    const run = setup();
+    run.progress.mockRejectedValueOnce(new Error("progress window unavailable"));
+    await expect(run.manual(run.prepared.filePath)).resolves.toMatchObject({ willQuit: true });
+    expect(run.progress).toHaveBeenCalledWith(true);
+    expect(run.prompt).not.toHaveBeenCalled();
+  });
+
+  it("does not open a progress window for a background update on quit", async () => {
+    const run = setup();
+    await run.quit();
+    expect(run.openInstaller).toHaveBeenCalledWith(run.prepared.filePath,
+      expect.objectContaining({ openAfterInstall: false }));
+    expect(run.progress).not.toHaveBeenCalled();
+  });
+
   it.each(["--memmy-shortcut", "--memmy-login"])("honors %s when starting a prepared update", async (source) => {
     const run = setup("zh-CN", [source]);
     const interactive = source === "--memmy-shortcut";

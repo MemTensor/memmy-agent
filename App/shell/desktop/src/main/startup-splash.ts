@@ -40,19 +40,42 @@ export function resolveStartupSplashLanguage(
   }
 }
 
-export function resolveStartupSplashHtml(language: StartupSplashLanguage, slow = false): string {
-  const hint = slow
-    ? language === "en-US" ? "Taking longer than usual. Please wait…" : "启动时间较长，请稍候…"
-    : language === "en-US" ? "Starting…" : "正在启动…";
+/** Group the runtime's internal milestones into user-visible work in progress. */
+export function startupHint(language: StartupSplashLanguage, stage: string): string {
+  const en = language === "en-US";
+  switch (stage) {
+    case "data-migration":
+    case "runtime-services":
+    case "runtime-services:migration-start": return en ? "Preparing local data…" : "正在准备本地数据…";
+    case "runtime-services:migration-ready":
+    case "runtime-services:config-ready": return en ? "Loading settings…" : "正在加载设置…";
+    case "runtime-services:data-ready": return en ? "Loading skills…" : "正在加载技能…";
+    case "runtime-services:skills-ready":
+    case "local-api": return en ? "Starting local services…" : "正在启动本地服务…";
+    case "runtime-services:gateway-start": return en ? "Starting the agent…" : "正在启动 Agent…";
+    case "runtime-services:gateway-recovery": return en ? "Reconnecting to the agent…" : "正在重新连接 Agent…";
+    case "runtime-services:external-mcp": return en ? "Connecting tools…" : "正在连接工具…";
+    case "renderer": return en ? "Loading the interface…" : "正在加载界面…";
+    default: return en ? "Starting…" : "正在启动…";
+  }
+}
+
+export function resolveStartupSplashHtml(language: StartupSplashLanguage): string {
+  const hint = startupHint(language, "initializing");
+  const elapsed = language === "en-US"
+    ? 'First launch can take longer · <span id="seconds"></span>s'
+    : '首次启动可能较慢 · 已等待 <span id="seconds"></span> 秒';
   return `<!doctype html><html><head><meta charset="utf-8"><style>
 html,body{margin:0;height:100%;overflow:hidden;font-family:-apple-system,"Segoe UI",sans-serif;}
 body{display:flex;align-items:center;justify-content:center;background:#1f2937;color:#f9fafb;-webkit-user-select:none;cursor:default;}
 .box{display:flex;flex-direction:column;align-items:center;gap:16px;}
 .title{font-size:22px;font-weight:600;letter-spacing:1px;}
-.hint{font-size:13px;color:#9ca3af;text-align:center;padding:0 16px;}
+.hint{font-size:14px;color:#e5e7eb;text-align:center;padding:0 16px;}
+.elapsed{position:absolute;bottom:17px;color:#cbd5e1;font-size:12px;font-variant-numeric:tabular-nums;}
 .spinner{width:28px;height:28px;border:3px solid rgba(255,255,255,.2);border-top-color:#34d399;border-radius:50%;animation:spin .8s linear infinite;}
 @keyframes spin{to{transform:rotate(360deg);}}
-</style></head><body><div class="box"><div class="spinner"></div><div class="title">Memmy</div><div class="hint">${hint}</div></div></body></html>`;
+</style></head><body><div class="box"><div class="spinner"></div><div class="title">Memmy</div><div class="hint" role="status">${hint}</div></div>
+<div class="elapsed" hidden>${elapsed}</div></body></html>`;
 }
 
 export function resolveUpdateSplashHtml(language: StartupSplashLanguage, version?: string): string {

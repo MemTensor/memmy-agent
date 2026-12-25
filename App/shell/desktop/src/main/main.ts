@@ -151,6 +151,7 @@ import { persistSharedAnalyticsClientId } from "./analytics-client-id-store.js";
 import { getOrCreateInstallationId } from "./installation-id-store.js";
 import {
   resolveStartupSplashHtml,
+  startupHint,
   resolveStartupSplashLanguage,
   resolveUpdateSplashHtml,
   shouldQuitWhenAllWindowsClosed,
@@ -539,15 +540,16 @@ async function boot(): Promise<void> {
     bootStage = "cli";
     showSplashWindow(); // Only show the splash on a normal boot (the update-handoff exit branch already returned above)
     registerIpcHandlers();
-    await installBundledCliIfNeeded();
-    if (isQuitting) return;
-    bootStage = "renderer-server";
+    // CLI setup and the renderer server are independent. Finish PATH setup
+    // before any local service that runs user tools starts.
+    const cliReady = installBundledCliIfNeeded().catch(error => console.warn("Memmy CLI setup failed:", error));
+    setBootStage("renderer-server");
     await startPackagedRendererServerIfNeeded();
     if (isQuitting) {
       await stopPackagedRendererServer();
       return;
     }
-    bootStage = "data-migration";
+    setBootStage("data-migration");
     let windowsMigrationConsistency: WindowsDataMigrationConsistency | undefined;
     if (windowsDataLayout) {
       try {
@@ -561,7 +563,7 @@ async function boot(): Promise<void> {
       }
     }
     if (isQuitting) return;
-    bootStage = "runtime-services";
+    setBootStage("runtime-services");
     if (process.platform === 'darwin') pipScreenPermissionGuide = createComputerUsePIPScreenPermissionGuide({
       whenIdle: () => memmyPermissionOnboarding?.whenIdle() ?? Promise.resolve(null),
       guide: readGranted => guideMemmySystemPermission('screenRecording', readGranted),
@@ -597,7 +599,7 @@ async function boot(): Promise<void> {
         if (mainWindow && !mainWindow.isDestroyed()) mainWindow.webContents.send("memmy:memory-startup", state);
       },
       onStartupStage: (stage, elapsedMs) => {
-        bootStage = `runtime-services:${stage}`;
+        setBootStage(`runtime-services:${stage}`);
         void writePackagedStartupLog(`boot:runtime-stage:${JSON.stringify({ stage, elapsedMs })}`);
       },
       ...(process.platform === 'win32' ? { captureComputerUseWindow } : {}),
@@ -847,6 +849,7 @@ async function boot(): Promise<void> {
       logDirectory: app.getPath("logs"),
       logLevel: getCurrentLogLevel(),
       beforeStartServices: async ({ databasePath, configPath }) => {
+        await cliReady;
         const syncOptions = {
           databasePath,
           memmyConfigPath: configPath,
@@ -888,7 +891,7 @@ async function boot(): Promise<void> {
     browserWebviewDownloads = new BrowserWebviewDownloads(embeddedBrowserSession, browserDataDirectory);
     disposeBrowserWebviewPermissions = attachBrowserWebviewPermissions(embeddedBrowserSession, browserDataDirectory,
       embeddedBrowserDriver.taskSitePermissions);
-    bootStage = "local-api";
+    setBootStage("local-api");
     void writePackagedStartupLog(`boot:stage:${JSON.stringify({ stage: bootStage, elapsedMs: Date.now() - bootStartedAt })}`);
     runtimeConfig = await startLocalApi(runtimeServices);
     if (isQuitting) {
@@ -903,7 +906,7 @@ async function boot(): Promise<void> {
       runtimeConfig.agentGateway.startupIssue = gatewayStartupIssue;
     }
     if (!gatewayStartupIssue && runtimeServices.isAgentGatewayExternal()) {
-      bootStage = "runtime-services:external-mcp";
+      setBootStage("runtime-services:external-mcp");
       void writePackagedStartupLog(`boot:stage:${JSON.stringify({ stage: bootStage, elapsedMs: Date.now() - bootStartedAt })}`);
       const gatewayAdmin = createHttpMemmyAgentAdminClient({
         baseUrl: runtimeServices.agentGateway.baseUrl,
@@ -914,7 +917,7 @@ async function boot(): Promise<void> {
         isCanceled: () => isQuitting
       }) || isQuitting) return;
     }
-    bootStage = "renderer";
+    setBootStage("renderer");
     void writePackagedStartupLog(`boot:stage:${JSON.stringify({ stage: bootStage, elapsedMs: Date.now() - bootStartedAt })}`);
     const initialWindow = createInitialWindow();
     watchStartupRenderer(initialWindow);
@@ -2328,6 +2331,8 @@ async function installPreparedRequiredUpdateBeforeBoot(): Promise<boolean> {
   macUpdateSession = await beginMacUpdateSession(process.argv, lock, resolveDesktopAppVersion());
   if (macUpdateSession) return false;
   if (await requestMacUpdateReopen(lock)) {
+    // A user relaunched during a silent install. The existing helper owns the reopen.
+    showUpdateInstallSplashWindow();
     await writePackagedStartupLog("boot:mac-update-reopen-requested");
     app.exit(0);
     return true;
@@ -2371,10 +2376,10 @@ async function installPreparedRequiredUpdateBeforeBoot(): Promise<boolean> {
     const safeFilePath = resolveDownloadedUpdatePath(preparedUpdate.filePath);
     await access(safeFilePath, fsConstants.R_OK);
     await stageMacDmgUpdatePackageOrDiscard(safeFilePath);
-    showUpdateInstallSplashWindow(targetVersion);
     hideMacDockForPreparedUpdateInstall();
     await writePackagedStartupLog(`boot:prepared-required-update ${targetVersion}`);
     if (existsSync(resolvePreparedRequiredUpdateLockPath())) {
+      showUpdateInstallSplashWindow(targetVersion);
       await writePackagedStartupLog(`boot:prepared-required-update waiting-for-lock ${targetVersion}`);
       await waitForPreparedRequiredUpdateLock();
       if (!(await readPreparedRequiredUpdate()) && await reopenInstalledAppAfterPreparedUpdate()) {
@@ -3065,7 +3070,7 @@ function resolveWindowsUpgradeRelayLockPath(): string | null {
  * Path of the Windows silent-update prompt marker.
  *
  * Only the after-quit silent install writes this marker; a restart update triggered by the user
- * does not, so no extra "update in progress" prompt pops up in that case.
+ * starts its own progress window and does not need a marker for later launches.
  *
  * @returns The prompt marker file path.
  */
@@ -3461,7 +3466,11 @@ async function openUpdateInstaller(filePath: string): Promise<DesktopUpdateInsta
 
   if (shouldInstallWindowsUpdateInBackground(safeFilePath)) {
     const result = await installWindowsUpdateInBackground(safeFilePath);
-    if (!result.background) {
+    // The Windows helper has acknowledged ownership of this install's lock.
+    // Prompt failures must not change a successful installer handoff.
+    if (result.background) {
+      void showWindowsUpdateInProgressMessage(true).catch(error => console.warn("Windows update progress unavailable:", error));
+    } else {
       await clearPreparedRequiredUpdate().catch(() => undefined);
     }
     return result;
@@ -3610,6 +3619,9 @@ async function installMacDmgUpdateInBackground(
   }
   helper.unref();
   isManagedUpdateInstallerRunning = true;
+  if (options.openAfterInstall && helper.pid) {
+    showUpdateInstallSplashWindow(options.expectedVersion, helper.pid);
+  }
   if (options.quitCurrentApp) {
     scheduleQuitForManualUpdateInstall();
   }
@@ -4436,6 +4448,13 @@ let splashTimer: ReturnType<typeof setTimeout> | null = null;
 let startupRendererCleanup: (() => void) | null = null;
 // Slow startup is diagnostic, not an application lifetime limit. The runtime owns its timeouts.
 const STARTUP_SLOW_MS = 15 * 1000;
+let refreshStartupSplash: (() => void) | null = null;
+
+function setBootStage(stage: string): void {
+  bootStage = stage;
+  refreshStartupSplash?.();
+}
+
 const STARTUP_RENDERER_TIMEOUT_MS = 30_000;
 const UPDATE_SPLASH_MAX_VISIBLE_MS = 60 * 1000;
 
@@ -4446,17 +4465,35 @@ const UPDATE_SPLASH_MAX_VISIBLE_MS = 60 * 1000;
  */
 function showSplashWindow(): void {
   const language = resolveCurrentStartupSplashLanguage();
-  showSplashHtml(resolveStartupSplashHtml(language), 300, 200, STARTUP_SLOW_MS, (splash) => {
+  showSplashHtml(resolveStartupSplashHtml(language), 300, 200, STARTUP_SLOW_MS, () => {
     void writePackagedStartupLog(`boot:slow:${JSON.stringify({ stage: bootStage, elapsedMs: Date.now() - bootStartedAt })}`);
-    void splash.loadURL(`data:text/html;charset=utf-8,${encodeURIComponent(resolveStartupSplashHtml(language, true))}`)
-      .catch((error: unknown) => console.warn("slow startup splash update failed:", error));
-  }, true);
+    refreshStartupSplash?.();
+  }, language);
 }
 
-function showUpdateInstallSplashWindow(version?: string): void {
-  const language = resolveCurrentStartupSplashLanguage();
-  showSplashHtml(resolveUpdateSplashHtml(language, version), 360, 220, UPDATE_SPLASH_MAX_VISIBLE_MS,
-    () => closeSplashWindow("update-timeout"));
+function showUpdateInstallSplashWindow(version?: string, installerPid?: number): void {
+  try {
+    const language = resolveCurrentStartupSplashLanguage();
+    // A window owned by Electron disappears when the updater asks the old app to quit.
+    // The standalone observer has no installer privileges and never changes the lock.
+    if (process.platform === "darwin" && app.isPackaged) {
+      const directory = join(process.resourcesPath, "native");
+      const executable = join(directory, "MemmyUpdateWindow");
+      if (existsSync(executable) && existsSync(join(directory, "update-window-artwork.png"))) {
+        const observer = spawn(executable, [
+          language, resolvePreparedRequiredUpdateLockPath(), String(installerPid ?? 0)
+        ], { detached: true, stdio: "ignore", cwd: "/" });
+        observer.once("error", error => console.warn("Mac update progress unavailable:", error));
+        observer.unref();
+        return;
+      }
+    }
+    showSplashHtml(resolveUpdateSplashHtml(language, version), 360, 220, UPDATE_SPLASH_MAX_VISIBLE_MS,
+      () => closeSplashWindow("update-timeout"));
+  } catch (error) {
+    // The installer must still be able to finish if the progress window cannot start.
+    console.warn("Mac update progress unavailable:", error);
+  }
 }
 
 function resolveCurrentStartupSplashLanguage(): StartupSplashLanguage {
@@ -4466,7 +4503,7 @@ function resolveCurrentStartupSplashLanguage(): StartupSplashLanguage {
   );
 }
 
-function showSplashHtml(html: string, width: number, height: number, timeoutMs: number, onTimeout: (splash: BrowserWindow) => void, quitOnUserClose = false): void {
+function showSplashHtml(html: string, width: number, height: number, timeoutMs: number, onTimeout: (splash: BrowserWindow) => void, startupLanguage?: StartupSplashLanguage): void {
   try {
     if (splashWindow && !splashWindow.isDestroyed()) {
       return;
@@ -4484,10 +4521,29 @@ function showSplashHtml(html: string, width: number, height: number, timeoutMs: 
       show: false,
       center: true,
       alwaysOnTop: true,
-      backgroundColor: "#1f2937"
+      backgroundColor: "#1f2937",
+      webPreferences: startupLanguage ? {
+        sandbox: true,
+        contextIsolation: true,
+        preload: join(import.meta.dirname, "../preload/startup-splash-preload.cjs")
+      } : undefined
     });
     splashWindow = splash;
-    if (quitOnUserClose) {
+    if (startupLanguage) {
+      // Send the current stage once the document exists, even if early stages finished before it loaded.
+      splash.webContents.once("did-finish-load", () => {
+        if (splashWindow !== splash || splash.isDestroyed() || isQuitting) return;
+        refreshStartupSplash = () => {
+          if (splash.isDestroyed() || isQuitting) return;
+          try {
+            splash.webContents.send("memmy:startup-progress", startupHint(startupLanguage, bootStage),
+              Date.now() - bootStartedAt >= STARTUP_SLOW_MS ? bootStartedAt : null);
+          } catch (error) {
+            console.warn("Startup progress unavailable:", error);
+          }
+        };
+        refreshStartupSplash();
+      });
       splash.on("close", (event) => {
         // Programmatic handoff clears splashWindow first; native close is an explicit exit.
         if (splashWindow !== splash || isQuitting) return;
@@ -4520,6 +4576,7 @@ function showSplashHtml(html: string, width: number, height: number, timeoutMs: 
  * @returns Nothing.
  */
 function closeSplashWindow(reason = "requested"): void {
+  refreshStartupSplash = null;
   startupRendererCleanup?.();
   if (splashTimer) {
     clearTimeout(splashTimer);

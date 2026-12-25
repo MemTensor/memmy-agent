@@ -23,7 +23,6 @@ import { ApiRequestError } from "../../api/http.js";
 import { ERROR_NOTICE_KEYS } from "../../i18n/error-notice-messages.js";
 import type { MessageKey } from "../../i18n/messages.js";
 import { useTranslation } from "../../i18n/use-translation.js";
-import { ErrorNoticeDetail } from "../error-notice-detail.js";
 import { AlertTriangle, BrainCircuit, CheckCircle2, ChevronRight, Loader2, RefreshCw, Search, Settings2, Sparkles, X } from "./memory-prototype-icons.js";
 import {
   MEMORY_SOURCE_AGENT_EXCLUSIONS,
@@ -78,7 +77,7 @@ export interface MemoriesSubPageProps {
 type ProcessingRetryFeedback =
   | { memoryId: string; status: "running" }
   | { memoryId: string; status: "succeeded" }
-  | { memoryId: string; status: "error"; message: string; failedAt: string }
+  | { memoryId: string; status: "error"; reason: MessageKey }
   | null;
 
 export interface MemorySearchFilters {
@@ -324,12 +323,12 @@ export function MemoriesSubPage(props: MemoriesSubPageProps) {
 
   async function retryMemoryProcessing(memoryId: string) {
     if (!canRead()) return;
-    if (!props.client) {
+    const client = props.client;
+    if (!client) {
       setRetryFeedback({
         memoryId,
         status: "error",
-        message: t("memory.clientNotReady"),
-        failedAt: new Date().toISOString()
+        reason: "memory.memories.processing.unavailable"
       });
       return;
     }
@@ -338,26 +337,39 @@ export function MemoriesSubPage(props: MemoriesSubPageProps) {
       window.clearTimeout(retryResetTimerRef.current);
       retryResetTimerRef.current = null;
     }
+    const reportFailure = (reason: MessageKey) => {
+      if (requestId !== retryRequestIdRef.current || !canRead()) return;
+      setRetryFeedback({ memoryId, status: "error", reason });
+      clearMemoryPanelCache();
+      void viewStatus.reloadCurrent().catch(() => undefined);
+      void readMemoryPanelDetail(client, memoryId).then((data) => {
+        if (requestId !== retryRequestIdRef.current) return;
+        setDetail((current) => current?.status === "ready" && current.data.item.id === memoryId
+          ? { status: "ready", data }
+          : current);
+      }).catch(() => undefined);
+    };
+
     setRetryFeedback({ memoryId, status: "running" });
     try {
-      const retry = await props.client.retryMemoryProcessing(memoryId);
+      const retry = await client.retryMemoryProcessing(memoryId);
       if (requestId !== retryRequestIdRef.current || !canRead()) return;
       updateOpenDetailProcessing(memoryId, retry.processing);
       const deadline = Date.now() + 10 * 60_000;
       while (Date.now() < deadline) {
         if (requestId !== retryRequestIdRef.current || !canRead()) return;
-        const status = await props.client.getMemoryProcessingStatus([memoryId]);
+        const status = await client.getMemoryProcessingStatus([memoryId]);
         if (requestId !== retryRequestIdRef.current || !canRead()) return;
         const processing = status.items.find((item) => item.memoryId === memoryId);
-        if (!processing) throw new Error(t("memory.memories.processing.missing"));
+        if (!processing) return reportFailure("memory.memories.processing.missing");
         updateOpenDetailProcessing(memoryId, processing);
         if (processing.state === "failed") {
-          throw new Error(processing.errorMessage || t("memory.memories.processing.retryFailed"));
+          return reportFailure(processingFailureReason(processing));
         }
         if (processing.state === "ready" || processing.state === "ready_text_only") {
           clearMemoryPanelCache();
           const [detailData] = await Promise.all([
-            readMemoryPanelDetail(props.client,memoryId),
+            readMemoryPanelDetail(client, memoryId),
             viewStatus.reloadCurrent()
           ]);
           if (requestId !== retryRequestIdRef.current || !canRead()) return;
@@ -373,23 +385,9 @@ export function MemoriesSubPage(props: MemoriesSubPageProps) {
         }
         await waitForProcessingPoll();
       }
-      throw new Error(t("memory.memories.processing.retryTimeout"));
+      reportFailure("memory.memories.processing.retryTimeout");
     } catch (error) {
-      if (requestId !== retryRequestIdRef.current || !canRead()) return;
-      setRetryFeedback({
-        memoryId,
-        status: "error",
-        message: processingRetryErrorMessage(error, t("memory.memories.processing.retryEndpointUnavailable")),
-        failedAt: new Date().toISOString()
-      });
-      clearMemoryPanelCache();
-      void viewStatus.reloadCurrent().catch(() => undefined);
-      void readMemoryPanelDetail(props.client,memoryId).then((data) => {
-        if (requestId !== retryRequestIdRef.current) return;
-        setDetail((current) => current?.status === "ready" && current.data.item.id === memoryId
-          ? { status: "ready", data }
-          : current);
-      }).catch(() => undefined);
+      reportFailure(processingRetryErrorKey(error));
     }
   }
 
@@ -851,7 +849,6 @@ function MemoryProcessingFailureCard(props: {
   const processing = props.item.processing;
   const feedback = props.retryFeedback?.memoryId === props.item.id ? props.retryFeedback : null;
   const retryError = feedback?.status === "error" ? feedback : null;
-  const displayedErrorMessage = retryError?.message ?? processing?.errorMessage ?? null;
   const callUncertain = processing?.errorCode === "CREDIT_CALL_UNCERTAIN";
   const settingsRequired = processing?.retryAction === "open_settings" && processing.state !== "ready" && processing.state !== "ready_text_only";
   // Background processing keeps its normal progress indicator, even when a
@@ -869,80 +866,89 @@ function MemoryProcessingFailureCard(props: {
     return null;
   }
 
-  const retryDisabled = retryInProgress || feedback?.status === "succeeded";
-  const showRetryAction = Boolean(
-    !callUncertain &&
-    props.onRetryProcessing &&
-    ((processing?.state === "failed" && processing.retryAction !== "none") ||
-      retryInProgress ||
-      feedback?.status === "error" ||
-      feedback?.status === "succeeded")
-  );
-  const title = feedback?.status === "succeeded"
+  const succeeded = feedback?.status === "succeeded";
+  const showActions = !retryInProgress && !succeeded && !callUncertain;
+  const showSettings = showActions && (settingsRequired || quotaExhausted) && props.onOpenSettings;
+  const showRetry = showActions && props.onRetryProcessing && processing?.retryAction !== "none" &&
+    (processing?.state === "failed" || retryError);
+  const title = succeeded
     ? t("memory.memories.processing.retrySucceeded")
-    : callUncertain
-      ? t("memory.memories.processing.creditsUncertain")
     : retryInProgress
       ? t("memory.memories.processing.retrying")
-      : quotaExhausted
-        ? t(ERROR_NOTICE_KEYS.memory.quotaExhausted)
-        : settingsRequired && processing?.state !== "failed"
-          ? t("memory.memories.processing.needsSettings")
+      : settingsRequired && processing?.state !== "failed" && !retryError
+        ? t("memory.memories.processing.needsSettings")
         : t(ERROR_NOTICE_KEYS.memory.failed);
+  const reason = retryError?.reason ?? (processing ? processingFailureReason(processing) : null);
   return (
     <section
-      className={`agent-model-error-notice memory-processing-notice${feedback?.status === "succeeded" ? " memory-processing-notice--success" : retryInProgress ? " memory-processing-notice--progress" : ""}`}
-      role={feedback?.status === "succeeded" || retryInProgress ? "status" : "alert"}
+      className={`memory-processing-notice${succeeded ? " memory-processing-notice--success" : retryInProgress ? " memory-processing-notice--progress" : ""}`}
+      role={succeeded || retryInProgress ? "status" : "alert"}
     >
-      <div className="agent-model-error-notice__header">
-        {feedback?.status === "succeeded"
-          ? <CheckCircle2 size={16} className="agent-model-error-notice__icon" aria-hidden="true" />
+      <div className="memory-processing-notice__copy">
+        {succeeded
+          ? <CheckCircle2 size={16} aria-hidden="true" />
           : retryInProgress
-            ? <Loader2 size={16} className="agent-model-error-notice__icon memory-spin" aria-hidden="true" />
-            : <AlertTriangle size={16} className="agent-model-error-notice__icon" aria-hidden="true" />}
-        <h5 className="agent-model-error-notice__title">{title}</h5>
+            ? <Loader2 size={16} className="memory-spin" aria-hidden="true" />
+            : <AlertTriangle size={16} aria-hidden="true" />}
+        <h5>{title}</h5>
+        {!succeeded && !retryInProgress && reason && <p>{t(reason)}</p>}
       </div>
-      {displayedErrorMessage && feedback?.status !== "succeeded" && !retryInProgress ? (
-        <ErrorNoticeDetail
-          showLabel={t("agent.error.showDetails")}
-          hideLabel={t("agent.error.hideDetails")}
-        >
-          <pre className="agent-model-error-notice__detail">{displayedErrorMessage}</pre>
-        </ErrorNoticeDetail>
-      ) : null}
-      <div className="memory-processing-failure__actions">
-        {(settingsRequired || quotaExhausted) && props.onOpenSettings && !retryDisabled && (
-          <button type="button" className="memory-processing-action" onClick={props.onOpenSettings}>
-            <Settings2 size={14} />
-            {t("memory.memories.processing.openSettings")}
-          </button>
-        )}
-        {showRetryAction && (
-          <button
-            type="button"
-            className="memory-processing-action memory-processing-action--primary"
-            disabled={retryDisabled}
-            onClick={() => void props.onRetryProcessing?.(props.item.id)}
-          >
-            {retryInProgress ? <Loader2 size={14} className="memory-spin" />
-              : feedback?.status === "succeeded" ? <CheckCircle2 size={14} />
-                : <RefreshCw size={14} />}
-            {retryInProgress
-              ? t("memory.memories.processing.retrying")
-              : feedback?.status === "succeeded"
-                ? t("memory.memories.processing.retrySucceeded")
-                : t("memory.memories.processing.retry")}
-          </button>
-        )}
-      </div>
+      {(showSettings || showRetry) && (
+        <div className="memory-processing-failure__actions">
+          {showSettings && (
+            <button type="button" className="memory-processing-action" onClick={props.onOpenSettings}>
+              <Settings2 size={14} />
+              {t("memory.memories.processing.openSettings")}
+            </button>
+          )}
+          {showRetry && (
+            <button
+              type="button"
+              className="memory-processing-action memory-processing-action--primary"
+              onClick={() => void props.onRetryProcessing?.(props.item.id)}
+            >
+              <RefreshCw size={14} />
+              {t("memory.memories.processing.retry")}
+            </button>
+          )}
+        </div>
+      )}
     </section>
   );
 }
 
-export function processingRetryErrorMessage(error: unknown, endpointUnavailableMessage: string): string {
-  return error instanceof ApiRequestError && error.status === 404 && error.code === null
-    ? endpointUnavailableMessage
-    : toErrorMessage(error);
+// Provider messages can contain request bodies and error codes. Only render localized copy.
+function processingFailureReason(processing: MemoryProcessingRecord): MessageKey {
+  switch (processing.errorCode) {
+    case "CREDIT_CALL_UNCERTAIN": return "memory.memories.processing.creditsUncertain";
+    case "CREDIT_BALANCE_RESERVED": return "agent.error.creditsReserved";
+    case "PAUSED_CREDIT":
+    case "CREDIT_INSUFFICIENT": return "memory.memories.processing.insufficientCredits";
+    case "40308":
+    case "40309":
+    case "quota_exhausted": return "agent.error.quotaExceeded";
+    case "summary_model_unconfigured": return "memory.memories.processing.summaryModelMissing";
+    case "model_configuration":
+      return processing.errorMessage === "摘要模型未配置"
+        ? "memory.memories.processing.summaryModelMissing" : "memory.memories.processing.checkModel";
+    case "authentication_required":
+    case "permission_denied": return "memory.memories.processing.checkModel";
+    case "model_input_too_long": return "memory.memories.processing.tooLong";
+    case "embedding_failed": return "memory.memories.processing.indexFailed";
+  }
+  // Older records sometimes provide only a message.
+  const message = processing.errorMessage ?? "";
+  if (/积分不足|CREDIT_INSUFFICIENT/i.test(message)) return "memory.memories.processing.insufficientCredits";
+  if (/超时|timed? ?out|ETIMEDOUT/i.test(message)) return "memory.memories.processing.timeout";
+  if (processing.retryAction === "open_settings") return "memory.memories.processing.checkModel";
+  return processing.retryAction === "none" ? "memory.memories.processing.cannotProcess" : "memory.memories.processing.tryLater";
+}
+
+export function processingRetryErrorKey(error: unknown): MessageKey {
+  if (error instanceof ApiRequestError && error.status === 404) {
+    return error.code === null ? "memory.memories.processing.retryEndpointUnavailable" : "memory.memories.processing.missing";
+  }
+  return "memory.memories.processing.retryFailed";
 }
 
 interface TraceDetail {

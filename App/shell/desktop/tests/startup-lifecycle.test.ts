@@ -5,6 +5,7 @@ import ts from "typescript";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import {
   resolveStartupSplashHtml,
+  startupHint,
   resolveUpdateSplashHtml,
   shouldQuitWhenAllWindowsClosed,
 } from "../src/main/startup-splash.js";
@@ -14,16 +15,16 @@ import { waitForExternalAgentMcpConfig } from "../src/main/runtime-services.js";
 // The AST extraction keeps the race tests tied to main.ts rather than a copy of its implementation.
 const source = ts.createSourceFile("main.ts", readFileSync(new URL("../src/main/main.ts", import.meta.url), "utf8"), ts.ScriptTarget.Latest, true);
 const functionNames = new Set([
-  "boot", "showSplashWindow", "showUpdateInstallSplashWindow", "showSplashHtml", "closeSplashWindow",
+  "boot", "setBootStage", "showSplashWindow", "showUpdateInstallSplashWindow", "showSplashHtml", "closeSplashWindow",
   "createInitialWindow", "createMainWindow", "showPetWindowAfterRendererLayout", "hideAppShellForQuit",
-  "startWindowsBrowserPreparationAfterFirstWindow",
+  "startWindowsBrowserPreparationAfterFirstWindow", "installMacDmgUpdateInBackground",
   "watchStartupRenderer", "handleStartupFailure", "handleRendererLoadFailure"
 ]);
 const variableNames = new Set([
   "macUpdateSession", "mainWindow", "memmyPermissionOnboarding", "pipScreenPermissionGuide", "petWindow", "runtimeServices", "runtimeConfig", "isBootReady", "isQuitting",
   "isQuitCleanupInProgress", "isQuitCleanupComplete", "stopMemoryServiceForCurrentQuit",
-  "splashWindow", "splashCloseTimer", "splashTimer", "SPLASH_MAX_VISIBLE_MS", "STARTUP_SLOW_MS",
-  "UPDATE_SPLASH_MAX_VISIBLE_MS", "bootStage", "bootStartedAt", "isPetWindowReadyToShow",
+  "splashWindow", "refreshStartupSplash", "splashCloseTimer", "splashTimer", "SPLASH_MAX_VISIBLE_MS", "STARTUP_SLOW_MS",
+  "UPDATE_SPLASH_MAX_VISIBLE_MS", "isManagedUpdateInstallerRunning", "bootStage", "bootStartedAt", "isPetWindowReadyToShow",
   "latestPetWindowLayout", "petMascotScreenAnchor", "startupRendererCleanup", "STARTUP_RENDERER_TIMEOUT_MS",
   "isStartupFailureReported", "localBackend", "computerUseSurfaceWindows", "browserSidebarBridge",
   "embeddedBrowserHistoryStore", "embeddedBrowserDriver", "browserWebviewDownloads",
@@ -47,7 +48,7 @@ const code = ts.transpileModule([
   compilerOptions: { target: ts.ScriptTarget.ES2022, module: ts.ModuleKind.CommonJS }
 }).outputText;
 
-function setup(options: { delay?: number; gatewayDelay?: number; apiDelay?: number; externalGateway?: boolean; reload?: () => Promise<{ ok: boolean; message: string; requires_restart: boolean }>; error?: Error; apiError?: Error; cleanupHangs?: boolean; platform?: string; mode?: "full" | "pet"; gatewayIssue?: "model_config_invalid" } = {}) {
+function setup(options: { cliDelay?: number; delay?: number; gatewayDelay?: number; apiDelay?: number; externalGateway?: boolean; reload?: () => Promise<{ ok: boolean; message: string; requires_restart: boolean }>; error?: Error; apiError?: Error; cleanupHangs?: boolean; platform?: string; mode?: "full" | "pet"; gatewayIssue?: "model_config_invalid" } = {}) {
   vi.useFakeTimers();
   vi.setSystemTime(0);
   const events: string[] = [];
@@ -106,7 +107,17 @@ function setup(options: { delay?: number; gatewayDelay?: number; apiDelay?: numb
   });
   Object.assign(app, { quit, getPath: () => "test-user-data", getAppPath: () => "test-app", isPackaged: true });
   const noop = () => {};
+  const waitForMacUpdateHelper = vi.fn(async () => {});
+  const spawn = vi.fn((_file: string, _args: string[]) =>
+    Object.assign(new EventEmitter(), { pid: 1234, unref: vi.fn() }));
   context = createContext({
+    spawn, existsSync: () => true, mkdir: async () => {}, writeFile: async () => {}, chmod: async () => {},
+    resolveUpdatesDirectory: () => "updates", resolveMacUpdateDestinationAppPath: () => "/Applications/Memmy.app",
+    resolvePreparedRequiredUpdatePath: () => "prepared.json", resolvePreparedRequiredUpdateLockPath: () => "prepared.json.lock",
+    resolveStagedMacUpdateAppPath: () => "staged", resolveStagedMacUpdateReadyPath: () => "staged.ready",
+    macUpdateValidationOptions: noop, createMacDmgUpdateInstallScript: () => "fixture",
+    randomUUID: () => "update-token", resolveDefaultDesktopDisplayLanguage: () => "zh-CN", waitForMacUpdateHelper,
+    scheduleQuitForManualUpdateInstall: () => events.push("installer-quit"),
     app, BrowserWindow: FakeWindow, process: { platform: options.platform ?? "win32", env: {}, resourcesPath: "test-resources" },
     console: { warn: vi.fn(), error: vi.fn() }, Date, setTimeout, clearTimeout,
     join: (...parts: string[]) => parts.join("/"),
@@ -118,7 +129,13 @@ function setup(options: { delay?: number; gatewayDelay?: number; apiDelay?: numb
     showPackagedStartupError: () => { events.push("error-dialog"); },
     resolveCurrentDesktopEdition: () => "cn", initLogger: noop, forceLightWindowChrome: noop,
     installPreparedRequiredUpdateBeforeBoot: async () => false,
-    registerIpcHandlers: noop, installBundledCliIfNeeded: async () => {}, startPackagedRendererServerIfNeeded: async () => {},
+    registerIpcHandlers: noop, startPackagedRendererServerIfNeeded: async () => {},
+    installBundledCliIfNeeded: async () => {
+      if (options.cliDelay) await new Promise(resolve => setTimeout(resolve, options.cliDelay));
+      events.push("cli-ready");
+    },
+    resolveCurrentDesktopAccountChannel: () => "phone",
+    syncRuntimeConfigForStartup: async () => { events.push("sync-config"); },
     createDesktopScreenCapture: noop, createComputerUseOnboarding: noop, captureComputerUseWindow: noop,
     createComputerUsePIPScreenPermissionGuide: () => ({ request: noop, dispose: noop }),
     createComputerUseSurfaceWindows: () => ({ update: noop, closeAll: noop }),
@@ -132,9 +149,11 @@ function setup(options: { delay?: number; gatewayDelay?: number; apiDelay?: numb
     BROWSER_NATIVE_ALLOW_ALL_FILE_ENV: 'MEMMY_NATIVE_APP_ALLOW_ALL_FILE',
     allowAllNativeApps: () => ({ filePath: 'test-user-data/computer-use/allow-all-apps.json' }),
     windowsDataLayout: null,
-    startManagedRuntimeServices: async () => {
+    startManagedRuntimeServices: async (hooks: { beforeStartServices: (paths: object) => Promise<void> }) => {
+      events.push("migration-start");
       if (options.delay) await new Promise(resolve => setTimeout(resolve, options.delay));
       if (options.error) throw options.error;
+      await hooks.beforeStartServices({});
       return services;
     },
     startLocalApi: async () => {
@@ -148,7 +167,7 @@ function setup(options: { delay?: number; gatewayDelay?: number; apiDelay?: numb
     setDevelopmentDockIcon: noop, startRequiredUpdateBackgroundChecks: noop,
     pruneUpdatesDirectory: noop, pruneWindowsLegacyUpdateCaches: noop, UPDATES_PRUNE_STARTUP_DELAY_MS: 999_999,
     syncMenuBarTray: noop, resolveMenuBarIconEnabled: () => false,
-    resolveCurrentStartupSplashLanguage: () => "zh-CN", resolveStartupSplashHtml, resolveUpdateSplashHtml,
+    resolveCurrentStartupSplashLanguage: () => "zh-CN", resolveStartupSplashHtml, startupHint, resolveUpdateSplashHtml,
     resolveInitialWindowMode: () => options.mode ?? "full",
     setPetWindowMode: () => { context.testPet = new FakeWindow({ show: false }); runInContext("petWindow = testPet", context); },
     configurePetWindowPriority: noop, applyPetWindowBounds: noop,
@@ -169,7 +188,7 @@ function setup(options: { delay?: number; gatewayDelay?: number; apiDelay?: numb
   });
   runInContext(code, context);
   return {
-    events, app, quit, services, reload,
+    events, app, quit, services, reload, spawn, waitForMacUpdateHelper,
     start: () => context.start() as Promise<void>,
     run: (code: string) => runInContext(code, context),
     splash: () => runInContext("splashWindow", context) as FakeWindow | null,
@@ -338,17 +357,35 @@ describe("desktop startup lifecycle", () => {
     expect(test.events).toContain("local-api-started");
   });
 
+  it("prepares data during CLI installation but waits for PATH before service setup", async () => {
+    const test = setup({ cliDelay: 2_000, delay: 1_000 });
+    const boot = test.start();
+    await vi.advanceTimersByTimeAsync(1_000);
+    expect(test.events).toContain("migration-start");
+    expect(test.events).not.toContain("sync-config");
+    await vi.advanceTimersByTimeAsync(1_000);
+    await boot;
+    expect(test.events.indexOf("cli-ready")).toBeLessThan(test.events.indexOf("sync-config"));
+    expect(test.services.startAgentGateway).toHaveBeenCalledTimes(1);
+  });
+
   it("keeps the startup splash and process alive while runtime startup takes 20 seconds", async () => {
     const test = setup({ delay: 20_000 });
     const boot = test.start();
+    await vi.advanceTimersByTimeAsync(0);
+    const splash = test.splash()!;
+    splash.webContents.emit("did-finish-load");
+    expect(splash.webContents.send).toHaveBeenCalledWith("memmy:startup-progress", "正在准备本地数据…", null);
     await vi.advanceTimersByTimeAsync(15_000);
     expect(test.quit).not.toHaveBeenCalled();
     expect(test.splash()?.isDestroyed()).toBe(false);
-    expect(test.splash()?.urls.at(-1)).toContain(encodeURIComponent("启动时间较长"));
+    expect(splash.urls).toHaveLength(1);
+    expect(splash.webContents.send).toHaveBeenLastCalledWith("memmy:startup-progress", "正在准备本地数据…", 0);
     expect(test.events.some(event => event.startsWith("boot:slow"))).toBe(true);
     await vi.advanceTimersByTimeAsync(5_000);
     await boot;
     expect(test.main()).not.toBeNull();
+    expect(splash.webContents.send).toHaveBeenLastCalledWith("memmy:startup-progress", "正在加载界面…", 0);
     test.main()!.emit("ready-to-show");
     expect(test.splash()).toBeNull();
     expect(test.quit).not.toHaveBeenCalled();
@@ -472,6 +509,45 @@ describe("desktop startup lifecycle", () => {
     test.main()!.emit("ready-to-show");
     await vi.advanceTimersByTimeAsync(40_000);
     expect(test.quit).not.toHaveBeenCalled();
+  });
+
+  it("runs one independent Mac progress window after starting an interactive install", async () => {
+    const test = setup({ platform: "darwin" });
+    await test.run("installMacDmgUpdateInBackground('test.dmg')");
+    expect(test.spawn).toHaveBeenCalledTimes(2);
+    expect(test.spawn.mock.calls[0]![0]).toBe("/bin/zsh");
+    expect(test.waitForMacUpdateHelper).toHaveBeenCalledWith(
+      test.spawn.mock.results[0]!.value, "prepared.json.lock", "update-token"
+    );
+    expect(test.waitForMacUpdateHelper.mock.invocationCallOrder[0]).toBeLessThan(test.spawn.mock.invocationCallOrder[1]!);
+    expect(test.spawn).toHaveBeenNthCalledWith(2, "test-resources/native/MemmyUpdateWindow",
+      ["zh-CN", "prepared.json.lock", "1234"], expect.objectContaining({ detached: true }));
+    expect(test.splash()).toBeNull();
+    expect(test.events).toContain("installer-quit");
+  });
+
+  it("does not show progress or quit when the Mac installer cannot take ownership", async () => {
+    const test = setup({ platform: "darwin" });
+    test.waitForMacUpdateHelper.mockRejectedValueOnce(new Error("handoff timed out"));
+    await expect(test.run("installMacDmgUpdateInBackground('test.dmg')")).rejects.toThrow("handoff timed out");
+    expect(test.spawn).toHaveBeenCalledTimes(1);
+    expect(test.splash()).toBeNull();
+    expect(test.events).not.toContain("installer-quit");
+  });
+
+  it("keeps the Mac installer running when the progress window is unavailable", async () => {
+    const test = setup({ platform: "darwin" });
+    test.spawn.mockImplementationOnce(() => Object.assign(new EventEmitter(), { pid: 1234, unref: vi.fn() }))
+      .mockImplementationOnce(() => { throw new Error("no display"); });
+    await expect(test.run("installMacDmgUpdateInBackground('test.dmg')")).resolves.toMatchObject({ willQuit: true });
+    expect(test.events).toContain("installer-quit");
+  });
+
+  it("does not show a Mac progress window when updating on quit", async () => {
+    const test = setup({ platform: "darwin" });
+    await test.run("installMacDmgUpdateInBackground('test.dmg', { quitCurrentApp: false, openAfterInstall: false })");
+    expect(test.spawn).toHaveBeenCalledTimes(1);
+    expect(test.events).not.toContain("installer-quit");
   });
 
   it("preserves the update splash's separate 60-second timeout", async () => {
