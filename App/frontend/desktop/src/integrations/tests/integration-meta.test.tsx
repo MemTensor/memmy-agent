@@ -45,6 +45,9 @@ describe("integrationMeta", () => {
   it("Discord 渠道使用渠道图标，Discord 集成继续使用 Composio logo", () => {
     const integrationHtml = renderToString(<IntegrationLogoBadge slug="discord" name="Discord" surface="integration" />);
 
+    const channelHtml = renderToString(<IntegrationLogoBadge slug="discord" name="Discord" surface="channel" />);
+    expect(channelHtml).toContain('data-channel="discord"');
+    expect(integrationHtml).not.toContain("data-channel=");
     expect(integrationHtml).toContain("https://logos.composio.dev/api/discord");
     expect(integrationHtml).not.toContain("channel-integration-icon-badge");
   });
@@ -61,11 +64,12 @@ describe("integrationMeta", () => {
     expect(html).not.toContain("generic-integration-icon-badge");
   });
 
-  it("飞书、钉钉和微信渠道使用本地品牌 logo，不走 Composio 也不落到通用兜底", () => {
+  it("飞书、钉钉、企业微信、微信和 Telegram 渠道使用本地品牌 logo，不走 Composio 也不落到通用兜底", () => {
     const cases = [
       renderToString(<IntegrationLogoBadge slug="feishu" name="飞书" surface="channel" />),
       renderToString(<IntegrationLogoBadge slug="dingtalk" name="钉钉" surface="channel" />),
       renderToString(<IntegrationLogoBadge slug="wecom" name="企业微信" surface="channel" />),
+      renderToString(<IntegrationLogoBadge slug="telegram" name="Telegram" surface="channel" />),
       renderToString(<IntegrationLogoBadge slug="wechat" name="微信" surface="channel" />)
     ];
 

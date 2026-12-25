@@ -145,6 +145,10 @@
   width: 32px;
   height: 32px;
 }
+/* Match the visible artwork inside the 32px IM badges, independent of asset padding. */
+.connection-catalog-grid .integration-logo-image[data-channel="discord"] {
+  padding: 6px;
+}
 .connection-catalog-grid .extension-catalog-connection-status {
   display: block;
   margin-top: 2px;

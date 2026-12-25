@@ -3784,7 +3784,7 @@ export function HomePage(props: { hiddenSurface?: boolean } = {}) {
         <AgentThreadToolbar
           key={chatScopeKey}
           title={activeConversationTitleDisplay}
-          titleTrailing={activeImTitleDisplay ? <ImChannelTitleIcon slug={activeImTitleDisplay.slug} name={activeImTitleDisplay.channelName} /> : null}
+          titleLeading={activeImTitleDisplay ? <ImChannelTitleIcon slug={activeImTitleDisplay.slug} name={activeImTitleDisplay.channelName} /> : null}
           messages={state.agent.messages}
           panelOpen={threadPanel.phase === "open"}
           onOpenPanel={threadPanel.open}

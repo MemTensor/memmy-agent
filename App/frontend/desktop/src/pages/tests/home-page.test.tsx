@@ -346,7 +346,7 @@ describe("HomePage", () => {
     expect(source).toContain("topBar={hasConversationShell ? (");
     expect(source).toContain("<AgentThreadToolbar");
     expect(source).toContain("title={activeConversationTitleDisplay}");
-    expect(source).toContain("titleTrailing={activeImTitleDisplay ? <ImChannelTitleIcon");
+    expect(source).toContain("titleLeading={activeImTitleDisplay ? <ImChannelTitleIcon");
     expect(source).not.toContain("selectedDraftProject?.name");
     expect(source).toContain("topBarBorder={hasConversationShell}");
     expect(source).toContain("topBarInset={hasConversationShell ? false : undefined}");

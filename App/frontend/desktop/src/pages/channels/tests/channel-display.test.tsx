@@ -41,16 +41,35 @@ describe("IM channel display", () => {
     expect(html).toContain("integration-logo-image");
   });
 
-  it("aligns IM channel icons to the full text line height", () => {
+  it.each([
+    ["wecom", "企业微信"],
+    ["telegram", "Telegram"]
+  ])("uses a local SVG for %s in task titles and the queue", (slug, name) => {
+    const title = renderToString(<ImChannelTitleIcon slug={slug} name={name} />);
+    const queue = renderToString(<AgentQueueChannelIcon channel={slug} />);
+    for (const html of [title, queue]) {
+      expect(html).toMatch(new RegExp(slug + "[.]svg|data:image/svg[+]xml"));
+      expect(html).not.toContain("logos.composio.dev");
+    }
+  });
+
+  it("centers compact channel marks on the title independently of the text line height", () => {
     const css = readFileSync(new URL("../components/channel-display.css", import.meta.url), "utf8");
     const [iconBlock, conversationIconBlock] = css.split(".agent-conversation-title > .im-channel-title-icon {");
-    expect(iconBlock).toContain("--im-channel-title-icon-size: 18px;");
+    expect(iconBlock).toContain("--im-channel-title-icon-size: 16px;");
     expect(iconBlock).toContain("width: var(--im-channel-title-icon-size);");
     expect(iconBlock).toContain("height: var(--im-channel-title-icon-size);");
-    expect(iconBlock).toContain(":is(.integration-logo-slot, .channel-integration-icon)");
+    expect(iconBlock).toContain(":is(.integration-logo-slot, .channel-integration-icon, .generic-integration-icon)");
     expect(iconBlock).toContain("width: 100%;");
     expect(iconBlock).toContain("height: 100%;");
-    expect(conversationIconBlock).toContain("--im-channel-title-icon-size: var(--codex-leading-base);");
+    expect(iconBlock).toContain("background: transparent;");
+    expect(iconBlock).toMatch(/\.app-frame-task-row__title-row > \.im-channel-title-icon\s*\{\s*margin-top: 1px;/);
+    expect(conversationIconBlock).not.toContain("margin-top:");
+    expect(conversationIconBlock).toContain("--im-channel-title-icon-size: 1em;");
+    expect(conversationIconBlock).toContain("align-self: center;");
+    expect(conversationIconBlock).toContain("margin-right: 6px;");
+    expect(css).toMatch(/@media \(min-resolution: 2dppx\)\s*\{\s*\.agent-conversation-title > \.im-channel-title-icon\s*\{\s*translate: 0 0\.5px;/);
+    expect(iconBlock).toMatch(/\.channel-integration-icon-imessage svg\s*\{\s*width: 75%;\s*height: 75%;/);
   });
 
   it("为共享队列覆盖 14 个固定 IM 渠道及别名", () => {
