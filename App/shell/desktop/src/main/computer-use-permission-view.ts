@@ -10,8 +10,9 @@ button{font:inherit;cursor:pointer}
 button:disabled{cursor:default}
 button:focus-visible,[draggable=true]:focus-visible{outline:2px solid #1685ee;outline-offset:2px}
 .panel{width:100%;padding:12px;display:grid;grid-template-columns:32px minmax(0,1fr) auto;align-items:center;gap:10px;background:#e5e5e5;border:1px solid #bdbdbd;border-radius:17px;box-shadow:inset 0 1px #fff9}
-.arrow{width:32px;height:40px;filter:drop-shadow(0 1px 1px #0005);pointer-events:none}
-.heading{min-width:0;padding:0;border:0;background:transparent;text-align:left;color:#616161;font-size:14px;font-weight:400;line-height:1.5;overflow-wrap:anywhere}
+.grip{width:32px;height:40px;display:grid;place-items:center;-webkit-app-region:drag;user-select:none}
+.grip::before{content:'';width:16px;height:24px;background:radial-gradient(circle,#858585 2px,transparent 2.2px) 0 0/8px 8px}
+.heading{min-width:0;padding:0;border:0;background:transparent;text-align:left;color:#616161;font-size:14px;font-weight:400;line-height:1.5;white-space:pre-line;overflow-wrap:anywhere}
 .heading:hover:not(:disabled){color:#484848}.heading:disabled{cursor:default}
 .close{min-height:32px;padding:5px 10px;border:0;border-radius:7px;background:#dedede;color:#444;font-size:13px;white-space:nowrap}
 .close:hover{background:#d3d3d3}
@@ -29,8 +30,8 @@ button:focus-visible,[draggable=true]:focus-visible{outline:2px solid #1685ee;ou
 .primary:hover{background:#086bd5}.primary:disabled{opacity:.5;cursor:default}
 @media(max-width:420px){.aftercare{grid-column:1/-1;flex-wrap:wrap}.message{flex-basis:100%}}
 </style></head><body><main class="panel" role="dialog" aria-label="Memmy 权限">
-<svg class="arrow" viewBox="0 0 64 80" aria-hidden="true"><path d="M32 4 5 37c-2 3 0 6 4 6h10v27c0 3 2 5 5 5h16c3 0 5-2 5-5V43h10c4 0 6-3 4-6L32 4Z" fill="#0785f5" stroke="#fff" stroke-width="4" stroke-linejoin="round"/></svg>
-<button id="settings" class="heading" title="打开系统设置" disabled>将 Memmy 拖入上方列表，允许辅助功能</button>
+<div class="grip" title="拖动此处移动引导窗"></div>
+<button id="settings" class="heading" title="打开系统设置" disabled>请打开对应的系统权限页面，添加 Memmy。</button>
 <button id="close" class="close" title="关闭" aria-label="关闭">关闭</button>
 <button id="back" class="back" title="返回 Memmy" aria-label="返回 Memmy"><svg viewBox="0 0 21 28" aria-hidden="true"><path d="M15 4 6 14l9 10" fill="none" stroke="currentColor" stroke-width="3.5" stroke-linecap="round" stroke-linejoin="round"/></svg></button>
 <div id="helper-drag" class="tile" draggable="false" tabindex="0" role="button" aria-disabled="true" aria-label="拖动 Memmy 到系统权限列表"><img id="helper-icon" alt="" draggable="false" hidden><strong>Memmy</strong></div>
@@ -45,7 +46,11 @@ const labels={accessibility:'辅助功能',screenRecording:'屏幕录制',inputM
 function render(){if(!state)return;
   const required=state.requiredPermission;
   ready=!state.permissions.failure&&state.permissions[required]==='granted';
-  el('settings').textContent=ready?'Memmy 的权限已就绪，可以继续':'将 Memmy 拖入上方列表，允许'+labels[required];
+  const hint=required==='accessibility'
+    ? '若权限列表中已有 Memmy，请先选中该行，点击「−」移除。\\n将下方图标拖入列表，再打开右侧开关。'
+    : labels[required]+'的旧授权若已失效，请选中并点「−」移除。\\n再拖入下方图标并打开开关。没有「−」时请按系统提示操作。';
+  el('settings').textContent=ready?'Memmy 的权限已就绪，可以继续':
+    state.permissions.failure?'请打开「'+labels[required]+'」检查 Memmy 的权限。':hint;
   el('settings').disabled=state.busy||ready||state.permissions.failure==='helperPauseFailed';
   el('helper-drag').draggable=Boolean(state.canDragHelper&&!ready);
   el('helper-drag').setAttribute('aria-disabled',String(!state.canDragHelper||ready));
