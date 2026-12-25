@@ -33,7 +33,11 @@
 
 </div>
 
-当前发布分支：**v1.2.801**。配合文献综述插件 **0.5.66**，交互卡片文案跟随桌面端界面语言。详见 [更新日志](changelog.md)。
+[最新正式版](https://github.com/MemTensor/memmy-agent/releases/latest) · [更新日志](changelog.md)
+
+在 v1.2.801 分支中，配合文献综述插件 **0.5.66**，交互卡片文案跟随桌面端界面语言。
+
+> **SideDive · Mac 实验版**　用语音或文字让 AI 操作 Mac。[看实录和下载体验包](https://memmy.bot/cn/sidedive/?utm_source=github&utm_medium=referral&utm_campaign=sidedive&utm_content=main_zh) · [实验分支](https://github.com/MemTensor/memmy-agent/blob/sidedive-experimental/README.zh-CN.md)
 
 <a id="what"></a>
 
