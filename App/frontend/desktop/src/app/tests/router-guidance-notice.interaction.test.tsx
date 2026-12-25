@@ -198,6 +198,28 @@ describe.each([
     expect(document.querySelector('[role="dialog"]')).toBeNull();
   });
 
+  it.each([
+    ["finish", "Memmy User", false],
+    ["skip", "alice", false],
+    ["restore", "Memmy User", false],
+    ["restore", "Memmy User", true],
+    ["skip", "小明", true]
+  ] as const)("initializes the nickname on %s with %s (saved: %s)", async (entry, nickname, hasCloudNickname) => {
+    context.state.account.nickname = nickname;
+    context.state.account.hasCloudNickname = hasCloudNickname;
+    writeDeferredGuidanceStep(window.sessionStorage, entry === "restore" ? "nickname" : "product_tour");
+    await renderRouter();
+    if (entry !== "restore") await click(`[data-test-tour-${entry}]`);
+
+    const displayed = container.querySelector("[data-test-nickname-submit]")?.getAttribute("data-nickname");
+    expect(displayed?.trim()).toBeTruthy();
+    if (hasCloudNickname) expect(displayed).toBe(nickname);
+    else expect(displayed).not.toBe(nickname);
+    expect(context.updateProfile).not.toHaveBeenCalled();
+    await click("[data-test-nickname-submit]");
+    expect(context.updateProfile).toHaveBeenCalledWith({ nickname: displayed });
+  });
+
   it("keeps a returning user's existing nickname instead of randomizing it", async () => {
     context.state.account.nickname = "email测试账号";
     writeDeferredGuidanceStep(window.sessionStorage, "product_tour");
