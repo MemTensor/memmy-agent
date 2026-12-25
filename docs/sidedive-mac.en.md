@@ -2,7 +2,7 @@
 
 [Overview](../README.md) · [中文使用说明](sidedive-mac.md) · [Experimental branch](https://github.com/MemTensor/memmy-agent/tree/sidedive-experimental)
 
-[Contribute](sidedive-contributing.md) · [Updates](#updates)
+[Contribute](sidedive-contributing.md) · [Updates](#updates) · [SideDive FAQ](sidedive-faq.md)
 
 ## First launch
 
@@ -24,7 +24,7 @@ Open a blank document and ask, “Type Weekly plan here and stay on this line.�
 
 [Models and costs](../README.md#models-and-costs) lists the four ways to connect. Clicking the third card selects Memmy Cloud. To connect a compatible model, use **Use my own model** below the card.
 
-- **Local Codex**. Install and sign in to Codex separately. After you select this option, Memmy uses the local Codex executable to check sign-in and try a realtime connection with a blank image. The check does not read the desktop or microphone. Signing in alone does not guarantee access to `sd-fast`. Compatibility depends on your installed client and service access. This repository does not redistribute Codex.
+- **Local Codex**. Install and sign in to Codex separately. SideDive uses the local Codex sign-in and quota to connect to OpenAI’s sd-fast service. SideDive performs mouse and keyboard actions on your Mac. The connection check uses a blank image. The check does not read the desktop or microphone. Signing in alone does not guarantee access to `sd-fast`. Compatibility depends on your installed client and service access. This repository does not redistribute Codex.
 - **Qwen Omni**. Click the Qwen Omni card or choose **Use my own model** → **Qwen Omni Realtime**. Supply a realtime model ID such as `qwen3.8-omni-flash-realtime`, the WebSocket endpoint and a key for the same region. This model handles speech directly.
 - **Memmy Cloud**. Sign in to use the configured task model and speech service. The model version and credit usage depend on the service configuration.
 - **OpenAI-compatible model**. Use a Chat Completions endpoint that accepts images and streams responses. Reuse compatible realtime transcription settings or configure them separately. One example for mainland China is `qwen3-asr-flash-realtime` at `wss://dashscope.aliyuncs.com/api-ws/v1/realtime`. Match the endpoint and key to your region. A file-only transcription API cannot accept this live stream.
@@ -57,7 +57,7 @@ Press **⌘ D** to switch between speech and typing. Press **Esc twice** to stop
 | Data | What happens |
 | --- | --- |
 | Screen and instructions | The selected service receives relevant screen images and instructions. Other displays may be visible. |
-| Speech | The remote realtime services used by Local Codex and Omni can receive raw audio. With separate transcription, the speech provider receives audio and the task model sees text and screen images. |
+| Speech | OpenAI sd-fast and Qwen Omni can receive raw audio. With separate transcription, the speech provider receives audio and the task model sees text and screen images. |
 | Conversation and preferences | The development app keeps local text records by account. Memmy memory receives text, summaries or preferences. SideDive recordings, screen images and mouse paths are excluded from this memory input. Processing and retrieval can use remote models. Relevant excerpts can be included in the current task. |
 | Custom keys | The source launcher encrypts settings with a key in the development profile. Treat the entire profile as sensitive. Packaged builds use Electron's OS-backed storage. |
 

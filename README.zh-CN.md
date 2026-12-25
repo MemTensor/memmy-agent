@@ -1,40 +1,46 @@
 <p align="center"><img src="docs/media/sidedive/sidedive-zh.png" width="1120" alt="SideDive · Memmy 2.0 实验版 · macOS 14 及以上"></p>
 
-<p align="center"><strong>简体中文</strong> · <a href="README.md">English</a> · <a href="#start">快速开始</a> · <a href="docs/sidedive-mac.md">开发指南</a> · <a href="#参与贡献">参与贡献</a> · <a href="https://x.com/MemTensor">X</a></p>
+<p align="center"><strong>简体中文</strong> · <a href="README.md">English</a> · <a href="https://memmy.bot/cn/sidedive/?utm_source=github&amp;utm_medium=referral&amp;utm_campaign=sidedive&amp;utm_content=experimental_zh">SideDive 官网</a> · <a href="docs/sidedive-faq.zh-CN.md">常见问题</a> · <a href="#start">快速开始</a> · <a href="docs/sidedive-mac.md">开发指南</a> · <a href="#参与贡献">参与贡献</a> · <a href="https://x.com/MemTensor">X</a></p>
 
-**SideDive 是 Memmy 的一项开源实验。你可以用语音或文字，让 AI 帮你操作 Mac。**
+# 认识 SideDive
 
-第一次用 ChatGPT 的 Sky Dive 时，最让我们惊艳的是它能跟上人说话的节奏。你看着屏幕告诉它想做什么，它就开始操作。中途改了主意，随时可以打断它。它知道刚才做到了哪一步，能按你的新要求接着做。
+SideDive 是 Memmy 的一项开源实验。用语音或文字告诉它你想做什么，它可以在屏幕上圈出位置，教你下一步怎么做，也可以直接帮你操作 Mac。
 
-我们做 SideDive，是希望你用自己熟悉的模型，也能这样和 AI 一起工作。
+第一次用 ChatGPT 的 [Skydive](https://openai.com/zh-Hans-CN/index/meet-skydive/) 时，最让我们惊艳的是它能跟上人说话的节奏。你看着屏幕告诉它想做什么，它就开始操作。中途改了主意，随时可以打断它。它知道刚才做到了哪一步，能按你的新要求接着做。
+
+我们做 SideDive，是希望你用自己熟悉的模型，也能这样和 AI 一起工作。你可以选择[OpenAI sd-fast、千问 Omni、Memmy 云服务或自定义模型](#models)。
 
 <p align="center">
   <a href="https://memos-file.oss-cn-shanghai.aliyuncs.com/memmy/sidedive-experimental/Memmy-SideDive-2.0.0-Experimental.dmg"><img width="212" alt="下载 Mac 体验包" src="docs/media/sidedive/mac-zh.png"></a><br>
-  <strong>Memmy 2.0.0</strong> · Apple 芯片 · macOS 14 及以上 · 邮箱登录<br>
+  <strong>Memmy 2.0.0 实验版</strong> · Apple 芯片 · macOS 14 及以上 · 邮箱登录<br>
   <a href="docs/sidedive-mac.md#校验安装包">校验安装包</a> · <a href="https://raw.githubusercontent.com/MemTensor/memmy-agent/sidedive-experimental/docs/media/sidedive/Memmy-SideDive-2.0.0-Notices.zip">软件与第三方声明（ZIP）</a>
 </p>
 
 已安装 Memmy？请先退出并备份原应用和数据。体验包会替换同名应用并沿用本机数据。
 
-## <img src="docs/media/sidedive/chapter-demo.svg" width="30" align="absmiddle" alt=""> 操作演示
+<a name="demos"></a>
 
-以下是 SideDive 接入不同模型服务后的实际操作录屏。**操作过程无剪辑、无加速。**
+## <img src="docs/media/sidedive/chapter-demo.svg" width="30" align="absmiddle" alt=""> SideDive 接入不同模型的表现
+
+SideDive 分别接入 OpenAI sd-fast、千问 Omni 和 DeepSeek 1214。打开[三段实录](docs/sidedive-demos.md)，看看它如何定位目标、输入文字，再根据画面变化继续操作。
 
 <table>
   <tr>
-    <td width="33%" align="center"><a href="docs/sidedive-demos/codex.md"><img src="docs/media/sidedive/codex-zh.png" alt="播放 Codex 演示" width="100%"><br>Codex</a></td>
-    <td width="33%" align="center"><a href="docs/sidedive-demos/omni.md"><img src="docs/media/sidedive/omni-zh.png" alt="播放 千问 Omni 演示" width="100%"><br>千问 Omni</a></td>
-    <td width="33%" align="center"><a href="docs/sidedive-demos/memmy-cloud.md"><img src="docs/media/sidedive/memmy-cloud-zh.png" alt="播放 Memmy 云服务 演示" width="100%"><br>Memmy 云服务</a></td>
+    <td width="33%" align="center"><a href="docs/sidedive-demos/codex.md"><img src="docs/media/sidedive/codex-zh.png" alt="SideDive × OpenAI sd-fast" width="100%"><br>选择并调整布局</a></td>
+    <td width="33%" align="center"><a href="docs/sidedive-demos/omni.md"><img src="docs/media/sidedive/omni-zh.png" alt="SideDive × 千问 Omni" width="100%"><br>定位并填写文本框</a></td>
+    <td width="33%" align="center"><a href="docs/sidedive-demos/memmy-cloud.md"><img src="docs/media/sidedive/memmy-cloud-zh.png" alt="SideDive × DeepSeek 1214" width="100%"><br>改写并调整格式</a></td>
   </tr>
 </table>
+
+三段实录保留了实际操作和等待时间。每段任务不同，时长不能直接用来比较模型速度。
 
 ## <img src="docs/media/sidedive/chapter-why.svg" width="30" align="absmiddle" alt=""> 为什么开源 SideDive
 
 并非每个人都能使用或愿意使用 OpenAI 的服务。除了所在地区和使用成本，大家也会考虑数据安全，尤其是工作中的语音和屏幕画面可以交给谁处理。
 
-**我们相信，随着模型不断进步，用其他模型操作电脑的体验也会逐渐接近甚至超过今天的 Sky Dive。**
+**我们相信，随着模型不断进步，用其他模型操作电脑的体验也会逐渐接近甚至超过今天的 Skydive。**
 
-开发 SideDive 时，我们接入了 Codex 的实时服务，以 Sky Dive 为参照，重点评估指令响应速度、目标定位精度和连续操作的稳定性。
+开发 SideDive 时，我们接入了 OpenAI 的 sd-fast 实时服务，以 Skydive 为参照，重点评估指令响应速度、目标定位精度和连续操作的稳定性。
 
 我们把这套工具开源，希望和大家一起接入更多模型。开发者可以直接复用屏幕采集、窗口定位和键鼠控制等功能。大家对这些功能的改进，能让不同的模型受益。随着模型理解指令和辨认屏幕内容的能力提升，同一套工具也能帮你完成更复杂的操作。
 
@@ -42,13 +48,13 @@
 
 ## <img src="docs/media/sidedive/chapter-models.svg" width="30" align="absmiddle" alt=""> 模型接入与体验建议
 
-**如果你能使用 Codex 的实时服务，我们建议先选「本机 Codex」体验 SideDive。**
+**如果你的 Codex 账号能使用 OpenAI 的 sd-fast 实时服务，我们建议先选「本机 Codex」体验 SideDive。**
 
-SideDive 的四种接入方式分为两种模式。使用 Codex 或千问 Omni 时，实时模型可以直接接收语音和画面。使用 Memmy 云服务或自定义模型时，语音识别服务负责实时转写，视觉模型结合转写文字和屏幕画面判断下一步操作。
+SideDive 的四种接入方式分为两种模式。使用 OpenAI sd-fast 或千问 Omni 时，实时模型可以直接接收语音和画面。使用 Memmy 云服务或自定义模型时，语音识别服务负责实时转写，视觉模型结合转写文字和屏幕画面判断下一步操作。
 
 ### 模式一　实时多模态模型
 
-选择 **本机 Codex** 时，SideDive 沿用你在这台 Mac 上登录的 Codex 账号和额度。实时模型运行在 OpenAI 的服务器上，负责理解你的语音和屏幕画面。SideDive 根据模型返回的指令，在你的 Mac 上执行点击、拖动和输入等操作。
+**OpenAI sd-fast**　选择「本机 Codex」时，SideDive 通过本机 Codex 获取登录授权，使用你的账号额度连接 OpenAI 的实时服务。实时模型运行在 OpenAI 的服务器上，负责理解你的语音和屏幕画面。SideDive 根据模型返回的指令，在你的 Mac 上执行点击、拖动和输入等操作。
 
 **千问 Omni** 是阿里云百炼提供的实时模型。我们选择 [Qwen3.8-Omni-Flash-Realtime](https://help.aliyun.com/zh/model-studio/qwen3-8-omni-flash-realtime)，看重的是它能在同一次会话中持续接收语音和画面，支持语音打断，还能调用工具。你在操作中途改了主意，模型可以结合新的要求和最新画面，调整下一步操作。
 
@@ -58,11 +64,13 @@ SideDive 的四种接入方式分为两种模式。使用 Codex 或千问 Omni �
 
 如果你或团队已经开通了模型服务，可以选择 **自定义模型**，分别指定语音识别服务和视觉模型。设置里的「OpenAI 兼容协议」指的是接口格式，其他服务商也可以提供这种接口。
 
+上面的第三段实录通过 Memmy 云服务接入 DeepSeek 1214。这里的模型名称对应本次录屏，云服务实际使用的模型可能随配置调整。
+
 ### 接入方式与费用
 
 | 接入方式 | 如何连接 | 用量与费用 |
 | --- | --- | --- |
-| 本机 Codex | 在 Mac 上安装并登录 Codex，选择「使用本机 Codex 额度」检测账号能否建立 `sd-fast` 实时连接 | 使用 Codex 账号额度，连接检测也可能消耗额度 |
+| OpenAI sd-fast | 在 Mac 上安装并登录 Codex，选择「使用本机 Codex 额度」检测账号能否建立 `sd-fast` 实时连接 | 使用 Codex 账号额度，连接检测也可能消耗额度 |
 | 千问 Omni | 选择「使用自定义模型」中的「千问 Omni 实时协议」，填写模型 ID、服务地址和对应地域的 API 密钥 | 按服务商的规则计费 |
 | Memmy 云服务 | 选择「使用 Memmy 云服务」，登录有可用积分的 Memmy 账号 | 消耗 Memmy 积分 |
 | 自定义模型 | 在「使用自定义模型」中选择「OpenAI 兼容协议」，配置支持图片输入和流式回复的模型，再配置或复用实时语音识别服务 | 模型和语音识别服务分别结算 |
@@ -110,7 +118,9 @@ node scripts/internal/mac/side-dive-local.mjs --build
 
 首次构建完成后，Memmy 会自动启动。以后可以直接双击项目目录中的 **启动 Memmy SideDive.command**。
 
-[首次启动](docs/sidedive-mac.md#第一次启动) · [授权和停止](docs/sidedive-mac.md#授权和停止) · [常见问题](docs/sidedive-mac.md#常见问题)
+[首次启动](docs/sidedive-mac.md#第一次启动) · [授权和停止](docs/sidedive-mac.md#授权和停止) · [故障排查](docs/sidedive-mac.md#常见问题)
+
+<a name="how-it-works"></a>
 
 ## <img src="docs/media/sidedive/chapter-architecture.svg" width="30" align="absmiddle" alt=""> SideDive 的实现
 
