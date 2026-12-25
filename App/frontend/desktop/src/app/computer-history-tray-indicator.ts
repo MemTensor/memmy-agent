@@ -31,14 +31,17 @@ export function useComputerHistoryTrayIndicator(client: MemmyAgentClient | null)
     if (window.memmy?.platform !== "darwin" || !window.memmy.setComputerHistoryTrayIndicator) return;
     let active = true;
     let revision = 0;
+    let inFlight = false;
     const publish = async () => {
       if (!active) return;
       const request = ++revision;
       const enabled = readComputerHistoryTrayIndicator();
       if (!enabled || !client) {
+        inFlight = false;
         window.memmy?.setComputerHistoryTrayIndicator?.({ enabled, recording: false });
         return;
       }
+      inFlight = true;
       try {
         const status = await client.getComputerHistoryObservationStatus();
         if (active && request === revision && readComputerHistoryTrayIndicator()) window.memmy?.setComputerHistoryTrayIndicator?.({
@@ -50,10 +53,15 @@ export function useComputerHistoryTrayIndicator(client: MemmyAgentClient | null)
         if (active && request === revision) window.memmy?.setComputerHistoryTrayIndicator?.({
           enabled: readComputerHistoryTrayIndicator(), recording: false,
         });
+      } finally {
+        if (request === revision) inFlight = false;
       }
     };
     void publish();
-    const timer = window.setInterval(() => void publish(), 10_000);
+    // Only explicit changes should supersede a pending status request.
+    const timer = window.setInterval(() => {
+      if (!inFlight) void publish();
+    }, 10_000);
     window.addEventListener(CHANGE_EVENT, publish);
     return () => {
       active = false;

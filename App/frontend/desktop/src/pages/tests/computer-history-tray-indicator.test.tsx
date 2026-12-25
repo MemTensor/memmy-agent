@@ -28,6 +28,7 @@ describe("Computer History menu bar indicator", () => {
     act(() => root.unmount());
     container.remove();
     Reflect.deleteProperty(window, "memmy");
+    vi.useRealTimers();
   });
 
   it("shows a running recording and immediately hides it when opted out", async () => {
@@ -52,6 +53,22 @@ describe("Computer History menu bar indicator", () => {
     await act(async () => root.render(<Indicator client={client} />));
     expect(window.localStorage.getItem("memmy.computerHistory.trayIndicatorEnabled")).toBeNull();
     expect(publish).toHaveBeenLastCalledWith({ enabled: true, recording: false });
+  });
+
+  it("lets a slow status request finish across polling ticks and resumes polling afterwards", async () => {
+    vi.useFakeTimers();
+    const publish = vi.fn();
+    window.memmy = { platform: "darwin", setComputerHistoryTrayIndicator: publish } as unknown as NonNullable<Window["memmy"]>;
+    const getStatus = vi.fn().mockResolvedValueOnce({ state: "running" })
+      .mockImplementation(() => new Promise(resolve => window.setTimeout(() => resolve({ state: "stopped" }), 11_000)));
+    const client = { getComputerHistoryObservationStatus: getStatus } as unknown as MemmyAgentClient;
+    await act(async () => root.render(<Indicator client={client} />));
+    expect(publish).toHaveBeenLastCalledWith({ enabled: true, recording: true });
+    await act(async () => vi.advanceTimersByTimeAsync(21_000));
+    expect(publish).toHaveBeenLastCalledWith({ enabled: true, recording: false });
+    expect(getStatus).toHaveBeenCalledTimes(2);
+    await act(async () => vi.advanceTimersByTimeAsync(10_000));
+    expect(getStatus).toHaveBeenCalledTimes(3);
   });
 
   it("ignores an old running result after stop and applies the saved choice on restart", async () => {

@@ -1585,7 +1585,53 @@ describe("ComputerHistorySubPage", () => {
     expect(document.querySelector('[role="dialog"]')).toBeNull();
   });
 
-  it("ignores a late entry check when recording has stopped", async () => {
+  it.each(["pin", "delete", "clear"])("keeps the entry permission check when editing history (%s)", async (action) => {
+    const pending = deferred<boolean>();
+    const getFullDiskAccessStatus = vi.fn().mockReturnValue(pending.promise);
+    window.memmy = { platform: "darwin", getFullDiskAccessStatus } as unknown as NonNullable<Window["memmy"]>;
+    const client = await renderWith(snapshot({
+      observation: { ...snapshot().observation, state: "running" },
+      wechat: { enabled: true, connection: "connected", phase: null, error: null },
+    }));
+    const click = (label: string) => act(async () =>
+      container.querySelector<HTMLButtonElement>(`[aria-label="${label} My recording"]`)!.click());
+    if (action === "pin") {
+      await click("保留");
+      expect(client.pinComputerHistory).toHaveBeenCalledOnce();
+    } else if (action === "delete") {
+      await click("删除");
+      await click("确认删除");
+      expect(client.deleteComputerHistory).toHaveBeenCalledOnce();
+    } else {
+      await act(async () => [...container.querySelectorAll("button")].find((button) => button.textContent?.includes("清除历史"))!.click());
+      await act(async () => [...container.querySelectorAll<HTMLButtonElement>('[role="menuitem"]')].find((button) => button.textContent === "清除全部")!.click());
+      await act(async () => dialogButton("清除")!.click());
+      expect(client.clearComputerHistories).toHaveBeenCalledWith("all");
+    }
+    await act(async () => pending.resolve(false));
+    expect(getFullDiskAccessStatus).toHaveBeenCalledOnce();
+    expect(dialogButton("打开 Memmy 的完全磁盘访问")).toBeDefined();
+  });
+
+  it.each(["record", "wechat"])("cancels a pending entry check as soon as %s is turned off", async (name) => {
+    const pending = deferred<boolean>();
+    const stopping = deferred<ComputerHistorySnapshot>();
+    const getFullDiskAccessStatus = vi.fn().mockReturnValue(pending.promise);
+    window.memmy = { platform: "darwin", getFullDiskAccessStatus } as unknown as NonNullable<Window["memmy"]>;
+    const stop = vi.fn().mockReturnValue(stopping.promise);
+    await renderWith(snapshot({
+      observation: { ...snapshot().observation, state: "running" },
+      wechat: { enabled: true, connection: "connected", phase: null, error: null },
+    }), { stopComputerHistoryObservation: stop, setComputerHistoryWeChatAccess: stop });
+    expect(getFullDiskAccessStatus).toHaveBeenCalledOnce();
+    await act(async () => container.querySelector<HTMLButtonElement>(`[aria-labelledby="computer-history-${name}-label"]`)!.click());
+    expect(stop).toHaveBeenCalledOnce();
+    await act(async () => pending.resolve(false));
+    await act(async () => stopping.resolve(snapshot()));
+    expect(document.querySelector('[role="dialog"]')).toBeNull();
+  });
+
+  it.each(["poll", "pin"])("ignores a late entry check when %s reports recording has stopped", async (source) => {
     vi.useFakeTimers();
     const pending = deferred<boolean>();
     const getFullDiskAccessStatus = vi.fn().mockReturnValue(pending.promise);
@@ -1594,8 +1640,14 @@ describe("ComputerHistorySubPage", () => {
     const client = await renderWith(snapshot({ observation: { ...snapshot().observation, state: "running" }, wechat }));
     await act(async () => vi.advanceTimersByTimeAsync(3000));
     expect(getFullDiskAccessStatus).toHaveBeenCalledOnce();
-    vi.mocked(client.getComputerHistory).mockResolvedValue(snapshot({ wechat }));
-    await act(async () => vi.advanceTimersByTimeAsync(1500));
+    if (source === "poll") {
+      vi.mocked(client.getComputerHistory).mockResolvedValue(snapshot({ wechat }));
+      await act(async () => vi.advanceTimersByTimeAsync(1500));
+    } else {
+      vi.mocked(client.pinComputerHistory).mockResolvedValue(snapshot({ wechat }));
+      await act(async () => container.querySelector<HTMLButtonElement>('[aria-label="保留 My recording"]')!.click());
+      expect(client.pinComputerHistory).toHaveBeenCalledOnce();
+    }
     await act(async () => pending.resolve(false));
     expect(document.querySelector('[role="dialog"]')).toBeNull();
   });
