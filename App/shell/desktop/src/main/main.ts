@@ -4,6 +4,7 @@ import { createMacDmgUpdateInstallScript, createMacDmgUpdateStageScript, type Ma
 import {
   beginMacUpdateSession, consumeMacUpdateWarning, macUpdateFailed, requestMacUpdateReopen, waitForMacUpdateHelper
 } from "./mac-update-session.js";
+import { beginWindowsUpdateSession, type UpdateWindowSession } from "./update-window-session.js";
 import { createDesktopScreenCapture } from './desktop-screen-capture.js';
 import { compareVersionSegments, parseUpdatePackageVersion } from './version-compare.js';
 import { captureMemmyScreen, computerUseApp, memmyPermissionSnapshot, resolveComputerUseBinary, runHelperCommand } from './memmy-screen-permission.js';
@@ -336,7 +337,7 @@ let memoryServiceRestart: Promise<DesktopMemoryServiceRestartResult> | null = nu
 let packagedRendererServer: PackagedRendererStaticServer | null = null;
 let packagedRendererBaseUrl: string | null = null;
 let windowsDataLayout: WindowsDataLayout | null = null;
-let macUpdateSession: Awaited<ReturnType<typeof beginMacUpdateSession>> = null;
+let updateWindowSession: UpdateWindowSession | null = null;
 const rendererReadyWebContentsIds = new Set<number>();
 const rendererReadyWaiters = new Map<number, (verified: boolean) => void>();
 const rendererRecoveries = new Map<number, ReturnType<typeof attachRendererRecovery>>();
@@ -538,7 +539,7 @@ async function boot(): Promise<void> {
 
     if (isQuitting) return;
     bootStage = "cli";
-    showSplashWindow(); // Only show the splash on a normal boot (the update-handoff exit branch already returned above)
+    showSplashWindow();
     registerIpcHandlers();
     // CLI setup and the renderer server are independent. Finish PATH setup
     // before any local service that runs user tools starts.
@@ -1715,8 +1716,8 @@ function registerIpcHandlers(): void {
   ipcMain.on("memmy:renderer-ready", (event) => {
     const senderId = event.sender.id;
     rendererReadyWebContentsIds.add(senderId);
-    if (macUpdateSession && mainWindow && !mainWindow.isDestroyed() && event.sender === mainWindow.webContents) {
-      confirmMacUpdateWindow(mainWindow);
+    if (updateWindowSession && mainWindow && !mainWindow.isDestroyed() && event.sender === mainWindow.webContents) {
+      confirmUpdateWindow(mainWindow);
     }
     rendererReadyWaiters.get(senderId)?.(true);
     rendererRecoveries.get(senderId)?.markReady();
@@ -2322,29 +2323,26 @@ async function installPreparedRequiredUpdateBeforeBoot(): Promise<boolean> {
     return false;
   }
   if (process.platform === "win32") {
-    return waitForWindowsPreparedRequiredUpdateBeforeBoot();
+    if (await waitForWindowsPreparedRequiredUpdateBeforeBoot()) return true;
+    updateWindowSession = await beginWindowsUpdateSession(process.env.LOCALAPPDATA, resolveDesktopAppVersion());
+    return false;
   }
 
   const marker = resolvePreparedRequiredUpdatePath();
   const lock = resolvePreparedRequiredUpdateLockPath();
   // Handle the replacement before reading the old prepared marker or starting migrations.
-  macUpdateSession = await beginMacUpdateSession(process.argv, lock, resolveDesktopAppVersion());
-  if (macUpdateSession) return false;
-  if (await requestMacUpdateReopen(lock)) {
+  updateWindowSession = await beginMacUpdateSession(process.argv, lock, resolveDesktopAppVersion());
+  if (updateWindowSession) return false;
+  const installerPid = await requestMacUpdateReopen(lock);
+  if (installerPid) {
     // A user relaunched during a silent install. The existing helper owns the reopen.
-    showUpdateInstallSplashWindow();
+    showUpdateInstallSplashWindow(undefined, installerPid);
     await writePackagedStartupLog("boot:mac-update-reopen-requested");
     app.exit(0);
     return true;
   }
   if (await consumeMacUpdateWarning(marker)) {
-    const chinese = resolveDefaultDesktopDisplayLanguage() === "zh-CN";
-    void dialog.showMessageBox({
-      type: "warning",
-      message: chinese ? "上次 Memmy 静默更新未完成" : "The last Memmy background update did not finish",
-      detail: chinese ? "请在设置中检查更新。若问题持续，请联系支持并提供 mac-update-install.log。"
-        : "Check for updates in Settings. If this continues, contact support with mac-update-install.log."
-    }).catch(error => console.warn("Mac update warning failed:", error));
+    showDeferredMacUpdateFailure();
   }
 
   try {
@@ -2423,9 +2421,7 @@ async function waitForWindowsPreparedRequiredUpdateBeforeBoot(): Promise<boolean
       await writePackagedStartupLog("boot:prepared-required-update waiting-for-lock win32");
       if (!fromLogin && (fromShortcut || existsSync(resolveWindowsUpdatePromptMarkerPath()))) {
         // The lock may have appeared after the launcher's fast path check.
-        if (fromShortcut) {
-          await rename(join(lockPath, "reopen-on-click"), join(lockPath, "reopen-requested")).catch(() => undefined);
-        }
+        await rename(join(lockPath, "reopen-on-click"), join(lockPath, "reopen-requested")).catch(() => undefined);
         await showWindowsUpdateInProgressMessage(existsSync(join(lockPath, "reopen-requested")));
       }
       app.exit(0);
@@ -2459,7 +2455,7 @@ async function waitForWindowsPreparedRequiredUpdateBeforeBoot(): Promise<boolean
       showUpdatePrompt
     });
     if (showUpdatePrompt && await waitForPreparedRequiredUpdateLockStart()) {
-      await showWindowsUpdateInProgressMessage(true);
+      await showWindowsUpdateInProgressMessage(true, preparedUpdate.latestVersion);
     }
     return Boolean(installResult.willQuit);
   } catch (error) {
@@ -2511,12 +2507,13 @@ async function showWindowsUpdateRetryMessage(): Promise<void> {
 }
 
 /**
- * Native prompt shown while the Windows update lock exists.
+ * A shortcut click during a silent installation obtains the target version
+ * from the installer's reopen offer.
  *
  * @param reopening Whether this install will reopen Memmy on success.
  * @returns True when the auto-dismissable prompt has been started successfully.
  */
-async function showWindowsUpdateInProgressMessage(reopening = false): Promise<boolean> {
+async function showWindowsUpdateInProgressMessage(reopening = false, targetVersion?: string): Promise<boolean> {
   if (process.platform !== "win32") {
     return false;
   }
@@ -2529,7 +2526,7 @@ async function showWindowsUpdateInProgressMessage(reopening = false): Promise<bo
 
   try {
     const languagePath = await ensureWindowsUpdatePromptLanguageFile();
-    return await startWindowsUpdatePromptProcess(powerShellPath, promptScriptPath, languagePath, reopening);
+    return await startWindowsUpdatePromptProcess(powerShellPath, promptScriptPath, languagePath, reopening, targetVersion);
   } catch (error) {
     // The installer still owns the update if the progress prompt cannot be shown.
     await writePackagedStartupLog(`windows-update-prompt-failed:${String(error)}`);
@@ -2546,7 +2543,7 @@ async function showWindowsUpdateInProgressMessage(reopening = false): Promise<bo
  * @param reopening Whether the prompt should announce automatic reopening.
  * @returns True when the script starts successfully or exits quickly with a normal code.
  */
-async function startWindowsUpdatePromptProcess(powerShellPath: string, promptScriptPath: string, languagePath: string, reopening: boolean): Promise<boolean> {
+async function startWindowsUpdatePromptProcess(powerShellPath: string, promptScriptPath: string, languagePath: string, reopening: boolean, targetVersion?: string): Promise<boolean> {
   return new Promise((resolvePromise) => {
     const promptProcess = spawn(powerShellPath, [
       "-STA",
@@ -2564,7 +2561,8 @@ async function startWindowsUpdatePromptProcess(powerShellPath: string, promptScr
       "-AppExe",
       process.execPath,
       "-LanguagePath",
-      languagePath
+      languagePath,
+      ...(reopening && targetVersion ? ["-TargetVersion", targetVersion] : [])
     ], {
       detached: true,
       stdio: "ignore",
@@ -2791,7 +2789,7 @@ async function installPreparedRequiredUpdateOnQuit(): Promise<void> {
     const preparedUpdate = await readPreparedRequiredUpdate();
     if (!preparedUpdate || (process.platform === "win32" && preparedUpdate.manualRetryOnly)) return;
     if (process.platform === "darwin"
-        && (macUpdateSession || await macUpdateFailed(resolvePreparedRequiredUpdatePath(), preparedUpdate.filePath))) {
+        && (updateWindowSession || await macUpdateFailed(resolvePreparedRequiredUpdatePath(), preparedUpdate.filePath))) {
       return;
     }
 
@@ -3455,7 +3453,7 @@ async function removeFileIfExists(filePath: string): Promise<void> {
 async function openUpdateInstaller(filePath: string): Promise<DesktopUpdateInstallResult> {
   if (localTestProfile) throw new Error('Updates are disabled in the isolated test profile');
   const safeFilePath = resolveDownloadedUpdatePath(filePath);
-  await validateWindowsDownloadedUpdate(safeFilePath);
+  const windowsUpdate = await validateWindowsDownloadedUpdate(safeFilePath);
   if (shouldInstallMacDmgUpdateInBackground(safeFilePath)) {
     const result = await installMacDmgUpdateInBackground(safeFilePath);
     if (!result.background) {
@@ -3469,7 +3467,8 @@ async function openUpdateInstaller(filePath: string): Promise<DesktopUpdateInsta
     // The Windows helper has acknowledged ownership of this install's lock.
     // Prompt failures must not change a successful installer handoff.
     if (result.background) {
-      void showWindowsUpdateInProgressMessage(true).catch(error => console.warn("Windows update progress unavailable:", error));
+      void showWindowsUpdateInProgressMessage(true, windowsUpdate?.version)
+        .catch(error => console.warn("Windows update progress unavailable:", error));
     } else {
       await clearPreparedRequiredUpdate().catch(() => undefined);
     }
@@ -3854,6 +3853,7 @@ function createWindowsUpdateInstallScript(verification: WindowsUpdateVerificatio
 
 $ErrorActionPreference = 'Continue'
 $installExit = 0
+$handoffAccepted = $false
 $lockPath = ''
 $lockAcquired = $false
 $promptMarkerPath = ''
@@ -3906,7 +3906,7 @@ try {
     $reopenOffer = Join-Path $lockPath 'reopen-on-click'
     $reopenRequest = Join-Path $lockPath 'reopen-requested'
     try {
-      $owner = @{ pid = $PID; started = (Get-Process -Id $PID).StartTime.ToUniversalTime().ToString('o') }
+      $owner = @{ pid = $PID; started = (Get-Process -Id $PID).StartTime.ToUniversalTime().ToString('o'); targetVersion = $MemmyVerifiedUpdateVersion }
       [IO.File]::WriteAllText($reopenOffer, ($owner | ConvertTo-Json -Compress))
     } catch {
       Write-MemmyUpdateLog ('shortcut reopen unavailable: ' + $_.Exception.Message)
@@ -3927,6 +3927,7 @@ try {
     Start-Sleep -Milliseconds 100
   }
   if (-not [System.IO.File]::Exists($acceptedPath)) { throw 'Memmy did not confirm this update handoff' }
+  $handoffAccepted = $true
   [System.IO.File]::Delete($acceptedPath)
 
   $appDir = Split-Path -Parent $AppExe
@@ -4041,6 +4042,14 @@ try {
     if (Test-Path -LiteralPath $reopenRequest -PathType Leaf) {
       $OpenAfterInstall = '1'
       Remove-Item -LiteralPath $reopenRequest -Force -ErrorAction SilentlyContinue
+    }
+    # NSIS returns 1602 when it hands the install to the compatibility relay.
+    # Only that relay knows the final result. A silent install has no listener.
+    if ($handoffAccepted -and $installExit -notin @(0, 1602)) {
+      try {
+        $signal = [Threading.EventWaitHandle]::OpenExisting('Local\\MemmyUpdateFailed')
+        try { [void]$signal.Set() } finally { $signal.Dispose() }
+      } catch { }
     }
     Remove-Item -LiteralPath $lockPath -Force -ErrorAction SilentlyContinue
   }
@@ -4471,11 +4480,34 @@ function showSplashWindow(): void {
   }, language);
 }
 
+// A silent install must not bring a window to the front until the next launch.
+function showDeferredMacUpdateFailure(): void {
+  const language = resolveCurrentStartupSplashLanguage();
+  const fallback = () => {
+    const chinese = language === "zh-CN";
+    void dialog.showMessageBox({
+      type: "warning",
+      message: chinese ? "上次 Memmy 静默更新未完成" : "The last Memmy background update did not finish",
+      detail: chinese ? "请在设置中检查更新。若问题持续，请联系支持并提供 mac-update-install.log。"
+        : "Check for updates in Settings. If this continues, contact support with mac-update-install.log."
+    }).catch(error => console.warn("Mac update warning failed:", error));
+  };
+  try {
+    const executable = join(process.resourcesPath, "native", "MemmyUpdateWindow");
+    if (!existsSync(executable)) return fallback();
+    const observer = spawn(executable, [language, "--failed"], { detached: true, stdio: "ignore", cwd: "/" });
+    observer.once("error", fallback);
+    observer.unref();
+  } catch {
+    fallback();
+  }
+}
+
 function showUpdateInstallSplashWindow(version?: string, installerPid?: number): void {
   try {
     const language = resolveCurrentStartupSplashLanguage();
     // A window owned by Electron disappears when the updater asks the old app to quit.
-    // The standalone observer has no installer privileges and never changes the lock.
+    // The standalone observer can acknowledge a warning, but never owns the installation.
     if (process.platform === "darwin" && app.isPackaged) {
       const directory = join(process.resourcesPath, "native");
       const executable = join(directory, "MemmyUpdateWindow");
@@ -4536,8 +4568,9 @@ function showSplashHtml(html: string, width: number, height: number, timeoutMs: 
         refreshStartupSplash = () => {
           if (splash.isDestroyed() || isQuitting) return;
           try {
-            splash.webContents.send("memmy:startup-progress", startupHint(startupLanguage, bootStage),
-              Date.now() - bootStartedAt >= STARTUP_SLOW_MS ? bootStartedAt : null);
+            const slow = Date.now() - bootStartedAt >= STARTUP_SLOW_MS;
+            splash.webContents.send("memmy:startup-progress", startupHint(startupLanguage, slow ? "slow" : bootStage), slow);
+            if (slow) refreshStartupSplash = null;
           } catch (error) {
             console.warn("Startup progress unavailable:", error);
           }
@@ -4552,10 +4585,17 @@ function showSplashHtml(html: string, width: number, height: number, timeoutMs: 
         app.quit();
       });
     }
-    splash.once("ready-to-show", () => {
-      if (!splash.isDestroyed() && !isQuitting) {
-        splash.show();
+    splash.once("ready-to-show", async () => {
+      // Keep the new splash hidden until the installer has taken its window off screen.
+      if (startupLanguage && updateWindowSession?.handoffToSplash) {
+        try {
+          if (!await updateWindowSession.handoffToSplash()) return;
+        } catch (error) {
+          console.warn("Update window handoff unavailable:", error);
+          return;
+        }
       }
+      if (splashWindow === splash && !splash.isDestroyed() && !isQuitting) splash.show();
     });
     void splash.loadURL(`data:text/html;charset=utf-8,${encodeURIComponent(html)}`)
       .catch((error: unknown) => console.warn("splash window load failed:", error));
@@ -4592,7 +4632,8 @@ function closeSplashWindow(reason = "requested"): void {
 
 function watchStartupRenderer(targetWindow: BrowserWindow | null): void {
   const splash = splashWindow;
-  if (!splash || splash.isDestroyed() || !targetWindow || targetWindow.isDestroyed()) return;
+  if ((!splash || splash.isDestroyed()) && !updateWindowSession?.handoffToSplash) return;
+  if (!targetWindow || targetWindow.isDestroyed()) return;
   const fail = (error: Error) => {
     if (splashWindow !== splash || isQuitting) return;
     startupRendererCleanup?.();
@@ -4606,10 +4647,12 @@ function watchStartupRenderer(targetWindow: BrowserWindow | null): void {
     if (targetWindow.isDestroyed()) return;
     fail(new Error(`Startup renderer exited: ${details.reason} (${details.exitCode})`));
   };
-  const timer = setTimeout(() => {
+  // During a restart the native updater owns the ready deadline. Do not
+  // terminate the new app while its visible-window acknowledgement is pending.
+  const timer = updateWindowSession?.handoffToSplash ? undefined : setTimeout(() => {
     fail(new Error(`Startup renderer did not present a window within ${STARTUP_RENDERER_TIMEOUT_MS}ms`));
   }, STARTUP_RENDERER_TIMEOUT_MS);
-  timer.unref?.();
+  timer?.unref?.();
   const cleanup = () => {
     clearTimeout(timer);
     targetWindow.webContents.removeListener("did-fail-load", handleFailed);
@@ -4621,13 +4664,19 @@ function watchStartupRenderer(targetWindow: BrowserWindow | null): void {
   targetWindow.webContents.on("render-process-gone", handleGone);
 }
 
-function confirmMacUpdateWindow(window: BrowserWindow): void {
-  if (!macUpdateSession || window !== mainWindow || isQuitting || isStartupFailureReported) return;
-  void macUpdateSession(window, rendererReadyWebContentsIds).then(confirmed => {
-    if (confirmed) macUpdateSession = null;
-  }).catch(error => {
-    void writePackagedStartupLog(`boot:mac-update-receipt-failed ${formatStartupError(error)}`);
-  });
+async function confirmUpdateWindow(window: BrowserWindow): Promise<void> {
+  const session = updateWindowSession;
+  if (!session || window !== mainWindow || isQuitting || isStartupFailureReported) return;
+  try {
+    if (!await session.confirm(window, rendererReadyWebContentsIds)) return;
+  } catch (error) {
+    // A late receipt may outlive the installer. The ready main window must
+    // still take over from the always-on-top startup splash.
+    void writePackagedStartupLog(`boot:update-receipt-failed ${formatStartupError(error)}`);
+  }
+  if (updateWindowSession !== session) return;
+  if (session.handoffToSplash) closeSplashWindow("updated-main-ready");
+  updateWindowSession = null;
 }
 
 function createInitialWindow(): BrowserWindow | null {
@@ -4711,7 +4760,7 @@ function isWindowsDataMigrationConsistencyError(error: unknown): boolean {
  * @returns The window mode this launch should create.
  */
 function resolveInitialWindowMode(): DesktopWindowMode {
-  if (macUpdateSession) return "full";
+  if (updateWindowSession) return "full";
   try {
     const settings = localBackend?.getAppSettings();
     if (!settings) {
@@ -5035,9 +5084,9 @@ function createMainWindow(target: RendererRouteTarget | null = null): BrowserWin
     webPreferences: { ...createWebPreferences(), webviewTag: true }
   });
   mainWindow = targetMainWindow;
-  if (macUpdateSession) {
-    targetMainWindow.on("show", () => confirmMacUpdateWindow(targetMainWindow));
-    targetMainWindow.on("restore", () => confirmMacUpdateWindow(targetMainWindow));
+  if (updateWindowSession) {
+    targetMainWindow.on("show", () => confirmUpdateWindow(targetMainWindow));
+    targetMainWindow.on("restore", () => confirmUpdateWindow(targetMainWindow));
   }
   attachShellRendererRecovery(targetMainWindow, "full");
 
@@ -5076,8 +5125,10 @@ function createMainWindow(target: RendererRouteTarget | null = null): BrowserWin
 
   void targetMainWindow.loadURL(resolveRendererUrl("full", target)).catch(handleRendererLoadFailure);
   // The main window takes over from the splash when its renderer is ready.
-  targetMainWindow.once("ready-to-show", () => closeSplashWindow("main-ready-to-show"));
-  targetMainWindow.webContents.once("did-finish-load", () => closeSplashWindow("main-did-finish-load"));
+  if (!updateWindowSession?.handoffToSplash) {
+    targetMainWindow.once("ready-to-show", () => closeSplashWindow("main-ready-to-show"));
+    targetMainWindow.webContents.once("did-finish-load", () => closeSplashWindow("main-did-finish-load"));
+  }
 
   targetMainWindow.on("closed", () => {
     mainWindow = null;
@@ -6406,14 +6457,19 @@ async function handleStartupFailure(error: unknown): Promise<void> {
   bootStage = "failed";
   await writePackagedStartupLog(`boot:error\n${formatStartupError(error)}`);
   if (isQuitting) return;
-  showPackagedStartupError(error);
   closeSplashWindow("boot-error");
+  if (updateWindowSession?.handoffToSplash) {
+    // macOS observes this process exiting. The Windows prompt consumes a result file.
+    await updateWindowSession.fail?.().catch(() => showPackagedStartupError(error));
+  } else {
+    showPackagedStartupError(error);
+  }
   app.quit();
 }
 
 function handleRendererLoadFailure(error: unknown): void {
   if (isQuitting || (error as { code?: string } | null)?.code === "ERR_ABORTED") return;
-  if (splashWindow && !splashWindow.isDestroyed()) {
+  if (updateWindowSession?.handoffToSplash || (splashWindow && !splashWindow.isDestroyed())) {
     void handleStartupFailure(error);
     return;
   }

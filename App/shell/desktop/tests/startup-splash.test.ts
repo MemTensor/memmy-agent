@@ -64,9 +64,14 @@ describe("startup splash localization", () => {
     expect(chineseHtml).not.toContain("Starting…");
   });
 
-  it("keeps elapsed time hidden until a slow start and never exposes stage identifiers", () => {
-    expect(resolveStartupSplashHtml("zh-CN")).toContain('class="elapsed" hidden');
-    expect(resolveStartupSplashHtml("en-US")).toContain("First launch can take longer");
+  it("shows a single localized startup hint without an elapsed timer", () => {
+    for (const language of ["zh-CN", "en-US"] as const) {
+      const html = resolveStartupSplashHtml(language);
+      expect(html).not.toContain('role="timer"');
+      expect(html).not.toContain('class="elapsed"');
+    }
+    expect(startupHint("zh-CN", "slow")).toBe("启动时间较长，请稍候…");
+    expect(startupHint("en-US", "slow")).toBe("Taking longer than usual. Please wait…");
     expect(startupHint("zh-CN", "runtime-services:gateway-start")).toBe("正在启动 Agent…");
     expect(startupHint("en-US", "runtime-services:gateway-recovery")).toBe("Reconnecting to the agent…");
     expect(startupHint("zh-CN", "runtime-services:external-mcp")).toBe("正在连接工具…");

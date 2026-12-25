@@ -1,7 +1,7 @@
 import AppKit
 import Darwin
 
-// This process only displays progress. The existing installer owns the lock,
+// This process only displays update status. The existing installer owns the lock,
 // verifies the new bundle, replaces the app, and decides whether to reopen it.
 private func color(_ rgb: UInt32) -> NSColor {
     NSColor(srgbRed: CGFloat(rgb >> 16) / 255, green: CGFloat(rgb >> 8 & 255) / 255,
@@ -22,19 +22,25 @@ private final class PixelProgressView: NSView {
     }
 }
 
+private final class UpdatePanel: NSPanel {
+    override var canBecomeKey: Bool { true }
+}
+
 private final class UpdateWindow: NSObject, NSApplicationDelegate {
-    private let panel = NSPanel(contentRect: NSRect(x: 0, y: 0, width: 390, height: 222),
+    private let panel = UpdatePanel(contentRect: NSRect(x: 0, y: 0, width: 390, height: 222),
                                 styleMask: .borderless, backing: .buffered, defer: false)
     private let progress = PixelProgressView(frame: NSRect(x: 57, y: 22, width: 276, height: 12))
     private let language: String
     private let lockPath: String
     private let installer: pid_t
-    private let artwork: NSImage
+    private let artwork: NSImage?
     private var lockDescriptor: Int32 = -1
-    private var startupMarker: String?
+    private var session: String?
+    private var handedOff = false
     private var timer: Timer?
+    private var timeout: Timer?
 
-    init(language: String, lockPath: String, installer: pid_t, artwork: NSImage) {
+    init(language: String, lockPath: String, installer: pid_t, artwork: NSImage?) {
         self.language = language
         self.lockPath = lockPath
         self.installer = installer
@@ -59,6 +65,11 @@ private final class UpdateWindow: NSObject, NSApplicationDelegate {
         content.layer?.masksToBounds = true
         panel.contentView = content
 
+        if lockPath.isEmpty {
+            showFailure()
+            return
+        }
+
         let illustration = NSImageView(frame: NSRect(x: 30, y: 104, width: 330, height: 91))
         illustration.image = artwork
         illustration.imageScaling = .scaleProportionallyUpOrDown
@@ -78,7 +89,7 @@ private final class UpdateWindow: NSObject, NSApplicationDelegate {
         // A pre-existing lock has no known owner PID. Bound that fallback
         // just like the desktop splash so a stale directory cannot pin the panel.
         if installer == 0 {
-            Timer.scheduledTimer(withTimeInterval: 60, repeats: false) { [weak self] _ in self?.finish() }
+            timeout = Timer.scheduledTimer(withTimeInterval: 60, repeats: false) { [weak self] _ in self?.finish() }
         }
         timer = Timer.scheduledTimer(withTimeInterval: 0.16, repeats: true) { [weak self] _ in self?.tick() }
         tick()
@@ -104,37 +115,92 @@ private final class UpdateWindow: NSObject, NSApplicationDelegate {
             }
             // Advisory only, for other progress windows. The installer uses mkdir/rmdir.
             guard flock(lockDescriptor, LOCK_EX | LOCK_NB) == 0 else { finish(); return }
-            // v1.3.2 keeps the lock until the new main window is ready.
-            // Hand off to its startup splash as soon as it begins loading data.
-            if let session = try? FileManager.default.contentsOfDirectory(atPath: lockPath)
-                .first(where: { $0.hasPrefix("session-") }) {
-                startupMarker = "\(lockPath)/\(session)/data-started"
-            }
         }
-        if let marker = startupMarker, FileManager.default.fileExists(atPath: marker) { finish(); return }
-        if !panel.isVisible { panel.orderFrontRegardless() }
         var original = stat(), current = stat()
         guard fstat(lockDescriptor, &original) == 0, lstat(lockPath, &current) == 0,
               original.st_ino == current.st_ino, original.st_dev == current.st_dev else { finish(); return }
+        if session == nil, let name = try? FileManager.default.contentsOfDirectory(atPath: lockPath)
+            .first(where: { $0.hasPrefix("session-") }) {
+            session = "\(lockPath)/\(name)"
+        }
+        if let session {
+            // Claim only this attempt's warning. The installer withdraws an unclaimed
+            // offer before falling back to the system alert.
+            if rename("\(session)/show-failure", "\(session)/failure-shown") == 0 {
+                showFailure()
+                return
+            }
+            // Keep observing for late failures, but never bring the animation
+            // back over the startup splash after handing off.
+            let request = "\(session)/splash-ready"
+            if FileManager.default.fileExists(atPath: request) {
+                panel.orderOut(nil)
+                handedOff = true
+                try? FileManager.default.removeItem(atPath: request)
+            }
+            if handedOff { return }
+        }
+        if !panel.isVisible {
+            // A late observer can start after the replacement already began booting.
+            if let session, FileManager.default.fileExists(atPath: "\(session)/data-started") { return }
+            panel.orderFrontRegardless()
+            if let session, panel.isVisible {
+                try? Data().write(to: URL(fileURLWithPath: "\(session)/progress-visible"), options: .withoutOverwriting)
+            }
+        }
         if !NSWorkspace.shared.accessibilityDisplayShouldReduceMotion {
             progress.position = (progress.position + 1) % 16
         }
     }
 
-    private func finish() {
+    private func stopObserving() {
         timer?.invalidate()
-        if lockDescriptor >= 0 { close(lockDescriptor) }
+        timeout?.invalidate()
+        if lockDescriptor >= 0 {
+            close(lockDescriptor)
+            lockDescriptor = -1
+        }
+    }
+
+    private func showFailure() {
+        stopObserving()
+        let chinese = language == "zh-CN"
+        panel.contentView?.subviews.forEach { $0.removeFromSuperview() }
+        panel.setContentSize(NSSize(width: 390, height: 132))
+        panel.center()
+        let title = chinese ? "更新未完成" : "Update incomplete"
+        panel.title = title
+        addLabel(title, y: 65, height: 27, size: 19, weight: .semibold, ink: 0x261e18)
+        addLabel(chinese ? "请手动退出重启，再次尝试安装更新" : "Quit and reopen Memmy, then try the update again.",
+                 y: 36, height: 20, size: 13, weight: .regular, ink: 0x62584f)
+        let button = NSButton(title: "×", target: self, action: #selector(finish))
+        button.frame = NSRect(x: 354, y: 99, width: 24, height: 24)
+        button.isBordered = false
+        button.font = .systemFont(ofSize: 20)
+        button.setAccessibilityLabel(chinese ? "关闭" : "Close")
+        button.keyEquivalent = "\u{1b}"
+        panel.contentView?.addSubview(button)
+        panel.makeKeyAndOrderFront(nil)
+        NSApp.activate(ignoringOtherApps: true)
+    }
+
+    @objc private func finish() {
+        stopObserving()
+        panel.orderOut(nil)
         NSApp.terminate(nil)
     }
 }
 
 private let args = CommandLine.arguments
-guard args.count == 4, let pid = pid_t(args[3]), pid >= 0 else { exit(1) }
+private let failed = args.count == 3 && args[2] == "--failed"
+guard failed || (args.count == 4 && !args[2].isEmpty) else { exit(1) }
+guard let pid = pid_t(failed ? "0" : args[3]), pid >= 0 else { exit(1) }
 // Read all bytes before the old app is moved or removed.
 private let imageURL = URL(fileURLWithPath: args[0]).deletingLastPathComponent().appendingPathComponent("update-window-artwork.png")
-guard let data = try? Data(contentsOf: imageURL), let image = NSImage(data: data) else { exit(1) }
+private let image = failed ? nil : (try? Data(contentsOf: imageURL)).flatMap { NSImage(data: $0) }
+guard failed || image != nil else { exit(1) }
 let app = NSApplication.shared
 app.setActivationPolicy(.accessory)
-private let controller = UpdateWindow(language: args[1], lockPath: args[2], installer: pid, artwork: image)
+private let controller = UpdateWindow(language: args[1], lockPath: failed ? "" : args[2], installer: pid, artwork: image)
 app.delegate = controller
 app.run()

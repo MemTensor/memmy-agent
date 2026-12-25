@@ -44,6 +44,7 @@ export function resolveStartupSplashLanguage(
 export function startupHint(language: StartupSplashLanguage, stage: string): string {
   const en = language === "en-US";
   switch (stage) {
+    case "slow": return en ? "Taking longer than usual. Please wait…" : "启动时间较长，请稍候…";
     case "data-migration":
     case "runtime-services":
     case "runtime-services:migration-start": return en ? "Preparing local data…" : "正在准备本地数据…";
@@ -62,20 +63,16 @@ export function startupHint(language: StartupSplashLanguage, stage: string): str
 
 export function resolveStartupSplashHtml(language: StartupSplashLanguage): string {
   const hint = startupHint(language, "initializing");
-  const elapsed = language === "en-US"
-    ? 'First launch can take longer · <span id="seconds"></span>s'
-    : '首次启动可能较慢 · 已等待 <span id="seconds"></span> 秒';
   return `<!doctype html><html><head><meta charset="utf-8"><style>
 html,body{margin:0;height:100%;overflow:hidden;font-family:-apple-system,"Segoe UI",sans-serif;}
 body{display:flex;align-items:center;justify-content:center;background:#1f2937;color:#f9fafb;-webkit-user-select:none;cursor:default;}
 .box{display:flex;flex-direction:column;align-items:center;gap:16px;}
 .title{font-size:22px;font-weight:600;letter-spacing:1px;}
 .hint{font-size:14px;color:#e5e7eb;text-align:center;padding:0 16px;}
-.elapsed{position:absolute;bottom:17px;color:#cbd5e1;font-size:12px;font-variant-numeric:tabular-nums;}
 .spinner{width:28px;height:28px;border:3px solid rgba(255,255,255,.2);border-top-color:#34d399;border-radius:50%;animation:spin .8s linear infinite;}
 @keyframes spin{to{transform:rotate(360deg);}}
 </style></head><body><div class="box"><div class="spinner"></div><div class="title">Memmy</div><div class="hint" role="status">${hint}</div></div>
-<div class="elapsed" hidden>${elapsed}</div></body></html>`;
+</body></html>`;
 }
 
 export function resolveUpdateSplashHtml(language: StartupSplashLanguage, version?: string): string {

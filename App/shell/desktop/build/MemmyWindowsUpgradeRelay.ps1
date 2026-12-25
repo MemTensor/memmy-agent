@@ -496,7 +496,7 @@ try {
   # can reopen after this point, including clicks before the data move.
   $reopenOffer = Join-Path $lockPath 'reopen-on-click'
   try {
-    [IO.File]::WriteAllText($reopenOffer, '')
+    [IO.File]::WriteAllText($reopenOffer, (@{targetVersion = $ExpectedVersion} | ConvertTo-Json -Compress))
     $shortcutRequested = Test-Path -LiteralPath "$markerPath.lock\reopen-requested" -PathType Leaf
   } catch {
     Write-MemmyUpgradeLog "shortcut reopen unavailable: $($_.Exception.Message)"
@@ -640,6 +640,14 @@ try {
     }
   }
   $migrationSafe = (-not $migrationPrepared) -or $migrationCompleted -or $migrationRolledBack
+  # Report the terminal result before releasing (or retaining) active.lock.
+  # A missing prompt is normal for an unattended upgrade.
+  if ($lockAcquired -and ($ownershipDenied -or -not ($upgradeVerified -and ($migrationCompleted -or $migrationSkipped)))) {
+    try {
+      $signal = [Threading.EventWaitHandle]::OpenExisting('Local\MemmyUpdateFailed')
+      try { [void]$signal.Set() } finally { $signal.Dispose() }
+    } catch { }
+  }
   if (-not $ownershipDenied -and $lockAcquired -and (($upgradeVerified -and ($migrationCompleted -or $migrationSkipped)) -or ($dataRestored -and $migrationSafe))) {
     if ($upgradeVerified -and ($migrationCompleted -or $migrationSkipped)) {
       Remove-Item -LiteralPath $reopenOffer -Force -ErrorAction SilentlyContinue

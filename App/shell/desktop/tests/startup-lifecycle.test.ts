@@ -10,18 +10,19 @@ import {
   shouldQuitWhenAllWindowsClosed,
 } from "../src/main/startup-splash.js";
 import { waitForExternalAgentMcpConfig } from "../src/main/runtime-services.js";
+import { createUpdateWindowSession } from "../src/main/update-window-session.js";
 
 // Execute the real startup/window callbacks without launching Electron or user services.
 // The AST extraction keeps the race tests tied to main.ts rather than a copy of its implementation.
 const source = ts.createSourceFile("main.ts", readFileSync(new URL("../src/main/main.ts", import.meta.url), "utf8"), ts.ScriptTarget.Latest, true);
 const functionNames = new Set([
-  "boot", "setBootStage", "showSplashWindow", "showUpdateInstallSplashWindow", "showSplashHtml", "closeSplashWindow",
+  "boot", "setBootStage", "showSplashWindow", "showUpdateInstallSplashWindow", "showDeferredMacUpdateFailure", "showSplashHtml", "closeSplashWindow",
   "createInitialWindow", "createMainWindow", "showPetWindowAfterRendererLayout", "hideAppShellForQuit",
   "startWindowsBrowserPreparationAfterFirstWindow", "installMacDmgUpdateInBackground",
-  "watchStartupRenderer", "handleStartupFailure", "handleRendererLoadFailure"
+  "watchStartupRenderer", "handleStartupFailure", "handleRendererLoadFailure", "confirmUpdateWindow"
 ]);
 const variableNames = new Set([
-  "macUpdateSession", "mainWindow", "memmyPermissionOnboarding", "pipScreenPermissionGuide", "petWindow", "runtimeServices", "runtimeConfig", "isBootReady", "isQuitting",
+  "updateWindowSession", "rendererReadyWebContentsIds", "mainWindow", "memmyPermissionOnboarding", "pipScreenPermissionGuide", "petWindow", "runtimeServices", "runtimeConfig", "isBootReady", "isQuitting",
   "isQuitCleanupInProgress", "isQuitCleanupComplete", "stopMemoryServiceForCurrentQuit",
   "splashWindow", "refreshStartupSplash", "splashCloseTimer", "splashTimer", "SPLASH_MAX_VISIBLE_MS", "STARTUP_SLOW_MS",
   "UPDATE_SPLASH_MAX_VISIBLE_MS", "isManagedUpdateInstallerRunning", "bootStage", "bootStartedAt", "isPetWindowReadyToShow",
@@ -60,7 +61,7 @@ function setup(options: { cliDelay?: number; delay?: number; gatewayDelay?: numb
     destroyed = false;
     visible: boolean;
     urls: string[] = [];
-    webContents = Object.assign(new EventEmitter(), { send: vi.fn() });
+    webContents = Object.assign(new EventEmitter(), { id: windows.size + 1, send: vi.fn(), isDestroyed: () => this.destroyed });
     constructor(settings: { show?: boolean } = {}) {
       super();
       this.visible = settings.show !== false;
@@ -68,6 +69,8 @@ function setup(options: { cliDelay?: number; delay?: number; gatewayDelay?: numb
     }
     static getAllWindows() { return [...windows]; }
     isDestroyed() { return this.destroyed; }
+    isVisible() { return this.visible; }
+    isMinimized() { return false; }
     show() { this.visible = true; this.emit("show"); }
     showInactive() { this.visible = true; this.emit("show"); }
     hide() { this.visible = false; }
@@ -189,6 +192,14 @@ function setup(options: { cliDelay?: number; delay?: number; gatewayDelay?: numb
   runInContext(code, context);
   return {
     events, app, quit, services, reload, spawn, waitForMacUpdateHelper,
+    withInstaller: (visible = true) => {
+      const ready = vi.fn(async () => {});
+      const failed = vi.fn(async () => {});
+      const hideProgress = vi.fn(async () => true);
+      context.installerSession = createUpdateWindowSession(visible ? hideProgress : undefined, ready, failed);
+      runInContext("updateWindowSession = installerSession", context);
+      return { ready, failed, hideProgress };
+    },
     start: () => context.start() as Promise<void>,
     run: (code: string) => runInContext(code, context),
     splash: () => runInContext("splashWindow", context) as FakeWindow | null,
@@ -200,6 +211,108 @@ function setup(options: { cliDelay?: number; delay?: number; gatewayDelay?: numb
 afterEach(() => vi.useRealTimers());
 
 describe("desktop startup lifecycle", () => {
+  it.each(["darwin", "win32"])("hands off the %s installer to the splash, then to a visible, ready main window", async platform => {
+    const test = setup({ platform });
+    const { ready, failed, hideProgress } = test.withInstaller();
+    let hidden!: () => void;
+    hideProgress.mockImplementationOnce(() => new Promise<boolean>(resolve => { hidden = () => resolve(true); }));
+    await test.start();
+    const splash = test.splash()!;
+    expect(hideProgress).not.toHaveBeenCalled();
+    splash.emit("ready-to-show");
+    expect(hideProgress).toHaveBeenCalledOnce();
+    expect(splash.isVisible()).toBe(false);
+    hidden();
+    await vi.advanceTimersByTimeAsync(0);
+    expect(splash.isVisible()).toBe(true);
+    const win = test.main()!;
+    win.hide();
+    win.emit("ready-to-show");
+    win.webContents.emit("did-finish-load");
+    win.show();
+    await vi.advanceTimersByTimeAsync(31_000);
+    expect(test.splash()).toBe(splash);
+    expect(ready).not.toHaveBeenCalled();
+    expect(failed).not.toHaveBeenCalled();
+    expect(test.quit).not.toHaveBeenCalled();
+    win.hide();
+    test.run("rendererReadyWebContentsIds.add(mainWindow.webContents.id); confirmUpdateWindow(mainWindow)");
+    expect(ready).not.toHaveBeenCalled();
+    win.show();
+    win.emit("restore");
+    await vi.advanceTimersByTimeAsync(0);
+    expect(test.splash()).toBeNull();
+    expect(ready).toHaveBeenCalledTimes(1);
+    expect(failed).not.toHaveBeenCalled();
+    expect(test.quit).not.toHaveBeenCalled();
+  });
+
+  it("never shows the splash over an updater that did not acknowledge hiding", async () => {
+    const test = setup();
+    test.withInstaller().hideProgress.mockResolvedValueOnce(false);
+    await test.start();
+    test.splash()!.emit("ready-to-show");
+    await vi.advanceTimersByTimeAsync(0);
+    expect(test.splash()!.isVisible()).toBe(false);
+  });
+
+  it("uncovers a ready main window even if the installer has already exited", async () => {
+    const test = setup({ platform: "win32" });
+    const { ready } = test.withInstaller();
+    ready.mockRejectedValueOnce(new Error("update window closed"));
+    await test.start();
+    test.splash()!.emit("ready-to-show");
+    await vi.advanceTimersByTimeAsync(0);
+    expect(test.splash()!.isVisible()).toBe(true);
+    test.main()!.show();
+    test.run("rendererReadyWebContentsIds.add(mainWindow.webContents.id); confirmUpdateWindow(mainWindow)");
+    await vi.advanceTimersByTimeAsync(0);
+    expect(ready).toHaveBeenCalledOnce();
+    expect(test.splash()).toBeNull();
+    expect(test.main()!.isVisible()).toBe(true);
+    expect(test.quit).not.toHaveBeenCalled();
+  });
+
+  it("does not flash a late splash after the main window is already ready", async () => {
+    const test = setup();
+    const { hideProgress } = test.withInstaller();
+    let hidden!: () => void;
+    hideProgress.mockImplementationOnce(() => new Promise<boolean>(resolve => { hidden = () => resolve(true); }));
+    await test.start();
+    const splash = test.splash()!;
+    const shown = vi.fn();
+    splash.on("show", shown);
+    splash.emit("ready-to-show");
+    test.main()!.show();
+    test.run("rendererReadyWebContentsIds.add(mainWindow.webContents.id); confirmUpdateWindow(mainWindow)");
+    await vi.advanceTimersByTimeAsync(0);
+    expect(test.splash()).toBeNull();
+    hidden();
+    await vi.advanceTimersByTimeAsync(0);
+    expect(shown).not.toHaveBeenCalled();
+  });
+
+  it("keeps the normal startup splash when no installer window is present", async () => {
+    const test = setup({ platform: "darwin" });
+    test.withInstaller(false);
+    await test.start();
+    expect(test.splash()).not.toBeNull();
+    test.main()!.emit("ready-to-show");
+    expect(test.splash()).toBeNull();
+  });
+
+  it("sends renderer failure back to the waiting installer without stacking a startup alert", async () => {
+    const test = setup({ platform: "win32" });
+    const { ready, failed } = test.withInstaller();
+    await test.start();
+    test.main()!.webContents.emit("render-process-gone", {}, { reason: "crashed", exitCode: 1 });
+    await vi.advanceTimersByTimeAsync(0);
+    expect(failed).toHaveBeenCalledOnce();
+    expect(ready).not.toHaveBeenCalled();
+    expect(test.events).not.toContain("error-dialog");
+    expect(test.quit).toHaveBeenCalled();
+  });
+
   it("waits for the Agent before creating the Windows first window and defers browser preparation", async () => {
     const test = setup();
     await test.start();
@@ -375,17 +488,19 @@ describe("desktop startup lifecycle", () => {
     await vi.advanceTimersByTimeAsync(0);
     const splash = test.splash()!;
     splash.webContents.emit("did-finish-load");
-    expect(splash.webContents.send).toHaveBeenCalledWith("memmy:startup-progress", "正在准备本地数据…", null);
-    await vi.advanceTimersByTimeAsync(15_000);
+    expect(splash.webContents.send).toHaveBeenCalledWith("memmy:startup-progress", "正在准备本地数据…", false);
+    await vi.advanceTimersByTimeAsync(14_999);
+    expect(splash.webContents.send).not.toHaveBeenCalledWith("memmy:startup-progress", "启动时间较长，请稍候…", true);
+    await vi.advanceTimersByTimeAsync(1);
     expect(test.quit).not.toHaveBeenCalled();
     expect(test.splash()?.isDestroyed()).toBe(false);
     expect(splash.urls).toHaveLength(1);
-    expect(splash.webContents.send).toHaveBeenLastCalledWith("memmy:startup-progress", "正在准备本地数据…", 0);
+    expect(splash.webContents.send).toHaveBeenLastCalledWith("memmy:startup-progress", "启动时间较长，请稍候…", true);
     expect(test.events.some(event => event.startsWith("boot:slow"))).toBe(true);
     await vi.advanceTimersByTimeAsync(5_000);
     await boot;
     expect(test.main()).not.toBeNull();
-    expect(splash.webContents.send).toHaveBeenLastCalledWith("memmy:startup-progress", "正在加载界面…", 0);
+    expect(splash.webContents.send).toHaveBeenLastCalledWith("memmy:startup-progress", "启动时间较长，请稍候…", true);
     test.main()!.emit("ready-to-show");
     expect(test.splash()).toBeNull();
     expect(test.quit).not.toHaveBeenCalled();
@@ -548,6 +663,23 @@ describe("desktop startup lifecycle", () => {
     await test.run("installMacDmgUpdateInBackground('test.dmg', { quitCurrentApp: false, openAfterInstall: false })");
     expect(test.spawn).toHaveBeenCalledTimes(1);
     expect(test.events).not.toContain("installer-quit");
+  });
+
+  it("opens the deferred failure card without starting another installer", () => {
+    const test = setup({ platform: "darwin" });
+    test.run("showDeferredMacUpdateFailure()");
+    expect(test.spawn).toHaveBeenCalledExactlyOnceWith("test-resources/native/MemmyUpdateWindow",
+      ["zh-CN", "--failed"], expect.objectContaining({ detached: true }));
+    expect(test.splash()).toBeNull();
+    expect(test.quit).not.toHaveBeenCalled();
+  });
+
+  it("falls back to the original warning when the native failure card cannot launch", () => {
+    const test = setup({ platform: "darwin" });
+    test.run("var warnings = []; var dialog = { showMessageBox: async o => warnings.push(o.message) }");
+    test.run("showDeferredMacUpdateFailure()");
+    test.spawn.mock.results[0]!.value.emit("error", new Error("missing native helper"));
+    expect(test.run("warnings")).toEqual(["上次 Memmy 静默更新未完成"]);
   });
 
   it("preserves the update splash's separate 60-second timeout", async () => {

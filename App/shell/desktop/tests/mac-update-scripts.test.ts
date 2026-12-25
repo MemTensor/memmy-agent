@@ -123,6 +123,27 @@ ${body}
     expect(fs.readFileSync(log, "utf8")).not.toContain("app-ready confirmed");
   });
 
+  it("lets the active progress window claim a late failure without a second alert", async () => {
+    withReadyProtocol('touch "$session/data-started"\nexit 1');
+    const token = randomUUID();
+    const lock = marker + ".lock";
+    const session = path.join(lock, "session-" + token);
+    const helper = path.join(root, "install.zsh");
+    fs.writeFileSync(helper, instrument(createMacDmgUpdateInstallScript({ architecture: "arm64", teamIdentifier: "MEMMYTEAM1" })));
+    const child = spawn("/bin/zsh", [helper, "unused.dmg", destination, log, "99999999",
+      "1", marker, staged, staged + ".ready", token], { stdio: "ignore" });
+    const exited = once(child, "exit");
+    await vi.waitFor(() => {
+      expect(fs.existsSync(path.join(session, "data-started"))).toBe(true);
+      fs.renameSync(path.join(session, "show-failure"), path.join(session, "failure-shown"));
+    }, { timeout: 5000, interval: 30 });
+    expect((await exited)[0]).toBe(1);
+    expect(fs.existsSync(path.join(root, "alert"))).toBe(false);
+    expect(fs.existsSync(marker + ".notify")).toBe(false);
+    expect(fs.existsSync(lock)).toBe(false);
+    expect(fs.existsSync(marker + ".failed")).toBe(true);
+  }, 10_000);
+
   it("leaves a silent quit closed even when the target supports receipts", () => {
     withReadyProtocol(`touch '${root}/opened'`);
     expect(install().status).toBe(0);
@@ -144,14 +165,15 @@ ${body}
     const exited = once(child, "exit");
     try {
       await waitForMacUpdateHelper(child, lock, token);
-      expect(await requestMacUpdateReopen(lock)).toBe(true);
+      expect(await requestMacUpdateReopen(lock)).toBe(child.pid);
     } finally {
       previous.stdin.end("exit\n");
     }
     await vi.waitFor(() => expect(fs.existsSync(path.join(root, "launched"))).toBe(true), { timeout: 3000 });
     expect(fs.readFileSync(path.join(root, "launched"), "utf8").trim()).toBe(token);
-    const confirm = await beginMacUpdateSession(["--memmy-update-ready-token", token], lock, "1.2.2-rc.1");
-    await confirm!({
+    const handoff = await beginMacUpdateSession(["--memmy-update-ready-token", token], lock, "1.2.2-rc.1");
+    expect(handoff?.handoffToSplash).toBeUndefined();
+    await handoff!.confirm({
       isDestroyed: () => false, isVisible: () => true, isMinimized: () => false,
       webContents: { id: 5, isDestroyed: () => false }
     }, new Set([5]));

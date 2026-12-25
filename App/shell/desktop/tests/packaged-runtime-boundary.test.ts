@@ -1095,6 +1095,26 @@ describe("desktop packaged runtime boundaries", () => {
     expect(includeSource).toContain('File /oname=update-window-artwork.png "${BUILD_RESOURCES_DIR}\\update-window-artwork.png"');
   });
 
+  it("connects both Windows installers to the failure view without treating a relay handoff as failure", () => {
+    const main = readFileSync(mainSourcePath, "utf8");
+    const relay = readFileSync(winUpgradeRelayScriptPath, "utf8");
+    const prompt = readFileSync(winUpdatePromptScriptPath, "utf8");
+    const installer = readFileSync(winUnsignedInstallerIncludePath, "utf8");
+    expect(installer).toContain("SetErrorLevel 1602");
+    expect(main).toContain("$handoffAccepted -and $installExit -notin @(0, 1602)");
+    const event = "Local\\MemmyUpdateFailed";
+    for (const source of [main.replaceAll("\\\\", "\\"), relay]) {
+      const signal = source.indexOf("::OpenExisting('" + event + "')");
+      expect(signal).toBeGreaterThan(0);
+      expect(source.indexOf("Remove-Item -LiteralPath $lockPath ", signal)).toBeGreaterThan(signal);
+    }
+    expect(prompt).toContain("ManualReset, '" + event + "'");
+    expect(prompt).toContain("if ($failure.WaitOne(0))");
+    expect(prompt).toContain("Show-MemmyUpdateFailure");
+    expect(prompt).toContain("Quit and reopen Memmy");
+    expect(prompt).not.toContain("MemMate");
+  });
+
   it("removes the Windows login item only during a full uninstall", () => {
     const includeSource = readFileSync(winUnsignedInstallerIncludePath, "utf8");
     const keepLaunchProxyIndex = includeSource.indexOf("un_memmy_keep_launch_proxy:");
