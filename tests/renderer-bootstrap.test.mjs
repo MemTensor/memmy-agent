@@ -1,6 +1,6 @@
-import { mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
+import { existsSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
-import { dirname, join } from 'node:path';
+import { dirname, join, resolve } from 'node:path';
 import { createRequire } from 'node:module';
 import { spawnSync } from 'node:child_process';
 import { fileURLToPath } from 'node:url';
@@ -68,9 +68,66 @@ function writeRealReactFixture({ duplicate = false, catchRenderError = false } =
   return root;
 }
 
+function isRemoteStylesheetReference(reference) {
+  return /^(?:https?:)?\/\//i.test(reference);
+}
+
+function localStylesheetPath(reference, baseDirectory, rendererRoot) {
+  const path = reference.split(/[?#]/, 1)[0];
+  return path.startsWith('/') ? join(rendererRoot, path.slice(1)) : resolve(baseDirectory, path);
+}
+
+function stylesheetImports(css) {
+  const imports = [];
+  const pattern = /@import\s+(?:url\(\s*)?(?:"([^"]+)"|'([^']+)'|([^\s);]+))\s*\)?/gi;
+  for (const match of css.matchAll(pattern)) imports.push(match[1] ?? match[2] ?? match[3]);
+  return imports;
+}
+
+function remoteStartupStylesheets() {
+  const stylesheet = fileURLToPath(new URL('../App/frontend/desktop/src/styles.css', import.meta.url));
+  const rendererRoot = dirname(dirname(stylesheet));
+  const index = join(rendererRoot, 'index.html');
+  const offenders = [];
+  const visited = new Set();
+
+  function scanStylesheet(path) {
+    if (visited.has(path) || !existsSync(path)) return;
+    visited.add(path);
+    const css = readFileSync(path, 'utf8');
+    for (const reference of stylesheetImports(css)) {
+      if (isRemoteStylesheetReference(reference)) {
+        offenders.push(`${path}: ${reference}`);
+      } else {
+        scanStylesheet(localStylesheetPath(reference, dirname(path), rendererRoot));
+      }
+    }
+  }
+
+  scanStylesheet(stylesheet);
+  const linkPattern = /<link\b[^>]*>/gi;
+  const hrefPattern = /\bhref\s*=\s*["']([^"']+)["']/i;
+  const html = readFileSync(index, 'utf8');
+  for (const match of html.matchAll(linkPattern)) {
+    const tag = match[0];
+    const reference = tag.match(hrefPattern)?.[1];
+    if (!reference || !(/\bstylesheet\b|\bas\s*=\s*["']style["']|\.css(?:[?#]|$)/i.test(tag))) continue;
+    if (isRemoteStylesheetReference(reference)) {
+      offenders.push(`${index}: ${reference}`);
+    } else {
+      scanStylesheet(localStylesheetPath(reference, rendererRoot, rendererRoot));
+    }
+  }
+  return offenders;
+}
+
 // The child probe has its own 15-second deadline; allow it to finish and report
 // the expected rejection before the outer test times out on a busy build host.
 describe('production renderer bootstrap guard', { timeout: 20_000 }, () => {
+  it('keeps startup styles free of remote stylesheet imports', () => {
+    expect(remoteStartupStylesheets()).toEqual([]);
+  });
+
   it.each(['darwin', 'win32'])('executes real production React startup with one shared dispatcher on %s', platform => {
     const result = verify(writeRealReactFixture(), platform);
     expect(result.status).toBe(0);
