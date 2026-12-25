@@ -36,7 +36,6 @@ private final class UpdateWindow: NSObject, NSApplicationDelegate {
     private let artwork: NSImage?
     private var lockDescriptor: Int32 = -1
     private var session: String?
-    private var handedOff = false
     private var timer: Timer?
     private var timeout: Timer?
 
@@ -130,24 +129,14 @@ private final class UpdateWindow: NSObject, NSApplicationDelegate {
                 showFailure()
                 return
             }
-            // Keep observing for late failures, but never bring the animation
-            // back over the startup splash after handing off.
-            let request = "\(session)/splash-ready"
-            if FileManager.default.fileExists(atPath: request) {
-                panel.orderOut(nil)
-                handedOff = true
-                try? FileManager.default.removeItem(atPath: request)
-            }
-            if handedOff { return }
-        }
-        if !panel.isVisible {
-            // A late observer can start after the replacement already began booting.
-            if let session, FileManager.default.fileExists(atPath: "\(session)/data-started") { return }
-            panel.orderFrontRegardless()
-            if let session, panel.isVisible {
-                try? Data().write(to: URL(fileURLWithPath: "\(session)/progress-visible"), options: .withoutOverwriting)
+            // The installer records the target version just before starting the new app.
+            // Hide now and keep observing only for a possible startup failure.
+            if FileManager.default.fileExists(atPath: "\(session)/target-version") {
+                if panel.isVisible { panel.orderOut(nil) }
+                return
             }
         }
+        if !panel.isVisible { panel.orderFrontRegardless() }
         if !NSWorkspace.shared.accessibilityDisplayShouldReduceMotion {
             progress.position = (progress.position + 1) % 16
         }

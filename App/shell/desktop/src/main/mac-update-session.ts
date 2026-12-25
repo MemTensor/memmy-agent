@@ -3,7 +3,7 @@ import { existsSync } from "node:fs";
 import { readFile, rename, unlink, writeFile } from "node:fs/promises";
 import { join } from "node:path";
 import { setTimeout as delay } from "node:timers/promises";
-import { createUpdateWindowSession, waitForUpdateWindowToHide } from "./update-window-session.js";
+import { createUpdateWindowSession } from "./update-window-session.js";
 
 const tokenArgument = "--memmy-update-ready-token";
 const uuid = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/u;
@@ -71,10 +71,5 @@ export async function beginMacUpdateSession(argv: string[], lock: string, versio
   }
   // Boot can start data migrations. From this point the helper cannot safely downgrade.
   await writeFile(join(session, "data-started"), token, { flag: "wx" });
-  return createUpdateWindowSession(
-    existsSync(join(session, "progress-visible"))
-      ? () => waitForUpdateWindowToHide(join(session, "splash-ready"))
-      : undefined,
-    () => writeFile(join(session, "app-ready"), token, { flag: "wx" })
-  );
+  return createUpdateWindowSession(() => writeFile(join(session, "app-ready"), token, { flag: "wx" }));
 }

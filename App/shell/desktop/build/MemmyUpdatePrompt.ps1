@@ -123,7 +123,6 @@ function Open-MemmyWindowRequest {
   $root = Join-Path $env:LOCALAPPDATA 'Memmy\update-window'
   $token = [Guid]::NewGuid().ToString('N')
   $script:resultPath = Join-Path $root "$token.result"
-  $script:splashPath = Join-Path $root "$token.splash"
   try {
     [void][IO.Directory]::CreateDirectory($root)
     $payload = @{token=$token; targetVersion=$version} | ConvertTo-Json -Compress
@@ -143,7 +142,7 @@ function Close-MemmyWindowRequest {
   if ($null -ne $script:request) {
     $script:request.Dispose()
     $script:request = $null
-    Remove-Item -LiteralPath $script:resultPath,$script:splashPath -Force -ErrorAction SilentlyContinue
+    Remove-Item -LiteralPath $script:resultPath -Force -ErrorAction SilentlyContinue
   }
 }
 
@@ -238,11 +237,10 @@ try {
       return
     }
     if ($done -and $null -ne $script:request) {
-      if (-not $readyWait.IsRunning) { $readyWait.Start() }
-      if ([IO.File]::Exists($script:splashPath)) {
+      # Installation is complete. Observe the startup result in the background.
+      if (-not $readyWait.IsRunning) {
         $window.Hide()
-        # Acknowledge only once the splash can appear without a second window.
-        Remove-Item -LiteralPath $script:splashPath -Force -ErrorAction SilentlyContinue
+        $readyWait.Start()
       }
       $result = ''
       if ([IO.File]::Exists($script:resultPath)) {

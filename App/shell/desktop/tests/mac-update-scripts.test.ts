@@ -172,7 +172,7 @@ ${body}
     await vi.waitFor(() => expect(fs.existsSync(path.join(root, "launched"))).toBe(true), { timeout: 3000 });
     expect(fs.readFileSync(path.join(root, "launched"), "utf8").trim()).toBe(token);
     const handoff = await beginMacUpdateSession(["--memmy-update-ready-token", token], lock, "1.2.2-rc.1");
-    expect(handoff?.handoffToSplash).toBeUndefined();
+    expect(handoff).not.toBeNull();
     await handoff!.confirm({
       isDestroyed: () => false, isVisible: () => true, isMinimized: () => false,
       webContents: { id: 5, isDestroyed: () => false }

@@ -39,7 +39,7 @@ describe("Windows update window handoff", () => {
 
   it.each([true, false])("waits for the visible window and its renderer (visible first = %s)", async first => {
     const session = await beginWindowsUpdateSession(root, version);
-    expect(session?.handoffToSplash).toBeDefined();
+    expect(session).not.toBeNull();
     const ready = new Set(first ? [9] : [7]);
     expect(await session!.confirm({ ...window, isVisible: () => first }, ready)).toBe(false);
     ready.add(7);
@@ -53,22 +53,8 @@ describe("Windows update window handoff", () => {
   it("never confirms a replaced attempt", async () => {
     const session = await beginWindowsUpdateSession(root, version);
     writeFileSync(active, JSON.stringify({ token: "b".repeat(32), targetVersion: version }));
-    await expect(session!.handoffToSplash!()).rejects.toThrow("request changed");
     await expect(session!.confirm(window, new Set([7]))).rejects.toThrow("request changed");
     expect(existsSync(result)).toBe(false);
-  });
-
-  it("does not mark startup complete when the progress window yields to the splash", async () => {
-    const session = await beginWindowsUpdateSession(root, version);
-    const request = join(root, "Memmy", "update-window", token + ".splash");
-    const handoff = session!.handoffToSplash!();
-    await expect.poll(() => existsSync(request)).toBe(true);
-    expect(existsSync(result)).toBe(false);
-    rmSync(request);
-    await expect(handoff).resolves.toBe(true);
-    expect(existsSync(result)).toBe(false);
-    await session!.fail!();
-    expect(readFileSync(result, "utf8")).toBe("failed");
   });
 
   it("reports a failed startup without sending a success receipt", async () => {

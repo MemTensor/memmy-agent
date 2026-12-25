@@ -132,7 +132,7 @@ function setup(options: { cliDelay?: number; delay?: number; gatewayDelay?: numb
     showPackagedStartupError: () => { events.push("error-dialog"); },
     resolveCurrentDesktopEdition: () => "cn", initLogger: noop, forceLightWindowChrome: noop,
     installPreparedRequiredUpdateBeforeBoot: async () => false,
-    registerIpcHandlers: noop, startPackagedRendererServerIfNeeded: async () => {},
+    registerIpcHandlers: noop, startPackagedRendererServerIfNeeded: async () => { events.push("renderer-server"); },
     installBundledCliIfNeeded: async () => {
       if (options.cliDelay) await new Promise(resolve => setTimeout(resolve, options.cliDelay));
       events.push("cli-ready");
@@ -192,13 +192,12 @@ function setup(options: { cliDelay?: number; delay?: number; gatewayDelay?: numb
   runInContext(code, context);
   return {
     events, app, quit, services, reload, spawn, waitForMacUpdateHelper,
-    withInstaller: (visible = true) => {
+    withInstaller: () => {
       const ready = vi.fn(async () => {});
       const failed = vi.fn(async () => {});
-      const hideProgress = vi.fn(async () => true);
-      context.installerSession = createUpdateWindowSession(visible ? hideProgress : undefined, ready, failed);
+      context.installerSession = createUpdateWindowSession(ready, failed);
       runInContext("updateWindowSession = installerSession", context);
-      return { ready, failed, hideProgress };
+      return { ready, failed };
     },
     start: () => context.start() as Promise<void>,
     run: (code: string) => runInContext(code, context),
@@ -211,19 +210,13 @@ function setup(options: { cliDelay?: number; delay?: number; gatewayDelay?: numb
 afterEach(() => vi.useRealTimers());
 
 describe("desktop startup lifecycle", () => {
-  it.each(["darwin", "win32"])("hands off the %s installer to the splash, then to a visible, ready main window", async platform => {
+  it.each(["darwin", "win32"])("shows the %s startup splash immediately and confirms only a visible, ready main window", async platform => {
     const test = setup({ platform });
-    const { ready, failed, hideProgress } = test.withInstaller();
-    let hidden!: () => void;
-    hideProgress.mockImplementationOnce(() => new Promise<boolean>(resolve => { hidden = () => resolve(true); }));
+    const { ready, failed } = test.withInstaller();
     await test.start();
     const splash = test.splash()!;
-    expect(hideProgress).not.toHaveBeenCalled();
-    splash.emit("ready-to-show");
-    expect(hideProgress).toHaveBeenCalledOnce();
     expect(splash.isVisible()).toBe(false);
-    hidden();
-    await vi.advanceTimersByTimeAsync(0);
+    splash.emit("ready-to-show");
     expect(splash.isVisible()).toBe(true);
     const win = test.main()!;
     win.hide();
@@ -247,15 +240,6 @@ describe("desktop startup lifecycle", () => {
     expect(test.quit).not.toHaveBeenCalled();
   });
 
-  it("never shows the splash over an updater that did not acknowledge hiding", async () => {
-    const test = setup();
-    test.withInstaller().hideProgress.mockResolvedValueOnce(false);
-    await test.start();
-    test.splash()!.emit("ready-to-show");
-    await vi.advanceTimersByTimeAsync(0);
-    expect(test.splash()!.isVisible()).toBe(false);
-  });
-
   it("uncovers a ready main window even if the installer has already exited", async () => {
     const test = setup({ platform: "win32" });
     const { ready } = test.withInstaller();
@@ -275,26 +259,21 @@ describe("desktop startup lifecycle", () => {
 
   it("does not flash a late splash after the main window is already ready", async () => {
     const test = setup();
-    const { hideProgress } = test.withInstaller();
-    let hidden!: () => void;
-    hideProgress.mockImplementationOnce(() => new Promise<boolean>(resolve => { hidden = () => resolve(true); }));
+    test.withInstaller();
     await test.start();
     const splash = test.splash()!;
     const shown = vi.fn();
     splash.on("show", shown);
-    splash.emit("ready-to-show");
     test.main()!.show();
     test.run("rendererReadyWebContentsIds.add(mainWindow.webContents.id); confirmUpdateWindow(mainWindow)");
     await vi.advanceTimersByTimeAsync(0);
     expect(test.splash()).toBeNull();
-    hidden();
-    await vi.advanceTimersByTimeAsync(0);
+    splash.emit("ready-to-show");
     expect(shown).not.toHaveBeenCalled();
   });
 
   it("keeps the normal startup splash when no installer window is present", async () => {
     const test = setup({ platform: "darwin" });
-    test.withInstaller(false);
     await test.start();
     expect(test.splash()).not.toBeNull();
     test.main()!.emit("ready-to-show");
@@ -470,16 +449,38 @@ describe("desktop startup lifecycle", () => {
     expect(test.events).toContain("local-api-started");
   });
 
-  it("prepares data during CLI installation but waits for PATH before service setup", async () => {
-    const test = setup({ cliDelay: 2_000, delay: 1_000 });
+  it("waits for CLI setup before starting the renderer server and preparing data", async () => {
+    const test = setup({ cliDelay: 2_000 });
     const boot = test.start();
     await vi.advanceTimersByTimeAsync(1_000);
-    expect(test.events).toContain("migration-start");
-    expect(test.events).not.toContain("sync-config");
+    expect(test.events).not.toContain("renderer-server");
+    expect(test.events).not.toContain("migration-start");
     await vi.advanceTimersByTimeAsync(1_000);
     await boot;
-    expect(test.events.indexOf("cli-ready")).toBeLessThan(test.events.indexOf("sync-config"));
+    const order = ["cli-ready", "renderer-server", "migration-start", "sync-config"];
+    expect(test.events.filter(event => order.includes(event))).toEqual(order);
     expect(test.services.startAgentGateway).toHaveBeenCalledTimes(1);
+  });
+
+  it("stops before starting the renderer server if the user quits during CLI setup", async () => {
+    const test = setup({ cliDelay: 2_000 });
+    const boot = test.start();
+    await vi.advanceTimersByTimeAsync(1_000);
+    test.app.quit();
+    await vi.advanceTimersByTimeAsync(1_000);
+    await boot;
+    expect(test.events).not.toContain("renderer-server");
+    expect(test.events).not.toContain("migration-start");
+  });
+
+  it("uses the normal startup error path when CLI setup rejects", async () => {
+    const test = setup();
+    test.run('installBundledCliIfNeeded = async () => { throw new Error("CLI setup rejected"); }');
+    await test.start();
+    expect(test.events).toContain("boot:error\nCLI setup rejected");
+    expect(test.events).toContain("error-dialog");
+    expect(test.events).not.toContain("renderer-server");
+    expect(test.quit).toHaveBeenCalled();
   });
 
   it("keeps the startup splash and process alive while runtime startup takes 20 seconds", async () => {

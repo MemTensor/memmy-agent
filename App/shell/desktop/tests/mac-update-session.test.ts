@@ -52,9 +52,7 @@ describe("macOS update handoff", () => {
 
   it.each([true, false])("requires both main window visibility and its own renderer (visible first = %s)", async visibleFirst => {
     const args = ["Memmy", argument, token, "--other"];
-    if (visibleFirst) writeFileSync(join(session, "progress-visible"), "");
     const handoff = await beginMacUpdateSession(args, lock, version);
-    expect(Boolean(handoff?.handoffToSplash)).toBe(visibleFirst);
     const acknowledge = handoff!.confirm;
     expect(args).toEqual(["Memmy", "--other"]);
     expect(existsSync(join(session, "data-started"))).toBe(true);
@@ -84,17 +82,6 @@ describe("macOS update handoff", () => {
     expect(await consumeMacUpdateWarning(marker)).toBe(false);
     expect(await macUpdateFailed(marker, "failed.dmg")).toBe(true);
     expect(await macUpdateFailed(marker, "next.dmg")).toBe(false);
-  });
-
-  it("hands off the reopened panel before acknowledging the replacement window", async () => {
-    writeFileSync(join(session, "progress-visible"), "");
-    const active = await beginMacUpdateSession([argument, token], lock, version);
-    const transition = active!.handoffToSplash!();
-    const request = join(session, "splash-ready");
-    await expect.poll(() => existsSync(request)).toBe(true);
-    rmSync(request);
-    await expect(transition).resolves.toBe(true);
-    expect(existsSync(join(session, "app-ready"))).toBe(false);
   });
 
   it("hands repeated clicks to the same active helper", async () => {

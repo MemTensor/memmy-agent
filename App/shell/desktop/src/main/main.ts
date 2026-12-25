@@ -541,9 +541,8 @@ async function boot(): Promise<void> {
     bootStage = "cli";
     showSplashWindow();
     registerIpcHandlers();
-    // CLI setup and the renderer server are independent. Finish PATH setup
-    // before any local service that runs user tools starts.
-    const cliReady = installBundledCliIfNeeded().catch(error => console.warn("Memmy CLI setup failed:", error));
+    await installBundledCliIfNeeded();
+    if (isQuitting) return;
     setBootStage("renderer-server");
     await startPackagedRendererServerIfNeeded();
     if (isQuitting) {
@@ -850,7 +849,6 @@ async function boot(): Promise<void> {
       logDirectory: app.getPath("logs"),
       logLevel: getCurrentLogLevel(),
       beforeStartServices: async ({ databasePath, configPath }) => {
-        await cliReady;
         const syncOptions = {
           databasePath,
           memmyConfigPath: configPath,
@@ -4585,16 +4583,7 @@ function showSplashHtml(html: string, width: number, height: number, timeoutMs: 
         app.quit();
       });
     }
-    splash.once("ready-to-show", async () => {
-      // Keep the new splash hidden until the installer has taken its window off screen.
-      if (startupLanguage && updateWindowSession?.handoffToSplash) {
-        try {
-          if (!await updateWindowSession.handoffToSplash()) return;
-        } catch (error) {
-          console.warn("Update window handoff unavailable:", error);
-          return;
-        }
-      }
+    splash.once("ready-to-show", () => {
       if (splashWindow === splash && !splash.isDestroyed() && !isQuitting) splash.show();
     });
     void splash.loadURL(`data:text/html;charset=utf-8,${encodeURIComponent(html)}`)
@@ -4632,7 +4621,7 @@ function closeSplashWindow(reason = "requested"): void {
 
 function watchStartupRenderer(targetWindow: BrowserWindow | null): void {
   const splash = splashWindow;
-  if ((!splash || splash.isDestroyed()) && !updateWindowSession?.handoffToSplash) return;
+  if ((!splash || splash.isDestroyed()) && !updateWindowSession) return;
   if (!targetWindow || targetWindow.isDestroyed()) return;
   const fail = (error: Error) => {
     if (splashWindow !== splash || isQuitting) return;
@@ -4649,7 +4638,7 @@ function watchStartupRenderer(targetWindow: BrowserWindow | null): void {
   };
   // During a restart the native updater owns the ready deadline. Do not
   // terminate the new app while its visible-window acknowledgement is pending.
-  const timer = updateWindowSession?.handoffToSplash ? undefined : setTimeout(() => {
+  const timer = updateWindowSession ? undefined : setTimeout(() => {
     fail(new Error(`Startup renderer did not present a window within ${STARTUP_RENDERER_TIMEOUT_MS}ms`));
   }, STARTUP_RENDERER_TIMEOUT_MS);
   timer?.unref?.();
@@ -4675,7 +4664,7 @@ async function confirmUpdateWindow(window: BrowserWindow): Promise<void> {
     void writePackagedStartupLog(`boot:update-receipt-failed ${formatStartupError(error)}`);
   }
   if (updateWindowSession !== session) return;
-  if (session.handoffToSplash) closeSplashWindow("updated-main-ready");
+  closeSplashWindow("updated-main-ready");
   updateWindowSession = null;
 }
 
@@ -5125,7 +5114,7 @@ function createMainWindow(target: RendererRouteTarget | null = null): BrowserWin
 
   void targetMainWindow.loadURL(resolveRendererUrl("full", target)).catch(handleRendererLoadFailure);
   // The main window takes over from the splash when its renderer is ready.
-  if (!updateWindowSession?.handoffToSplash) {
+  if (!updateWindowSession) {
     targetMainWindow.once("ready-to-show", () => closeSplashWindow("main-ready-to-show"));
     targetMainWindow.webContents.once("did-finish-load", () => closeSplashWindow("main-did-finish-load"));
   }
@@ -6458,7 +6447,7 @@ async function handleStartupFailure(error: unknown): Promise<void> {
   await writePackagedStartupLog(`boot:error\n${formatStartupError(error)}`);
   if (isQuitting) return;
   closeSplashWindow("boot-error");
-  if (updateWindowSession?.handoffToSplash) {
+  if (updateWindowSession) {
     // macOS observes this process exiting. The Windows prompt consumes a result file.
     await updateWindowSession.fail?.().catch(() => showPackagedStartupError(error));
   } else {
@@ -6469,7 +6458,7 @@ async function handleStartupFailure(error: unknown): Promise<void> {
 
 function handleRendererLoadFailure(error: unknown): void {
   if (isQuitting || (error as { code?: string } | null)?.code === "ERR_ABORTED") return;
-  if (updateWindowSession?.handoffToSplash || (splashWindow && !splashWindow.isDestroyed())) {
+  if (updateWindowSession || (splashWindow && !splashWindow.isDestroyed())) {
     void handleStartupFailure(error);
     return;
   }
