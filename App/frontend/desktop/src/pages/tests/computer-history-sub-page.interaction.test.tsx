@@ -14,6 +14,7 @@ import type { MemoryRuntimeClient } from "../../api/memory-runtime-client.js";
 import { I18nProvider } from "../../i18n/i18n-provider.js";
 import { saveHistoryPermissionSetup, readHistoryPermissionSetup } from "../memory/computer-history-permission-state.js";
 import { readWeChatPermissionReturn, rememberWeChatPermissionReturn } from "../memory/computer-history-wechat-permission-state.js";
+import { PanelVisibilityContext } from "../memory/panel-visibility.js";
 import { ComputerHistorySubPage } from "../memory/computer-history-sub-page.js";
 import { hasComputerHistoryLaunchEnable, requestComputerHistoryLaunchEnable } from "../../app/computer-history-launch-intent.js";
 
@@ -1529,6 +1530,87 @@ describe("ComputerHistorySubPage", () => {
     expect(window.localStorage.getItem("memmy.computerHistory.trayIndicatorEnabled")).toBe("true");
   });
 
+  it.each(["denied", "failed"])("offers disk repair once when entering auto-restored History with %s access", async (result) => {
+    vi.useFakeTimers();
+    const getFullDiskAccessStatus = vi.fn().mockResolvedValue(false);
+    if (result === "failed") getFullDiskAccessStatus.mockRejectedValueOnce(new Error("probe failed"));
+    const openExternal = vi.fn().mockResolvedValue(undefined);
+    window.memmy = { platform: "darwin", getFullDiskAccessStatus, openExternal } as unknown as NonNullable<Window["memmy"]>;
+    const client = await renderWith(snapshot({
+      observation: { ...snapshot().observation, state: "running" },
+      wechat: { enabled: true, connection: "error", phase: null, error: "wechat_reader_unavailable" },
+    }));
+    expect(getFullDiskAccessStatus).toHaveBeenCalledOnce();
+    const dialog = document.querySelector('[role="dialog"]')!;
+    expect(dialog.textContent).toContain(result === "denied" ? "若列表中已有 Memmy" : "暂时无法确认完全磁盘访问权限");
+    expect(dialog.textContent).toContain("电脑历史记录仍在运行，微信读取设置已保留");
+    expect(dialogButton("打开 Memmy 的完全磁盘访问")).toBeDefined();
+    expect(openExternal).not.toHaveBeenCalled();
+    await act(async () => dialogButton("取消")!.click());
+    await act(async () => vi.advanceTimersByTimeAsync(10000));
+    expect(vi.mocked(client.getComputerHistory).mock.calls.length).toBeGreaterThan(1);
+    expect(getFullDiskAccessStatus).toHaveBeenCalledOnce();
+    expect(document.querySelector('[role="dialog"]')).toBeNull();
+    expect(client.stopComputerHistoryObservation).not.toHaveBeenCalled();
+    expect(client.setComputerHistoryWeChatAccess).not.toHaveBeenCalled();
+    expect(client.prepareComputerHistoryWeChatReader).not.toHaveBeenCalled();
+    expect(client.connectComputerHistoryWeChat).not.toHaveBeenCalled();
+  });
+
+  it("discards a late disk check after leaving History and checks again on re-entry", async () => {
+    vi.useFakeTimers();
+    const pending = deferred<boolean>();
+    const getFullDiskAccessStatus = vi.fn().mockReturnValueOnce(pending.promise).mockResolvedValue(false);
+    window.memmy = { platform: "darwin", getFullDiskAccessStatus } as unknown as NonNullable<Window["memmy"]>;
+    const client = await renderWith(snapshot());
+    vi.mocked(client.getComputerHistory).mockResolvedValue(snapshot({
+      observation: { ...snapshot().observation, state: "running" },
+      wechat: { enabled: true, connection: "connected", phase: null, error: null },
+    }));
+    const showHistory = (active: boolean) => act(async () => root.render(
+      <PanelVisibilityContext.Provider value={active}>{page(client)}</PanelVisibilityContext.Provider>
+    ));
+    await showHistory(false);
+    await act(async () => vi.advanceTimersByTimeAsync(5000));
+    expect(getFullDiskAccessStatus).not.toHaveBeenCalled();
+    await showHistory(true);
+    expect(getFullDiskAccessStatus).toHaveBeenCalledOnce();
+    await showHistory(false);
+    await act(async () => pending.resolve(false));
+    expect(document.querySelector('[role="dialog"]')).toBeNull();
+    await showHistory(true);
+    expect(getFullDiskAccessStatus).toHaveBeenCalledTimes(2);
+    expect(dialogButton("打开 Memmy 的完全磁盘访问")).toBeDefined();
+    await showHistory(false);
+    expect(document.querySelector('[role="dialog"]')).toBeNull();
+  });
+
+  it("ignores a late entry check when recording has stopped", async () => {
+    vi.useFakeTimers();
+    const pending = deferred<boolean>();
+    const getFullDiskAccessStatus = vi.fn().mockReturnValue(pending.promise);
+    window.memmy = { platform: "darwin", getFullDiskAccessStatus } as unknown as NonNullable<Window["memmy"]>;
+    const wechat = { enabled: true, connection: "connected" as const, phase: null, error: null };
+    const client = await renderWith(snapshot({ observation: { ...snapshot().observation, state: "running" }, wechat }));
+    await act(async () => vi.advanceTimersByTimeAsync(3000));
+    expect(getFullDiskAccessStatus).toHaveBeenCalledOnce();
+    vi.mocked(client.getComputerHistory).mockResolvedValue(snapshot({ wechat }));
+    await act(async () => vi.advanceTimersByTimeAsync(1500));
+    await act(async () => pending.resolve(false));
+    expect(document.querySelector('[role="dialog"]')).toBeNull();
+  });
+
+  it.each([["win32", true], ["darwin", false]] as const)("skips the entry check on %s with WeChat enabled=%s", async (platform, enabled) => {
+    const getFullDiskAccessStatus = vi.fn().mockResolvedValue(false);
+    window.memmy = { platform, getFullDiskAccessStatus } as unknown as NonNullable<Window["memmy"]>;
+    await renderWith(snapshot({
+      observation: { ...snapshot().observation, state: "running" },
+      wechat: { enabled, connection: enabled ? "connected" : "disabled", phase: null, error: null },
+    }));
+    expect(getFullDiskAccessStatus).not.toHaveBeenCalled();
+    expect(document.querySelector('[role="dialog"]')).toBeNull();
+  });
+
   it("keeps both preferences on stop and restores the latest choices on start", async () => {
     vi.useFakeTimers();
     const getFullDiskAccessStatus = vi.fn().mockResolvedValue(true);
@@ -1538,6 +1620,9 @@ describe("ComputerHistorySubPage", () => {
     const initial = snapshot({ observation: { ...snapshot().observation, state: "running" }, wechat });
     const stopped = snapshot({ wechat });
     const client = await renderWith(initial, { stopComputerHistoryObservation: vi.fn().mockResolvedValue(stopped) });
+    expect(getFullDiskAccessStatus).toHaveBeenCalledOnce();
+    expect(document.querySelector('[role="dialog"]')).toBeNull();
+    getFullDiskAccessStatus.mockClear();
     vi.mocked(client.getComputerHistory).mockResolvedValue(stopped);
     const child = (label: string) => container.querySelector<HTMLButtonElement>(`[aria-labelledby="computer-history-${label}-label"]`)!;
     await act(async () => child("record").click());
@@ -1569,8 +1654,6 @@ describe("ComputerHistorySubPage", () => {
   it.each(["denied", "failed"])("keeps saved WeChat and blocks a restart when disk access is %s", async (result) => {
     vi.useFakeTimers();
     const getFullDiskAccessStatus = vi.fn().mockResolvedValue(true);
-    if (result === "denied") getFullDiskAccessStatus.mockResolvedValueOnce(false);
-    else getFullDiskAccessStatus.mockRejectedValueOnce(new Error("probe failed"));
     const openExternal = vi.fn().mockResolvedValue(undefined);
     window.memmy = { platform: "darwin", getFullDiskAccessStatus, openExternal } as unknown as NonNullable<Window["memmy"]>;
     window.localStorage.setItem("memmy.computerHistory.trayIndicatorEnabled", "true");
@@ -1578,6 +1661,9 @@ describe("ComputerHistorySubPage", () => {
     const running = snapshot({ observation: { ...snapshot().observation, state: "running" }, wechat });
     const stopped = snapshot({ wechat });
     const client = await renderWith(running, { stopComputerHistoryObservation: vi.fn().mockResolvedValue(stopped) });
+    getFullDiskAccessStatus.mockClear();
+    if (result === "denied") getFullDiskAccessStatus.mockResolvedValueOnce(false);
+    else getFullDiskAccessStatus.mockRejectedValueOnce(new Error("probe failed"));
     const child = (name: string) => container.querySelector<HTMLButtonElement>(`[aria-labelledby="computer-history-${name}-label"]`)!;
     await act(async () => child("record").click());
     vi.mocked(client.getComputerHistory).mockResolvedValue(stopped);
