@@ -9,7 +9,7 @@ import {
   loadMemoryDetail,
   loadMemoriesData,
   MemoriesSubPageView,
-  processingRetryErrorMessage
+  processingRetryErrorKey
 } from "../memories-sub-page.js";
 import { ApiRequestError } from "../../../api/http.js";
 import {
@@ -666,7 +666,7 @@ describe("MemoriesSubPage", () => {
     expect(html).not.toContain("稍后将自动重试");
   });
 
-  it("展示结构化失败原因，并提供设置与立即重试操作", () => {
+  it.each(["摘要模型未配置", "summary model is not configured", "source summary model is not configured"])("识别摘要模型配置错误并提供设置与重试操作：%s", errorMessage => {
     const processing = {
       memoryId: memoryListItemFixture.id,
       state: "failed" as const,
@@ -676,7 +676,7 @@ describe("MemoriesSubPage", () => {
       manualRetryCount: 0,
       retryAction: "open_settings" as const,
       errorCode: "model_configuration",
-      errorMessage: "摘要模型未配置",
+      errorMessage,
       failedAt: "2026-06-03T09:30:00.000Z",
       updatedAt: "2026-06-03T09:30:00.000Z"
     };
@@ -698,9 +698,9 @@ describe("MemoriesSubPage", () => {
     expect(html).toContain("处理失败");
     expect(html).toContain("这条记忆处理失败");
     expect(html).not.toContain("当前模型 Token 余额不足");
-    expect(html).toContain("摘要模型未配置");
-    expect(html).toContain("收起详情");
-    expect(html).toContain('aria-expanded="true"');
+    expect(html).toContain("请先配置摘要模型。");
+    expect(html).not.toContain("收起详情");
+    expect(html).not.toContain("error-notice-detail");
     expect(html).not.toContain("失败原因");
     expect(html).not.toContain("失败时间");
     expect(html).toContain("重试");
@@ -735,10 +735,10 @@ describe("MemoriesSubPage", () => {
       }
     });
 
-    expect(html).toContain("当前模型 Token 余额不足，记忆处理失败，请更换模型后重试");
-    expect(html).toContain("account quota exhausted");
-    expect(html).toContain("收起详情");
-    expect(html).not.toContain("这条记忆处理失败");
+    expect(html).toContain("这条记忆处理失败");
+    expect(html).toContain("当前模型 Token 余额不足，请更换模型后重试");
+    expect(html).not.toContain("account quota exhausted");
+    expect(html).not.toContain("收起详情");
   });
 
   it.each([
@@ -815,7 +815,7 @@ describe("MemoriesSubPage", () => {
       retryFeedback: { memoryId: memoryListItemFixture.id, status: "running" }
     });
 
-    expect(html).toContain("正在重试");
+    expect(html.split("正在重试")).toHaveLength(2);
     expect(html).toContain('role="status"');
     expect(html).toContain("memory-processing-notice--progress");
     expect(html).not.toContain("摘要模型未配置");
@@ -856,8 +856,7 @@ describe("MemoriesSubPage", () => {
       retryFeedback: {
         memoryId: memoryListItemFixture.id,
         status: "error",
-        message: "本地记忆服务尚未加载重试功能，请完全退出并重新打开 Memmy 后再试",
-        failedAt: "2026-06-03T09:31:00.000Z"
+        reason: "memory.memories.processing.retryEndpointUnavailable"
       }
     });
 
@@ -870,16 +869,36 @@ describe("MemoriesSubPage", () => {
   });
 
   it("只把没有结构化错误体的 404 识别为旧的本地重试接口", () => {
-    const restartMessage = "请重启 Memmy";
+    expect(processingRetryErrorKey(new ApiRequestError("Request failed", 404)))
+      .toBe("memory.memories.processing.retryEndpointUnavailable");
+    expect(processingRetryErrorKey(new ApiRequestError("memory not found", 404, "not_found")))
+      .toBe("memory.memories.processing.missing");
+    expect(processingRetryErrorKey(new Error("HTTP 500: internal_error")))
+      .toBe("memory.memories.processing.retryFailed");
+  });
 
-    expect(processingRetryErrorMessage(
-      new ApiRequestError("Request failed", 404),
-      restartMessage
-    )).toBe(restartMessage);
-    expect(processingRetryErrorMessage(
-      new ApiRequestError("memory not found", 404, "not_found"),
-      restartMessage
-    )).toBe("memory not found");
+  it.each([
+    ["zh-CN", "PAUSED_CREDIT", "积分不足，请补充积分后再试。"],
+    ["en-US", "CREDIT_INSUFFICIENT", "Add credits and try again."],
+    ["zh-CN", "unexpected_code", "原始内容已保留，请稍后重试。"]
+  ])("只展示本地化的失败说明 %s / %s", (language, errorCode, reason) => {
+    const processing = {
+      ...processingRecord(memoryListItemFixture.id, "failed", "summary"),
+      retryAction: "retry" as const, errorCode, errorMessage: "HTTP 500: internal_error /api/model"
+    };
+    const state = {
+      status: "ready" as const, data: panelItemsOutput([{ ...memoryListItemFixture, processing }]),
+      detail: { status: "ready" as const, data: { ...memoryDetailFixture, item: { ...memoryDetailFixture.item, processing } } }
+    };
+    const html = renderMemories(state, language, { onRetryProcessing: vi.fn() });
+    expect(html).toContain(reason);
+    expect(html).not.toContain(processing.errorMessage);
+    expect(html).not.toContain(errorCode);
+    const success = renderMemories(state, language, {
+      onRetryProcessing: vi.fn(), retryFeedback: { memoryId: processing.memoryId, status: "succeeded" }
+    });
+    expect(success.split(language === "zh-CN" ? "重试成功" : "Retry succeeded")).toHaveLength(2);
+    expect(success).not.toContain(reason);
   });
 
   it("英文模式下详情里的导入摘要占位文案使用英文", () => {
@@ -1186,7 +1205,7 @@ function renderMemories(
 
 function processingRecord(
   memoryId: string,
-  state: "summary_pending" | "summarizing" | "embedding_pending" | "ready",
+  state: "summary_pending" | "summarizing" | "embedding_pending" | "ready" | "failed",
   stage: "summary" | "embedding" | null
 ) {
   return {

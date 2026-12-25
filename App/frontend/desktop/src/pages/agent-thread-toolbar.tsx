@@ -14,7 +14,7 @@ const POPOVER_OFFSET = 4;
 
 type AgentThreadToolbarProps = {
   title: string;
-  titleTrailing?: ReactNode;
+  titleLeading?: ReactNode;
   actions?: ReactNode;
   messages: AgentChatMessage[];
   panelOpen: boolean;
@@ -90,8 +90,8 @@ export function AgentThreadToolbar(props: AgentThreadToolbarProps) {
   return (
     <div className="thread-toolbar">
       <h1 className="agent-conversation-title" title={props.title}>
+        {props.titleLeading}
         <span className="agent-conversation-title__text">{props.title}</span>
-        {props.titleTrailing}
       </h1>
       <div className="thread-toolbar__actions" data-window-drag-exclusion="thread-toolbar-actions">
         {searchOpen ? (

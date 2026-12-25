@@ -5,6 +5,7 @@ import { join } from "node:path";
 import { DatabaseSync } from "node:sqlite";
 import {
   resolveStartupSplashHtml,
+  startupHint,
   resolveStartupSplashLanguage,
   resolveUpdateSplashHtml,
   shouldQuitWhenAllWindowsClosed,
@@ -63,10 +64,18 @@ describe("startup splash localization", () => {
     expect(chineseHtml).not.toContain("Starting…");
   });
 
-  it("renders a localized waiting message for slow startup", () => {
-    expect(resolveStartupSplashHtml("zh-CN", true)).toContain("启动时间较长，请稍候…");
-    expect(resolveStartupSplashHtml("en-US", true)).toContain("Taking longer than usual. Please wait…");
-    expect(resolveStartupSplashHtml("en-US", true)).not.toContain("启动时间较长");
+  it("shows a single localized startup hint without an elapsed timer", () => {
+    for (const language of ["zh-CN", "en-US"] as const) {
+      const html = resolveStartupSplashHtml(language);
+      expect(html).not.toContain('role="timer"');
+      expect(html).not.toContain('class="elapsed"');
+    }
+    expect(startupHint("zh-CN", "slow")).toBe("启动时间较长，请稍候…");
+    expect(startupHint("en-US", "slow")).toBe("Taking longer than usual. Please wait…");
+    expect(startupHint("zh-CN", "runtime-services:gateway-start")).toBe("正在启动 Agent…");
+    expect(startupHint("en-US", "runtime-services:gateway-recovery")).toBe("Reconnecting to the agent…");
+    expect(startupHint("zh-CN", "runtime-services:external-mcp")).toBe("正在连接工具…");
+    expect(startupHint("zh-CN", "unknown-stage")).toBe("正在启动…");
   });
 
   it("renders the update splash without exposing unescaped version text", () => {

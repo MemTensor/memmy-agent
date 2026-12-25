@@ -45,7 +45,7 @@ function setup(language = "zh-CN", argv: string[] = []) {
     app: { exit }, runtimeServices: null, quitCleanupForceExitTimer: null, relaunchAfterQuitCleanupIfRequested: vi.fn(),
     setTimeout, clearTimeout, stageMacDmgUpdatePackageOrDiscard: vi.fn(),
     shouldManageRequiredUpdates: () => true, resolvePreparedRequiredUpdateLockPath: () => marker + ".lock",
-    localTestProfile: null, validateWindowsDownloadedUpdate: vi.fn(), shouldInstallMacDmgUpdateInBackground: () => false,
+    localTestProfile: null, validateWindowsDownloadedUpdate: async () => ({ version: prepared.latestVersion }), shouldInstallMacDmgUpdateInBackground: () => false,
     shouldInstallWindowsUpdateInBackground: () => true, installWindowsUpdateInBackground: async () => ({ background: true, willQuit: true }),
     resolvePreparedRequiredUpdatePath: () => marker, resolvePreparedRequiredUpdateAttemptPath: () => attempt,
     resolveDownloadedUpdatePath: (path: string) => path, clearPreparedRequiredUpdate: () => rm(marker, { force: true }),
@@ -63,6 +63,22 @@ afterEach(async () => {
 });
 
 describe("Windows update handoff recovery at startup", () => {
+  it("shows progress after a manual handoff and keeps the restart independent of UI failures", async () => {
+    const run = setup();
+    run.progress.mockRejectedValueOnce(new Error("progress window unavailable"));
+    await expect(run.manual(run.prepared.filePath)).resolves.toMatchObject({ willQuit: true });
+    expect(run.progress).toHaveBeenCalledWith(true, run.prepared.latestVersion);
+    expect(run.prompt).not.toHaveBeenCalled();
+  });
+
+  it("does not open a progress window for a background update on quit", async () => {
+    const run = setup();
+    await run.quit();
+    expect(run.openInstaller).toHaveBeenCalledWith(run.prepared.filePath,
+      expect.objectContaining({ openAfterInstall: false }));
+    expect(run.progress).not.toHaveBeenCalled();
+  });
+
   it.each(["--memmy-shortcut", "--memmy-login"])("honors %s when starting a prepared update", async (source) => {
     const run = setup("zh-CN", [source]);
     const interactive = source === "--memmy-shortcut";
@@ -70,6 +86,7 @@ describe("Windows update handoff recovery at startup", () => {
     expect(run.openInstaller).toHaveBeenCalledWith(run.prepared.filePath,
       expect.objectContaining({ openAfterInstall: interactive, showUpdatePrompt: interactive }));
     expect(run.progress).toHaveBeenCalledTimes(interactive ? 1 : 0);
+    if (interactive) expect(run.progress).toHaveBeenCalledWith(true, run.prepared.latestVersion);
   });
 
   it.each(["--memmy-shortcut", "--memmy-login"])("handles a lock appearing during %s startup", async (source) => {
@@ -83,6 +100,21 @@ describe("Windows update handoff recovery at startup", () => {
     expect(run.exit).toHaveBeenCalledWith(0);
     expect(existsSync(join(lock, "reopen-requested"))).toBe(source === "--memmy-shortcut");
     expect(run.progress).toHaveBeenCalledTimes(source === "--memmy-shortcut" ? 1 : 0);
+    if (source === "--memmy-shortcut") expect(run.progress).toHaveBeenCalledWith(true);
+  });
+
+  it("claims a pending silent update once on a direct user launch, including repeated clicks", async () => {
+    const run = setup();
+    const lock = run.marker + ".lock";
+    await mkdir(lock);
+    await writeFile(run.marker + ".prompt", "");
+    const offer = JSON.stringify({ targetVersion: run.prepared.latestVersion });
+    await writeFile(join(lock, "reopen-on-click"), offer);
+    await expect(run.boot()).resolves.toBe(true);
+    await expect(run.boot()).resolves.toBe(true);
+    expect(await readFile(join(lock, "reopen-requested"), "utf8")).toBe(offer);
+    expect(run.openInstaller).not.toHaveBeenCalled();
+    expect(run.progress).toHaveBeenLastCalledWith(true);
   });
 
   it.each([["zh-CN", "重启安装"], ["en-US", "Restart to install"]])("keeps the verified package for manual retry in %s", async (language, actionLabel) => {

@@ -202,7 +202,7 @@ function Clear-MemmyRecoveryTransientMarkers {
     # must keep both its lock and its prompt.
     if (Test-MemmyPreparedHelperRunning "$markerPath.lock") { continue }
     foreach ($path in @("$markerPath.lock", "$markerPath.prompt")) {
-      if ($path -eq $LockPath) { continue }
+      if ($path -eq $normalizedLockPath) { continue }
       Remove-Item -LiteralPath $path -Recurse -Force -ErrorAction SilentlyContinue
     }
   }

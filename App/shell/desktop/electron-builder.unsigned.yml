@@ -18,6 +18,7 @@ files:
   - "!**/node_modules/koffi/**"
   - "!dist/runtime/memory/**"
   - "!dist/native/sqlcipher/**"
+  - "!dist/native/MemmyUpdateWindow"
   - "!dist/runtime/memmy-agent/dist/skills/docx{,/**}"
   - "!dist/runtime/memmy-agent/dist/skills/pdf{,/**}"
   - "!dist/runtime/memmy-agent/dist/skills/pptx{,/**}"
@@ -56,6 +57,10 @@ asarUnpack:
   - "dist/renderer/**"
 
 extraResources:
+  - from: dist/native/MemmyUpdateWindow
+    to: native/MemmyUpdateWindow
+  - from: build/update-window-artwork.png
+    to: native/update-window-artwork.png
   - from: extensions/memmy-browser
     to: browser-extension
     filter:

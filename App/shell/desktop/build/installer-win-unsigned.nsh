@@ -1055,6 +1055,7 @@ Function MemmyInstallLaunchProxy
   Delete "$0\MemmyLauncher.vbs"
   File /oname=MemmyLauncher.js "${BUILD_RESOURCES_DIR}\MemmyLauncher.js"
   File /oname=Memmy.ico "${BUILD_RESOURCES_DIR}\icon.ico"
+  File /oname=update-window-artwork.png "${BUILD_RESOURCES_DIR}\update-window-artwork.png"
   File /oname=MemmyUpdatePrompt.ps1 "${BUILD_RESOURCES_DIR}\MemmyUpdatePrompt.ps1"
   File /oname=MemmyWindowsUpgradeRecovery.ps1 "${BUILD_RESOURCES_DIR}\MemmyWindowsUpgradeRecovery.ps1"
   File /oname=MemmyWindowsDataMigration.ps1 "${BUILD_RESOURCES_DIR}\MemmyWindowsDataMigration.ps1"

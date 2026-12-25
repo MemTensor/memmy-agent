@@ -379,6 +379,23 @@ describe("desktop packaged runtime boundaries", () => {
     }
   });
 
+  it("ships the standalone macOS update window and artwork outside the app archive", () => {
+    for (const configPath of [electronBuilderPath, unsignedElectronBuilderPath]) {
+      const config = parseYaml(readFileSync(configPath, "utf8"));
+      expect(config.extraResources).toContainEqual({
+        from: "dist/native/MemmyUpdateWindow", to: "native/MemmyUpdateWindow"
+      });
+      expect(config.extraResources).toContainEqual({
+        from: "build/update-window-artwork.png", to: "native/update-window-artwork.png"
+      });
+      expect(config.files).toContain("!dist/native/MemmyUpdateWindow");
+    }
+    const build = readFileSync(packageMacDmgPath, "utf8");
+    expect(build).toContain("native/UpdateWindow.swift");
+    expect(build).toContain('codesign --verify --strict "$update_window"');
+    expect(existsSync(new URL("../build/update-window-artwork.png", import.meta.url))).toBe(true);
+  });
+
   it("bundles local models and legacy plugin migration state in every desktop package variant", () => {
     for (const configPath of [
       electronBuilderPath,
@@ -1066,12 +1083,36 @@ describe("desktop packaged runtime boundaries", () => {
     expect(updatePromptSource).not.toContain("Get-Process");
     expect(updatePromptSource).not.toContain("$PromptMarkerPath");
     expect(updatePromptSource).toContain("System.Windows.MessageBox");
-    expect(updatePromptSource).toContain("Stop-Process");
-    expect(updatePromptSource).toContain("Start-Sleep -Milliseconds 500");
-    expect(updatePromptSource).not.toContain("Start-Sleep -Seconds 30");
-    expect(updatePromptSource).not.toContain("System.Windows.Forms");
-    expect(updatePromptSource).not.toContain("DispatcherTimer");
-    expect(updatePromptSource).not.toContain("CornerRadius");
+    expect(updatePromptSource).not.toContain("Stop-Process");
+    expect(updatePromptSource).not.toContain("Start-Process");
+    expect(updatePromptSource).toContain("Windows.Threading.DispatcherTimer");
+    expect(updatePromptSource).toContain("FromMilliseconds(160)");
+    expect(updatePromptSource).toContain("ClientAreaAnimation");
+    expect(updatePromptSource).toContain('Columns="16"');
+    expect(updatePromptSource).toContain("$window.Close()");
+    expect(updatePromptSource).toContain("BitmapCacheOption]::OnLoad");
+    expect(updatePromptSource).toContain("update-window-artwork.png");
+    expect(includeSource).toContain('File /oname=update-window-artwork.png "${BUILD_RESOURCES_DIR}\\update-window-artwork.png"');
+  });
+
+  it("connects both Windows installers to the failure view without treating a relay handoff as failure", () => {
+    const main = readFileSync(mainSourcePath, "utf8");
+    const relay = readFileSync(winUpgradeRelayScriptPath, "utf8");
+    const prompt = readFileSync(winUpdatePromptScriptPath, "utf8");
+    const installer = readFileSync(winUnsignedInstallerIncludePath, "utf8");
+    expect(installer).toContain("SetErrorLevel 1602");
+    expect(main).toContain("$handoffAccepted -and $installExit -notin @(0, 1602)");
+    const event = "Local\\MemmyUpdateFailed";
+    for (const source of [main.replaceAll("\\\\", "\\"), relay]) {
+      const signal = source.indexOf("::OpenExisting('" + event + "')");
+      expect(signal).toBeGreaterThan(0);
+      expect(source.indexOf("Remove-Item -LiteralPath $lockPath ", signal)).toBeGreaterThan(signal);
+    }
+    expect(prompt).toContain("ManualReset, '" + event + "'");
+    expect(prompt).toContain("if ($failure.WaitOne(0))");
+    expect(prompt).toContain("Show-MemmyUpdateFailure");
+    expect(prompt).toContain("Quit and reopen Memmy");
+    expect(prompt).not.toContain("MemMate");
   });
 
   it("removes the Windows login item only during a full uninstall", () => {

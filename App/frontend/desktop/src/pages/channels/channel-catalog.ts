@@ -1,7 +1,8 @@
 import { MessageCircle } from "lucide-react";
 import feishuLogoUrl from "../../assets/channel-logos/feishu.svg";
-import wecomLogoUrl from "../../assets/channel-logos/wecom.ico";
+import wecomLogoUrl from "../../assets/channel-logos/wecom.svg";
 import dingtalkLogoUrl from "../../assets/channel-logos/dingtalk.svg";
+import telegramLogoUrl from "../../assets/channel-logos/telegram.svg";
 import wechatLogoUrl from "../../assets/channel-logos/wechat.svg";
 
 export const CHANNELS = Object.freeze([
@@ -27,5 +28,6 @@ export const channelLogoBySlug: Record<string, string> = {
   feishu: feishuLogoUrl,
   dingtalk: dingtalkLogoUrl,
   wecom: wecomLogoUrl,
+  telegram: telegramLogoUrl,
   wechat: wechatLogoUrl
 };
