@@ -16,7 +16,6 @@ const MACOS_FULL_DISK_ACCESS_URL = "x-apple.systempreferences:com.apple.preferen
 
 export function ComputerHistoryWeChatConfirmation(props: {
   open: boolean;
-  recording?: boolean;
   restoreDiskAccess?: "needed" | "error" | null;
   busy: boolean;
   connection: WeChatGuideConnection | null;
@@ -239,8 +238,7 @@ export function ComputerHistoryWeChatConfirmation(props: {
               ? "phone"
               : "memmy";
 
-  const diskHint = !props.restoreDiskAccess ? "computerHistory.wechat.guideDiskReturn"
-    : props.recording ? "computerHistory.wechat.guideDiskRunning" : "computerHistory.wechat.guideDiskResume";
+  const diskHint = props.restoreDiskAccess ? "computerHistory.wechat.guideDiskRunning" : "computerHistory.wechat.guideDiskReturn";
   const title = step === "disk" ? t("computerHistory.wechat.guideDiskTitle")
     : step === "preparation" ? t(readerChecking ? "computerHistory.wechat.guidePreparingTitle" : "computerHistory.wechat.guidePreparationFailedTitle")
       : step === "login" ? t(windows ? "computerHistory.wechat.guideLoginTitleWindows" : "computerHistory.wechat.guideLoginTitle")

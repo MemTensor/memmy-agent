@@ -212,6 +212,41 @@ describe.each(["darwin", "win32"] as const)("%s WeChat checkpoint resume", (plat
     expect(read.mock.contexts.at(-1)).toMatchObject({ options: { captureSince } });
   });
 
+  it.each(["needed", "error"] as const)("isolates a %s disk check from History and keeps consent", async (issue) => {
+    checkpoint(8);
+    const consent = fs.readFileSync(consentFile, "utf8");
+    const result = await service.startObservationWithPermissions(false, issue);
+    expect(result.observation.state).toBe("running");
+    if (platform === "win32") {
+      expect(result.wechat?.connection).toBe("connected");
+      expect(WeChatMessageBatchReader.prototype.read).toHaveBeenCalledOnce();
+      return;
+    }
+    expect(result.wechat).toMatchObject({ enabled: true, connection: "error",
+      error: issue === "needed" ? "wechat_read_access_denied" : "wechat_disk_check_failed" });
+    await vi.advanceTimersByTimeAsync(30_000);
+    expect(WeChatMessageBatchReader.prototype.read).not.toHaveBeenCalled();
+    expect(position()).toBe(8);
+    await service.pauseObservation();
+    const resumed = await service.startObservationWithPermissions(true);
+    expect(resumed.wechat?.connection).toBe("connected");
+    await settle();
+    expect(WeChatMessageBatchReader.prototype.read).toHaveBeenCalledOnce();
+    expect(fs.readFileSync(consentFile, "utf8")).toBe(consent);
+  });
+
+  it("reports a reader access denial separately from a generic failure on macOS", async () => {
+    checkpoint(8);
+    const read = vi.mocked(WeChatMessageBatchReader.prototype.read)
+      .mockRejectedValueOnce(new WeChatReaderError("wechat_data_access_required"));
+    service.startObservation();
+    await settle();
+    expect(service.snapshot().observation.state).toBe("running");
+    expect(service.snapshot().wechat?.error).toBe(platform === "darwin" ? "wechat_read_access_denied" : null);
+    await vi.advanceTimersByTimeAsync(15_000);
+    expect(read).toHaveBeenCalledTimes(platform === "darwin" ? 1 : 2);
+  });
+
   it("does not resume polling if the user revoked WeChat while History was stopped", async () => {
     rows = [];
     service.startObservation();

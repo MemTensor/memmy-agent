@@ -197,6 +197,12 @@ function Prose(props: { text: string }) {
   );
 }
 
+function readerDiskIssue(wechat: ComputerHistorySnapshot["wechat"]) {
+  if (wechat?.error === "wechat_read_access_denied") return "needed";
+  if (wechat?.error === "wechat_disk_check_failed") return "error";
+  return null;
+}
+
 async function checkWeChatDiskAccess(): Promise<"needed" | "error" | null> {
   try {
     const granted = await window.memmy?.getFullDiskAccessStatus?.();
@@ -300,17 +306,21 @@ export function ComputerHistorySubPage(props: ComputerHistorySubPageProps) {
         saveHistoryPermissionSetup("start");
         setPermissionSetup("start");
       }
-      // Only the first successful snapshot on entry can trigger repair.
-      // A later poll may invalidate a slow probe, but must never repeat it.
+      // Probe once per visit. The reader itself may report a denial on a later
+      // snapshot even when the app's own probe passed. Show at most one guide.
       if (entry && entry === entryCheck.current) {
+        const issue = readerDiskIssue(next.wechat);
         if (next.observation.state !== "running" || !next.wechat?.enabled) {
           entryCheck.current = null;
+        } else if (issue) {
+          entryCheck.current = null;
+          setWeChatGuide(issue);
         } else if (!entry.started) {
           entry.started = true;
           void checkWeChatDiskAccess().then((guide) => {
-            if (entry !== entryCheck.current) return;
+            if (!guide || entry !== entryCheck.current) return;
             entryCheck.current = null;
-            if (guide) setWeChatGuide(guide);
+            setWeChatGuide(guide);
           });
         }
       }
@@ -368,6 +378,9 @@ export function ComputerHistorySubPage(props: ComputerHistorySubPageProps) {
   const observationState = snapshot?.observation.state ?? "stopped";
   const recording = observationState === "running" || observationState === "stopping";
   const paused = observationState === "paused";
+  const diskIssue = readerDiskIssue(snapshot?.wechat);
+  const weChatChecked = snapshot?.wechat?.connection === "connected" || (!!diskIssue && !!snapshot?.wechat?.enabled);
+
   // The repair dialog renders in a portal outside the cached panel.
   useEffect(() => {
     if (!panelActive && recording && weChatGuide !== "connect") setWeChatGuide(null);
@@ -504,27 +517,28 @@ export function ComputerHistorySubPage(props: ComputerHistorySubPageProps) {
   }, [busy, weChatGuide, weChatRiskNoticeOpen, runAction, snapshot?.wechat, t]);
 
   const startRecording = useCallback((action: "start" | "resume") => runAction("capture", async (client, isCurrent) => {
-    // A saved WeChat connection can outlive its macOS grant. Check before the
-    // start request because the recorder resumes the reader immediately.
+    // Keep the optional reader idle if its grant expired. History still checks Accessibility.
+    let diskIssue: "needed" | "error" | undefined;
     if (window.memmy?.platform === "darwin") {
+      if (panelActive) entryCheck.current = { started: true };
       // After an Accessibility restart the guide may be ready before the first poll.
       const current = snapshot ?? await client.getComputerHistory();
       if (!isCurrent()) return;
       if (current.wechat?.enabled) {
-        const guide = await checkWeChatDiskAccess();
+        diskIssue = await checkWeChatDiskAccess() ?? undefined;
         if (!isCurrent()) return;
-        if (guide) {
-          recordingSeen.current = false;
-          saveHistoryPermissionSetup(null);
-          setPermissionSetup(null);
-          setWeChatGuide(guide);
-          return;
-        }
       }
     }
     saveHistoryPermissionSetup(action);
-    return action === "resume" ? client.resumeComputerHistoryObservation() : client.startComputerHistoryObservation();
-  }, t("computerHistory.recordingStartFailed")), [runAction, snapshot, t]);
+    const next = action === "resume"
+      ? await client.resumeComputerHistoryObservation(diskIssue)
+      : await client.startComputerHistoryObservation(diskIssue);
+    if (isCurrent() && entryCheck.current && next.observation.state === "running" && diskIssue) {
+      entryCheck.current = null;
+      setWeChatGuide(diskIssue);
+    }
+    return next;
+  }, t("computerHistory.recordingStartFailed")), [runAction, panelActive, snapshot, t]);
 
   const startAfterPermissions = useCallback(async () => {
     const next = await startRecording(permissionSetup === "resume" && paused ? "resume" : "start");
@@ -678,7 +692,8 @@ export function ComputerHistorySubPage(props: ComputerHistorySubPageProps) {
             </p>
             {snapshot.wechat.connection !== "disabled" && snapshot.wechat.connection !== "connected" ? (
               <p className="text-xs text-text-ink/60" role="status">
-                {snapshot.wechat.connection === "unavailable" ? t("computerHistory.wechat.unavailable")
+                {diskIssue ? t(diskIssue === "needed" ? "computerHistory.wechat.readAccessDenied" : "computerHistory.wechat.diskCheckFailed")
+                  : snapshot.wechat.connection === "unavailable" ? t("computerHistory.wechat.unavailable")
                   : snapshot.wechat.connection === "connecting"
                     ? t(snapshot.wechat.phase === "awaiting_wechat_login" || snapshot.wechat.phase === "waiting_for_login"
                       ? "computerHistory.wechat.awaitingLogin" : "computerHistory.wechat.connecting")
@@ -691,18 +706,18 @@ export function ComputerHistorySubPage(props: ComputerHistorySubPageProps) {
           <button
             type="button"
             role="switch"
-            aria-checked={snapshot.wechat.connection === "connected"}
+            aria-checked={weChatChecked}
             aria-labelledby="computer-history-wechat-label"
             aria-describedby={`computer-history-wechat-description${recording ? "" : " computer-history-capture-state"}`}
             disabled={busy || !props.client || snapshot.wechat.connection === "connecting"}
             className={`ch__recording-switch relative inline-flex shrink-0 h-5 w-9 items-center rounded-full border-0 p-0 cursor-pointer transition-colors ${
-              !paused && snapshot.wechat.connection === "connected" ? "bg-action-sky" : "bg-border-stone"
+              !paused && weChatChecked ? "bg-action-sky" : "bg-border-stone"
             }`}
-            onClick={() => snapshot.wechat?.connection === "connected"
+            onClick={() => weChatChecked
               ? void runAction("capture", (client) => client.setComputerHistoryWeChatAccess(false))
               : setWeChatRiskNoticeOpen(true)}
           >
-            <span className={`inline-block h-4 w-4 rounded-full bg-white shadow-sm transition-transform ${snapshot.wechat.connection === "connected" ? "translate-x-[18px]" : "translate-x-0.5"}`} />
+            <span className={`inline-block h-4 w-4 rounded-full bg-white shadow-sm transition-transform ${weChatChecked ? "translate-x-[18px]" : "translate-x-0.5"}`} />
           </button>
         </div>
       ) : null}
@@ -976,7 +991,6 @@ export function ComputerHistorySubPage(props: ComputerHistorySubPageProps) {
       /> : null}
       <ComputerHistoryWeChatConfirmation
         open={weChatGuide !== null}
-        recording={recording}
         restoreDiskAccess={weChatGuide === "connect" ? null : weChatGuide}
         busy={busy}
         connection={snapshot?.wechat?.connection ?? null}

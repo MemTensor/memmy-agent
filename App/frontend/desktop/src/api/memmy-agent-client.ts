@@ -916,9 +916,9 @@ export interface MemmyAgentClient {
   clearComputerHistories(scope: "today" | "all"): Promise<ComputerHistorySnapshot>;
   pinComputerHistory(historyId: string, pinned: boolean): Promise<ComputerHistorySnapshot>;
   importComputerHistory(input: { title?: string; markdown: string }): Promise<ComputerHistorySnapshot>;
-  startComputerHistoryObservation(): Promise<ComputerHistorySnapshot>;
+  startComputerHistoryObservation(weChatDiskIssue?: "needed" | "error"): Promise<ComputerHistorySnapshot>;
   pauseComputerHistoryObservation(): Promise<ComputerHistorySnapshot>;
-  resumeComputerHistoryObservation(): Promise<ComputerHistorySnapshot>;
+  resumeComputerHistoryObservation(weChatDiskIssue?: "needed" | "error"): Promise<ComputerHistorySnapshot>;
   stopComputerHistoryObservation(): Promise<ComputerHistorySnapshot>;
   createComputerHistoryWorkflow(historyId: string, userRequest: string): Promise<ComputerHistorySnapshot>;
   getApplicationIcon(bundleId: string): Promise<string | null>;
@@ -1443,8 +1443,10 @@ class HttpMemmyAgentClient implements MemmyAgentClient {
     return this.request("/api/computer-history/import", ComputerHistorySnapshotSchema, { method: "POST", body: input });
   }
 
-  async startComputerHistoryObservation(): Promise<ComputerHistorySnapshot> {
-    return this.request("/api/computer-history/observation/start", ComputerHistorySnapshotSchema, { method: "POST", body: {} });
+  async startComputerHistoryObservation(weChatDiskIssue?: "needed" | "error"): Promise<ComputerHistorySnapshot> {
+    return this.request("/api/computer-history/observation/start", ComputerHistorySnapshotSchema, {
+      method: "POST", body: weChatDiskIssue ? { wechat_disk_issue: weChatDiskIssue } : {},
+    });
   }
 
   async checkComputerHistoryPermissions() {
@@ -1459,8 +1461,10 @@ class HttpMemmyAgentClient implements MemmyAgentClient {
     return this.request("/api/computer-history/observation/pause", ComputerHistorySnapshotSchema, { method: "POST", body: {} });
   }
 
-  async resumeComputerHistoryObservation(): Promise<ComputerHistorySnapshot> {
-    return this.request("/api/computer-history/observation/resume", ComputerHistorySnapshotSchema, { method: "POST", body: {} });
+  async resumeComputerHistoryObservation(weChatDiskIssue?: "needed" | "error"): Promise<ComputerHistorySnapshot> {
+    return this.request("/api/computer-history/observation/resume", ComputerHistorySnapshotSchema, {
+      method: "POST", body: weChatDiskIssue ? { wechat_disk_issue: weChatDiskIssue } : {},
+    });
   }
 
   async stopComputerHistoryObservation(): Promise<ComputerHistorySnapshot> {

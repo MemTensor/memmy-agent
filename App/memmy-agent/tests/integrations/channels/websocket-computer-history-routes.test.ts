@@ -284,12 +284,19 @@ describe("Computer History permissions HTTP boundary", () => {
     const response = await channel().dispatchHttp({}, request({ path: "/api/computer-history/permissions/open", body: JSON.stringify({ permission: "accessibility", mode: "both" }) }));
     expect(response?.status).toBe(422); expect(history.openPermission).not.toHaveBeenCalled();
   });
+  it.each(["start", "resume"])("forwards optional WeChat permission failures on %s", async (action) => {
+    history.startObservationWithPermissions.mockResolvedValue(snapshot());
+    const path = '/api/computer-history/observation/' + action;
+    const response = await channel().dispatchHttp({}, request({ path, body: JSON.stringify({ wechat_disk_issue: "needed" }) }));
+    expect(response?.status).toBe(200);
+    expect(history.startObservationWithPermissions).toHaveBeenCalledWith(action === "resume", "needed");
+  });
   it.each(["start", "resume"])("routes %s through preflight, returning missing permissions without an error", async (action) => {
     const result = snapshot(); result.observation.permissions = { supported: true, accessibility: false, inputMonitoring: false };
     history.startObservationWithPermissions.mockResolvedValue(result);
     const response = await channel().dispatchHttp({}, request({ path: `/api/computer-history/observation/${action}`, body: "{}" }));
     expect(response?.status).toBe(200);
-    expect(history.startObservationWithPermissions).toHaveBeenCalledWith(...(action === "resume" ? [true] : []));
+    expect(history.startObservationWithPermissions).toHaveBeenCalledWith(action === "resume", undefined);
     expect(JSON.parse(String(response?.body)).observation.permissions).toEqual(result.observation.permissions);
   });
 });

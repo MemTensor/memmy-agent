@@ -501,7 +501,7 @@ export class ComputerHistoryDemoService {
         : this.observationState === "paused" ? "paused" : "stopped";
       try {
         if (this.observationState !== "running") {
-          await this.startObservationWithPermissions(false, true);
+          await this.startWithPermissionPreflight(false, "subscription");
         }
         if (this.shuttingDown) throw new ComputerHistoryApiError(409, "capture_shutting_down");
         if (this.observationState !== "running") throw new ComputerHistoryApiError(403, "capture_permission_required");
@@ -699,6 +699,8 @@ export class ComputerHistoryDemoService {
   private weChatPollGeneration = 0;
   // A saved cursor can predate a manual stop. Never import messages from that gap.
   private weChatCaptureSince?: number;
+  // A permission failure suspends this reader session without revoking the user's preference.
+  private weChatDiskIssue?: "needed" | "error";
   private weChatReadFailures = 0;
   private weChatError: string | null = null;
   private weChatConnectionChild: ChildProcessWithoutNullStreams | null = null;
@@ -1104,6 +1106,10 @@ export class ComputerHistoryDemoService {
     if (this.weChatConnectionChild) {
       return { enabled: true, connection: "connecting", phase: this.weChatPhase, error: null };
     }
+    if (this.weChatDiskIssue) {
+      return { enabled: true, connection: "error", phase: null,
+        error: this.weChatDiskIssue === "needed" ? "wechat_read_access_denied" : "wechat_disk_check_failed" };
+    }
     const windows = process.platform === "win32";
     const helper = windows
       ? this.weixinKeyHelper()
@@ -1137,6 +1143,7 @@ export class ComputerHistoryDemoService {
         }
         throw error;
       }
+      this.weChatDiskIssue = undefined;
       if (this.observationState === "running") this.startWeChatPolling();
       this.memoryAdapter.schedule();
     } else {
@@ -1151,6 +1158,7 @@ export class ComputerHistoryDemoService {
   private disableWeChatChatAccess(): void {
     this.clearWeChatPolling();
     this.weChatConsent.revoke();
+    this.weChatDiskIssue = undefined;
     const connection = this.weChatConnectionChild;
     this.weChatConnectionChild = null;
     connection?.kill("SIGINT");
@@ -1264,7 +1272,7 @@ export class ComputerHistoryDemoService {
   private activeWeChatReader: WeChatMessageBatchReader | null = null;
 
   private async pollWeChatMessages(): Promise<void> {
-    if (this.weChatPollInFlight || this.weChatConnectionChild || !this.backgroundHistoryRunning || !this.segment
+    if (this.weChatDiskIssue || this.weChatPollInFlight || this.weChatConnectionChild || !this.backgroundHistoryRunning || !this.segment
       || !this.weChatConsent.read().enabled) return;
     const reader = this.weChatReader();
     if (!reader) return;
@@ -1303,6 +1311,11 @@ export class ComputerHistoryDemoService {
     const category = error instanceof WeChatReaderError ? error.category : "wechat_history_intake_failed";
     this.weChatReadFailures += 1;
     this.saveWeChatFailure(category, "reading");
+    if (process.platform === "darwin" && category === "wechat_data_access_required") {
+      this.weChatDiskIssue = "needed";
+      this.clearWeChatPolling();
+      return;
+    }
     if (WECHAT_KEY_FAILURES.has(category)) this.weChatError = "wechat_keys_outdated";
     else if (this.weChatReadFailures >= WECHAT_READ_FAILURES_BEFORE_ERROR) this.weChatError = "wechat_reader_unavailable";
   }
@@ -1314,7 +1327,7 @@ export class ComputerHistoryDemoService {
   }
 
   private startWeChatPolling(): void {
-    if (!isPersonalWeChatHistorySupported() || !this.backgroundHistoryRunning || this.weChatPollTimer || !this.weChatConsent.read().enabled) return;
+    if (this.weChatDiskIssue || !isPersonalWeChatHistorySupported() || !this.backgroundHistoryRunning || this.weChatPollTimer || !this.weChatConsent.read().enabled) return;
     void this.pollWeChatMessages();
     this.weChatPollTimer = setInterval(() => void this.pollWeChatMessages(), 15_000);
     this.weChatPollTimer.unref();
@@ -1968,7 +1981,7 @@ export class ComputerHistoryDemoService {
       ...(process.platform === "win32" ? ["--browser-authority", this.browserAuthorityPath] : []),
     ], { continuousOutput: true, recipient: { kind: "history", since: Date.now(), permits: (subject, consentId, occurredAt) => {
       const consent = this.weChatConsent.read();
-      return this.backgroundHistoryRunning && consent.enabled && consent.consentId === consentId && occurredAt > Date.parse(consent.consentedAt ?? "")
+      return this.backgroundHistoryRunning && !this.weChatDiskIssue && consent.enabled && consent.consentId === consentId && occurredAt > Date.parse(consent.consentedAt ?? "")
         && evaluateObservation(readRecorderPolicy(this.observationSettings.filePath, occurredAt), { ...subject, weChatChatAccess: true }).observe;
     } } });
     segment.child = child;
@@ -2677,12 +2690,12 @@ export class ComputerHistoryDemoService {
   }
 
   /** Missing consent is an onboarding state, before creating any recording. */
-  startObservationWithPermissions(resume = false, forEventSubscription = false): Promise<ComputerHistorySnapshot> {
-    return this.startWithPermissionPreflight(resume, forEventSubscription ? "subscription" : "history");
+  startObservationWithPermissions(resume = false, weChatDiskIssue?: "needed" | "error"): Promise<ComputerHistorySnapshot> {
+    return this.startWithPermissionPreflight(resume, "history", weChatDiskIssue);
   }
 
   private async startWithPermissionPreflight(
-    resume: boolean, source: "history" | "restore" | "subscription",
+    resume: boolean, source: "history" | "restore" | "subscription", weChatDiskIssue?: "needed" | "error",
   ): Promise<ComputerHistorySnapshot> {
     if (this.shuttingDown) return this.snapshot();
     // A first subscription also supersedes an older launch probe. Once
@@ -2719,6 +2732,7 @@ export class ComputerHistoryDemoService {
       }
       if (source === "subscription") return this.startObservation(true);
       this.permissionStart = null;
+      if (process.platform === "darwin" && !this.backgroundHistoryRunning) this.weChatDiskIssue = weChatDiskIssue;
       return resume ? this.resumeObservation() : this.startObservation(false, source === "restore");
     } catch (error) {
       if (request.signal.aborted) return this.snapshot();

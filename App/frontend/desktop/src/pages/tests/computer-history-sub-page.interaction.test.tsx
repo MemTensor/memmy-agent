@@ -1547,6 +1547,7 @@ describe("ComputerHistorySubPage", () => {
     expect(dialogButton("打开 Memmy 的完全磁盘访问")).toBeDefined();
     expect(openExternal).not.toHaveBeenCalled();
     await act(async () => dialogButton("取消")!.click());
+    vi.mocked(client.getComputerHistory).mockResolvedValue(diskDeniedSnapshot());
     await act(async () => vi.advanceTimersByTimeAsync(10000));
     expect(vi.mocked(client.getComputerHistory).mock.calls.length).toBeGreaterThan(1);
     expect(getFullDiskAccessStatus).toHaveBeenCalledOnce();
@@ -1703,7 +1704,7 @@ describe("ComputerHistorySubPage", () => {
     expect(child("wechat").getAttribute("aria-checked")).toBe("true");
   });
 
-  it.each(["denied", "failed"])("keeps saved WeChat and blocks a restart when disk access is %s", async (result) => {
+  it.each(["denied", "failed"])("starts History without revoking saved WeChat when disk access is %s", async (result) => {
     vi.useFakeTimers();
     const getFullDiskAccessStatus = vi.fn().mockResolvedValue(true);
     const openExternal = vi.fn().mockResolvedValue(undefined);
@@ -1711,8 +1712,11 @@ describe("ComputerHistorySubPage", () => {
     window.localStorage.setItem("memmy.computerHistory.trayIndicatorEnabled", "true");
     const wechat = { enabled: true, connection: "connected" as const, phase: null, error: null };
     const running = snapshot({ observation: { ...snapshot().observation, state: "running" }, wechat });
+    const interrupted = snapshot({ observation: running.observation, wechat: { ...wechat, connection: "error",
+      error: result === "denied" ? "wechat_read_access_denied" : "wechat_disk_check_failed" } });
     const stopped = snapshot({ wechat });
     const client = await renderWith(running, { stopComputerHistoryObservation: vi.fn().mockResolvedValue(stopped) });
+    vi.mocked(client.startComputerHistoryObservation).mockResolvedValueOnce(interrupted);
     getFullDiskAccessStatus.mockClear();
     if (result === "denied") getFullDiskAccessStatus.mockResolvedValueOnce(false);
     else getFullDiskAccessStatus.mockRejectedValueOnce(new Error("probe failed"));
@@ -1722,10 +1726,11 @@ describe("ComputerHistorySubPage", () => {
     await act(async () => child("record").click());
     await confirmStart();
     expect(getFullDiskAccessStatus).toHaveBeenCalledOnce();
-    expect(client.startComputerHistoryObservation).not.toHaveBeenCalled();
+    expect(client.startComputerHistoryObservation).toHaveBeenCalledExactlyOnceWith(result === "denied" ? "needed" : "error");
+    vi.mocked(client.getComputerHistory).mockResolvedValue(interrupted);
     expect(client.prepareComputerHistoryWeChatReader).not.toHaveBeenCalled();
     expect(readHistoryPermissionSetup()).toBeNull();
-    expect(child("record").getAttribute("aria-checked")).toBe("false");
+    expect(child("record").getAttribute("aria-checked")).toBe("true");
     const dialog = document.querySelector('[role="dialog"]')!;
     expect(dialog.textContent).toContain(result === "denied" ? "若列表中已有 Memmy" : "暂时无法确认完全磁盘访问权限");
     expect(dialog.textContent).toContain("微信读取设置已保留");
@@ -1738,11 +1743,13 @@ describe("ComputerHistorySubPage", () => {
     expect(document.querySelector('[role="dialog"]')).toBeNull();
     expect(child("wechat").getAttribute("aria-checked")).toBe("true");
     expect(child("tray").getAttribute("aria-checked")).toBe("true");
-    expect(client.startComputerHistoryObservation).not.toHaveBeenCalled();
+    expect(client.startComputerHistoryObservation).toHaveBeenCalledOnce();
+    expect(container.textContent).toContain("微信读取已暂停");
+    await act(async () => child("record").click());
     await act(async () => child("record").click());
     await confirmStart();
     expect(getFullDiskAccessStatus).toHaveBeenCalledTimes(2);
-    expect(client.startComputerHistoryObservation).toHaveBeenCalledOnce();
+    expect(client.startComputerHistoryObservation).toHaveBeenCalledTimes(2);
     expect(child("record").getAttribute("aria-checked")).toBe("true");
     expect(client.setComputerHistoryWeChatAccess).not.toHaveBeenCalled();
     expect(client.connectComputerHistoryWeChat).not.toHaveBeenCalled();
@@ -1764,19 +1771,52 @@ describe("ComputerHistorySubPage", () => {
     expect(document.querySelector('[role="dialog"]')).toBeNull();
   });
 
-  it("checks saved WeChat on resume and keeps the recorder paused on denial", async () => {
+  function diskDeniedSnapshot() {
+    return snapshot({
+      observation: { ...snapshot().observation, state: "running" },
+      wechat: { enabled: true, connection: "error", phase: null, error: "wechat_read_access_denied" },
+    });
+  }
+
+  it("offers the existing guide once for a late reader denial despite app access and allows opt-out", async () => {
+    vi.useFakeTimers();
+    const getFullDiskAccessStatus = vi.fn().mockResolvedValue(true);
+    window.memmy = { platform: "darwin", getFullDiskAccessStatus } as unknown as NonNullable<Window["memmy"]>;
+    const current = diskDeniedSnapshot();
+    const client = await renderWith(snapshot({
+      observation: current.observation,
+      wechat: { enabled: true, connection: "error", phase: null, error: "wechat_reader_unavailable" },
+    }));
+    expect(document.querySelector('[role="dialog"]')).toBeNull();
+    vi.mocked(client.getComputerHistory).mockResolvedValue(current);
+    await act(async () => vi.advanceTimersByTimeAsync(1500));
+    expect(dialogButton("打开 Memmy 的完全磁盘访问")).toBeDefined();
+    await act(async () => dialogButton("取消")!.click());
+    await act(async () => vi.advanceTimersByTimeAsync(6000));
+    expect(document.querySelector('[role="dialog"]')).toBeNull();
+    expect(getFullDiskAccessStatus).toHaveBeenCalledOnce();
+    expect(client.setComputerHistoryWeChatAccess).not.toHaveBeenCalled();
+    const toggle = container.querySelector<HTMLButtonElement>('[aria-labelledby="computer-history-wechat-label"]')!;
+    expect(toggle.getAttribute("aria-checked")).toBe("true");
+    await act(async () => toggle.click());
+    expect(client.setComputerHistoryWeChatAccess).toHaveBeenCalledExactlyOnceWith(false);
+    expect(client.stopComputerHistoryObservation).not.toHaveBeenCalled();
+  });
+
+  it("resumes History while suspending only WeChat on denial", async () => {
     const getFullDiskAccessStatus = vi.fn().mockResolvedValue(false);
     window.memmy = { platform: "darwin", getFullDiskAccessStatus } as unknown as NonNullable<Window["memmy"]>;
     const client = await renderWith(snapshot({ observation: { ...snapshot().observation, state: "paused" },
       wechat: { enabled: true, connection: "connected", phase: null, error: null } }));
+    vi.mocked(client.resumeComputerHistoryObservation).mockResolvedValue(diskDeniedSnapshot());
     const resume = [...container.querySelectorAll("button")].find(button => button.textContent === "恢复记录");
     await act(async () => resume!.click());
     await act(async () => confirmationButton()!.click());
     expect(getFullDiskAccessStatus).toHaveBeenCalledOnce();
-    expect(client.resumeComputerHistoryObservation).not.toHaveBeenCalled();
+    expect(client.resumeComputerHistoryObservation).toHaveBeenCalledExactlyOnceWith("needed");
     expect(dialogButton("打开 Memmy 的完全磁盘访问")).toBeDefined();
     await act(async () => dialogButton("取消")!.click());
-    expect(container.textContent).toContain("History 已暂停");
+    expect(container.textContent).toContain("微信读取已暂停");
     expect(client.setComputerHistoryWeChatAccess).not.toHaveBeenCalled();
   });
 
@@ -1786,10 +1826,11 @@ describe("ComputerHistorySubPage", () => {
     window.memmy = { platform: "darwin", getFullDiskAccessStatus,
       getComputerHistoryPermissionSessionId: async () => "current" } as unknown as NonNullable<Window["memmy"]>;
     const client = await renderWith(snapshot({ wechat: { enabled: true, connection: "connected", phase: null, error: null } }), {
+      startComputerHistoryObservation: vi.fn().mockResolvedValue(diskDeniedSnapshot()),
       checkComputerHistoryPermissions: vi.fn().mockResolvedValue({ supported: true, accessibility: true, inputMonitoring: false }),
     });
     expect(getFullDiskAccessStatus).toHaveBeenCalledOnce();
-    expect(client.startComputerHistoryObservation).not.toHaveBeenCalled();
+    expect(client.startComputerHistoryObservation).toHaveBeenCalledExactlyOnceWith("needed");
     expect(document.querySelectorAll('[role="dialog"]')).toHaveLength(1);
     expect(dialogButton("打开 Memmy 的完全磁盘访问")).toBeDefined();
     expect(readHistoryPermissionSetup()).toBeNull();
