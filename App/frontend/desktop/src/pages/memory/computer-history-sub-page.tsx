@@ -1,5 +1,5 @@
 import {readMemoryPanelDetail} from "../../api/memory-runtime-client.js";
-import { useCallback, useEffect, useMemo, useRef, useState } from "react";
+import { useCallback, useContext, useEffect, useMemo, useRef, useState } from "react";
 import { FileText } from "lucide-react";
 import ReactMarkdown from "react-markdown";
 import remarkGfm from "remark-gfm";
@@ -25,6 +25,7 @@ import { ComputerHistoryWeChatConfirmation } from "./computer-history-wechat-con
 import { ComputerHistoryWeChatRiskConfirmation } from "./computer-history-wechat-risk-confirmation.js";
 import { clearWeChatPermissionReturn, shouldReturnToWeChatSettings } from "./computer-history-wechat-permission-state.js";
 import { weChatConnectionError } from "./computer-history-wechat-error.js";
+import { PanelVisibilityContext } from "./panel-visibility.js";
 import { ComputerHistorySources } from "./computer-history-sources.js";
 import { ComputerHistoryBrowserEnhancement } from "./computer-history-browser-enhancement.js";
 import { ComputerHistorySourceDialog } from "./computer-history-source-dialog.js";
@@ -33,7 +34,7 @@ import {
   hasComputerHistoryLaunchEnable,
   onComputerHistoryLaunchEnable,
 } from "../../app/computer-history-launch-intent.js";
-import { readComputerHistoryTrayIndicator, writeComputerHistoryTrayIndicator } from "../../app/computer-history-tray-indicator.js";
+import { readComputerHistoryTrayIndicator, refreshComputerHistoryTrayIndicator, writeComputerHistoryTrayIndicator } from "../../app/computer-history-tray-indicator.js";
 
 export interface ComputerHistorySubPageProps {
   client: MemmyAgentClient | null;
@@ -196,14 +197,31 @@ function Prose(props: { text: string }) {
   );
 }
 
+function readerDiskIssue(wechat: ComputerHistorySnapshot["wechat"]) {
+  if (wechat?.error === "wechat_read_access_denied") return "needed";
+  if (wechat?.error === "wechat_disk_check_failed") return "error";
+  return null;
+}
+
+async function checkWeChatDiskAccess(): Promise<"needed" | "error" | null> {
+  try {
+    const granted = await window.memmy?.getFullDiskAccessStatus?.();
+    return granted ? null : granted === false ? "needed" : "error";
+  } catch {
+    return "error";
+  }
+}
+
 export function ComputerHistorySubPage(props: ComputerHistorySubPageProps) {
+  const panelActive = useContext(PanelVisibilityContext);
+  const entryCheck = useRef<{ started: boolean } | null>(null);
   const { t } = useTranslation();
   const [snapshot, setSnapshot] = useState<ComputerHistorySnapshot | null>(null);
   const [pendingRecordingAction, setPendingRecordingAction] = useState<"start" | "resume" | null>(null);
   const [sourceSetupMode, setSourceSetupMode] = useState<"start" | "edit" | null>(null);
   const [sourcesRevision, setSourcesRevision] = useState(0);
   const [trayIndicatorEnabled, setTrayIndicatorEnabled] = useState(readComputerHistoryTrayIndicator);
-  const [weChatNoticeOpen, setWeChatNoticeOpen] = useState(false);
+  const [weChatGuide, setWeChatGuide] = useState<"connect" | "needed" | "error" | null>(null);
   const [weChatRiskNoticeOpen, setWeChatRiskNoticeOpen] = useState(false);
   const [weChatPermissionReturned, setWeChatPermissionReturned] = useState(false);
   const weChatSettingsRef = useRef<HTMLDivElement | null>(null);
@@ -270,6 +288,7 @@ export function ComputerHistorySubPage(props: ComputerHistorySubPageProps) {
   const refresh = useCallback(async () => {
     if (!props.client || actionPending.current) return;
     const version = ++requestVersion.current;
+    const entry = entryCheck.current;
     try {
       const next = await props.client.getComputerHistory();
       // A newer request being in flight does not make this response stale.
@@ -287,6 +306,24 @@ export function ComputerHistorySubPage(props: ComputerHistorySubPageProps) {
         saveHistoryPermissionSetup("start");
         setPermissionSetup("start");
       }
+      // Probe once per visit. The reader itself may report a denial on a later
+      // snapshot even when the app's own probe passed. Show at most one guide.
+      if (entry && entry === entryCheck.current) {
+        const issue = readerDiskIssue(next.wechat);
+        if (next.observation.state !== "running" || !next.wechat?.enabled) {
+          entryCheck.current = null;
+        } else if (issue) {
+          entryCheck.current = null;
+          setWeChatGuide(issue);
+        } else if (!entry.started) {
+          entry.started = true;
+          void checkWeChatDiskAccess().then((guide) => {
+            if (!guide || entry !== entryCheck.current) return;
+            entryCheck.current = null;
+            setWeChatGuide(guide);
+          });
+        }
+      }
       return next;
     } catch (cause) {
       if (version < appliedVersion.current) return;
@@ -298,15 +335,22 @@ export function ComputerHistorySubPage(props: ComputerHistorySubPageProps) {
   useEffect(() => {
     actionPending.current = false;
     setBusy(false);
-    void refresh();
     return () => { appliedVersion.current = ++requestVersion.current; };
   }, [refresh]);
+
+  useEffect(() => {
+    // Visited panels stay mounted. Only an explicit visit should prompt.
+    if (!panelActive) return;
+    if (window.memmy?.platform === "darwin") entryCheck.current = { started: false };
+    void refresh();
+    return () => { entryCheck.current = null; };
+  }, [panelActive, refresh]);
 
   useEffect(() => {
     setPendingRecordingAction(null);
     setSourceSetupMode(null);
     setWeChatRiskNoticeOpen(false);
-    setWeChatNoticeOpen(false);
+    setWeChatGuide(null);
   }, [props.client]);
 
   useEffect(() => onComputerHistoryLaunchEnable(() => {
@@ -334,14 +378,21 @@ export function ComputerHistorySubPage(props: ComputerHistorySubPageProps) {
   const observationState = snapshot?.observation.state ?? "stopped";
   const recording = observationState === "running" || observationState === "stopping";
   const paused = observationState === "paused";
-  const childSettingsUnavailable = !recording && !paused;
+  const diskIssue = readerDiskIssue(snapshot?.wechat);
+  const weChatChecked = snapshot?.wechat?.connection === "connected" || (!!diskIssue && !!snapshot?.wechat?.enabled);
+
+  // The repair dialog renders in a portal outside the cached panel.
   useEffect(() => {
-    if (!snapshot || observationState !== "stopped" || !trayIndicatorEnabled) return;
-    setTrayIndicatorEnabled(false);
-    writeComputerHistoryTrayIndicator(false);
-  }, [snapshot, observationState, trayIndicatorEnabled]);
+    if (!panelActive && recording && weChatGuide !== "connect") setWeChatGuide(null);
+  }, [panelActive, recording, weChatGuide]);
+  const childSettingsUnavailable = !snapshot || observationState === "failed";
+  useEffect(() => {
+    if (window.memmy?.platform === "darwin") refreshComputerHistoryTrayIndicator();
+  }, [observationState]);
   const showIntroduction = !!snapshot && observationState === "stopped"
-    && snapshot.histories.length === 0 && !permissionSetup && !weChatPermissionReturned;
+    && snapshot.histories.length === 0 && !recordingSeen.current && !snapshot.wechat?.enabled
+    && !permissionSetup && !weChatPermissionReturned;
+  const showSettings = !showIntroduction || !!snapshot.wechat || window.memmy?.platform === "darwin";
 
   useEffect(() => {
     const storage = typeof window === "undefined" ? undefined : window.sessionStorage;
@@ -372,18 +423,24 @@ export function ComputerHistorySubPage(props: ComputerHistorySubPageProps) {
   // The window the recorder is still writing into, paused or not.
   const openEntryId = snapshot?.observation.segmentId ? `${snapshot.observation.segmentId}-10min-summary` : null;
 
-  const runAction = useCallback(async (operation: (client: MemmyAgentClient) => Promise<ComputerHistorySnapshot>, failureMessage?: string) => {
+  const runAction = useCallback(async (
+    kind: "capture" | "history",
+    operation: (client: MemmyAgentClient, isCurrent: () => boolean) => Promise<ComputerHistorySnapshot | undefined>,
+    failureMessage?: string,
+  ) => {
     if (!props.client || actionPending.current) return;
     // Invalidate polls issued before the mutation, and do not start a poll
     // until its response has supplied the new authoritative snapshot.
+    if (kind === "capture") entryCheck.current = null;
     actionPending.current = true;
     const version = ++requestVersion.current;
     appliedVersion.current = version;
     setBusy(true);
     setError(null);
     try {
-      const next = await operation(props.client);
-      if (version !== requestVersion.current) return;
+      const next = await operation(props.client, () => version === requestVersion.current);
+      if (!next || version !== requestVersion.current) return;
+      if (next.observation.state !== "running" || !next.wechat?.enabled) entryCheck.current = null;
       setSnapshot(next);
       setRefreshError(null);
       const permission = next.observation.permissions;
@@ -413,7 +470,7 @@ export function ComputerHistorySubPage(props: ComputerHistorySubPageProps) {
     clearWeChatPermissionReturn();
     weChatConnectPending.current = true;
     revokedIncompleteWeChat.current = false;
-    void runAction(async (client) => {
+    void runAction("capture", async (client) => {
       try {
         await client.setComputerHistoryWeChatAccess(true);
         const next = await client.connectComputerHistoryWeChat();
@@ -442,28 +499,51 @@ export function ComputerHistorySubPage(props: ComputerHistorySubPageProps) {
       const message = wechat.connection === "error"
         ? weChatConnectionError(wechat.error, t)
         : null;
-      void runAction((client) => client.setComputerHistoryWeChatAccess(false)).then(() => {
+      void runAction("capture", (client) => client.setComputerHistoryWeChatAccess(false)).then(() => {
         if (message) setError(message);
       });
       return;
     }
-    if (busy || weChatNoticeOpen) return;
+    if (weChatRiskNoticeOpen || weChatGuide) entryCheck.current = null;
+    if (busy || weChatGuide) return;
     if (!wechat.enabled || wechat.connection === "disabled" || wechat.connection === "connected") {
       revokedIncompleteWeChat.current = false;
       return;
     }
     if (wechat.connection === "needs_setup" && !revokedIncompleteWeChat.current) {
       revokedIncompleteWeChat.current = true;
-      void runAction((client) => client.setComputerHistoryWeChatAccess(false));
+      void runAction("capture", (client) => client.setComputerHistoryWeChatAccess(false));
     }
-  }, [busy, weChatNoticeOpen, runAction, snapshot?.wechat, t]);
+  }, [busy, weChatGuide, weChatRiskNoticeOpen, runAction, snapshot?.wechat, t]);
+
+  const startRecording = useCallback((action: "start" | "resume") => runAction("capture", async (client, isCurrent) => {
+    // Keep the optional reader idle if its grant expired. History still checks Accessibility.
+    let diskIssue: "needed" | "error" | undefined;
+    if (window.memmy?.platform === "darwin") {
+      if (panelActive) entryCheck.current = { started: true };
+      // After an Accessibility restart the guide may be ready before the first poll.
+      const current = snapshot ?? await client.getComputerHistory();
+      if (!isCurrent()) return;
+      if (current.wechat?.enabled) {
+        diskIssue = await checkWeChatDiskAccess() ?? undefined;
+        if (!isCurrent()) return;
+      }
+    }
+    saveHistoryPermissionSetup(action);
+    const next = action === "resume"
+      ? await client.resumeComputerHistoryObservation(diskIssue)
+      : await client.startComputerHistoryObservation(diskIssue);
+    if (isCurrent() && entryCheck.current && next.observation.state === "running" && diskIssue) {
+      entryCheck.current = null;
+      setWeChatGuide(diskIssue);
+    }
+    return next;
+  }, t("computerHistory.recordingStartFailed")), [runAction, panelActive, snapshot, t]);
 
   const startAfterPermissions = useCallback(async () => {
-    const next = await runAction((client) => permissionSetup === "resume" && paused
-      ? client.resumeComputerHistoryObservation()
-      : client.startComputerHistoryObservation(), t("computerHistory.recordingStartFailed"));
-    if (!next || next.observation.state !== "running") throw new Error(t("computerHistory.recordingStartFailed"));
-  }, [runAction, permissionSetup, paused, t]);
+    const next = await startRecording(permissionSetup === "resume" && paused ? "resume" : "start");
+    if (next?.observation.state !== "running") throw new Error(t("computerHistory.recordingStartFailed"));
+  }, [startRecording, permissionSetup, paused, t]);
 
   const deleteHistory = useCallback(async (historyId: string) => {
     if (!props.client) return;
@@ -471,7 +551,7 @@ export function ComputerHistorySubPage(props: ComputerHistorySubPageProps) {
       setPendingDeleteId(historyId);
       return;
     }
-    await runAction((client) => client.deleteComputerHistory(historyId));
+    await runAction("history", (client) => client.deleteComputerHistory(historyId));
     setPendingDeleteId(null);
   }, [pendingDeleteId, props.client, runAction]);
 
@@ -480,7 +560,7 @@ export function ComputerHistorySubPage(props: ComputerHistorySubPageProps) {
     const scope = pendingClear;
     setPendingClear(null);
     if (!scope) return;
-    await runAction((client) => client.clearComputerHistories(scope));
+    await runAction("history", (client) => client.clearComputerHistories(scope));
     setPendingDeleteId(null);
   }, [pendingClear, runAction]);
 
@@ -530,9 +610,9 @@ export function ComputerHistorySubPage(props: ComputerHistorySubPageProps) {
 
       {showIntroduction ? <div className="ch__intro">
         <HistoryLaunchCard onEnable={() => setPendingRecordingAction("start")} />
-      </div> :
-      <div className="ch__settings-card">
-      <div className="ch__recording-setting flex items-center justify-between">
+      </div> : null}
+      {showSettings && <div className="ch__settings-card">
+      {!showIntroduction && <div className="ch__recording-setting flex items-center justify-between">
         <div className="flex-1 pr-4">
           <div id="computer-history-record-label" className="ch__setting-label">{t("computerHistory.record")}</div>
           <p id="computer-history-record-description" className="ch__setting-description">{t("computerHistory.recordDescription")}</p>
@@ -569,21 +649,21 @@ export function ComputerHistorySubPage(props: ComputerHistorySubPageProps) {
               recording || paused ? "bg-action-sky" : "bg-border-stone"
             }`}
             onClick={() => recording || paused
-              ? void runAction((client) => client.stopComputerHistoryObservation())
+              ? void runAction("capture", (client) => client.stopComputerHistoryObservation())
               : setPendingRecordingAction("start")}
           >
             <span className={`inline-block h-4 w-4 rounded-full bg-white shadow-sm transition-transform ${recording || paused ? "translate-x-[18px]" : "translate-x-0.5"}`} />
           </button>
         </div>
-      </div>
+      </div>}
 
-      {!recording ? <p id="computer-history-capture-state" className="ch__setting-description px-6 py-3" role="status">
-        {t(paused ? "computerHistory.capturePausedSettings" : "computerHistory.childrenUnavailable")}
+      {snapshot && !recording ? <p id="computer-history-capture-state" className="ch__setting-description px-6 py-3" role="status">
+        {t(paused ? "computerHistory.capturePausedSettings" : "computerHistory.captureStoppedSettings")}
       </p> : null}
 
       <fieldset className="ch__dependent-settings" disabled={childSettingsUnavailable}
         inert={childSettingsUnavailable} aria-label={t("computerHistory.childSettings")}
-        aria-describedby={childSettingsUnavailable ? "computer-history-capture-state" : undefined}>
+        aria-describedby={!recording ? "computer-history-capture-state" : undefined}>
       {window.memmy?.platform === "darwin" ? <div className="ch__recording-setting flex items-center justify-between">
         <div className="flex-1 pr-4">
           <div id="computer-history-tray-label" className="ch__setting-label">{t("computerHistory.trayIndicator")}</div>
@@ -591,7 +671,7 @@ export function ComputerHistorySubPage(props: ComputerHistorySubPageProps) {
         </div>
         <button type="button" role="switch" aria-checked={trayIndicatorEnabled}
           aria-labelledby="computer-history-tray-label" aria-describedby={`computer-history-tray-description${recording ? "" : " computer-history-capture-state"}`}
-          className={`ch__recording-switch relative inline-flex shrink-0 h-5 w-9 items-center rounded-full border-0 p-0 cursor-pointer transition-colors ${recording && trayIndicatorEnabled ? "bg-action-sky" : "bg-border-stone"}`}
+          className={`ch__recording-switch relative inline-flex shrink-0 h-5 w-9 items-center rounded-full border-0 p-0 cursor-pointer transition-colors ${!paused && trayIndicatorEnabled ? "bg-action-sky" : "bg-border-stone"}`}
           onClick={() => {
             const enabled = !trayIndicatorEnabled;
             setTrayIndicatorEnabled(enabled);
@@ -612,7 +692,8 @@ export function ComputerHistorySubPage(props: ComputerHistorySubPageProps) {
             </p>
             {snapshot.wechat.connection !== "disabled" && snapshot.wechat.connection !== "connected" ? (
               <p className="text-xs text-text-ink/60" role="status">
-                {snapshot.wechat.connection === "unavailable" ? t("computerHistory.wechat.unavailable")
+                {diskIssue ? t(diskIssue === "needed" ? "computerHistory.wechat.readAccessDenied" : "computerHistory.wechat.diskCheckFailed")
+                  : snapshot.wechat.connection === "unavailable" ? t("computerHistory.wechat.unavailable")
                   : snapshot.wechat.connection === "connecting"
                     ? t(snapshot.wechat.phase === "awaiting_wechat_login" || snapshot.wechat.phase === "waiting_for_login"
                       ? "computerHistory.wechat.awaitingLogin" : "computerHistory.wechat.connecting")
@@ -625,24 +706,25 @@ export function ComputerHistorySubPage(props: ComputerHistorySubPageProps) {
           <button
             type="button"
             role="switch"
-            aria-checked={snapshot.wechat.connection === "connected"}
+            aria-checked={weChatChecked}
             aria-labelledby="computer-history-wechat-label"
             aria-describedby={`computer-history-wechat-description${recording ? "" : " computer-history-capture-state"}`}
             disabled={busy || !props.client || snapshot.wechat.connection === "connecting"}
             className={`ch__recording-switch relative inline-flex shrink-0 h-5 w-9 items-center rounded-full border-0 p-0 cursor-pointer transition-colors ${
-              recording && snapshot.wechat.connection === "connected" ? "bg-action-sky" : "bg-border-stone"
+              !paused && weChatChecked ? "bg-action-sky" : "bg-border-stone"
             }`}
-            onClick={() => snapshot.wechat?.connection === "connected"
-              ? void runAction((client) => client.setComputerHistoryWeChatAccess(false))
+            onClick={() => weChatChecked
+              ? void runAction("capture", (client) => client.setComputerHistoryWeChatAccess(false))
               : setWeChatRiskNoticeOpen(true)}
           >
-            <span className={`inline-block h-4 w-4 rounded-full bg-white shadow-sm transition-transform ${snapshot.wechat.connection === "connected" ? "translate-x-[18px]" : "translate-x-0.5"}`} />
+            <span className={`inline-block h-4 w-4 rounded-full bg-white shadow-sm transition-transform ${weChatChecked ? "translate-x-[18px]" : "translate-x-0.5"}`} />
           </button>
         </div>
       ) : null}
-      <ComputerHistoryBrowserEnhancement client={props.client} captureState={recording ? "recording" : paused ? "paused" : "inactive"} />
-      <ComputerHistorySources key={sourcesRevision} client={props.client} syncStatus={snapshot?.memorySync}
-        onChoose={() => setSourceSetupMode("edit")} />
+      {!showIntroduction && <ComputerHistoryBrowserEnhancement client={props.client}
+        captureState={recording ? "recording" : paused ? "paused" : "inactive"} />}
+      {!showIntroduction && <ComputerHistorySources key={sourcesRevision} client={props.client} syncStatus={snapshot?.memorySync}
+        onChoose={() => setSourceSetupMode("edit")} disabled={!recording && !paused} />}
       </fieldset>
       </div>}
 
@@ -804,7 +886,7 @@ export function ComputerHistorySubPage(props: ComputerHistorySubPageProps) {
                                   disabled={busy || !props.client}
                                   aria-pressed={entry.pinned}
                                   aria-label={t(entry.pinned ? "computerHistory.unpinLabel" : "computerHistory.pinLabel", { title: entry.title })}
-                                  onClick={() => void runAction((client) => client.pinComputerHistory(entry.id, !entry.pinned))}
+                                  onClick={() => void runAction("history", (client) => client.pinComputerHistory(entry.id, !entry.pinned))}
                                 >
                                   {entry.pinned ? "★" : "☆"}
                                 </button>
@@ -880,8 +962,7 @@ export function ComputerHistorySubPage(props: ComputerHistorySubPageProps) {
             if (action === "start") {
               setSourceSetupMode("start");
             } else {
-              saveHistoryPermissionSetup(action);
-              void runAction((client) => client.resumeComputerHistoryObservation(), t("computerHistory.recordingStartFailed"));
+              void startRecording(action);
             }
           }
         }}
@@ -896,8 +977,7 @@ export function ComputerHistorySubPage(props: ComputerHistorySubPageProps) {
           setSourceSetupMode(null);
           setSourcesRevision((revision) => revision + 1);
           if (mode === "start") {
-            saveHistoryPermissionSetup("start");
-            void runAction((client) => client.startComputerHistoryObservation(), t("computerHistory.recordingStartFailed"));
+            void startRecording("start");
           }
         }}
       />
@@ -906,11 +986,12 @@ export function ComputerHistorySubPage(props: ComputerHistorySubPageProps) {
         onCancel={() => setWeChatRiskNoticeOpen(false)}
         onConfirm={() => {
           setWeChatRiskNoticeOpen(false);
-          setWeChatNoticeOpen(true);
+          setWeChatGuide("connect");
         }}
       /> : null}
       <ComputerHistoryWeChatConfirmation
-        open={weChatNoticeOpen}
+        open={weChatGuide !== null}
+        restoreDiskAccess={weChatGuide === "connect" ? null : weChatGuide}
         busy={busy}
         connection={snapshot?.wechat?.connection ?? null}
         phase={snapshot?.wechat?.phase ?? null}
@@ -920,13 +1001,13 @@ export function ComputerHistorySubPage(props: ComputerHistorySubPageProps) {
           return props.client.prepareComputerHistoryWeChatReader();
         }}
         onCancel={() => {
-          setWeChatNoticeOpen(false);
-          if (snapshot?.wechat?.enabled && snapshot.wechat.connection !== "connected") {
-            void runAction((client) => client.setComputerHistoryWeChatAccess(false));
+          setWeChatGuide(null);
+          if (weChatGuide === "connect" && snapshot?.wechat?.enabled && snapshot.wechat.connection !== "connected") {
+            void runAction("capture", (client) => client.setComputerHistoryWeChatAccess(false));
           }
         }}
         onLoggedIn={() => beginWeChatConnection()}
-        onClose={() => setWeChatNoticeOpen(false)}
+        onClose={() => setWeChatGuide(null)}
       />
     </section>
   );

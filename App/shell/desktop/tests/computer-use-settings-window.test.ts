@@ -16,19 +16,47 @@ it('only executes the helper at the host-owned packaged or development location'
     .toBe(`${packaged}/Contents/MacOS/MemmyComputerUse`);
 });
 
-it('positions a responsive accessory inside the actual System Settings window and display', () => {
+it('docks beside Settings when possible and respects displays with negative origins', () => {
   const frame = { x: 614, y: 106, width: 723, height: 721 };
   expect(permissionPanelBounds(frame, { x: 0, y: 0, width: 1512, height: 982 }))
-    .toEqual({ x: 771, y: 620, width: 560, height: 200 });
+    .toEqual({ x: 42, y: 621, width: 560, height: 200 });
   expect(permissionPanelBounds({ x: -950, y: 20, width: 900, height: 760 },
     { x: -1024, y: 0, width: 1024, height: 768 }))
-    .toEqual({ x: -616, y: 562, width: 560, height: 200 });
+    .toEqual({ x: -616, y: 468, width: 560, height: 200 });
+});
+
+it.each([168, 200, 310, 1200])('keeps the +/- toolbar clear in a 740 x 999 Settings window at height %i', height => {
+  const settings = { x: 350, y: 25, width: 740, height: 999 };
+  const area = { x: 0, y: 25, width: 1440, height: 999 };
+  const panel = permissionPanelBounds(settings, area, height);
+  expect(panel.y).toBeGreaterThanOrEqual(area.y + 6);
+  expect(panel.y + panel.height).toBeLessThanOrEqual(settings.y + settings.height - 112);
+  expect(panel.height).toBeGreaterThan(0);
+});
+
+it('uses free space below or above instead of covering the application list', () => {
+  const area = { x: 0, y: 0, width: 1200, height: 940 };
+  const settings = { x: 100, y: 80, width: 900, height: 600 };
+  const below = permissionPanelBounds(settings, area);
+  expect(below.y).toBeGreaterThan(settings.y + settings.height);
+  const moved = { ...settings, y: 300 };
+  const above = permissionPanelBounds(moved, area);
+  expect(above.y + above.height).toBeLessThan(moved.y);
+});
+
+it('uses the larger free space below when Settings is partly offscreen and the panel must scroll', () => {
+  const settings = { x: 30, y: -220, width: 740, height: 500 };
+  const area = { x: 0, y: 0, width: 800, height: 600 };
+  const panel = permissionPanelBounds(settings, area, 450);
+  expect(panel.y).toBeGreaterThan(settings.y + settings.height);
+  expect(panel.y + panel.height).toBe(area.height - 6);
+  expect(panel.height).toBeGreaterThan(280);
 });
 
 it('fits narrow Settings windows and caps tall content to the available display', () => {
   expect(permissionPanelBounds({ x: 100, y: 50, width: 500, height: 500 },
     { x: 0, y: 0, width: 1024, height: 768 }, 270))
-    .toEqual({ x: 106, y: 273, width: 488, height: 270 });
+    .toEqual({ x: 612, y: 274, width: 406, height: 270 });
   expect(permissionPanelBounds({ x: -200, y: -100, width: 700, height: 900 },
     { x: 0, y: 0, width: 400, height: 300 }, 600))
     .toEqual({ x: 6, y: 6, width: 388, height: 288 });

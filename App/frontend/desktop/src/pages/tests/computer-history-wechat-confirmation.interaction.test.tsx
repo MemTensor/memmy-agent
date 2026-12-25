@@ -71,8 +71,9 @@ describe("WeChat connection preparation and Memmy permission guide", () => {
     expect(document.body.textContent).toContain("Memmy 需要完全磁盘访问");
     expect(document.body.textContent).toContain("当前打开的 Memmy 无法访问微信数据");
     expect(document.body.textContent).toContain("1. 打开系统设置");
-    expect(document.body.textContent).toContain("2. 开启 Memmy");
-    expect(document.body.textContent).toContain("3. 退出并重新打开 Memmy");
+    expect(document.body.textContent).toContain("2. 若列表中已有 Memmy，请先选中并点「−」移除");
+    expect(document.body.textContent).toContain("3. 点「+」添加当前使用的 Memmy");
+    expect(document.body.textContent).toContain("4. 退出并重新打开 Memmy");
     expect(document.body.textContent).not.toMatch(/Reader|Finder|助手/u);
     expect(props.onLoggedIn).not.toHaveBeenCalled();
     expect(openExternal).not.toHaveBeenCalled();
@@ -127,6 +128,7 @@ describe("WeChat connection preparation and Memmy permission guide", () => {
     getFullDiskAccessStatus.mockResolvedValue(false);
     await render();
     expect(document.body.textContent).toContain("Memmy 需要完全磁盘访问");
+    expect(document.body.textContent).toMatch(/「−」移除[\s\S]*「\+」添加/);
     expect(props.onPrepareReader).not.toHaveBeenCalled();
     expect(props.onLoggedIn).not.toHaveBeenCalled();
   });

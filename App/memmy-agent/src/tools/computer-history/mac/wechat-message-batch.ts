@@ -187,6 +187,8 @@ export class WeChatMessageBatchReader {
       baselineFromConsent?: boolean;
       /** New accounts begin at their own connection time; old account files fall back to consent time. */
       baselineSince?: number;
+      /** Ignore messages sent while the History master switch was off. */
+      captureSince?: number;
     },
   ) {}
 
@@ -216,8 +218,8 @@ export class WeChatMessageBatchReader {
       throw new Error("WeChat consent time is invalid");
     }
     const since = this.options.baselineFromConsent
-      ? Math.max(Math.ceil(consentedAt / 1000), this.options.baselineSince ?? 0)
-      : null;
+      ? Math.max(Math.ceil(consentedAt / 1000), this.options.baselineSince ?? 0, this.options.captureSince ?? 0)
+      : this.options.captureSince ?? null;
     if (!hasCursor && since !== null) {
       // A failed first read leaves no cursor. Keep the fixed consent/account
       // boundary so a later successful read can recover authorized messages.

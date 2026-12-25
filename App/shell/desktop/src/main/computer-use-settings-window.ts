@@ -62,13 +62,45 @@ export function watchSystemSettingsWindow(binary: string, onFrame: (frame: Windo
 // Preferred logical width; content determines height, and the display caps both.
 export const permissionPanelInitialSize = { width: 560, height: 200 };
 
+const margin = 6;
+const gap = 12;
+const minSideWidth = 400;
+// Keep the bottom rows and the Add / Remove toolbar usable even on a full screen.
+const settingsFooter = 112;
+
 export function permissionPanelBounds(settings: WindowFrame, workArea: WindowFrame,
   contentHeight = permissionPanelInitialSize.height): WindowFrame {
-  const width = Math.max(1, Math.min(permissionPanelInitialSize.width, settings.width - 12, workArea.width - 12));
-  const height = Math.max(1, Math.min(Math.ceil(contentHeight), workArea.height - 12));
-  const x = Math.max(workArea.x + 6,
-    Math.min(settings.x + settings.width - width - 6, workArea.x + workArea.width - width - 6));
-  const y = Math.max(workArea.y + 6,
-    Math.min(settings.y + settings.height - height - 7, workArea.y + workArea.height - height - 6));
-  return { x, y, width, height };
+  const left = workArea.x + margin, right = workArea.x + workArea.width - margin;
+  const top = workArea.y + margin, bottom = workArea.y + workArea.height - margin;
+  const settingsRight = settings.x + settings.width, settingsBottom = settings.y + settings.height;
+  const width = Math.max(1, Math.min(permissionPanelInitialSize.width, settings.width - 2 * margin, right - left));
+  const height = Math.max(1, Math.min(Math.ceil(contentHeight), bottom - top));
+  const x = Math.max(left, Math.min(settingsRight - width - margin, right - width));
+  if (settingsBottom + gap + height <= bottom) {
+    return { x, y: Math.max(top, settingsBottom + gap), width, height };
+  }
+
+  const leftSpace = settings.x - gap - left, rightSpace = right - settingsRight - gap;
+  const sideWidth = Math.min(width, Math.max(leftSpace, rightSpace));
+  if (sideWidth >= minSideWidth) {
+    const sideX = rightSpace >= leftSpace ? settingsRight + gap : settings.x - gap - sideWidth;
+    return {
+      x: Math.max(left, Math.min(sideX, right - sideWidth)),
+      y: Math.max(top, Math.min(settingsBottom - margin, bottom) - height),
+      width: sideWidth, height,
+    };
+  }
+
+  if (settings.y - gap - height >= top) {
+    return { x, y: Math.min(settings.y - gap, bottom) - height, width, height };
+  }
+
+  // No space outside Settings. The view scrolls when its measured height is capped.
+  const safeBottom = Math.min(bottom, settingsBottom - settingsFooter);
+  if (bottom - settingsBottom - gap > Math.max(0, safeBottom - top)) {
+    const y = Math.max(top, settingsBottom + gap);
+    return { x, y, width, height: bottom - y };
+  }
+  const fitted = Math.max(1, Math.min(height, safeBottom - top));
+  return { x, y: Math.max(top, safeBottom - fitted), width, height: fitted };
 }
