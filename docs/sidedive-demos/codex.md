@@ -15,6 +15,4 @@ https://github.com/user-attachments/assets/bf926173-266d-4e19-a509-52a6aa71260c
 | 00:39 | 用设计建议把第二页改成阶梯图 | Design Ideas turns slide two into a stepped diagram. |
 | 01:07 | 第五页用两栏展示开始使用的步骤 | Slide five shows how to get started in two columns. |
 
-[中文操作字幕](../media/sidedive/codex.zh.vtt) · [English captions](../media/sidedive/codex.en.vtt)
-
 [中文首页](../../README.zh-CN.md) · [English](../../README.md) · [全部演示 / All demos](../sidedive-demos.md) · [Qwen Omni](omni.md) · [DeepSeek 1214](memmy-cloud.md)
