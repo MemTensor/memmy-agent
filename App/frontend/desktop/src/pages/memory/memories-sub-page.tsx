@@ -929,7 +929,8 @@ function processingFailureReason(processing: MemoryProcessingRecord): MessageKey
     case "quota_exhausted": return "agent.error.quotaExceeded";
     case "summary_model_unconfigured": return "memory.memories.processing.summaryModelMissing";
     case "model_configuration":
-      return processing.errorMessage === "摘要模型未配置"
+      // Older workers reported a missing summary model under the generic configuration code.
+      return /^(?:摘要模型未配置|(?:source )?summary model is not configured)$/i.test(processing.errorMessage?.trim() ?? "")
         ? "memory.memories.processing.summaryModelMissing" : "memory.memories.processing.checkModel";
     case "authentication_required":
     case "permission_denied": return "memory.memories.processing.checkModel";

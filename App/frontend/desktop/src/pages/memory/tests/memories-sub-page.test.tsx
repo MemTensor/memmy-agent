@@ -666,7 +666,7 @@ describe("MemoriesSubPage", () => {
     expect(html).not.toContain("稍后将自动重试");
   });
 
-  it("展示结构化失败原因，并提供设置与立即重试操作", () => {
+  it.each(["摘要模型未配置", "summary model is not configured", "source summary model is not configured"])("识别摘要模型配置错误并提供设置与重试操作：%s", errorMessage => {
     const processing = {
       memoryId: memoryListItemFixture.id,
       state: "failed" as const,
@@ -676,7 +676,7 @@ describe("MemoriesSubPage", () => {
       manualRetryCount: 0,
       retryAction: "open_settings" as const,
       errorCode: "model_configuration",
-      errorMessage: "摘要模型未配置",
+      errorMessage,
       failedAt: "2026-06-03T09:30:00.000Z",
       updatedAt: "2026-06-03T09:30:00.000Z"
     };
