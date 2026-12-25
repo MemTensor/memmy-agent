@@ -19,6 +19,7 @@ import { defaultDatabasePath } from "../storage/db.js";
 import { MEMORY_RUNTIME_BUILD_ID } from "../runtime-build.js";
 import { listenMemoryStartupHttpServer, type MemoryStartupHttpServer, type MemoryStartupState } from "./startup-http.js";
 import { prepareSqliteStorage } from "./storage-startup.js";
+import { inspectServiceLockOwner, isProcessAlive, readServiceLock, type ServiceLockVerdict } from "./service-lock-ownership.js";
 
 const logger = createMemoryLogger("server");
 
@@ -87,7 +88,7 @@ async function runMemoryService(argv: string[], lifecycle: {
         sqlitePath,
         configPath
     });
-    const serviceLock = acquireUserServiceLock({ serviceHome, host, port });
+    const serviceLock = await acquireUserServiceLock({ serviceHome, host, port });
     startupStage("service_lock.acquired");
     let sqliteLock: SqliteServerLock | undefined;
     let backend: StorageBackend | undefined;
@@ -236,6 +237,10 @@ async function runMemoryService(argv: string[], lifecycle: {
         });
         await shutdownRequested;
     } finally {
+        // The HTTP listener closes before the locks are released. Refresh runtime.json
+        // first so hasMatchingRuntimeState can protect this shutdown window even
+        // after the service has been running for hours.
+        markRuntimeStateStopping(serviceHome);
         await startupServer?.close();
         if (serviceServer) await closeMemoryHttpServer(serviceServer);
         if (service) {
@@ -268,14 +273,15 @@ export interface SqliteServerLock {
     release(): void;
 }
 
-export function acquireUserServiceLock(input: {
+export async function acquireUserServiceLock(input: {
     serviceHome: string;
     host: string;
     port: number;
-}): SqliteServerLock {
+}): Promise<SqliteServerLock> {
     const serviceHome = resolve(input.serviceHome);
     mkdirSync(serviceHome, { recursive: true });
-    return acquireLockFile(join(serviceHome, "service.lock"), {
+    const lockPath = join(serviceHome, "service.lock");
+    const payload = {
         pid: process.pid,
         host: input.host,
         port: input.port,
@@ -283,7 +289,51 @@ export function acquireUserServiceLock(input: {
         serviceVersion: MEMORY_SERVICE_VERSION,
         protocolVersion: MEMORY_PROTOCOL_VERSION,
         startedAt: new Date().toISOString()
-    });
+    };
+    let lastVerdict: ServiceLockVerdict | undefined;
+    for (let attempt = 0; attempt < 2; attempt += 1) {
+        try {
+            return createLockFile(lockPath, payload);
+        } catch (error) {
+            if (!isNodeError(error) || error.code !== "EEXIST") throw error;
+            lastVerdict = await inspectServiceLockOwner({
+                lockPath,
+                serviceHome,
+                expectedProtocolVersion: MEMORY_PROTOCOL_VERSION
+            });
+            const verdict = lastVerdict;
+            if (verdict.reason === "incompatible-protocol") {
+                throw new Error(
+                    `Memory service${verdict.endpoint ? ` at ${verdict.endpoint}` : ""} ` +
+                    `runs protocol ${String(verdict.observedProtocolVersion)}, ` +
+                    `expected ${MEMORY_PROTOCOL_VERSION}. Stop that service before starting another Memory server. Lock: ${lockPath}`
+                );
+            }
+            if (verdict.ownership === "ours") {
+                throw new Error(
+                    `Memory service is already served by pid ${verdict.pid}` +
+                    `${verdict.endpoint ? ` at ${verdict.endpoint}` : ""} (${verdict.reason}). ` +
+                    `Stop that process before starting another Memory server. Lock: ${lockPath}`
+                );
+            }
+            // The lock was replaced while the probe awaited: never unlink a new owner's lock.
+            if (verdict.reason === "lock-replaced") continue;
+            // Best-effort content recheck by path, not by inode: a replacement
+            // between this read and unlink is still a narrow race, but renaming
+            // the lock away would make service.lock vanish and let a third
+            // concurrent starter acquire it.
+            if (readServiceLock(lockPath).raw !== verdict.lockRaw) continue;
+            try {
+                unlinkSync(lockPath);
+            } catch (unlinkError) {
+                if (!isNodeError(unlinkError) || unlinkError.code !== "ENOENT") throw unlinkError;
+            }
+        }
+    }
+    throw new Error(
+        `failed to acquire Memory service lock: ${lockPath}` +
+        `${lastVerdict ? ` (${lastVerdict.reason})` : ""}`
+    );
 }
 
 export function acquireSqliteServerLock(input: {
@@ -304,28 +354,39 @@ export function acquireSqliteServerLock(input: {
     });
 }
 
+function createLockFile(lockPath: string, payload: Record<string, unknown>): SqliteServerLock {
+    const fd = openSync(lockPath, "wx");
+    try {
+        writeFileSync(fd, `${JSON.stringify(payload, null, 2)}\n`, "utf8");
+    } catch (error) {
+        closeSync(fd);
+        try {
+            unlinkSync(lockPath);
+        } catch {
+            // Best effort: a leftover 0-byte lock is handled on the next startup.
+        }
+        throw error;
+    }
+    closeSync(fd);
+    let released = false;
+    const release = () => {
+        if (released) return;
+        released = true;
+        process.off("exit", release);
+        try {
+            unlinkSync(lockPath);
+        } catch {
+            // Stale lock cleanup is handled on the next startup.
+        }
+    };
+    process.once("exit", release);
+    return { path: lockPath, release };
+}
+
 function acquireLockFile(lockPath: string, payload: Record<string, unknown>): SqliteServerLock {
     for (let attempt = 0; attempt < 2; attempt += 1) {
         try {
-            const fd = openSync(lockPath, "wx");
-            try {
-                writeFileSync(fd, `${JSON.stringify(payload, null, 2)}\n`, "utf8");
-            } finally {
-                closeSync(fd);
-            }
-            let released = false;
-            const release = () => {
-                if (released) return;
-                released = true;
-                process.off("exit", release);
-                try {
-                    unlinkSync(lockPath);
-                } catch {
-                    // Stale lock cleanup is handled on the next startup.
-                }
-            };
-            process.once("exit", release);
-            return { path: lockPath, release };
+            return createLockFile(lockPath, payload);
         } catch (error) {
             if (!isNodeError(error) || error.code !== "EEXIST") {
                 throw error;
@@ -359,6 +420,23 @@ function writeRuntimeState(serviceHome: string, state: Record<string, unknown>):
     renameSync(temporaryPath, path);
 }
 
+/**
+ * Mark the shutdown window in runtime.json without losing any identity field:
+ * Desktop validates pid / configPath / sqlitePath / endpoint / serviceVersion /
+ * protocolVersion from this file. A fresh mtime plus a matching pid is the signal
+ * hasMatchingRuntimeState uses to keep a shutting-down owner's lock.
+ */
+export function markRuntimeStateStopping(serviceHome: string): void {
+    const path = join(serviceHome, "runtime.json");
+    try {
+        const state = JSON.parse(readFileSync(path, "utf8")) as Record<string, unknown>;
+        if (state.pid !== process.pid) return;
+        writeRuntimeState(serviceHome, { ...state, status: "stopping" });
+    } catch (error) {
+        logger.warn("runtime_state.stopping_write_failed", { path, ...memoryErrorFields(error) });
+    }
+}
+
 function removeRuntimeState(serviceHome: string): void {
     const path = join(serviceHome, "runtime.json");
     try {
@@ -376,16 +454,6 @@ function readServerLock(lockPath: string): { pid?: unknown; host?: unknown; port
         return JSON.parse(readFileSync(lockPath, "utf8")) as { pid?: unknown; host?: unknown; port?: unknown };
     } catch {
         return undefined;
-    }
-}
-
-function isProcessAlive(pid: unknown): boolean {
-    if (typeof pid !== "number" || !Number.isInteger(pid) || pid <= 0) return false;
-    try {
-        process.kill(pid, 0);
-        return true;
-    } catch (error) {
-        return isNodeError(error) && error.code === "EPERM";
     }
 }
 
