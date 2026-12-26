@@ -5,6 +5,7 @@ import {
   L3WorldModelBoundaryResponseSchema,
   L3WorldModelTraceHeadResponseSchema,
   MemoryHealthSnapshotSchema,
+  interactiveRetrievalTimeoutMs,
   sameHttpOrigin,
   SessionL3WorldModelContextResponseSchema,
   l3WorldModelGetTransport,
@@ -37,13 +38,8 @@ export type MemoryRequestOptions = { signal?: AbortSignal; timeoutMs?: number };
 export const DEFAULT_MEMOS_MEMORY_TIMEOUT_MS = 60_000;
 
 /**
- * Budget for memory calls that sit on a user-visible path.
- *
- * Memory enrichment is best effort — the hooks that use it already log
- * "Continuing" and proceed without it. Waiting the full background timeout for
- * something we are prepared to skip stalls the send behind a service that may
- * be busy with a long scan, and the desktop client gives up on the send after
- * 30 seconds. A best-effort enrichment must never outlast the path it decorates.
+ * Bound the foreground wait for session and prompt initialization independently
+ * of retrieval. Shared initialization can still finish in the background.
  */
 export const INTERACTIVE_MEMORY_TIMEOUT_MS = 8_000;
 const RETRIEVAL_BUDGET_HEADER = "x-memmy-retrieval-budget-ms";
@@ -154,7 +150,7 @@ export class MemmyMemoryClient {
 
   private retrievalOptions(options: MemoryRequestOptions) {
     const timeoutMs = Math.max(0, Math.floor(Math.min(
-      options.timeoutMs ?? this.timeoutMs, this.timeoutMs, INTERACTIVE_MEMORY_TIMEOUT_MS
+      options.timeoutMs ?? this.timeoutMs, this.timeoutMs, interactiveRetrievalTimeoutMs(process.env)
     )));
     const signal = timeoutMs === 0
       ? AbortSignal.abort(options.signal?.reason ?? new DOMException("Memory retrieval deadline exceeded", "TimeoutError"))
