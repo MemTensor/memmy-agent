@@ -17,6 +17,14 @@ async function smoke() {
   const result = await embed("Memmy offline embedding check", { pooling: "mean", normalize: true });
   assert.ok(result.data.length && result.data.every(Number.isFinite));
   if (process.argv[2] === "Xenova/all-MiniLM-L6-v2") assert.deepEqual(result.dims, [1, 384]);
+  const bge = await pipeline("feature-extraction", "Xenova/bge-small-zh-v1.5", {
+    device: "cpu", dtype: "q8", local_files_only: true
+  });
+  const semantic = await bge("离线中文检索", { pooling: "cls", normalize: true });
+  assert.deepEqual(semantic.dims, [1, 512]);
+  assert.ok(Math.abs(Math.hypot(...semantic.data) - 1) < 1e-5);
+  await bge.dispose();
+  await embed.dispose();
   const crt = process.report.getReport().sharedObjects.find(file => /[\\/]msvcp140\.dll$/i.test(file));
   assert.ok(crt, "MSVCP140.dll was not loaded");
   const directory = dirname(crt.replace(/^\\\\\?\\/, "")).toLowerCase();

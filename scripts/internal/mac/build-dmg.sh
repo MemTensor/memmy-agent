@@ -879,6 +879,10 @@ NODE
   require_packaged_runtime_file "$packaged_embedding_model/config.json"
   require_packaged_runtime_file "$packaged_embedding_model/tokenizer.json"
   require_packaged_runtime_file "$packaged_embedding_model/onnx/model_quantized.onnx"
+  for asset in config.json tokenizer.json tokenizer_config.json onnx/model_quantized.onnx; do
+    require_packaged_runtime_file "$packaged_memory_runtime/../embedding-models/Xenova/bge-small-zh-v1.5/$asset"
+    require_packaged_runtime_file "$packaged_memory_runtime/embedding-models/Xenova/bge-small-zh-v1.5/$asset"
+  done
   if [ -L "$unpacked_runtime/memmy-agent/node_modules/@memmy/migrations" ]; then
     echo "Packaged migrations package must not be a symbolic link." >&2
     exit 1
@@ -1178,6 +1182,7 @@ node "$ROOT_DIR/scripts/internal/shared/prepare-plugin-migration-state.mjs" \
   "$DESKTOP_DIR/dist/bundled-plugins"
 package_step_start "Prepare bundled embedding model"
 node "$ROOT_DIR/scripts/internal/shared/prepare-embedding-model.mjs" "$EMBEDDING_MODELS_DIR"
+node "$ROOT_DIR/scripts/internal/shared/prepare-side-dive-model.mjs" "$EMBEDDING_MODELS_DIR"
 cp -R "$EMBEDDING_MODELS_DIR" "$RUNTIME_DIR/memory/embedding-models"
 
 if [ "${MEMMY_PACKAGE_PREPARE_ONLY:-}" = "1" ]; then

@@ -885,6 +885,10 @@ verify_packaged_windows_unpacked_artifacts() {
   require_packaged_runtime_file "$packaged_embedding_model/config.json"
   require_packaged_runtime_file "$packaged_embedding_model/tokenizer.json"
   require_packaged_runtime_file "$packaged_embedding_model/onnx/model_quantized.onnx"
+  for asset in config.json tokenizer.json tokenizer_config.json onnx/model_quantized.onnx; do
+    require_packaged_runtime_file "$packaged_memory_runtime/../embedding-models/Xenova/bge-small-zh-v1.5/$asset"
+    require_packaged_runtime_file "$packaged_memory_runtime/embedding-models/Xenova/bge-small-zh-v1.5/$asset"
+  done
   if [ -L "$unpacked_runtime/memmy-agent/node_modules/@memmy/migrations" ]; then
     echo "Packaged migrations package must not be a symbolic link." >&2
     exit 1
@@ -1159,6 +1163,7 @@ create_windows_cli_launcher "$CLI_BIN_DIR/memmy-memory.cmd" "memory-runtime\\dis
 create_windows_cli_launcher "$CLI_BIN_DIR/memmy.cmd" "app.asar\\dist\\runtime\\memmy-agent\\dist\\main.js"
 create_windows_cli_launcher "$CLI_BIN_DIR/memmy-project.cmd" "app.asar\\dist\\cli\\memmy-project.js"
 node "$ROOT_DIR/scripts/internal/shared/prepare-embedding-model.mjs" "$EMBEDDING_MODELS_DIR"
+node "$ROOT_DIR/scripts/internal/shared/prepare-side-dive-model.mjs" "$EMBEDDING_MODELS_DIR"
 cp -R "$EMBEDDING_MODELS_DIR" "$RUNTIME_DIR/memory/embedding-models"
 
 package_step_start "Patch electron-builder NSIS template"
