@@ -68,8 +68,8 @@ import {
   type MemmyConfig
 } from "../config/index.js";
 import { createMemoryLogger, memoryErrorFields } from "../logging/logger.js";
-import { createEmbedder } from "../model/embedder.js";
-import { recallSideDive, sideDiveText, type SideDiveMetrics } from "./retrieval/side-dive-recall.js";
+import { createEmbedder, retainLocalModels } from "../model/embedder.js";
+import { recallSideDive, type Recheck, type SideDiveMetrics } from "./retrieval/side-dive-recall.js";
 import { SideDiveIndex } from "./retrieval/side-dive-index.js";
 import { clearSideDiveCache, sideDiveCachePath } from "../storage/side-dive-vector-cache.js";
 import { createLlmClient } from "../model/llm.js";
@@ -730,6 +730,7 @@ export class MemoryService {
     });
     const embeddingJobOwner = this;
     this.embeddingJobs = new EmbeddingJobProcessor({
+      notifySideDive: id => this.sideDiveIndex?.notify(id),
       repos: this.repos,
       localMemory: this.mode !== "cloud",
       get embedder() { return embeddingJobOwner.embedder; },
@@ -1089,6 +1090,7 @@ export class MemoryService {
       await this.embeddingMaintenanceReader.stop();
       this.stopConcurrencyMetrics();
       this.workerMetrics.stop();
+      await this.releaseLocalModels();
     });
     return this.stopping;
   }
@@ -2164,6 +2166,7 @@ export class MemoryService {
     return this.withModelTaskContext(() => this.sessionTurns.repairSuggestion(this.withTimeZone(input)), input.sessionId);
   }
 
+  private readonly releaseLocalModels = retainLocalModels();
   private sideDiveIndex?: SideDiveIndex;
   private sideDivePath?: string;
 
@@ -2176,8 +2179,8 @@ export class MemoryService {
   }
 
   private localSideDiveIndex() {
-    return this.sideDiveIndex ??= new SideDiveIndex(this.repos.memories, DEVICE_MEMORY_OWNER,
-      row => sideDiveText(row, DEVICE_MEMORY_OWNER, item => this.isMemoryReadyForRetrieval(item)), this.sideDivePath);
+    return this.sideDiveIndex ??= new SideDiveIndex(this.repos, DEVICE_MEMORY_OWNER,
+      item => this.isMemoryReadyForRetrieval(item), this.sideDivePath);
   }
 
   private resetSideDiveIndex() {
@@ -2197,12 +2200,12 @@ export class MemoryService {
     this.prepareSideDive();
   }
 
-  prepareSideDive() {
+  prepareSideDive(active = false) {
     if (this.closing || !this.memorySearchEnabled()) return { state: "disabled", total: 0, indexed: 0, skipped: 0, warmMs: 0 };
-    return this.localSideDiveIndex().prepare();
+    return this.localSideDiveIndex().prepare(active);
   }
 
-  async sideDiveRecall(query: string, signal?: AbortSignal): Promise<{ references: string[]; metrics?: SideDiveMetrics }> {
+  async sideDiveRecall(query: string, signal?: AbortSignal, recheck?: Recheck[]): Promise<{ references: string[]; metrics?: SideDiveMetrics }> {
     if (!this.memorySearchEnabled() || signal?.aborted) return { references: [] };
     const config = this.config;
     const start = performance.now();
@@ -2210,11 +2213,10 @@ export class MemoryService {
     const index = this.localSideDiveIndex();
     return this.withForegroundRetrieval(async () => {
       const references = await recallSideDive(query, {
-        index, metrics,
+        index, metrics, recheck,
         repos: this.repos,
         userId: DEVICE_MEMORY_OWNER,
         includeUserMemory: config.algorithm.enableUserMemoryRecall === true,
-        ready: row => this.isMemoryReadyForRetrieval(row),
         signal,
       });
       metrics.totalMs = Math.round(performance.now() - start);

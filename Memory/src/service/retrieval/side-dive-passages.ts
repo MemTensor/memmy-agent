@@ -1,54 +1,85 @@
-// Offsets are UTF-16 units in the whitespace-normalized source. Keep each
-// passage below the bundled tokenizer's 512-position window, including CJK.
-export const passageWidth = 320;
-const overlap = 48;
+import type { WordPieceTokenizer } from "../../model/embedder.js";
+
 export const referenceLimit = 1024;
+export type Span = { start: number; end: number };
 
 function boundary(text: string, at: number): number {
   const code = text.charCodeAt(at);
   return code >= 0xdc00 && code <= 0xdfff ? at - 1 : at;
 }
 
-export function passages(text: string) {
-  const ranges: { start: number; end: number }[] = [];
-  let start = 0;
-  while (start < text.length) {
-    const end = boundary(text, Math.min(text.length, start + passageWidth));
+// The pinned BERT tokenizer preserves case and accents. Track WordPiece
+// boundaries in the source. A single unknown word is one token, regardless
+// of its UTF-16 length. Special tokens bypass the BERT pre-tokenizer.
+export function passages(text: string, tokenizer: WordPieceTokenizer) {
+  const starts: number[] = [];
+  let offset = 0;
+  for (const section of text.split(/(\[(?:PAD|UNK|CLS|SEP|MASK)\])/u)) {
+    if (!section) continue;
+    if (/^\[(?:PAD|UNK|CLS|SEP|MASK)\]$/.test(section)) { starts.push(offset); offset += section.length; continue; }
+    const words = tokenizer.pre_tokenizer(tokenizer.normalizer(section));
+    let cursor = 0;
+    for (const word of words) {
+      let at = section.indexOf(word, cursor);
+      if (at < 0) at = cursor;
+      const parts = tokenizer.model([word]);
+      let pos = at;
+      for (const part of parts) {
+        starts.push(offset + boundary(section, pos));
+        pos += part === "[UNK]" ? word.length : part.replace(/^##/u, "").length;
+      }
+      cursor = at + word.length;
+    }
+    offset += section.length;
+  }
+  const ranges: Span[] = [];
+  for (let i = 0; i < starts.length;) {
+    let j = Math.min(i + 448, starts.length);
+    const start = i ? starts[i]! : 0;
+    let end = starts[j] ?? text.length;
+    // Re-tokenizing a slice that starts inside a word may change its size.
+    while (j > i && tokenizer.encode(text.slice(start, end)).length > 512) end = starts[--j]!;
+    if (j <= i || end <= start) throw Error("invalid BGE offsets");
     ranges.push({ start, end });
-    if (end === text.length) break;
-    start = boundary(text, end - overlap);
+    if (j === starts.length) break;
+    i = Math.max(i + 1, j - 32);
   }
   return ranges;
 }
 
-// Use the whole record for subject eligibility. A name in the heading and
-// the answer near the end are often in different passages.
-export function referenceWindow(text: string, terms: string[], similarities?: number[]) {
-  // Keep filenames searchable but spend the response budget on the actual
-  // request when Codex supplied a standard attachment envelope.
+export function windowText(text: string, start: number, end: number) {
+  const body = bodyStart(text);
+  return (start > body ? "…" : "") + text.slice(start, end) + (end < text.length ? "…" : "");
+}
+
+function bodyStart(text: string) {
   const marker = "## My request:";
   const header = text.startsWith("# Files mentioned by the user:") ? text.indexOf(marker) : -1;
   const body = header < 0 ? 0 : header + marker.length;
-  const offset = body && text.slice(body).trim() ? body + (text[body] === " " ? 1 : 0) : 0;
+  return body && text.slice(body).trim() ? body + (text[body] === " " ? 1 : 0) : 0;
+}
+
+export function referenceWindow(text: string, terms: string[], best?: Span) {
+  const offset = bodyStart(text);
   let start = offset;
   let end = text.length;
   if (end - start > referenceLimit) {
-    let best = -Infinity;
-    let center = offset;
-    for (const [i, span] of passages(text).entries()) {
-      if (span.end <= offset) continue;
-      const from = Math.max(offset, span.start);
-      const chunk = text.slice(from, span.end).toLowerCase();
+    const width = referenceLimit - 2;
+    let center = best ? (best.start + best.end) / 2 : offset;
+    let highest = -1;
+    // Score overlapping lexical windows on unencoded fields as well.
+    for (let from = offset; from < text.length; from += 192) {
+      const to = Math.min(text.length, from + 384);
+      const chunk = text.slice(from, to).toLowerCase();
       const matches = terms.filter(term => chunk.includes(term)).length;
-      const score = matches / Math.max(1, terms.length) + 0.5 * Math.max(0, similarities?.[i] ?? 0);
-      if (score > best) {
-        best = score;
-        center = Math.floor((from + span.end) / 2);
+      const score = matches + (best && from < best.end && to > best.start ? Math.max(1, terms.length * 0.6) : 0);
+      if (score > highest || (score === highest && best && to >= best.end && from < best.end)) {
+        highest = score;
+        center = (from + to) / 2;
       }
     }
-    const width = referenceLimit - 2;
-    start = boundary(text, Math.max(offset, Math.min(center - width / 2, text.length - width)));
+    start = boundary(text, Math.floor(Math.max(offset, Math.min(center - width / 2, text.length - width))));
     end = boundary(text, Math.min(text.length, start + width));
   }
-  return { start, end, text: (start > offset ? "…" : "") + text.slice(start, end) + (end < text.length ? "…" : "") };
+  return { start, end, text: windowText(text, start, end) };
 }

@@ -32,10 +32,11 @@ export function createSideDiveMemory(client: Pick<MemoryClient, "search" | "addM
         get lifetime() { return generation.signal; },
         prepare: client.sideDivePrepare && ((signal: AbortSignal) =>
           client.sideDivePrepare!(AbortSignal.any([generation.signal, signal]))),
-        async recall(query: string, signal: AbortSignal, report?: (metrics: Record<string, string | number>) => void) {
+        async recall(query: string, signal: AbortSignal, report?: (metrics: Record<string, string | number>) => void,
+          recheck?: Parameters<NonNullable<MemoryClient["sideDiveRecall"]>>[2]) {
           const current = AbortSignal.any([generation.signal, signal]);
           if (current.aborted || !query.trim() || query.length > 256) return [];
-          const result = await client.sideDiveRecall!(query.trim(), current);
+          const result = await client.sideDiveRecall!(query.trim(), current, recheck);
           if (!current.aborted && result.metrics) report?.(result.metrics);
           return current.aborted ? [] : result.references;
         }

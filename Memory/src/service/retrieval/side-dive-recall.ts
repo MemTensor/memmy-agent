@@ -1,46 +1,37 @@
 import { setTimeout, clearTimeout } from "node:timers";
-import { traceMetaFromMemory, policyMetaFromMemory } from "../../algorithm/plugin-algorithms.js";
+import type { RetrievalResult } from "../../algorithm/plugin-algorithms.js";
 import { embedSideDiveQuery, sideDiveEmbedding } from "../../model/embedder.js";
-import type { MemorySearchIdHit, Repositories } from "../../storage/repositories.js";
-import type { MemoryRow } from "../../types.js";
+import type { Repositories } from "../../storage/repositories.js";
+import type { DenseHit } from "../../storage/side-dive-vector-cache.js";
+import { mergeRetrievalResults } from "./query-rewrite.js";
+import { makeField, termsFor, type Document, type Field } from "./side-dive-fields.js";
 import type { SideDiveIndex } from "./side-dive-index.js";
-import { passageWidth, referenceWindow } from "./side-dive-passages.js";
+import { referenceWindow, windowText, referenceLimit } from "./side-dive-passages.js";
 
 export type SideDiveMetrics = Record<string, number | string>;
-type Candidate = {
-  id: string; text: string; updatedAt: string; createdAt: string; source: string;
-  score?: number; rarity?: number; similarities?: number[];
-};
-
+export type Recheck = { id: string; fieldType: string; fingerprint: string; start: number; end: number };
+export function validRecheck(value: unknown): value is Recheck[] {
+  return Array.isArray(value) && value.length > 0 && value.length <= 8 && value.every(v =>
+    v && typeof v === "object" && Object.keys(v).length === 5 &&
+    typeof v.id === "string" && v.id.length > 0 && v.id.length <= 256 &&
+    ["userText", "summary", "agentText", "observation", "userMemory"].includes(v.fieldType) &&
+    typeof v.fingerprint === "string" && /^[a-f0-9]{64}$/.test(v.fingerprint) &&
+    Number.isSafeInteger(v.start) && v.start >= 0 && Number.isSafeInteger(v.end) &&
+    v.end > v.start && v.end - v.start <= referenceLimit);
+}
+type Candidate = Field & { id: string; source: string; createdAt: string };
 interface Options {
   repos: Pick<Repositories, "memories" | "userMemories">;
   userId: string;
   includeUserMemory: boolean;
-  ready(row: MemoryRow): boolean;
   index: SideDiveIndex;
   metrics: SideDiveMetrics;
   signal?: AbortSignal;
+  recheck?: Recheck[];
 }
 
 const filler = /^(?:之前|以前|通常|帮我|记得|查找|历史|用户|我的|请问|那个|这个|麻烦|一下|上次|上回|什么|怎么|the|for|and|my|use|what|was|usual|please)$/i;
 
-function termsFor(text: string): string[] {
-  const words = new Set<string>();
-  // Keep overlapping Han pairs so that project names need no dictionary.
-  for (const run of text.toLowerCase().match(/[\p{Script=Han}]{2,}|[a-z0-9]{2,}/gu) ?? []) {
-    const chars = Array.from(run);
-    const width = /^[a-z0-9]/.test(run) ? chars.length : 2;
-    for (let i = 0; i <= chars.length - width; i++) {
-      const part = chars.slice(i, i + width).join("");
-      if (!filler.test(part)) words.add(part);
-      if (words.size >= 48) return [...words];
-    }
-  }
-  return [...words];
-}
-
-// The tool requests a leading project/app name. A generic topic shared
-// across projects (e.g. "contract approval") is not enough on its own.
 function subjectFor(query: string): string | undefined {
   const text = query.trim().toLowerCase();
   if (/^(?:我|帮|请|把|给|找|查|按|在|为|发给|搜|如何|能否|之前|上回|上次|那个|麻烦|(?:what|how|find|show|my)\b)/u.test(text)) return;
@@ -77,132 +68,285 @@ async function queryVector(query: string, metrics: SideDiveMetrics) {
   }
 }
 
-function excerpt(row: MemoryRow) {
-  const trace = traceMetaFromMemory(row);
-  if (trace) return trace.userText.trim() || trace.summary;
-  const policy = policyMetaFromMemory(row);
-  if (policy) return [policy.trigger || policy.title, policy.procedure, policy.boundary].filter(Boolean).join(" ");
-  return "";
+
+function channel(items: { id: string; score: number }[]): RetrievalResult {
+  const sizes = { tier1: 0, tier2: items.length, tier3: 0 };
+  return { hits: items.map(hit => ({ ...hit, kind: "trace", memoryLayer: "L1", status: "activated", source: "search", tags: [], snippet: "" })),
+    debug: { kept: sizes, tierSizes: sizes, topRelevance: items[0]?.score ?? 0, droppedByThreshold: 0 } };
 }
 
-const sensitive = /(?:-----BEGIN [A-Z ]*PRIVATE KEY|\bBearer\s+\S+|\bsk-[\w-]{12,}|(?:password|密码|密钥|api[_ -]?key)\s*[=:：])/i;
-
-export function sideDiveText(row: MemoryRow, owner: string, ready: (row: MemoryRow) => boolean) {
-  if (row.userId !== owner || row.deletedAt || row.status !== "activated" || row.visibility === "session" ||
-    (row.memoryLayer !== "L1" && row.memoryLayer !== "L2") || !ready(row)) return;
-  const text = excerpt(row).replace(/\s+/g, " ").trim();
-  if (text && !sensitive.test(text)) return text;
+export function fuse(keywords: { id: string; score: number }[], vectors: DenseHit[]) {
+  const dense = new Map<string, number>();
+  for (const hit of vectors) if (!dense.has(hit.id) && dense.size < 8) dense.set(hit.id, 1 - hit.distance);
+  const channels = [channel(keywords.slice(0, 24)), channel(Array.from(dense, ([id, score]) => ({ id, score })))];
+  const ids = mergeRetrievalResults(channels, 32, 8, 0).hits.map(hit => hit.id);
+  return { ids, dense: [...dense.keys()] };
 }
 
-// Read the current owner's active references. Reuse existing Bigram indexes
-// (and their legacy fallback) and only vectors with matching model provenance.
-export async function recallSideDive(query: string, options: Options): Promise<string[]> {
+function documents(ids: string[], options: Options) {
+  const docs = options.index.documents(ids);
+  if (options.includeUserMemory) {
+    for (const row of options.repos.userMemories.getMany(ids)) {
+      if (row.userId !== options.userId || row.status !== "active" || row.deletedAt || row.replacedByMemoryId) continue;
+      const fields = makeField("userMemory", row.content);
+      if (fields.length) docs.set(row.id, { id: row.id, fields, source: "user_memory", eligible: true,
+        updatedAt: row.updatedAt, createdAt: row.createdAt });
+    }
+  }
+  return docs;
+}
+
+type PickWindow = ReturnType<typeof referenceWindow> & { item: Candidate; keywordRank?: number; denseRank?: number; fusedRank?: number };
+function candidate(doc: Document, field: Field): Candidate {
+  return { ...field, id: doc.id, createdAt: doc.createdAt, source: doc.source };
+}
+
+function conflict(query: string, text: string, date?: Day) {
+  if (date && !date.match.test(text) && date.other.test(text)) return "date";
+  const codes = (s: string): string[] => s.match(/(?<![a-z0-9])(?:[45]\d{2}|[a-z]{1,8}[-_]?\d{2,})(?![a-z0-9])/gi) ?? [];
+  const expected = codes(query);
+  if (expected.length === 1 && codes(text).length && !codes(text).includes(expected[0]!)) return "code";
+  const project = query.match(/^([\p{Script=Han}a-z0-9_-]{2,16})项目/u)?.[1];
+  // A short name sharing a specific, explicitly named artifact with another
+  // project gives stronger conflict evidence than an inferred leading word.
+  const target = query.match(/^([\p{Script=Han}]{2,6}?)(?:项目)?\s*(周报|日报|月报|交接单|投标)/u);
+  if (target && !text.includes(target[1]!) && new RegExp("[\\p{Script=Han}]{2,6}(?:项目)?" + target[2], "u").test(text)) return "project";
+  const named = query.match(/^([\p{Script=Han}a-z0-9_-]{2,16})\s+/u)?.[1];
+  // Only exclude an explicitly different project when the request names an
+  // exact identifier. For other inferred subjects retain a ranking penalty.
+  if (named && /(?:代号|编号|标识|代码|序列号|\bid\b)/iu.test(query) && !text.includes(named) &&
+    /^[\p{L}\d_-]{2,16}项目/u.test(text)) return "project";
+  if (project && !text.includes(project) && /[\p{L}\d]{2,}项目/u.test(text)) return "project";
+}
+
+async function rank(query: string, options: Options, date?: Day): Promise<PickWindow[]> {
   const { repos, userId, signal, metrics, index } = options;
   if (signal?.aborted || !query.trim() || query.length > 256) return [];
-  const terms = termsFor(query);
-  if (!terms.length) { metrics.fallback = "no_terms"; return []; }
-  const vector = await queryVector(query, metrics);
-  if (signal?.aborted) return [];
+  const terms = termsFor(query, 48);
   const started = performance.now();
-  const dense = vector ? index.nearest(vector) : [];
-  metrics.dense = dense.length;
-  const picks: { text: string; score: number; item: Candidate; start: number; end: number }[] = [];
-  const anchor = subjectFor(query);
-
-  function collect(item: Candidate) {
-    const { text, score: cosine = 0, rarity = 0 } = item;
-    if (!text || sensitive.test(text)) return;
-    const lower = text.toLowerCase();
-    if (anchor && !lower.includes(anchor)) return;
-    const matches = terms.filter(term => lower.includes(term));
-    const coverage = matches.length / terms.length;
-    if (!matches.length || (coverage < 0.4 && cosine < 0.7 && rarity < 0.45)) return;
-    const score = coverage + Math.min(1, rarity) * 0.65 + Math.max(0, cosine) * 0.5;
-    picks.push({ ...referenceWindow(text, terms, item.similarities), score, item });
+  const encoding = queryVector(query, metrics);
+  const keywords = index.keywords(terms);
+  if (options.includeUserMemory && terms.length) {
+    for (const hit of repos.userMemories.searchPatternIds(userId, terms, 12)) keywords.push({ id: hit.id, score: hit.score });
+    keywords.sort((a, b) => b.score - a.score);
+    keywords.splice(24);
   }
-
-  function candidates(keywords: MemorySearchIdHit[], nearest: () => MemorySearchIdHit[]) {
-    metrics.keywords = Number(metrics.keywords ?? 0) + keywords.length;
-    const byId = new Map<string, number | undefined>(keywords.map(hit => [hit.id, undefined]));
-    if (vector?.length) {
-      try {
-        const stored = nearest();
-        metrics.stored = Number(metrics.stored ?? 0) + stored.length;
-        for (const hit of stored) byId.set(hit.id, hit.score);
-      } catch {
-        metrics.storageError = 1;
-      }
-    }
-    return byId;
-  }
-
-  const ranked = new Map<string, { score?: number; rarity?: number }>();
-  for (const memoryLayer of ["L1", "L2"] as const) {
-    const filter = { userId, memoryLayer, status: "activated" as const };
-    const keywords = repos.memories.searchSideDiveGrams(terms, filter, 24);
-    const rarity = new Map(keywords.map(hit => [hit.id, hit.score]));
-    // Rerank an older shortlist directly, outside the recent-vector window.
-    const ids = candidates(keywords, () => memoryLayer === "L1" && keywords.length
-      ? repos.memories.rerankSideDiveTraces([...rarity.keys()], vector!, sideDiveEmbedding)
-      : repos.memories.searchVectorIds(vector!, memoryLayer === "L1" ? "vec_summary" : "vec", filter, 12,
-        { identity: sideDiveEmbedding }));
-    for (const [id, score] of ids) ranked.set(id, { score, rarity: rarity.get(id) });
-  }
-  for (const id of dense) if (!ranked.has(id)) ranked.set(id, {});
-  const history: Candidate[] = repos.memories.getManyWithoutVectors([...ranked.keys()]).flatMap(row => {
-    const text = sideDiveText(row, userId, options.ready);
-    const source = row.properties.internal_info.source_agent_id ?? row.agentId ?? row.appId;
-    return text ? [{ id: row.id, updatedAt: row.updatedAt, createdAt: row.createdAt,
-      source: typeof source === "string" && /^[\w.-]{1,48}$/.test(source) ? source : row.memoryLayer,
-      text, ...ranked.get(row.id) }] : [];
-  });
-  if (options.includeUserMemory) {
-    const ids = candidates(repos.userMemories.searchPatternIds(userId, terms, 12),
-      () => repos.userMemories.searchVectorIds(userId, vector!, 8, sideDiveEmbedding));
-    for (const item of repos.userMemories.getMany([...ids.keys()])) {
-      if (item.userId === userId && item.status === "active" && !item.deletedAt && !item.replacedByMemoryId)
-        if (!sensitive.test(item.content)) history.push({ id: item.id, text: item.content.replace(/\s+/g, " ").trim(),
-          updatedAt: item.updatedAt, createdAt: item.createdAt, source: "user_memory", score: ids.get(item.id) });
-    }
-  }
-  metrics.dbMs = Math.round(performance.now() - started);
-  metrics.eligible = history.length;
-  const pending = history.filter(item => item.score == null || item.text.length > passageWidth);
-  const rerank = performance.now();
-  if (vector?.length && pending.length) {
-    try {
-      const local = await index.score(vector, pending, signal);
-      metrics.local = local.size;
-      for (const item of pending) {
-        const scores = local.get(item.id);
-        if (scores?.length) {
-          item.similarities = scores;
-          item.score = scores.reduce((best, value) => Math.max(best, value));
-        }
-      }
-    } catch {
-      metrics.fallback = "document_error";
-    }
-  }
+  metrics.keywordMs = Math.round(performance.now() - started);
+  metrics.keywords = keywords.length;
+  const vector = await encoding;
   if (signal?.aborted) return [];
-  metrics.rerankMs = Math.round(performance.now() - rerank);
-  metrics.scored = history.filter(item => item.score != null).length;
-  if (history.length && !metrics.scored) metrics.fallback ??= "no_compatible_vectors";
-  for (const item of history) collect(item);
-  picks.sort((a, b) => b.score - a.score || b.item.updatedAt.localeCompare(a.item.updatedAt));
-  const cutoff = (picks[0]?.score ?? 0) * 0.7;
+  const at = performance.now();
+  const { hits, searches, vectorCount } = vector?.length === 512 ? index.nearest(vector, started + 140) : { hits: [], searches: 0, vectorCount: 0 };
+  metrics.vectorMs = Math.round(performance.now() - at);
+  metrics.vectorSearches = searches;
+  metrics.vectorHits = hits.length;
+  metrics.vectorCount = vectorCount;
+  const fuseAt = performance.now();
+  const { ids, dense } = fuse(keywords, hits);
+  metrics.dense = dense.length;
+  metrics.fusionMs = Number((performance.now() - fuseAt).toFixed(3));
+  const docs = documents(ids, options);
+  metrics.dbMs = Math.round(performance.now() - fuseAt);
+  metrics.eligible = docs.size;
+  const windowAt = performance.now();
+  const subject = subjectFor(date?.subject ?? query);
+  const windows: { primary: PickWindow; others: PickWindow[]; penalty: number }[] = [];
+  for (const [i, id] of ids.entries()) {
+    const doc = docs.get(id);
+    if (!doc?.eligible) continue;
+    const text = doc.fields.map(f => f.text).join(" ").toLowerCase();
+    const reason = conflict((date?.subject ?? query).toLowerCase(), text, date);
+    if (reason) {
+      metrics["filtered_" + reason] = Number(metrics["filtered_" + reason] ?? 0) + 1;
+      continue;
+    }
+    const spans = hits.filter(hit => hit.id === id);
+    const fields = doc.fields.flatMap(field => {
+      const span = spans.find(h => h.fieldType === field.fieldType && h.fingerprint === field.fingerprint);
+      const lower = field.text.toLowerCase();
+      const matches = terms.filter(term => lower.includes(term)).length;
+      if (!matches && !span) return [];
+      const window = referenceWindow(field.text, terms, span);
+      const item = candidate(doc, field);
+      const hit = { ...window, item, keywordRank: keywords.findIndex(k => k.id === id) + 1,
+        denseRank: dense.indexOf(id) + 1, fusedRank: i + 1 };
+      const weight = matches / Math.max(terms.length, 1) + (span ? 1 - span.distance : 0);
+      const results = [{ hit, weight }];
+      for (const other of spans) {
+        if (other.fieldType !== field.fieldType || other.fingerprint !== field.fingerprint ||
+          other.start < window.end && other.end > window.start) continue;
+        const alt = referenceWindow(field.text, [], other);
+        if (!results.some(r => r.hit.start === alt.start)) results.push({ hit: { ...hit, ...alt }, weight: 0 });
+        if (results.length >= 3) break;
+      }
+      return results;
+    }).sort((a, b) => b.weight - a.weight);
+    if (!fields.length) continue;
+    const penalty = Number(!!subject && !text.includes(subject)) + Number(!!date && !date.match.test(text));
+    windows.push({ primary: fields[0]!.hit, others: fields.slice(1).map(f => f.hit), penalty });
+  }
+  windows.sort((a, b) => a.penalty - b.penalty);
+  metrics.windowMs = Math.round(performance.now() - windowAt);
+  return [...windows.map(w => w.primary), ...windows.flatMap(w => w.others)];
+}
+
+type Day = { subject: string; match: RegExp; other: RegExp; query: string };
+
+// Resolve calendar days once, in the local machine's timezone (including DST).
+function relativeDay(query: string): Day | undefined {
+  const tokens = query.match(/今天|今日|今早|今晨|今晚|昨天|昨日|昨晚|昨早|(?<!大)前天|\b(?:today|yesterday)\b/gi);
+  if (tokens?.length !== 1) return;
+  const token = tokens[0];
+  const day = new Date();
+  day.setDate(day.getDate() - (token === "前天" ? 2 : /昨|yesterday/i.test(token) ? 1 : 0));
+  const m = day.getMonth() + 1, d = day.getDate();
+  const compact = String(m).padStart(2, "0") + String(d).padStart(2, "0");
+  const subject = query.replace(token, " ").trim().replace(/^(?:上午|下午|早上|中午|晚上)(?:和|与|的|\s)+/u, "");
+  if (!subject) return;
+  return {
+    subject,
+    query: (subject + " " + m + "月" + d + "日 " + compact).slice(0, 256),
+    // A matching month and day in a different year is a conflict.
+    match: new RegExp("(?<![0-9A-Za-z])(?:" + day.getFullYear() + "[-/年.]?|(?<!\\d{4}[-/年.]))(?:0?" + m +
+      "[月./-]0?" + d + "(?:日|号)?|" + compact + ")(?!\\d)"),
+    other: /(?:^|\D)\d{1,2}月\d{1,2}[日号]|\d{4}[-/年.]\d{1,2}[-/月.]\d{1,2}/,
+  };
+}
+
+// Follow a single explicit document reference, never free-form instructions in
+// a retrieved document. An unrelated document with a similar name cannot seed another hop.
+function expansion(query: string, seeds: PickWindow[]) {
+  const subject = subjectFor(query);
+  if (!subject) return;
+  const rest = query.toLowerCase().replace(subject, "");
+  for (const row of seeds.slice(0, 2)) {
+    if (!row.item.text.toLowerCase().includes(subject)) continue;
+    for (const sentence of row.text.split(/[。！？!?]/u)) {
+      if (/不要|不再|勿|无关|作废|撤销|未确认|取消|忽略|禁止|不见|别查|无效|废弃|do not|ignore|obsolete/i.test(sentence)) continue;
+      const match = /(?:参见|另见|详见|请查|归档在|见|see|refer to)\s*(?:《([\p{L}\p{N}_ -]{2,32})》|([A-Z][a-zA-Z0-9_-]{3,24})\b)/u.exec(sentence);
+      // A refinement may lead with the project even when the referenced
+      // document only carries its own title. Require the link in the
+      // original project's evidence before changing the search subject.
+      const named = Array.from(sentence.matchAll(/《[\p{L}\p{N}_ -]{2,32}》/gu), m => m[0].slice(1, -1).trim().toLowerCase())
+        .find(name => rest.includes(name));
+      const title = named ?? (match?.[1] ?? match?.[2])?.trim().toLowerCase();
+      if (!title || subject === title || title.length < 2) continue;
+      const terms = termsFor(rest.replace(title, " "), 48).filter(t => t !== "项目");
+      if (!terms.length) continue;
+      const scope = sentence.slice(sentence.toLowerCase().indexOf(title) + title.length)
+        .match(/对应([\p{Script=Han}]{2,8})/u)?.[1];
+      return { query: (title + " " + terms.join(" ")).slice(0, 256), accept(hit: PickWindow) {
+        const lower = hit.item.text.toLowerCase();
+        const first = lower.indexOf(title);
+        const prefix = lower.slice(Math.max(0, first - 18), first);
+        return first >= 0 && !/(?:见|查|归档在|refer to|see)\s*《?$/.test(prefix) &&
+          (!scope || lower.includes(scope)) &&
+          terms.some(term => hit.text.toLowerCase().replace(title, "").includes(term)) &&
+          !seeds.slice(0, 2).some(s => s.item.id === hit.item.id && s.item.fieldType === hit.item.fieldType && s.start === hit.start);
+      } };
+    }
+  }
+}
+
+
+function materialize(picks: (Recheck & Partial<PickWindow>)[], options: Options) {
+  const docs = documents([...new Set(picks.map(p => p.id))], options);
   const references: string[] = [];
+  const { metrics } = options;
   for (const hit of picks) {
-    if (hit.score < cutoff || references.includes(hit.text)) continue;
-    references.push(hit.text);
+    const doc = docs.get(hit.id);
+    const field = doc?.fields.find(f => f.fieldType === hit.fieldType && f.fingerprint === hit.fingerprint);
+    if (!field || !doc?.eligible || hit.end > field.text.length) continue;
+    const text = windowText(field.text, hit.start, hit.end);
+    if (!text.trim() || text.length > referenceLimit || /[\uD800-\uDFFF]/u.test(text) || references.includes(text)) continue;
+    references.push(text);
     const key = "hit" + references.length;
-    metrics[key + "Id"] = hit.item.id;
-    metrics[key + "Source"] = hit.item.source;
-    metrics[key + "CreatedAt"] = hit.item.createdAt;
+    metrics[key + "Id"] = hit.id;
+    metrics[key + "Source"] = doc.source;
+    metrics[key + "CreatedAt"] = doc.createdAt;
+    metrics[key + "FieldType"] = field.fieldType;
+    metrics[key + "Fingerprint"] = field.fingerprint;
     metrics[key + "Start"] = hit.start;
     metrics[key + "End"] = hit.end;
-    metrics[key + "Length"] = hit.item.text.length;
-    if (references.length === 2) break;
+    metrics[key + "Length"] = field.text.length;
+    if (hit.fusedRank) {
+      metrics[key + "FusedRank"] = hit.fusedRank;
+      metrics[key + "KeywordRank"] = hit.keywordRank ?? 0;
+      metrics[key + "DenseRank"] = hit.denseRank ?? 0;
+    }
+    if (references.length === 8) break;
   }
   return references;
+}
+
+export async function recallSideDive(query: string, options: Options): Promise<string[]> {
+  const { metrics, signal, index, recheck } = options;
+  if (signal?.aborted || !query.trim() || query.length > 256) return [];
+  metrics.model = sideDiveEmbedding.model;
+  if (recheck) {
+    metrics.rechecked = recheck.length;
+    return materialize(recheck, options);
+  }
+  const end = index.begin();
+  try {
+    return await retrieve(query, options);
+  } finally { end(); }
+}
+
+async function retrieve(query: string, options: Options) {
+  const { metrics, signal } = options;
+  const start = performance.now();
+  const date = relativeDay(query);
+  if (date) metrics.relativeDate = 1;
+  const picks = await rank(date?.query ?? query, options, date);
+  metrics.initialCandidates = picks.length;
+  const plan = !signal?.aborted && expansion(date?.subject ?? query, picks);
+  // When a project explicitly scopes a document, the lexical channel must
+  // respect that same scope too. Do not generalize from an inferred subject.
+  const named = subjectFor(date?.subject ?? query);
+  const anchors = named ? picks.filter(p => p.item.text.toLowerCase().includes(named)) : [];
+  const exactProjectCode = /^[\p{L}\d_-]{2,16}项目\s+.*(?:编号|代号|序列号)/u.test(query);
+  if (named && anchors?.length && (exactProjectCode || anchors.some(p => /《.+》/.test(p.text)))) {
+    const titles = anchors.flatMap(p => Array.from(p.text.matchAll(/《([^》]{2,32})》/gu), m => m[1]!));
+    for (let i = picks.length - 1; i >= 0; i--) {
+      const hit = picks[i]!;
+      if (hit.item.text.toLowerCase().includes(named)) continue;
+      if (titles.some(t => hit.text.includes(t)) || (plan && !hit.denseRank) ||
+          (exactProjectCode && /(?:编号|代号|序列号).{0,8}[a-z]+[-_]?\d+/i.test(hit.text))) {
+        picks.splice(i, 1);
+        metrics.filtered_project = (Number(metrics.filtered_project) || 0) + 1;
+      }
+    }
+  }
+  if (plan) {
+    const at = performance.now();
+    const ms = Math.floor(Math.min(60, 165 - (at - start)));
+    metrics.expansion = 0;
+    if (ms > 0) {
+      const timeout = AbortSignal.timeout(ms);
+      const stop = signal ? AbortSignal.any([signal, timeout]) : timeout;
+      let cancel!: () => void;
+      const fallback = new Promise<PickWindow[]>(resolve => {
+        cancel = () => resolve([]);
+        stop.addEventListener("abort", cancel, { once: true });
+      });
+      try {
+        const extraMetrics: SideDiveMetrics = {};
+        const additional = await Promise.race([rank(plan.query, { ...options, signal: stop, metrics: extraMetrics }), fallback]);
+        metrics.vectorSearches = Number(metrics.vectorSearches ?? 0) + Number(extraMetrics.vectorSearches ?? 0);
+        if (!stop.aborted && performance.now() - at <= ms) {
+          const extra = additional.filter(p => plan.accept(p) && (!date || date.match.test(p.item.text))).slice(0, 2);
+          metrics.expansion = extra.length;
+          picks.splice(1, 0, ...extra);
+        } else metrics.expansionTimeout = 1;
+      } catch {
+        metrics.expansionError = 1;
+      } finally {
+        stop.removeEventListener("abort", cancel);
+        metrics.expansionMs = Math.round(performance.now() - at);
+      }
+    } else metrics.expansionTimeout = 1;
+  }
+  if (signal?.aborted) return [];
+  return materialize(picks.map(p => ({ ...p, id: p.item.id, fieldType: p.item.fieldType, fingerprint: p.item.fingerprint })), options);
 }

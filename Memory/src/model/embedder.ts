@@ -57,29 +57,63 @@ interface TransformersModule {
 const DEFAULT_LOCAL_EMBEDDING_MODEL = "Xenova/all-MiniLM-L6-v2";
 const EMBEDDED_EMBEDDING_MODEL_ROOT = "embedding-models";
 
-// SideDive must never fall through to a BYOK endpoint or download a model
-// on the live path. Share the bundled extractor, not the general query cache.
-export const sideDiveEmbedding = { provider: "local", model: DEFAULT_LOCAL_EMBEDDING_MODEL } as const;
+// Transformers.js uses shared environment variables during construction. Serialize
+// initialization only. Inference and disposal are independent for each model.
+export const sideDiveEmbedding = { provider: "local", model: "Xenova/bge-small-zh-v1.5" } as const;
+export type WordPieceTokenizer = {
+  encode(text: string, options?: { add_special_tokens: boolean }): number[];
+  normalizer(text: string): string;
+  pre_tokenizer(text: string): string[];
+  model(words: string[]): string[];
+};
+type LocalModel = FeatureExtractor & { tokenizer: WordPieceTokenizer; dispose?(): Promise<void> };
+const extractors = new Map<string, Promise<LocalModel>>();
+let initializing = Promise.resolve();
+let hosts = 0;
+const active = new Set<Promise<unknown>>();
+
+export function retainLocalModels() {
+  hosts++;
+  let released = false;
+  return async () => {
+    if (released) return;
+    released = true;
+    if (--hosts) return;
+    while (active.size) await Promise.allSettled([...active]);
+    if (hosts) return;
+    const current = [...extractors.values()];
+    extractors.clear();
+    await Promise.allSettled(current.map(async model => (await model).dispose?.()));
+  };
+}
+
+async function runLocal<T>(model: string, run: (extract: LocalModel) => Promise<T>) {
+  const job = ensureLocalExtractor(model).then(run);
+  active.add(job);
+  try { return await job; } finally { active.delete(job); }
+}
+
+export async function sideDiveTokenizer() {
+  if (!resolveEmbeddedEmbeddingModelRoot(sideDiveEmbedding.model)) throw Error("BGE not bundled");
+  return runLocal(sideDiveEmbedding.model, async model => model.tokenizer);
+}
 
 export async function embedSideDiveQuery(text: string): Promise<number[] | undefined> {
   if (!resolveEmbeddedEmbeddingModelRoot(sideDiveEmbedding.model)) return;
-  const extract = await ensureLocalExtractor(sideDiveEmbedding.model);
-  const result = await extract(text, { pooling: "mean", normalize: true });
-  if (result.data) return Array.from(result.data);
+  const vectors = await embedSideDivePassages([text]);
+  if (vectors[0]) return Array.from(vectors[0]);
 }
 
-/** Only use the bundled Q8 model. Keep these vectors out of the user's configured embedding space. */
 export async function embedSideDivePassages(texts: string[]): Promise<Float32Array[]> {
   if (!texts.length || !resolveEmbeddedEmbeddingModelRoot(sideDiveEmbedding.model)) return [];
-  const extract = await ensureLocalExtractor(sideDiveEmbedding.model);
-  const result = await extract(texts, { pooling: "mean", normalize: true });
-  const values = result.data && Float32Array.from(Array.from(result.data));
-  if (!values || values.length !== texts.length * 384 || !values.every(Number.isFinite)) return [];
-  return texts.map((_, i) => values.slice(i * 384, (i + 1) * 384));
+  return runLocal(sideDiveEmbedding.model, async extract => {
+    if (texts.some(text => extract.tokenizer.encode(text).length > 512)) throw Error("BGE input overflow");
+    const result = await extract(texts, { pooling: "cls", normalize: true });
+    const values = result.data && Float32Array.from(Array.from(result.data));
+    if (!values || values.length !== texts.length * 512 || !values.every(Number.isFinite)) return [];
+    return texts.map((_, i) => values.slice(i * 512, (i + 1) * 512));
+  });
 }
-
-let localExtractorPromise: Promise<FeatureExtractor> | null = null;
-let localExtractorModel: string | null = null;
 
 export interface CreateEmbedderOptions {
   onBudgetedUsage?: (event: MemoryModelUsageEvent) => void;
@@ -207,11 +241,11 @@ class HttpEmbedder implements Embedder {
     logger.debug("request.started", fields);
     try {
       const model = this.config.model || DEFAULT_LOCAL_EMBEDDING_MODEL;
-      const extractor = await ensureLocalExtractor(model);
+
       const vectors: number[][] = [];
       for (const text of texts) {
         interactiveModelSignal()?.throwIfAborted();
-        const result = await extractor(text, { pooling: "mean", normalize: false });
+        const result = await runLocal(model, extractor => extractor(text, { pooling: "mean", normalize: false }));
         interactiveModelSignal()?.throwIfAborted();
         if (!result.data) {
           throw new Error("local embedding extractor returned no data");
@@ -393,12 +427,10 @@ class HttpEmbedder implements Embedder {
   }
 }
 
-async function ensureLocalExtractor(model: string): Promise<FeatureExtractor> {
-  if (localExtractorPromise && localExtractorModel === model) {
-    return localExtractorPromise;
-  }
-  localExtractorModel = model;
-  localExtractorPromise = (async () => {
+function ensureLocalExtractor(model: string): Promise<LocalModel> {
+  const cached = extractors.get(model);
+  if (cached) return cached;
+  const loading = initializing.then(async () => {
     // pkg's ESM runtime does not provide a dynamic-import callback.  Use the
     // package's CommonJS export only for the single-file build while keeping
     // the lazy ESM import in normal Node/Vitest execution (and its mocks).
@@ -413,6 +445,10 @@ async function ensureLocalExtractor(model: string): Promise<FeatureExtractor> {
       dtype: "q8",
       device: "cpu"
     };
+    if (model === sideDiveEmbedding.model) {
+      pipelineOptions.session_options = { intraOpNumThreads: 2, interOpNumThreads: 1 };
+      pipelineOptions.local_files_only = true;
+    }
     const embeddedModelRoot = resolveEmbeddedEmbeddingModelRoot(model);
     if (embeddedModelRoot) {
       // Native ONNX runtimes cannot open files from pkg's read-only
@@ -426,12 +462,11 @@ async function ensureLocalExtractor(model: string): Promise<FeatureExtractor> {
       pipelineOptions.local_files_only = true;
     }
     const pipeline = transformers.pipeline;
-    return await pipeline("feature-extraction", model, pipelineOptions) as FeatureExtractor;
-  })().catch((error) => {
-    localExtractorPromise = null;
-    throw error;
+    return await pipeline("feature-extraction", model, pipelineOptions) as LocalModel;
   });
-  return localExtractorPromise;
+  initializing = loading.then(() => {}, () => { if (extractors.get(model) === loading) extractors.delete(model); });
+  extractors.set(model, loading);
+  return loading;
 }
 
 function materializePackagedEmbeddingModel(root: string, model: string): string {

@@ -1,3 +1,4 @@
+import { validRecheck } from "../service/retrieval/side-dive-recall.js";
 import { INTERACTIVE_RETRIEVAL_TIMEOUT_MS, RETRIEVAL_BUDGET_HEADER, RetrievalDeadlineError, withDirectInference, withInteractiveModelRequest } from "../model/request-scope.js";
 import { isImportedSkillObservation } from "../service/import/memory-import-pipeline.js";
 import type { AgentSkillReconcileRequest } from "../service/import/agent-skill-library.js";
@@ -967,17 +968,19 @@ async function routeRequest(
     requireMemoryRead(principal);
     if (principal.kind !== "local") throw new MemoryServiceError("forbidden", "SideDive requires the local service token");
     if (path.endsWith("/prepare")) {
-      const status = service.prepareSideDive();
+      const status = service.prepareSideDive(true);
       if (status.state !== "disabled") autoWorker.reserveSideDive();
       return status;
     }
     if (!body || typeof body !== "object" || !("query" in body) || typeof body.query !== "string" ||
-        Object.keys(body).length !== 1 || body.query.trim().length < 2 || body.query.length > 256 ||
+        Object.keys(body).some(key => key !== "query" && key !== "recheck") || body.query.trim().length < 2 || body.query.length > 256 ||
         /[\u0000-\u001f]/.test(body.query)) {
       throw new MemoryServiceError("invalid_argument", "Expected one short SideDive query");
     }
     autoWorker.reserveSideDive();
-    return service.sideDiveRecall(body.query.trim(), signal);
+    const recheck = "recheck" in body ? body.recheck : undefined;
+    if (recheck !== undefined && !validRecheck(recheck)) throw new MemoryServiceError("invalid_argument", "Invalid SideDive page");
+    return service.sideDiveRecall(body.query.trim(), signal, recheck);
   }
 
   if (method === "POST" && path === "/api/v1/memory/search") {
