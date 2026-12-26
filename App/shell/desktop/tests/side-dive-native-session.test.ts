@@ -738,11 +738,11 @@ describe("continuous native speech and desktop observation", () => {
     } finally { clock.mockRestore(); control.abort(); session.close(); release?.(); }
   });
 
-  it.each(["silent", "receipt", "physical", "speaking", "paused", "retry_failed"])(
-    "bounds memory recovery without replaying any command (%s)", async mode => {
+  it.each(["silent", "receipt", "physical", "speaking", "paused", "live_control"])(
+    "only observes silence, without interrupting work, replaying or replacing the peer (%s)", async mode => {
       const trace = vi.fn();
       const { panel, session, open, peers, control, failed, offers, execute, sample } =
-        directTest(mode === "retry_failed" ? { 1: { code: "rejected" } } : {}, defaults,
+        directTest({}, defaults,
           { lifetime: new AbortController().signal, recall: vi.fn(async () => ["一段证据"]), trace });
       const clock = vi.spyOn(performance, "now");
       const task = { id: 1, state: "active", title: "Task", source: "spoken_summary" };
@@ -776,33 +776,53 @@ describe("continuous native speech and desktop observation", () => {
           const count = sample.mock.calls.length;
           await vi.waitFor(() => expect(sample.mock.calls.length).toBeGreaterThan(count));
         }
-        clock.mockReturnValue(at + 16000);
-        if (mode === "speaking" || mode === "paused") {
-          await new Promise(resolve => setTimeout(resolve, 350));
-          expect(failed).not.toHaveBeenCalled();
-          expect(offers).toHaveLength(1);
-          return;
+        const event = (stage: string) => trace.mock.calls.find(([row]) => row.stage === stage)?.[0];
+        if (mode === "live_control") {
+          clock.mockReturnValue(at + 14182);
+          mic.push(Buffer.alloc(2560, 9));
+          peer.events.push(...Array.from({ length: 17 }, () => ({ type: "test.control" })));
+          await vi.waitFor(() => expect(peer.events).toHaveLength(0));
+          clock.mockReturnValue(at + 15232);
+          for (let i = 0; i < 15; i++) mic.push(Buffer.alloc(1280));
         }
-        if (mode === "silent") {
-          await vi.waitFor(() => expect(observed("recovery_connected")).toBe(true));
-          expect(offers[1].history.id).toBe(offers[0].history.id);
-          expect(peers[1].send).not.toHaveBeenCalled();
-          expect(failed).not.toHaveBeenCalled();
-          clock.mockReturnValue(at + 33000);
+        clock.mockReturnValue(at + 15242);
+        await vi.waitFor(() => expect(observed("stall_observed")).toBe(true));
+        if (mode === "live_control") {
+          expect(event("stall_observed").metrics).toMatchObject({ controlGapMs: 1060, controlMessageCount: 17,
+            speaking: 0, wouldRecover: 0, action: "observe_only" });
+          expect(observed("recovery_candidate")).toBe(false);
         }
-        await vi.waitFor(() => expect(failed).toHaveBeenCalledOnce());
-        expect(failed).toHaveBeenCalledWith("recoveryStopped");
-        expect(offers).toHaveLength(mode === "silent" || mode === "retry_failed" ? 2 : 1);
-        expect(execute).not.toHaveBeenCalled();
+        clock.mockReturnValue(at + 45000);
+        await vi.waitFor(() => expect(observed("control_silent")).toBe(true));
+        clock.mockReturnValue(at + 78000);
+        await vi.waitFor(() => expect(observed("recovery_candidate")).toBe(true));
+        const { metrics } = event("recovery_candidate");
+        expect(metrics.action).toBe("observe_only");
+        if (mode === "silent") expect(metrics.wouldRecover).toBe(1);
+        if (mode === "physical") expect(metrics).toMatchObject({ physicalInputChanged: 1, blockedReason: "physical_input" });
+        if (mode === "speaking") expect(metrics.blockedReason).toBe("speaking");
+        if (mode === "paused") expect(metrics.blockedReason).toBe("not_authorized");
         if (mode === "receipt") {
-          expect(observed("receipt_failed")).toBe(true);
-          expect(trace).toHaveBeenCalledWith(expect.objectContaining({ stage: "recovery_stopped", reason: "receipt_unknown" }));
+          expect(metrics.blockedReason).toBe("receipt_unknown");
+          expect(observed("receipt_pending")).toBe(true);
+          expect(observed("receipt_failed")).toBe(false);
+        } else {
+          clock.mockReturnValue(at + 148000);
+          peer.events.push({ type: "test.control" });
+          await vi.waitFor(() => expect(observed("control_resumed")).toBe(true));
+          expect(event("control_resumed").metrics).toMatchObject({ recoveredNaturally: 1, action: "observe_only" });
+          expect(trace.mock.calls.filter(([row]) => row.stage === "recovery_candidate")).toHaveLength(1);
         }
+        expect(peer.close).not.toHaveBeenCalled();
+        expect(failed).not.toHaveBeenCalled();
+        expect(offers).toHaveLength(1);
+        expect(execute).not.toHaveBeenCalled();
       } finally { clock.mockRestore(); control.abort(); panel.close(); session.close(); }
     });
 
-  it.each(["transport", "batch"])("continues a confirmed live task after %s loss with a new proposal and no extra speech", async cause => {
-    const { panel, session, open, peers, control, execute, failed, renew, offers } = directTest();
+  it.each(["transport", "batch", "observed_transport"])("continues a confirmed live task after %s loss with a new proposal and no extra speech", async cause => {
+    const { panel, session, open, peers, control, execute, failed, renew, offers } = directTest({}, defaults,
+      cause === "observed_transport" ? { lifetime: new AbortController().signal, recall: vi.fn(async () => []) } : undefined);
     const task = { id: 1, state: "active", hidden: false, title: "Collecting results", source: "spoken_summary" };
     try {
       const mic = (await open())!;
@@ -812,7 +832,7 @@ describe("continuous native speech and desktop observation", () => {
         next_task_id: 2, upsert_tasks: [task] } });
       await vi.waitFor(() => expect(panel.state.caption).toBe(task.title));
       expect(panel.state.busy).toBe(false);
-      peers[0].failed = cause === "transport";
+      peers[0].failed = cause !== "batch";
       peers[0].events.push(batch(cause === "batch" ? 5 : 1, ready("retired", click)));
       await vi.waitFor(() => expect(offers).toHaveLength(2));
       await vi.waitFor(() => expect(panel.state.reconnecting).toBeFalsy());

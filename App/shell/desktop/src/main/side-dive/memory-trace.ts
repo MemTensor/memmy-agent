@@ -16,13 +16,15 @@ function scrub(text: string): string {
   if (/password|密码|口令|密钥|api[_ -]?key|token|cookie|authorization|bearer|sk-[\w-]{8,}|BEGIN .*KEY/i.test(text)) return "[敏感查询已隐藏]";
   return text.slice(0, 256).replace(/https?:\/\/\S+|\S+@\S+|\d{7,}|[a-zA-Z0-9_-]{24,}/g, "•••");
 }
+const textMetrics = new Set(["mode", "status", "fallback", "action", "transportState", "blockedReason"]);
 const fields = new Set(["before", "concurrent", "peak", "rejected", "revision", "admittedAt", "executed", "mode",
   "returnedUnits", "keywordMs", "fusionMs", "vectorSearches", "vectorHits", "vectorCount", "vectorMs", "windowMs",
   "filtered_project", "filtered_code", "filtered_date", "rechecked", "hasProgress", "sensitive", "queryMs", "dim", "keywords", "stored", "dense", "eligible", "local", "scored",
   "storageError", "dbMs", "rerankMs", "totalMs", "fallback", "quietMs", "admitted", "betweenTurns",
   "pendingText", "paused", "continuing", "pendingTask", "speaking", "resumed", "taskId", "hasTitle", "hasRequest",
   "queuedMs", "packets", "maxPollGapMs", "maxPollMs", "captureAgeMs", "dispatchDelayMs", "batch", "rttMs",
-  "fresh", "redelivered", "revalidated", "pendingWrites", "pendingAudioBytes", "attempted", "controlGapMs", "pollGapMs",
+  "fresh", "redelivered", "revalidated", "pendingWrites", "pendingAudioBytes", "businessGapMs", "controlGapMs", "pollGapMs",
+  "controlMessageCount", "physicalInputChanged", "transportState", "wouldRecover", "blockedReason", "action", "recoveredNaturally",
   "audioPackets", "audioPacketsDelta", "videoFrames", "videoFramesDelta", "videoPackets", "audioLoss", "videoLoss",
   "disconnected", "bufferedAmount", "merged", "retained", "durationMs", "line", "lines", "status", "remaining", "noGain", "reused", "page", "candidates", "initialCandidates", "relativeDate",
   "expansion", "expansionError", "expansionTimeout", "expansionMs", "replyId", "drawingId", "visibleCount",
@@ -256,7 +258,7 @@ export class MemoryTrace {
       this.lastProgress = progress;
     }
     const metrics = event.metrics && Object.fromEntries(Object.entries(event.metrics)
-      .filter(([k, v]) => fields.has(k) && (typeof v === "number" || ((k === "fallback" || k === "status" || k === "mode") && /^[a-z_]{1,32}$/.test(v)))));
+      .filter(([k, v]) => fields.has(k) && (typeof v === "number" || (textMetrics.has(k) && /^[a-z_]{1,32}$/.test(v)))));
     const row: TraceRow = {
       seq: ++this.seq, at: Date.now(), stage, peer, turn, elapsedMs, reason, index, metrics,
       call: call && createHash("sha256").update(call).digest("hex").slice(0, 16),

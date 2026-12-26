@@ -11,6 +11,19 @@ afterEach(() => {
 });
 
 describe("SideDive memory diagnostics", () => {
+  it("stores observation decisions on disk without exposing them to the debug window", () => {
+    const root = mkdtempSync(join(tmpdir(), "side-dive-test-"));
+    roots.push(root);
+    const trace = new MemoryTrace(root, "session");
+    const metrics = { action: "observe_only", blockedReason: "physical_input", transportState: "connected",
+      physicalInputChanged: 1, businessGapMs: 15242, controlGapMs: 1060, controlMessageCount: 17,
+      wouldRecover: 0, speaking: 0, pendingWrites: 0, pendingAudioBytes: 0 };
+    trace.record({ stage: "stall_observed", diskOnly: true, metrics });
+    expect(trace.view.events).toEqual([]);
+    trace.close();
+    expect(JSON.parse(readFileSync(join(root, "side-dive-memory.jsonl"), "utf8")).metrics).toEqual(metrics);
+  });
+
   it("counts only sent evidence within an unambiguous task and distinguishes screen feedback from dispatch", () => {
     const root = mkdtempSync(join(tmpdir(), "side-dive-test-"));
     roots.push(root);

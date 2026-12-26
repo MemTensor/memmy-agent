@@ -803,7 +803,7 @@ async function createAsarFixture(
       "desktop-tools/side-dive-worker.mjs", "native/side-dive-focus-guard", "native/side-dive-glass.node",
       "main/side-dive/permission-policy.js", "main/permission-guide/index.html", "main/permission-guide/card.js",
       "main/permission-guide/card.css", "main/permission-guide/marker.js", "main/permission-guide/memmy.png",
-      "main/side-dive/host.js", "main/side-dive/desktop-check.js", "main/side-dive/native-session.js", "main/side-dive-memmy/codex.js",
+      "main/side-dive/host.js", "main/side-dive/desktop-check.js", "main/side-dive/native-session.js", "main/side-dive/native-observation.js", "main/side-dive-memmy/codex.js",
       "main/side-dive-memmy/models.js", "main/side-dive-memmy/speech.js", "main/side-dive-memmy/service.js",
       "main/side-dive/diagnostics.js", "main/side-dive/dev-recording.js", "main/side-dive/dev-microphone.js",
       "main/side-dive/memory-session.js", "main/side-dive/memory-debug.js", "main/side-dive/memory-trace.js", "main/side-dive/rotating-log-file.js",

@@ -85,7 +85,7 @@ function render(view: TraceView) {
   const start = active?.start, result = active?.result, metrics = result?.metrics;
   const finished = !!input && events.some(e => (e.stage === "task_finished" || e.stage === "peer_closed") && e.seq > input.seq);
   text("time", start ? "#" + start.seq + "　" + time(start.at) + "." + String(start.at % 1000).padStart(3, "0") : "");
-  text("query", start ? start.query ?? "调用被拒绝" : finished ? "本次任务未调用记忆工具" : "等待模型调用记忆工具");
+  text("query", start ? start.query ?? "调用被拒绝" : finished ? "本轮输入后未调用记忆工具" : "等待模型调用记忆工具");
   text("keywords", fmt(metrics?.keywords));
   text("vectors", fmt(metrics?.dense));
   text("elapsed", fmt(metrics?.totalMs, "ms"));
