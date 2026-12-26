@@ -29,6 +29,7 @@ import {
   MemoryHealthSnapshotSchema,
   MemoryTokenBudgetDtoSchema,
   MemoryProcessingStatusOutputSchema,
+  SideDiveIndexProgressSchema,
   MemoryReloadConfigOutputSchema,
   RecallEvidenceOutputSchema,
   PanelAnalysisOutputSchema,
@@ -289,6 +290,10 @@ export function createHttpMemoryClient(
         references: z.array(z.string().trim().min(1).max(1024)).max(8),
         metrics: z.record(z.string(), z.union([z.number(), z.string().max(256)])).optional()
       }), { body: { query, recheck }, signal, timeoutMs: 500, maxRetries: 0 });
+    },
+
+    async sideDiveIndexStatus(signal) {
+      return request("GET", "sideDiveIndexStatus", SideDiveIndexProgressSchema, { signal, timeoutMs: 1400, maxRetries: 0 });
     },
 
     async sideDivePrepare(signal) {

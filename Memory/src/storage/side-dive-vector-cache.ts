@@ -27,6 +27,8 @@ export type Segment = { start: number; end: number; fingerprint: string; vector:
 export type BuildJob = { id: string; fieldType: string; fingerprint: string; eligible: number; attempts: number };
 export type IndexCounts = { skipped: number; total: number; indexed: number; failed: number; prebuilt: number; segments: number; eligibleSegments: number };
 export type Progress = { source: string; seq: number; after?: number; epoch: number };
+// Approximate fixed tokenization/inference overhead per field in UTF-16 units.
+const fieldOverhead = 32;
 const format = "2:bge-small-zh-v1.5@75c43b06:q8:cls:512:l2:wordpiece:448/32:ws1";
 
 // Store full-field postings as digests. The original texts only live in the
@@ -35,6 +37,7 @@ export class SideDiveVectorCache {
   private db: Database.Database;
   private statements = new Map<string, Database.Statement>();
   private cachedCounts?: IndexCounts;
+  private cachedWork?: number;
   constructor(path = ":memory:") {
     if (path !== ":memory:") mkdirSync(dirname(path), { recursive: true, mode: 0o700 });
     const nativeBinding = packagedNativeBindingPath();
@@ -93,9 +96,19 @@ export class SideDiveVectorCache {
     return stmt;
   }
 
-  write(run: () => void) {
+  private invalidateCounts() {
     this.cachedCounts = undefined;
-    this.db.transaction(run)();
+    this.cachedWork = undefined;
+  }
+
+  write(run: () => void) {
+    try {
+      this.db.transaction(run)();
+    } catch (error) {
+      // A rollback must also discard any increments made by commit().
+      this.invalidateCounts();
+      throw error;
+    }
   }
 
   progress(): Progress | undefined {
@@ -105,7 +118,10 @@ export class SideDiveVectorCache {
   checkpoint(progress: Progress) {
     this.sql("INSERT OR REPLACE INTO sync VALUES(1,?,?)").run(format, JSON.stringify(progress));
   }
-  finishScan(epoch: number) { this.sql("DELETE FROM docs WHERE epoch<>?").run(epoch); }
+  finishScan(epoch: number) {
+    this.invalidateCounts();
+    this.sql("DELETE FROM docs WHERE epoch<>?").run(epoch);
+  }
 
   // Run a bounded integrity check per document during startup reconciliation.
   valid(id: string, stamp: string, epoch: number) {
@@ -118,6 +134,7 @@ export class SideDiveVectorCache {
   }
 
   sync(id: string, doc: Document | string, stamp: string, epoch: number, termsFor: (s: string) => string[]) {
+    this.invalidateCounts();
     if (typeof doc === "string") {
       this.clear(id);
       if (doc !== "visibility") this.sql("INSERT INTO docs VALUES(?,?,?,?,0)").run(id, epoch, stamp, doc);
@@ -166,27 +183,47 @@ export class SideDiveVectorCache {
       ORDER BY distance,p.n`).all(Float32Array.from(vector), k) as DenseHit[];
   }
 
-  jobs(urgent: boolean) {
+  jobs(urgent: boolean, limit = 4) {
     return this.sql(`SELECT id,fieldType,fingerprint,eligible,attempts FROM fields WHERE count=0 AND retry<=?
-      AND priority>=? ORDER BY priority DESC,updated DESC LIMIT 4`).all(Date.now(), urgent ? 2 : 0) as BuildJob[];
+      AND priority>=? ORDER BY priority DESC,updated DESC LIMIT ?`).all(Date.now(), urgent ? 2 : 0, limit) as BuildJob[];
+  }
+  remainingWork() {
+    return this.cachedWork ??= (this.sql("SELECT coalesce(sum(size+?),0) units FROM fields WHERE count=0 AND eligible=1")
+      .get(fieldOverhead) as { units: number }).units;
   }
   prioritize(ids: string[]) {
     for (const id of ids) this.sql("UPDATE fields SET priority=2 WHERE id=? AND count=0 AND eligible=1 AND priority<>2").run(id);
   }
   retry(job: BuildJob, reason: string) {
+    this.invalidateCounts();
     this.sql(`UPDATE fields SET attempts=attempts+1,error=?,retry=? WHERE id=? AND fieldType=? AND fingerprint=?`)
       .run(reason, Date.now() + Math.min(60000, 1000 * 2 ** Math.min(job.attempts, 6)), job.id, job.fieldType, job.fingerprint);
   }
   commit(job: BuildJob, segments: Segment[]) {
-    const row = this.sql("SELECT key FROM fields WHERE id=? AND fieldType=? AND fingerprint=? AND eligible=? AND count=0")
-      .get(job.id, job.fieldType, job.fingerprint, job.eligible) as {key: number} | undefined;
-    if (!row || !segments.length) return;
+    const row = this.sql("SELECT key,size FROM fields WHERE id=? AND fieldType=? AND fingerprint=? AND eligible=? AND count=0")
+      .get(job.id, job.fieldType, job.fingerprint, job.eligible) as {key: number; size: number} | undefined;
+    if (!row || !segments.length) return 0;
     for (const part of segments) {
       const n = this.sql("INSERT INTO parts(key,start,end,fingerprint) VALUES(?,?,?,?)")
         .run(row.key, part.start, part.end, part.fingerprint).lastInsertRowid;
       this.sql("INSERT INTO vectors(rowid,embedding,eligible) VALUES(?,?,?)").run(BigInt(n), part.vector, BigInt(job.eligible));
     }
     this.sql("UPDATE fields SET count=?,error=NULL,retry=0 WHERE key=?").run(segments.length, row.key);
+    // Keep polling and session heartbeats cheap while the initial backlog drains.
+    // A document becomes ready only when its last field is committed.
+    const units = job.eligible ? row.size + fieldOverhead : 0;
+    if (job.attempts) this.invalidateCounts();
+    if (this.cachedWork !== undefined) this.cachedWork -= units;
+    const counts = this.cachedCounts;
+    if (counts) {
+      counts.segments += segments.length;
+      if (job.eligible) counts.eligibleSegments += segments.length;
+      if (!this.sql("SELECT 1 FROM fields WHERE id=? AND count=0 LIMIT 1").get(job.id)) {
+        if (job.eligible) counts.indexed++;
+        else counts.prebuilt++;
+      }
+    }
+    return units;
   }
 
   counts() {
@@ -210,7 +247,7 @@ export class SideDiveVectorCache {
     return this.sql("SELECT rowid,id FROM docs WHERE reason='not_ready' AND rowid>? ORDER BY rowid LIMIT 32").all(after) as {rowid:number;id:string}[];
   }
   clear(id?: string) {
-    this.cachedCounts = undefined;
+    this.invalidateCounts();
     if (id !== undefined) this.sql("DELETE FROM docs WHERE id=?").run(id);
     else this.db.exec("DELETE FROM docs; DELETE FROM sync");
   }

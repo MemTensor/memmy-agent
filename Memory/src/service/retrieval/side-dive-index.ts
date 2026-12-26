@@ -1,4 +1,5 @@
 import { createMemoryLogger } from "../../logging/logger.js";
+import { setTimeout as wait } from "node:timers/promises";
 import { embedSideDivePassages, embedSideDiveQuery, sideDiveEmbedding, sideDiveTokenizer } from "../../model/embedder.js";
 import type { Repositories } from "../../storage/repositories.js";
 import { digest, SideDiveVectorCache, type BuildJob, type DenseHit, type Progress, type Segment } from "../../storage/side-dive-vector-cache.js";
@@ -6,8 +7,16 @@ import { sourceVersion } from "../../storage/source-changes.js";
 import type { MemoryRow } from "../../types.js";
 import { sideDiveDocument, termsFor, type Document } from "./side-dive-fields.js";
 import { passages } from "./side-dive-passages.js";
+import { SideDiveBuildPace } from "./side-dive-build-pace.js";
 
 const logger = createMemoryLogger("side-dive-index");
+const sessionLeaseMs = 8000;
+const settleMs = 120;
+export type BuildProgress = {
+  state: "loading" | "building" | "paused" | "ready" | "disabled" | "unavailable" | "retrying";
+  percent: number;
+  remainingSeconds?: number;
+};
 type Meta = { id: string; pos: number; stamp: string };
 export type IndexState = "loading" | "indexing" | "ready" | "unavailable" | "disabled";
 const stampSql = `SELECT m.rowid pos,m.id,m.updated_at||':'||m.version||':'||coalesce(p.state,'')||':'||
@@ -30,7 +39,9 @@ export class SideDiveIndex {
   private generation = 0;
   private checkAfter = 0;
   private checkAt = 0;
-  private pauseUntil = 0;
+  private sessionUntil = 0;
+  private resumeAfter = 0;
+  private readonly pace = new SideDiveBuildPace();
   private changed = new Set<string>();
   private foreground = 0;
 
@@ -61,6 +72,7 @@ export class SideDiveIndex {
     }
     const p = this.progress;
     if (!p || p.source !== source || p.seq < v.floor || p.seq > v.seq) {
+      this.pace.reset();
       const next = { source, seq: v.seq, after: 0, epoch: (p?.epoch ?? 0) + 1 };
       this.cache.write(() => {
         if (!p || p.source !== source) this.cache!.clear();
@@ -151,9 +163,31 @@ export class SideDiveIndex {
   }
 
   prepare(active = false) {
-    if (active) this.pauseUntil = performance.now() + 8000;
+    if (active) this.sessionUntil = performance.now() + sessionLeaseMs;
     if (!this.cache || (!this.running && this.changed.size)) this.schedule(0);
     return this.status();
+  }
+
+  private batchSize(now: number) {
+    if (this.foreground || now < this.resumeAfter) return 0;
+    return now < this.sessionUntil ? 1 : 4;
+  }
+
+  // Settings can observe the index even with no active SideDive session.
+  // This must never call open(), refresh(), prepare() or schedule().
+  buildProgress(): BuildProgress {
+    // The denominator is unknown until the initial scan has finished.
+    if (this.progress?.after !== undefined && this.state !== "unavailable") return { state: "loading", percent: 0 };
+    const { state, total, indexed, failed } = this.status();
+    const percent = total ? Math.min(99, Math.floor(100 * indexed / total)) : 0;
+    if (state === "unavailable") return { state, percent };
+    if (!this.cache || !this.online) return { state: "loading", percent };
+    if (indexed === total) return { state: "ready", percent: 100 };
+    const batch = this.batchSize(performance.now());
+    if (!batch) return { state: "paused", percent };
+    if (failed && failed + indexed === total) return { state: "retrying", percent };
+    const remainingSeconds = failed ? undefined : this.pace.seconds(batch, this.cache.remainingWork());
+    return { state: "building", percent, remainingSeconds };
   }
 
   private schedule(delay: number) {
@@ -165,6 +199,8 @@ export class SideDiveIndex {
 
   private async work() {
     if (this.closed || this.running) return;
+    if (this.foreground) return; // The final release schedules the next turn.
+    if (performance.now() < this.resumeAfter) return this.schedule(this.resumeAfter - performance.now());
     this.running = true;
     let delay = 1000;
     try {
@@ -178,17 +214,19 @@ export class SideDiveIndex {
         this.online = probe?.length === 512;
         logger.info("index.model", this.status());
       }
-      const urgent = performance.now() < this.pauseUntil;
-      const jobs = this.online && !this.foreground ? this.cache!.jobs(urgent || scanning) : [];
+      const batch = this.batchSize(performance.now());
+      const jobs = this.online && batch ? this.cache!.jobs(scanning, batch) : [];
       if (jobs.length) {
         this.state = "indexing";
-        await this.encode(jobs);
+        if (!jobs[0]!.eligible) this.pace.reset();
+        const computeMs = await this.encode(jobs);
         if (this.closed) return;
-        delay = Math.min(120, Math.max(2, Math.ceil(performance.now() - start)));
+        delay = Math.min(120, Math.max(2, Math.ceil(computeMs)));
       } else if (scanning || this.changed.size) {
         this.state = "indexing";
         delay = this.foreground ? 16 : 2;
       } else {
+        if (batch) this.pace.reset();
         const counts = this.cache!.counts();
         const state = !this.online ? "unavailable" : counts.total > counts.indexed ? "indexing" : "ready";
         if (this.state !== state) {
@@ -207,26 +245,37 @@ export class SideDiveIndex {
     }
   }
 
-  private async encode(jobs: BuildJob[]) {
+  private async encode(jobs: BuildJob[]): Promise<number> {
+    let computeMs = 0;
     const cache = this.cache!;
     const source = this.progress!.source;
     const ids = [...new Set(jobs.map(job => job.id))];
     const docs = this.documents(ids);
     try {
       const tokenizer = await sideDiveTokenizer();
-      if (this.closed) return;
+      if (this.closed) return 0;
       const parts = jobs.flatMap(job => {
         const field = docs.get(job.id)?.fields.find(f => f.fieldType === job.fieldType && f.fingerprint === job.fingerprint);
         if (!field) { this.notify(job.id); return []; }
         return passages(field.text, tokenizer).map(span => ({ ...span, job, text: field.text.slice(span.start, span.end) }));
       });
       const byJob = new Map<BuildJob, Segment[]>();
-      for (let i = 0; i < parts.length; i += 4) {
-        if (i) await new Promise(resolve => setTimeout(resolve, 2));
-        if (this.closed) return;
-        const batch = parts.slice(i, i + 4);
+      // A single long field can span many inference calls. Keep completed
+      // segments in memory across a pause, then commit the whole field atomically.
+      for (let i = 0; i < parts.length;) {
+        if (i) await wait(2);
+        while (!this.closed && !this.batchSize(performance.now())) {
+          await wait(this.foreground ? 16 : Math.max(1, this.resumeAfter - performance.now()));
+        }
+        if (this.closed) return 0;
+        const start = performance.now();
+        const limit = this.batchSize(start);
+        this.pace.resume(limit, start);
+        const batch = parts.slice(i, i + limit);
         const values = await embedSideDivePassages(batch.map(part => part.text));
-        if (this.closed) return;
+        if (this.closed) return 0;
+        computeMs += performance.now() - start;
+        i += batch.length;
         batch.forEach(({ job, start, end, text }, n) => {
           const vector = values[n];
           if (vector?.length !== 512 || !vector.every(Number.isFinite)) throw Error("invalid BGE result");
@@ -235,29 +284,44 @@ export class SideDiveIndex {
           byJob.set(job, segments);
         });
       }
-      if (this.closed || this.open() !== cache || this.progress!.source !== source) return;
+      if (this.closed || this.open() !== cache || this.progress!.source !== source) return 0;
       const latest = this.documents(ids);
+      let units = 0;
       cache.write(() => {
         for (const [job, segments] of byJob) {
           const doc = latest.get(job.id);
           if (doc && Number(doc.eligible) === job.eligible &&
-            doc.fields.some(f => f.fieldType === job.fieldType && f.fingerprint === job.fingerprint)) cache.commit(job, segments);
+            doc.fields.some(f => f.fieldType === job.fieldType && f.fingerprint === job.fingerprint)) units += cache.commit(job, segments);
           else this.notify(job.id);
         }
       });
+      if (units) this.pace.commit(units, performance.now());
     } catch (error) {
-      if (this.closed) return;
+      if (this.closed) return 0;
       const code = (error as NodeJS.ErrnoException).code ?? "encode_failed";
       cache.write(() => { for (const job of jobs) cache.retry(job, code); });
       logger.warn("index.retry", { code, attempts: jobs[0]!.attempts + 1, count: jobs.length });
     }
+    return computeMs;
   }
 
-  begin() {
-    this.refresh();
+  begin(refresh = true) {
+    const now = performance.now();
+    this.sessionUntil = now + sessionLeaseMs;
+    this.pace.pause(now);
     this.foreground++;
-    this.pauseUntil = performance.now() + 8000;
-    return () => { this.foreground--; this.schedule(0); };
+    const finish = () => {
+      if (--this.foreground) return;
+      this.resumeAfter = performance.now() + settleMs;
+      this.schedule(settleMs);
+    };
+    try {
+      if (refresh) this.refresh();
+      return finish;
+    } catch (error) {
+      finish();
+      throw error;
+    }
   }
 
   keywords(terms: string[]) {

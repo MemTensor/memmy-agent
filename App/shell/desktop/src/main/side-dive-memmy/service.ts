@@ -164,6 +164,7 @@ export class MemmySideDive {
       });
     };
     register("setup", () => this.setup());
+    register("indexStatus", () => this.stored?.source === "codex" ? options.backend.memory?.indexStatus?.() : undefined);
     register("select", (input) => this.select(input));
     register("cancelSelection", () => this.operation?.abort());
     register("permissions", () => this.permissions());

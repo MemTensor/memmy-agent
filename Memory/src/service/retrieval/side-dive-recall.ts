@@ -283,12 +283,12 @@ export async function recallSideDive(query: string, options: Options): Promise<s
   const { metrics, signal, index, recheck } = options;
   if (signal?.aborted || !query.trim() || query.length > 256) return [];
   metrics.model = sideDiveEmbedding.model;
-  if (recheck) {
-    metrics.rechecked = recheck.length;
-    return materialize(recheck, options);
-  }
-  const end = index.begin();
+  const end = index.begin(!recheck);
   try {
+    if (recheck) {
+      metrics.rechecked = recheck.length;
+      return materialize(recheck, options);
+    }
     return await retrieve(query, options);
   } finally { end(); }
 }

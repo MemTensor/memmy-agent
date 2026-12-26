@@ -42,6 +42,22 @@ function api(hits: Hit[] = [], selected: string[] = []) {
 }
 
 describe("SideDive memory port", () => {
+  it("observes index progress without a session and discards reads across accounts", async () => {
+    const client = api();
+    const sideDivePrepare = vi.fn();
+    const progress = { state: "building" as const, percent: 64 };
+    const sideDiveIndexStatus = vi.fn(async (_signal: AbortSignal) => progress);
+    const { port, invalidate } = createSideDiveMemory({ ...client, sideDiveIndexStatus, sideDivePrepare });
+    await expect(port.indexStatus!()).resolves.toEqual(progress);
+    const stale = port.indexStatus!();
+    invalidate();
+    await expect(stale).resolves.toBeUndefined();
+    expect(sideDiveIndexStatus.mock.calls[1]![0].aborted).toBe(true);
+    expect(sideDivePrepare).not.toHaveBeenCalled();
+    expect(client.search).not.toHaveBeenCalled();
+    expect(client.addMemory).not.toHaveBeenCalled();
+  });
+
   it("asks for preferences only when there is no task and never promotes an unmarked trace", async () => {
     const trace = { memoryLayer: "L1", kind: "trace" };
     const client = api([

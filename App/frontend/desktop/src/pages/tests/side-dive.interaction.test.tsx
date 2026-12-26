@@ -150,6 +150,87 @@ afterEach(() => {
   vi.unstubAllGlobals();
 });
 
+describe("SideDive memory index", () => {
+  afterEach(() => vi.useRealTimers());
+
+  it("polls the read-only status without opening SideDive and shrinks when complete", async () => {
+    vi.useFakeTimers();
+    const status = vi.fn<NonNullable<MemmySideDiveBridge["indexStatus"]>>()
+      .mockResolvedValueOnce({ state: "building", percent: 3 })
+      .mockResolvedValueOnce({ state: "building", percent: 64, remainingSeconds: 232 })
+      .mockResolvedValueOnce({ state: "paused", percent: 64 })
+      .mockResolvedValueOnce({ state: "building", percent: 94, remainingSeconds: 42 })
+      .mockResolvedValue({ state: "ready", percent: 100 });
+    bridge.indexStatus = status;
+    await renderSettings();
+    const next = () => act(async () => { await vi.advanceTimersByTimeAsync(1000); });
+    const bar = () => document.querySelector('[role="progressbar"]')?.getAttribute("aria-valuenow");
+    expect(status).toHaveBeenCalledOnce();
+    expect(bar()).toBe("3");
+    expect(body()).toContain("正在估算剩余时间…");
+    expect(body()).toContain("本地 BGE · 512 维");
+    expect(body()).toContain("记忆索引在本地构建，不消耗模型 Token 额度。");
+    const tip = document.querySelector('[role="tooltip"]')!;
+    expect(tip.textContent).toContain("已处理完成的历史对话和电脑活动记录");
+    expect(document.querySelector('[aria-label="索引范围说明"]')?.getAttribute("aria-describedby")).toBe(tip.id);
+    await next();
+    expect(bar()).toBe("64");
+    expect(body()).toContain("预计剩余 4 分钟");
+    await next();
+    expect(bar()).toBe("64");
+    expect(body()).toContain("构建暂停");
+    expect(body()).toContain("正在检索，稍后自动恢复");
+    await next();
+    expect(body()).toContain("预计剩余不到 1 分钟");
+    await next();
+    expect(bar()).toBe("100");
+    expect(body()).toContain("已完成 100%");
+    expect(body()).toContain("记忆索引已就绪");
+    expect(body()).not.toContain("预计剩余");
+    expect(document.querySelector(".sd-index-bottom")).toBeNull();
+    expect(bridge.open).not.toHaveBeenCalled();
+    expect(bridge.activate).not.toHaveBeenCalled();
+    await render(<div />);
+    await act(async () => { await vi.advanceTimersByTimeAsync(5000); });
+    expect(status).toHaveBeenCalledTimes(5);
+  });
+
+  it("recovers from read errors, stops when hidden and never overlaps slow requests", async () => {
+    vi.useFakeTimers();
+    let finish!: () => void;
+    const status = vi.fn<NonNullable<MemmySideDiveBridge["indexStatus"]>>()
+      .mockRejectedValueOnce(new Error("offline"))
+      .mockImplementationOnce(() => new Promise(resolve => { finish = () => resolve({ state: "ready", percent: 100 }); }))
+      .mockResolvedValue({ state: "disabled", percent: 0 });
+    bridge.indexStatus = status;
+    await renderSettings();
+    expect(body()).toContain("状态暂不可用");
+    expect(document.querySelector('[role="progressbar"]')).toBeNull();
+    const hidden = vi.spyOn(document, "hidden", "get").mockReturnValue(true);
+    try {
+      document.dispatchEvent(new Event("visibilitychange"));
+      await act(async () => { await vi.advanceTimersByTimeAsync(5000); });
+      expect(status).toHaveBeenCalledOnce();
+      hidden.mockReturnValue(false);
+      document.dispatchEvent(new Event("visibilitychange"));
+      await act(async () => { await vi.advanceTimersByTimeAsync(5000); });
+      expect(status).toHaveBeenCalledTimes(2);
+      await act(async () => finish());
+      expect(body()).toContain("已完成 100%");
+      await act(async () => { await vi.advanceTimersByTimeAsync(3000); });
+      expect(body()).not.toContain("记忆向量索引");
+    } finally { hidden.mockRestore(); }
+  });
+
+  it("skips the index on other routes", async () => {
+    bridge.indexStatus = vi.fn();
+    mockReadySetup("omni");
+    await render(<SideDivePage bridge={bridge} />);
+    expect(body()).not.toContain("记忆向量索引");
+    expect(bridge.indexStatus).not.toHaveBeenCalled();
+  });
+});
+
 describe("SideDive setup", () => {
   it("restores a previous visit only for its owner and consumes pending setup once", () => {
     localStorage.setItem("memmy.skyDive.visited.account.alice", "1");

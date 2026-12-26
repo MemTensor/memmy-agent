@@ -23,6 +23,7 @@ export const MEMORY_LAYER_PATHS = Object.freeze({
   search: "/api/v1/memory/search",
   sideDiveRecall: "/api/v1/memory/side-dive/recall",
   sideDivePrepare: "/api/v1/memory/side-dive/prepare",
+  sideDiveIndexStatus: "/api/v1/memory/side-dive/index-status",
   embeddingInference: "/api/v1/models/embedding/infer",
   addMemory: "/api/v1/memory/add",
   reconcileAgentSkills: "/api/v1/agent-skills/reconcile",

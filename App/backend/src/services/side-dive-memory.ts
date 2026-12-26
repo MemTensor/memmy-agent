@@ -22,10 +22,18 @@ function declaredPreference(text: string) {
 }
 
 /** Internal desktop port. Never return a raw trace, tool template, id or debug object. */
-export function createSideDiveMemory(client: Pick<MemoryClient, "search" | "addMemory" | "sideDiveRecall" | "sideDivePrepare">) {
+export function createSideDiveMemory(client: Pick<MemoryClient, "search" | "addMemory" | "sideDiveRecall" | "sideDivePrepare" | "sideDiveIndexStatus">) {
   let generation = new AbortController();
   const port = {
     get lifetime() { return generation.signal; },
+
+    ...(client.sideDiveIndexStatus && {
+      async indexStatus() {
+        const { signal } = generation;
+        const progress = await client.sideDiveIndexStatus!(signal);
+        return signal.aborted ? undefined : progress;
+      }
+    }),
 
     ...(client.sideDiveRecall && {
       realtime: {

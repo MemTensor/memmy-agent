@@ -141,8 +141,12 @@ describe("Mac SideDive setup and restoration", () => {
     writeFileSync(join(path, "side-dive", "connection.json"),
       JSON.stringify({ source: "codex", profile: "a".repeat(64), ready: true }));
     const search = vi.fn(() => new Promise<string[]>(() => {}));
-    host = start("/dev/null", { lifetime: new AbortController().signal, search, add: vi.fn() });
+    const indexStatus = vi.fn(async () => ({ state: "building" as const, percent: 64 }));
+    host = start("/dev/null", { lifetime: new AbortController().signal, search, add: vi.fn(), indexStatus });
     await host.restore();
+    expect(() => send("indexStatus", undefined, {})).toThrow("unavailable");
+    expect(await send("indexStatus")).toEqual({ state: "building", percent: 64 });
+    expect(indexStatus).toHaveBeenCalledOnce();
     await new Promise<void>(resolve => setImmediate(resolve));
     expect(search).not.toHaveBeenCalled();
     expect(await send("setup")).toMatchObject({ ready: true });

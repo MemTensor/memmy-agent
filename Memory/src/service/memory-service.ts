@@ -70,7 +70,7 @@ import {
 import { createMemoryLogger, memoryErrorFields } from "../logging/logger.js";
 import { createEmbedder, retainLocalModels } from "../model/embedder.js";
 import { recallSideDive, type Recheck, type SideDiveMetrics } from "./retrieval/side-dive-recall.js";
-import { SideDiveIndex } from "./retrieval/side-dive-index.js";
+import { SideDiveIndex, type BuildProgress } from "./retrieval/side-dive-index.js";
 import { clearSideDiveCache, sideDiveCachePath } from "../storage/side-dive-vector-cache.js";
 import { createLlmClient } from "../model/llm.js";
 import {
@@ -2198,6 +2198,11 @@ export class MemoryService {
       serviceLogger.warn("index.clear_failed", { code: (error as NodeJS.ErrnoException).code });
     }
     this.prepareSideDive();
+  }
+
+  sideDiveIndexStatus(): BuildProgress {
+    if (this.closing || !this.memorySearchEnabled()) return { state: "disabled", percent: 0 };
+    return this.sideDiveIndex?.buildProgress() ?? { state: "loading", percent: 0 };
   }
 
   prepareSideDive(active = false) {

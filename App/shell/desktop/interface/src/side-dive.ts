@@ -74,7 +74,9 @@ export function hasRequiredSideDivePermissions(value?: SideDivePermissions): boo
     && value.microphone === "granted";
 }
 export type SideDiveSetupResult = { ok: true } | { ok: false; error: SideDiveSetupError };
+export type SideDiveIndexProgress = import("@memmy/local-api-contracts").SideDiveIndexProgress;
 export interface MemmySideDiveBridge extends SideDiveBridge {
+  indexStatus?(): Promise<SideDiveIndexProgress | undefined>;
   setup(): Promise<SideDiveSetup>;
   select(input: SideDiveSelection): Promise<SideDiveSetupResult>;
   cancelSelection(): Promise<void>;
@@ -84,6 +86,7 @@ export interface MemmySideDiveBridge extends SideDiveBridge {
 }
 export const SIDE_DIVE_SETUP_IPC = {
   setup: "memmy:side-dive:setup",
+  indexStatus: "memmy:side-dive:index-status",
   select: "memmy:side-dive:select",
   cancelSelection: "memmy:side-dive:cancel-selection",
   permissions: "memmy:side-dive:permissions",

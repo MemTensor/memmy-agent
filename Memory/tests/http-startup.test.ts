@@ -17,6 +17,27 @@ afterEach(async () => {
 });
 
 describe("Memory HTTP startup", () => {
+  it("reads SideDive progress without preparing the index or deferring worker claims", async () => {
+    const service = stubService(() => undefined);
+    const prepare = vi.fn();
+    service.prepareSideDive = prepare;
+    service.sideDiveIndexStatus = () => ({ state: "building", percent: 64, remainingSeconds: 200 });
+    const capture = vi.spyOn(service, "setCapturePendingListener");
+    const run = vi.spyOn(service, "runWorkerOnce");
+    const server = createMemoryHttpServer({ service, auth: { localServiceToken: "test" }, workerStartupFallbackMs: 60000 });
+    const url = await listen(server) + "/api/v1/memory/side-dive/index-status";
+    try {
+      expect((await fetch(url)).ok).toBe(false);
+      for (let i = 0; i < 3; i++) {
+        const reply = await fetch(url, { headers: { authorization: "Bearer test" } });
+        expect(await reply.json()).toEqual({ state: "building", percent: 64, remainingSeconds: 200 });
+      }
+      expect(prepare).not.toHaveBeenCalled();
+      capture.mock.calls[0]![0]!();
+      await vi.waitFor(() => expect(run).toHaveBeenCalledOnce());
+    } finally { await closeMemoryHttpServer(server); }
+  });
+
   it("defers automatic worker claims across SideDive heartbeats and resumes after the last one expires", async () => {
     const service = stubService(() => undefined);
     service.prepareSideDive = () => ({ state: "ready", total: 0, indexed: 0, skipped: 0, warmMs: 0, restored: 0, persistent: true });

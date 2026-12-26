@@ -97,6 +97,7 @@ export const API_ROUTES = [
   "POST /api/v1/memory/search",
   "POST /api/v1/memory/side-dive/recall",
   "POST /api/v1/memory/side-dive/prepare",
+  "GET /api/v1/memory/side-dive/index-status",
   "POST /api/v1/models/embedding/infer",
   "GET /api/v1/memory/recalls/:queryId",
   "POST /api/v1/memory/add",
@@ -964,9 +965,11 @@ async function routeRequest(
     return publicCompleteTurnResponse(result);
   }
 
-  if (method === "POST" && (path === "/api/v1/memory/side-dive/recall" || path === "/api/v1/memory/side-dive/prepare")) {
+  const indexStatus = method === "GET" && path === "/api/v1/memory/side-dive/index-status";
+  if (indexStatus || (method === "POST" && (path === "/api/v1/memory/side-dive/recall" || path === "/api/v1/memory/side-dive/prepare"))) {
     requireMemoryRead(principal);
     if (principal.kind !== "local") throw new MemoryServiceError("forbidden", "SideDive requires the local service token");
+    if (indexStatus) return service.sideDiveIndexStatus();
     if (path.endsWith("/prepare")) {
       const status = service.prepareSideDive(true);
       if (status.state !== "disabled") autoWorker.reserveSideDive();

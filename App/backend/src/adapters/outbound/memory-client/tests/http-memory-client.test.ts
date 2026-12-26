@@ -125,6 +125,19 @@ describe("HttpMemoryClient", () => {
     await expect(client.sideDiveRecall!("project", signal)).rejects.toThrow();
     expect(calls).toEqual(Array(2).fill("http://memory.test/api/v1/memory/side-dive/recall"));
   });
+  it("reads aggregate SideDive progress without sending a heartbeat or leaking debug fields", async () => {
+    const fetchImpl = vi.fn(async (url, init) => {
+      expect(String(url)).toBe("http://memory.test/api/v1/memory/side-dive/index-status");
+      expect(init.method).toBe("GET");
+      expect(init.body).toBeUndefined();
+      return Response.json({ state: "building", percent: 64, remainingSeconds: 210, total: 2500, indexed: 1600 });
+    });
+    const client = createHttpMemoryClient({ baseUrl: "http://memory.test", token: "test", timeoutMs: 500, maxRetries: 2 }, { fetchImpl });
+    await expect(client.sideDiveIndexStatus!(new AbortController().signal)).resolves.toEqual({
+      state: "building", percent: 64, remainingSeconds: 210
+    });
+    expect(fetchImpl).toHaveBeenCalledOnce();
+  });
   it("only defines path templates for the final memory HTTP APIs", () => {
     expect(Object.values(MEMORY_LAYER_PATHS)).toEqual([
       "/api/v1/agent-sources/:sourceId/connection-state",
@@ -148,6 +161,7 @@ describe("HttpMemoryClient", () => {
       "/api/v1/memory/search",
       "/api/v1/memory/side-dive/recall",
       "/api/v1/memory/side-dive/prepare",
+      "/api/v1/memory/side-dive/index-status",
       "/api/v1/models/embedding/infer",
       "/api/v1/memory/add",
       "/api/v1/agent-skills/reconcile",
