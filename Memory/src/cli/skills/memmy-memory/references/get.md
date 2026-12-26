@@ -20,7 +20,7 @@ API shape:
 - `--verbose` returns the full JSON detail payload, including metadata and refs;
 - no request body is sent.
 
-IDs starting with `topic_`, `decision_`, `experience_`, or `timeline_` and explicit `project:<project-id>:<memory-id>` references go directly to project memory. Local memory IDs use the local detail endpoint. For project reads, the command uses the session workspace when known and the working directory otherwise. Pass the active session and turn IDs to read evidence from that turn.
+IDs starting with `topic_`, `decision_`, `experience_`, or `timeline_` and explicit `project:<project-id>:<memory-id>` references go directly to project memory. Local memory IDs use the local detail endpoint. Project reads use bindings on the working directory and its ancestors. An existing session keeps its original workspace. Pass the active session and turn IDs to read evidence from that turn.
 
 Do not use this command to:
 - look up memories without an id;

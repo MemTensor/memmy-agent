@@ -15,7 +15,7 @@ API shape:
 - the CLI sends a JSON body;
 - `content` is required;
 - `layer`, `title`, `tags`, `source`, `sessionId`, and `turnId` are optional;
-- A bound workspace also saves the entry to project memory. The CLI uses the session workspace when available and the working directory otherwise.
+- A directory binding covers the directory and its descendants. In a bound directory, the command saves the entry locally and submits it to the bound projects. An existing session keeps its original workspace.
 - installed agent skills should always pass `--source <agent-source>`;
 - `--tags` is parsed as a comma-separated string array.
 

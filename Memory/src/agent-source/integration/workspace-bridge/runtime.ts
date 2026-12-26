@@ -1,3 +1,4 @@
+export { renderTurnStartMemory } from "@memmy/agent-source-core/turn-start-memory";
 import {
   buildSourceTurnRequest,
   deepseekHarnessSessionDirectory,
@@ -15,6 +16,7 @@ import {
   type SourceTurn
 } from "@memmy/agent-source-core";
 export {
+  prepareTurnQuery,
   antigravityConversationId, antigravityUserText, findAntigravityTranscript, readAntigravityHookTurn,
   readClaudeCodeSourceTurn, readCodexSourceTurn
 } from "@memmy/agent-source-core";
@@ -279,6 +281,16 @@ export async function completeRuntimeTurn(
         ...input,
       };
   await client.post(`/api/v1/turns/${encodeURIComponent(input.turnId)}/complete`, compact(body));
+}
+
+/** The local service resolves and verifies the file under its own Codex sessions root. */
+export async function queueCodexStop(input: {
+  configUrl: URL; transcriptPath: string; conversationId: string; turnId: string;
+  status: string; sessionId?: string; recallTurnId?: string; sourceMemoryIds?: string[]; projectImagesEnabled?: boolean;
+}): Promise<Record<string, unknown>> {
+  const { configUrl, ...stop } = input;
+  const client = new RuntimeHttpClient(await readRuntimeConfig(configUrl, true));
+  return objectValue(await client.post("/api/v1/source-turns/codex-stop", compact(stop)));
 }
 
 /** Submit a completed native turn without opening a new runtime Session before deduplication. */

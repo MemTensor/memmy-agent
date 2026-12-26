@@ -134,9 +134,13 @@ Memmy 的 `memmy_memory_search` 返回混排结果。主题、决策、经验和
 }
 ```
 
-仅 `user` 可传非空的 `content` 数组，支持纯图片和多张图片。手动写入同一路径时，传 `source`、`cwd`、`memory_id`、`chat_time` 和顶层 `content`，也可选传 `conversation_id`。图片须使用 PNG、JPEG、GIF 或 WebP 的 Base64 数据 URL。接口不读取文件路径、不下载外部链接，也不接收 multipart 表单。字符串 `content` 继续按文本处理。重试时应保留原内容和提交 ID，包括每张图片。
+仅 `user` 可传非空的 `content` 数组，支持纯图片和多张图片。手动写入同一路径时，传 `source`、`cwd`、`memory_id`、`chat_time` 和顶层 `content`，也可选传 `conversation_id`。图片须使用 PNG、JPEG、GIF 或 WebP 的 Base64 数据 URL。接口不读取文件路径、不下载外部链接，也不接收 multipart 表单。重试时应保留原内容和提交 ID，包括每张图片。
 
-内置 Agent 在 `/api/v1/turns/start` 返回 `projectImagesEnabled=true` 时，才会把当前用户消息内嵌的图片放入完成事件的 `projectImages` 数组。检索和普通记忆使用文字占位符。图片超过请求或后台队列预算时，Agent 保留文本。向云服务提交前仍会检查本轮绑定和任务分享设置。`/api/v1/memory/add` 和 `/api/project-memory/import` 继续使用文本。
+会话自动同步和实时写入都会从用户提问中提取图片。支持完整的 `data:image/…;base64,…` 和带有上述四种图片文件头的连续裸 Base64。所有语言都使用英文占位符，例如 `请比较 [image 1] 和 [image 2]`。每条用户消息从 1 开始编号，对应消息中 `image_url` 的顺序。重复引用同一张图片沿用原编号，图片数据只附带一次。分片时保留原编号和完整占位符。图片字节计入请求大小，客户端计算文本 Token 时只计占位符和消息结构。
+
+内置 Agent 在 `/api/v1/turns/start` 返回 `projectImagesEnabled=true` 时，才会把当前用户消息内嵌的图片放入完成事件的 `projectImages` 数组。检索和普通轮次记忆使用文字占位符。图片超过请求或后台队列预算时，Agent 保留文本。向云服务提交前仍会检查本轮绑定和任务分享设置。`/api/v1/memory/add` 和 `/api/project-memory/import` 仍接收文本，写入项目记忆时也会提取用户文本中的图片。
+
+Codex 个人记忆 Hook 同样按本轮的 `projectImagesEnabled` 决定是否提交图片。Memory 安装的 Hook 在 Stop 时只把会话、轮次、记录路径和本轮授权等元数据交给本地队列。队列读到 `task_complete` 后，先保存带占位符的本地记忆，再把图片交给项目写入流程。需要重试时，队列保留原有图片顺序，完成或过期后清空载荷。Backend 安装的 Hook 仍通过 `/api/v1/source-turns/complete` 直接提交。两种方式都在脱敏前提取用户图片，超出请求大小限制时只提交文本。
 
 ## 混排与评测
 

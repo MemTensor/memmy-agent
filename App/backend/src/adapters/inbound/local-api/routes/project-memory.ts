@@ -89,6 +89,8 @@ export function registerProjectMemoryRoutes(app: FastifyInstance, deps: AgentRun
     service.validateRecall(service.account(), contract.validateRecall.parse(req.body))));
   app.post(base + "search", auth, withErrorEnvelope(async req =>
     service.search(service.account(), contract.search.parse(req.body))));
+  app.post(base + "search/workspace", auth, withErrorEnvelope(async req =>
+    service.searchWorkspace(service.account(), contract.workspaceSearch.parse(req.body))));
   app.post(base + "add", { ...auth, bodyLimit: PROJECT_MEMORY_MAX_REQUEST_BYTES }, withErrorEnvelope(async (req, reply) => {
     const input = z.union([contract.add, contract.manualAdd]).parse(req.body);
     const account = service.account();

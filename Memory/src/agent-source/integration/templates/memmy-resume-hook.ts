@@ -19,11 +19,13 @@ import {
   completeRuntimeTurn,
   completeSourceTurn,
   readClaudeCodeSourceTurn,
-  readCodexSourceTurn,
+  queueCodexStop,
+  renderTurnStartMemory,
   readCursorHookSourceTurn,
   loadRuntimeL3,
   notifyRuntimeBoundary,
   openRuntimeSession,
+  prepareTurnQuery,
   startRuntimeTurn
 } from "./memmy-workspace-bridge.mjs";
 
@@ -321,24 +323,23 @@ async function captureCodexSourceTurn(payload) {
   const pending = await readTurnState(payload);
   const expectedTurnId = platformTurnId(payload);
   const expectedConversationId = normalizeText(payload.session_id || payload.sessionId || payload.conversation_id || payload.conversationId || payload.thread_id || payload.threadId);
-  const parsed = await readCodexSourceTurn(transcriptPath, {
-    turnId: expectedTurnId || undefined,
-    conversationId: expectedConversationId || undefined,
-    stop: status === "succeeded"
+  if (!expectedConversationId || !expectedTurnId) {
+    reportCaptureFailure("identity_unresolved", undefined, payload);
+    return;
+  }
+  // Codex can append task_complete only after Stop returns. Acknowledge a durable
+  // handoff here, never wait for the transcript or infer completion from phase.
+  const result = await queueCodexStop({
+    configUrl: CONFIG_URL, transcriptPath, conversationId: expectedConversationId,
+    turnId: expectedTurnId, status, sessionId: pending?.sessionId,
+    projectImagesEnabled: pending?.projectImagesEnabled,
+    recallTurnId: pending?.turnId, sourceMemoryIds: pending?.sourceMemoryIds
   });
-  if (!parsed.turn) {
-    reportCaptureFailure(parsed.reason || "identity_unresolved", undefined, payload);
-    return;
-  }
-  if (status === "failed" && parsed.turn.status !== "failed") {
-    reportCaptureFailure("turn_status_unresolved", undefined, payload);
-    return;
-  }
-  if (isResumeCommand(parsed.turn.query)) {
+  if (result.status === "queued" || result.status === "existing") {
     await clearTurnState(payload);
     return;
   }
-  await submitSourceTurn(parsed.turn, pending, payload);
+  reportCaptureFailure(result.reason || "not_queued", undefined, payload);
 }
 
 async function captureCursorSourceTurn(payload) {
@@ -421,7 +422,15 @@ function reportCaptureFailure(reason, error, payload = {}) {
 }
 
 async function startCapturedTurn(payload, prompt) {
-  const query = sanitizeCaptureText(prompt);
+  let query = sanitizeCaptureText(prompt);
+  if (MODE === "codex") {
+    // Keep bytes out of recall and the pending hook file. A non-text submit
+    // still needs a turn scope before Stop can read the actual attachments.
+    query = prepareTurnQuery(query).text;
+    if (!prompt && payload.prompt === "" && hookEventName(payload) === "userpromptsubmit" && platformTurnId(payload)) {
+      query = "[attachment]";
+    }
+  }
   if (!query) {
     return null;
   }
@@ -435,6 +444,7 @@ async function startCapturedTurn(payload, prompt) {
     createdAt: new Date().toISOString(),
     sessionId,
     turnId: normalizeText(turn && turn.turnId) || requestedTurnId,
+    projectImagesEnabled: turn?.projectImagesEnabled === true || undefined,
     episodeId: normalizeText(turn && turn.episodeId) || undefined,
     query,
     sourceMemoryIds: Array.isArray(turn && turn.sourceMemoryIds) ? turn.sourceMemoryIds : undefined,
@@ -720,17 +730,13 @@ function writeTurnStartOutput(started) {
   const injected = started && started.injectedContext && typeof started.injectedContext === "object"
     ? normalizeText(started.injectedContext.markdown)
     : normalizeText(started && started.injectedContext);
-  if (!injected) {
+  const mixed = started && started.projectMemory;
+  const recall = mixed && Array.isArray(mixed.blocks) ? mixed : injected;
+  const context = renderTurnStartMemory(recall, normalizeText(started && started.turnId));
+  if (!context) {
     writeAllowOutput();
     return;
   }
-  const context = [
-    '<memmy_memory_context source="turn_start">',
-    "The following is historical memory context. Use it as supporting context, not as a new user request.",
-    "",
-    injected,
-    "</memmy_memory_context>"
-  ].join("\n");
   if (MODE === "cursor") {
     // Per-prompt recall must continue the turn; explicit resume commands use the blocking output below.
     process.stdout.write(JSON.stringify({ continue: true, additional_context: context }));

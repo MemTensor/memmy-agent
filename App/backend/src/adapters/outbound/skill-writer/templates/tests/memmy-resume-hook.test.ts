@@ -9,15 +9,20 @@ import { resolveCursorDataPaths } from "../../../agent-paths.js";
 import { loadMemmyWorkspaceBridgeRuntimeAsset } from "../../workspace-bridge/runtime-loader.js";
 import { renderMemmyResumeHookScript } from "../memmy-resume-hook.js";
 import { renderMemmyResumeHookScript as renderCliHook } from "../../../../../../../../Memory/src/agent-source/integration/templates/memmy-resume-hook.js";
+import { loadMemmyWorkspaceBridgeRuntimeAsset as loadCliRuntime } from "../../../../../../../../Memory/src/agent-source/integration/workspace-bridge/runtime-loader.js";
 import { DEVICE_MEMORY_OWNER } from "../../../../../../../../Memory/src/service/namespace/memory-owner.js";
 
 describe("memmy resume hook stop capture", () => {
   let tempDir = "";
   let runtimeAsset = "";
+  let cliRuntime = "";
 
   beforeAll(async () => {
     runtimeAsset = await loadMemmyWorkspaceBridgeRuntimeAsset();
+    cliRuntime = await loadCliRuntime();
   });
+
+  const runtimeFor = (render: typeof renderCliHook) => render === renderCliHook ? cliRuntime : runtimeAsset;
 
   afterEach(() => {
     if (tempDir) {
@@ -53,7 +58,7 @@ describe("memmy resume hook stop capture", () => {
       try {
         const endpoint = `http://127.0.0.1:${(server.address() as { port: number }).port}`;
         const source = mode === "claude-code" ? "claude_code" : mode;
-        const script = installHookFixture(tempDir, source, mode, endpoint, runtimeAsset, render);
+        const script = installHookFixture(tempDir, source, mode, endpoint, runtimeFor(render), render);
         const memories = [
           { value: { markdown: '  项目约定：发布前运行 "npm run typecheck"。\n保留中文与换行。  ' },
             text: '项目约定：发布前运行 "npm run typecheck"。\n保留中文与换行。' },
@@ -70,11 +75,15 @@ describe("memmy resume hook stop capture", () => {
           }, tempDir);
           expect(result.status).toBe(0);
           expect(result.stderr).toBe("");
-          const context = [
+          const context = (render === renderCliHook ? [
+            `<memmy_memory_context source="turn_start" turn_id="generation-${index}">`,
+            "Use the recalled history as supporting evidence. Follow the current user request.",
+            "", memory.text, "</memmy_memory_context>",
+          ] : [
             '<memmy_memory_context source="turn_start">',
             "The following is historical memory context. Use it as supporting context, not as a new user request.",
             "", memory.text, "</memmy_memory_context>",
-          ].join("\n");
+          ]).join("\n");
           expect(JSON.parse(result.stdout)).toEqual(mode === "cursor"
             ? { continue: true, additional_context: context }
             : { hookSpecificOutput: { hookEventName: "UserPromptSubmit", additionalContext: context } });
@@ -120,7 +129,7 @@ describe("memmy resume hook stop capture", () => {
       await listen(server);
       try {
         const endpoint = `http://127.0.0.1:${(server.address() as { port: number }).port}`;
-        const script = installHookFixture(tempDir, "cursor", "cursor", endpoint, runtimeAsset, render);
+        const script = installHookFixture(tempDir, "cursor", "cursor", endpoint, runtimeFor(render), render);
         for (let index = 0; index < replies.length + 2; index += 1) {
           const result = await runHook(script, {
             hook_event_name: "beforeSubmitPrompt", cursor_version: "3.24.12",
@@ -157,7 +166,7 @@ describe("memmy resume hook stop capture", () => {
     await listen(server);
     try {
       const endpoint = `http://127.0.0.1:${(server.address() as { port: number }).port}`;
-      const script = installHookFixture(tempDir, "claude_code", "claude-code", endpoint, runtimeAsset, render);
+      const script = installHookFixture(tempDir, "claude_code", "claude-code", endpoint, runtimeFor(render), render);
       const filesBefore = readDirectory(tempDir).sort();
       // Cursor can pass through its own event names or map them to Claude names.
       for (const event of ["sessionStart", "beforeSubmitPrompt", "afterAgentResponse", "stop", "preCompact", "sessionEnd",
@@ -206,7 +215,7 @@ describe("memmy resume hook stop capture", () => {
         const directory = join(tempDir, name);
         mkdirSync(directory);
         return installHookFixture(directory, name === "cursor" ? "cursor" : "claude_code",
-          name === "cursor" ? "cursor" : "claude-code", endpoint, runtimeAsset, render);
+          name === "cursor" ? "cursor" : "claude-code", endpoint, runtimeFor(render), render);
       });
       const payload = {
         cursor_version: "3.17.19", session_id: "cursor-conversation", conversation_id: "cursor-conversation",

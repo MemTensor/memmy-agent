@@ -1,5 +1,6 @@
 import { DesktopProjectMemory, EvaluationProjectMemoryWriter, awaitLocalRecall, hasProjectRecall, mixProjectRecall, prepareProjectRecall } from "./project-memory.js";
 import { isLocalMemoryId, isStructuredProjectMemoryId } from "@memmy/agent-source-core/project-memory-id";
+import { prepareTurnQuery } from "@memmy/agent-source-core/project-attachments";
 import { normalizeProjectImageUrl, PROJECT_MEMORY_MAX_REQUEST_BYTES } from "@memmy/agent-source-core/project-image";
 import type { ProjectRecallSnapshot } from "../service/retrieval/retrieval-service.js";
 import { isAgentSourceImportMemoryAdd, isImportedSkillObservation } from "../service/import/memory-import-pipeline.js";
@@ -102,6 +103,7 @@ export const API_ROUTES = [
   "POST /api/v1/turns/start",
   "POST /api/v1/turns/:turnId/complete",
   "POST /api/v1/source-turns/complete",
+  "POST /api/v1/source-turns/codex-stop",
   "POST /api/v1/memory/search",
   "POST /api/v1/project-memory/validate",
   "POST /api/v1/project-memory/item",
@@ -163,6 +165,7 @@ export interface MemoryHttpServerOptions {
   onRestartRequested?: () => void | Promise<void>;
   agentSourceExecutor?: AgentSourceExecutor;
   startAgentSourceAutomation?: boolean;
+  codexSessionsDirectory?: string;
 }
 
 export interface MemoryHttpAuthOptions {
@@ -219,6 +222,32 @@ export function createMemoryHttpServer(options: MemoryHttpServerOptions): Server
     legacyDatabasePath: process.env.MEMMY_APP_DATABASE,
     scheduleWorker: autoWorker.schedule,
     memoryAddAnalytics
+  });
+  const codexStops = options.service.createCodexStopQueue({
+    sessionsRoot: options.codexSessionsDirectory,
+    async local(request) {
+      if (!options.service.memoryAddEnabled()) return "rejected";
+      const result = await trackStoredExternalSourceTurnCapture(pluginRuntimeAnalytics, {
+        source: "codex", adapterId: request.adapterId, namespace: request.namespace, turnId: request.sourceTurn.turnId
+      }, request, () => options.service.completeSourceTurn(request, undefined, autoWorker.schedule));
+      if (result.result) scheduleAutoWorkerForEvolution(result.result, autoWorker);
+      if (result.status === "pending") return "pending";
+      if (!result.result || (result.status !== "stored" && result.status !== "existing")) return "rejected";
+      return { rawTurnId: result.result.rawTurnId };
+    },
+    async project({ request, rawTurnId }) {
+      if (!options.service.memoryAddEnabled()) return true;
+      const evaluation = options.service.projectMemoryEvaluationConfig();
+      if (evaluation) {
+        await new EvaluationProjectMemoryWriter(evaluation).captureTurn(
+          options.service.storedTurnForProjectMemory(rawTurnId));
+        return true;
+      }
+      if (!request.sessionId) return true;
+      const project = await projectMemory.capture({ ...request, sessionId: request.sessionId },
+        request.recallTurnId || request.sourceTurn.turnId, request.sourceTurn);
+      return !project.degraded;
+    }
   });
   const activeRequests = new Set<Promise<void>>();
   const server = createServer((request, response) => {
@@ -310,6 +339,16 @@ export function createMemoryHttpServer(options: MemoryHttpServerOptions): Server
           ? viewerPrincipal() : authenticate(request, url, options))),
         timeZone
       };
+      if (request.method === "POST" && url.pathname === "/api/v1/source-turns/codex-stop") {
+        assertLocalAgentSourceRequest(request, principal.kind);
+        requireMemoryWrite(principal);
+        if (!options.service.memoryAddEnabled()) throw new MemoryServiceError("forbidden", "Memory writes disabled");
+        writeJson(response, 200, await codexStops.enqueue(body));
+        return;
+      }
+      const closing = request.method === "POST" && principal.kind === "local" &&
+        match(url.pathname, /^\/api\/v1\/sessions\/([^/]+)\/close$/);
+      if (closing) await codexStops.waitForLocal(decodeMatchSegment(closing, 1));
       if (isAgentSourceScanPath(url.pathname)) {
         assertLocalAgentSourceRequest(request, principal.kind);
         const scanResult = await routeAgentSourceScan(agentSources, request.method, url, body);
@@ -364,11 +403,13 @@ export function createMemoryHttpServer(options: MemoryHttpServerOptions): Server
     }
   }
   server.once("listening", () => {
+    codexStops.start();
     autoWorker.start();
     if (options.startAgentSourceAutomation) agentSources.startAutomation();
   });
   let cleanup: Promise<void> | undefined;
   const dispose = () => cleanup ??= Promise.all([
+    codexStops.dispose(),
     autoWorker.dispose(),
     agentSources.dispose(),
     ...activeRequests,
@@ -840,6 +881,8 @@ async function routeRequest(
     const request = requestWithPrincipal<TurnStartRequest>(body, "turn.start", principal);
     requireStringField(request, "sessionId", "turn.start");
     requireStringField(request, "query", "turn.start");
+    // Retrieval only needs the text. The completion carries the actual images.
+    if (projects || evaluationConfig) request.query = prepareTurnQuery(request.query).text;
     const publicRequest: TurnStartRequest = {
       requestId: request.requestId,
       adapterId: request.adapterId,
@@ -913,6 +956,7 @@ async function routeRequest(
     validateProjectImages(request.projectImages);
     const evaluation = evaluationConfig && request.channel === "hook" && request.status !== "cancelled"
       ? new EvaluationProjectMemoryWriter(evaluationConfig) : undefined;
+    const embeddedImages = (projects || evaluation) && request.channel === "hook" ? separateQueryImages(request) : undefined;
     const completeSourceTurn = () => service.completeSourceTurn({
       namespace: request.namespace, timeZone: request.timeZone, source: request.source,
       sourceTurn: request.sourceTurn, channel: request.channel, workspacePath: request.workspacePath,
@@ -941,7 +985,7 @@ async function routeRequest(
       : await completeSourceTurn();
     if (result.result) scheduleAutoWorkerForEvolution(result.result, autoWorker);
     if (evaluation && result.result && (result.status === "stored" || result.status === "existing")) {
-      return { ...result, projectMemory: await evaluation.captureTurn(service.storedTurnForProjectMemory(result.result.rawTurnId)) };
+      return { ...result, projectMemory: await evaluation.captureTurn(service.storedTurnForProjectMemory(result.result.rawTurnId), embeddedImages) };
     }
     if (!evaluation && projects && service.memoryAddEnabled() && request.channel === "hook" && request.sessionId && request.status !== "cancelled"
         && (result.status === "stored" || result.status === "existing")) {
@@ -963,6 +1007,7 @@ async function routeRequest(
     const turnId = decodeMatchSegment(turnComplete, 1);
     const evaluation = evaluationConfig && request.status !== "cancelled"
       ? new EvaluationProjectMemoryWriter(evaluationConfig) : undefined;
+    const embeddedImages = projects || evaluation ? separateQueryImages(request) : undefined;
     const publicRequest: TurnCompleteRequest = {
       ...(typeof request.recallApplied === "boolean" ? { recallApplied: request.recallApplied } : {}),
       requestId: request.requestId,
@@ -1001,7 +1046,7 @@ async function routeRequest(
       if (!result.l1MemoryIds.length) {
         throw new MemoryServiceError("conflict", "The turn did not produce a local L1 memory for evaluation dual write");
       }
-      return { ...response, projectMemory: await evaluation.captureTurn(service.storedTurnForProjectMemory(result.rawTurnId)) };
+      return { ...response, projectMemory: await evaluation.captureTurn(service.storedTurnForProjectMemory(result.rawTurnId), embeddedImages) };
     }
     if (projects && request.status !== "cancelled" && service.memoryAddEnabled()) {
       const added = await projects.capture(request, turnId);
@@ -1042,9 +1087,12 @@ async function routeRequest(
       async () => {
         const startedAt = Date.now();
         const limit = projectRecallLimit(publicRequest.limit ?? service.recallLimit("search"));
-        const cloud = projects && request.sessionId && request.turnId ? projects.call("search", {
-          ...projects.session(request, request.sessionId), query: request.query, turn_id: request.turnId, limit
-        }) : undefined;
+        service.assertMemorySearchEnabled();
+        const session = projects && request.workspacePath && request.sessionId
+          ? service.storedSessionForProjectMemory(request.sessionId) : undefined;
+        const cloud = projects?.search(session ? {
+          ...request, source: session.source, workspacePath: session.workspacePath || request.workspacePath
+        } : request, limit);
         const prepared = cloud && prepareProjectRecall(cloud);
         const search = service.idempotent("memory.search", publicRequest, { path, request: publicRequest }, () =>
           service.search({ ...publicRequest, prepareProjectRecall: prepared })
@@ -1627,7 +1675,7 @@ async function finishProjectRecall<T extends LocalRecallResult>(
   const currentQuery = sanitizeMemmyProtocolText(request.query);
   const { rankingStatus, projectInjections = [], jointRanking, ...mixed } = await mixProjectRecall(result, found, currentQuery, {
     budget, limit, rank: descriptions => service.rankProjectRecall(request, currentQuery, descriptions),
-    agentTurn: options.mode === "turn_start" && request.adapterId === "memmy-agent",
+    mode: options.mode,
     currentLocalIds: snapshot && (() => service.currentProjectRecallMemoryIds(snapshot, request))
   });
   if (options.recordEvent !== false) {
@@ -1751,6 +1799,17 @@ function publicDeleteMemoryResponse(result: unknown): Record<string, unknown> {
 
 function responseRecord(value: unknown): Record<string, unknown> {
   return isRecord(value) ? value : {};
+}
+
+/** Never pass embedded image bytes to local text storage or its token counters. */
+function separateQueryImages(request: { query: string; projectImages?: string[] }) {
+  const { text, images } = prepareTurnQuery(request.query);
+  request.query = text;
+  if (!images.length) return;
+  request.projectImages = [...new Set([...images, ...(request.projectImages ?? [])])];
+  // Explicit projectImages are scoped to the desktop. The standalone evaluator
+  // may only forward images that were part of the original user query.
+  return images;
 }
 
 function validateProjectImages(images: unknown) {

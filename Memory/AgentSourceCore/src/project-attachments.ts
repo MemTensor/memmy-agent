@@ -1,12 +1,16 @@
 import { isRecord, text } from "./source-turn.js";
-import { normalizeProjectImageUrl } from "./project-image.js";
+import { extractInlineProjectImages, normalizeProjectImageUrl, projectImageMarker, projectUserContent } from "./project-image.js";
 
-// Only inline user-provided images can be forwarded. Session text must never
-// cause Memmy to read a local file or instruct a server to fetch a URL.
-function imageData(value: string, images?: string[]): string {
-  const url = images && normalizeProjectImageUrl(value);
-  if (url) images.push(url);
-  return "[图片]";
+export function cleanProjectMessage(text: string, packet?: { open?: string }) {
+  // Only host-visible dialogue is eligible. Also strip packets quoted by an assistant.
+  if (packet?.open) text = `<${packet.open}>` + text;
+  return text.replace(/<(memmy_memory_context|memmy_memory_status|memos_context|memory_context|project_memory_context|memmy_project_quote|memmy_internal_prompt)\b[^>]*>[\s\S]*?(?:(<\/\1\s*>)|$)/gi,
+    (_, tag, close) => {
+      if (packet) packet.open = close ? undefined : tag;
+      return "";
+    })
+    .replace(/<memmy_(?:runtime_context|memory_ref)\b[^>]*\/?>/gi, "")
+    .replace(/<\/?current_user_request\b[^>]*>/gi, "").trim();
 }
 
 function fileReference(path: string): string {
@@ -16,8 +20,9 @@ function fileReference(path: string): string {
 
 /** Remove a named attachment before looking for embedded images in the question.
  * Unmarked prose, including pasted code, remains ordinary user text. */
-export function projectQuestionText(value: string, images?: string[]): string {
-  const referenced = value.replace(
+export function projectQuestionText(value: string, images?: string[], packet?: { open?: string }): string {
+  // Discard quoted context before moving an image out of its original text block.
+  const referenced = cleanProjectMessage(value, packet).replace(
     /<(file|file_contents?|attached_file|attachment|document|pasted_content)\b([^>]{0,4096})>([\s\S]*?)<\/\1(?:\s[^>]*)?>/giu,
     (whole: string, tag: string, attrs: string, body: string) => {
       const attributes = new Map<string, string>();
@@ -32,38 +37,56 @@ export function projectQuestionText(value: string, images?: string[]): string {
       return whole;
     }
   );
-  // Some clients paste a bare Base64 image with no data URL. Require a
-  // recognized file signature so ordinary encoded text stays redacted.
-  const bare = /^(iVBORw0KGgo|\/9j\/|R0lGOD[lh]|UklGR)[a-zA-Z0-9+/]+={0,2}$/u.exec(referenced.trim());
-  if (bare) {
-    const mime = bare[1]!.startsWith("iVB") ? "png" : bare[1] === "/9j/" ? "jpeg"
-      : bare[1]!.startsWith("R0l") ? "gif" : "webp";
-    return imageData(`data:image/${mime};base64,${bare[0]}`, images);
+  return extractInlineProjectImages(referenced.replace(
+    /data:(?:application|text)\/[a-z0-9.+-]+(?:;charset=[\w-]+)?;base64,[a-z0-9+/]+={0,2}/giu, "[文件]"), images);
+}
+
+/** Number inline references in reading order. Append any other host
+ * attachments afterwards so they cannot shift an existing reference. */
+export function prepareProjectQuery(query: string, attachments?: readonly string[]) {
+  const images: string[] = [];
+  const text = projectQuestionText(query, images);
+  for (const attachment of attachments ?? []) {
+    const url = normalizeProjectImageUrl(attachment);
+    if (url && !images.includes(url)) images.push(url);
   }
-  return referenced
-    .replace(/data:(?:application|text)\/[a-z0-9.+-]+(?:;charset=[\w-]+)?;base64,[a-z0-9+/]+={0,2}/giu, "[文件]")
-    .replace(/data:image\/[a-z0-9.+-]+;base64,[a-z0-9+/]+={0,2}/giu, url => imageData(url, images));
+  return { text, images };
+}
+
+export function projectQueryContent(query: string, attachments?: readonly string[]) {
+  const { text, images } = prepareProjectQuery(query, attachments);
+  return projectUserContent(text, images);
+}
+
+/** Leave ordinary turn text alone. Only the project copy needs file references
+ * and prompt cleanup when there are no images to number. */
+export function prepareTurnQuery(query: string) {
+  const prepared = prepareProjectQuery(query);
+  if (!prepared.images.length) prepared.text = extractInlineProjectImages(query);
+  return prepared;
 }
 
 /** Codex, OpenAI and Claude user blocks. Only a project-memory read supplies
  * the output array. Ordinary scans receive human-readable markers only. */
-export function projectUserBlocks(parts: readonly unknown[], images?: string[]): string {
+export function projectUserBlocks(parts: readonly unknown[], images: string[] = []): string {
   const lines: string[] = [];
+  const packet: { open?: string } = {};
   for (const part of parts) {
     if (!isRecord(part)) continue;
     const source = isRecord(part.source) ? part.source : {};
     const kind = text(part.type);
+    if (packet.open && kind && kind !== "input_text" && kind !== "text") continue;
     if (kind === "input_image" || kind === "image_url" || kind === "image") {
       const url = isRecord(part.image_url) ? text(part.image_url.url) : text(part.image_url);
-      lines.push(imageData(url || `data:${text(source.media_type)};base64,${text(source.data)}`, images));
+      lines.push(projectImageMarker(url || `data:${text(source.media_type)};base64,${text(source.data)}`, images));
     } else if (kind === "input_file" || kind === "file" || kind === "document") {
       const file = isRecord(part.file) ? part.file : part;
       const meta = isRecord(part.meta) ? part.meta : {};
       lines.push(fileReference(text(file.path) || text(file.file_path) || text(source.path) || text(meta.path)
         || text(file.filename) || text(file.name) || text(part.title) || text(file.file_id)));
     } else if (!kind || kind === "input_text" || kind === "text") {
-      const value = text(part.text);
-      if (value) lines.push(projectQuestionText(value, images));
+      const value = projectQuestionText(text(part.text), images, packet);
+      if (value) lines.push(value);
     }
   }
   return lines.join("\n");

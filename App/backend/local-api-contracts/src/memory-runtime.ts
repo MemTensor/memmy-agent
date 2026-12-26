@@ -481,6 +481,7 @@ export const ProjectRecallSchema = z.object({
 });
 export { isStructuredProjectMemoryId } from "@memmy/agent-source-core/project-memory-id";
 export { normalizeProjectImageUrl, PROJECT_MEMORY_MAX_REQUEST_BYTES } from "@memmy/agent-source-core/project-image";
+export { prepareTurnQuery } from "@memmy/agent-source-core/project-attachments";
 const ProjectDegradationSchema = z.array(z.union([z.string(), UnknownRecordSchema]));
 export const ProjectCaptureSchema = z.object({
   submissions: z.array(z.object({

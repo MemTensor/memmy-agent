@@ -24,6 +24,10 @@
       "types": "./dist/src/memory-connection.d.ts",
       "default": "./dist/src/memory-connection.js"
     },
+    "./turn-start-memory": {
+      "types": "./dist/src/turn-start-memory.d.ts",
+      "default": "./dist/src/turn-start-memory.js"
+    },
     "./project-memory-id": {
       "types": "./dist/src/project-memory-id.d.ts",
       "default": "./dist/src/project-memory-id.js"
@@ -31,6 +35,10 @@
     "./project-image": {
       "types": "./dist/src/project-image.d.ts",
       "default": "./dist/src/project-image.js"
+    },
+    "./project-attachments": {
+      "types": "./dist/src/project-attachments.d.ts",
+      "default": "./dist/src/project-attachments.js"
     },
     "./scan-state": {
       "types": "./dist/src/scan-state.d.ts",

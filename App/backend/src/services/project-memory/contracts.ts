@@ -57,6 +57,9 @@ export const workspaceRead = z.object({
   memory_id: id, project_id: id.optional()
 }).strict();
 export type WorkspaceRead = z.infer<typeof workspaceRead>;
+export const workspaceSearch = workspaceRead.pick({ source: true, conversation_id: true, cwd: true })
+  .extend({ query: search.shape.query, limit: search.shape.limit }).strict();
+export type WorkspaceSearch = z.infer<typeof workspaceSearch>;
 export const add = session.extend({
   turn_id: id, submission_id: id, messages: z.array(addMessage.refine(validMessage, "Invalid project message")).nonempty(), domains: z.array(id).nonempty().optional()
 }).strict();

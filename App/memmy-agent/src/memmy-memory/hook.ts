@@ -35,7 +35,7 @@ import {
   type MemoryLifecycleEventKey,
 } from "../analytics/memory-lifecycle-analytics.js";
 import type { MemmyMemoryClient } from "./client.js";
-import { normalizeProjectImageUrl, PROJECT_MEMORY_MAX_REQUEST_BYTES, renderL3WorldModelContext } from "@memmy/local-api-contracts";
+import { normalizeProjectImageUrl, prepareTurnQuery, PROJECT_MEMORY_MAX_REQUEST_BYTES, renderL3WorldModelContext } from "@memmy/local-api-contracts";
 import {
   normalizeWorkspaceRoot,
   workspaceHostIdFromInstallationId,
@@ -293,7 +293,11 @@ export class MemmyMemoryHook extends AgentHook implements MemmyMemoryToolRuntime
     const turn = this.interactiveTurn(ctx, sessionKey);
     // DAG compaction may have consumed the earlier prompt budget.
     turn.deadline = performance.now() + INTERACTIVE_MEMORY_TIMEOUT_MS;
-    turn.userText = isGoalContinuation ? internalObjective : lastUserText(messages);
+    const userText = isGoalContinuation ? internalObjective : lastUserText(messages);
+    // Strip the bytes before turn.start. Only an opted-in project can receive
+    // them on completion, under the same budget as explicit image attachments.
+    const query = prepareTurnQuery(userText);
+    turn.userText = query.text;
     turn.messageStartIndex = messages.length;
     const memoryTurnContext: MemmyMemoryTurnContext = { turnId: turn.turnId };
     if (ctx.spec) ctx.spec.memoryTurnContext = memoryTurnContext;
@@ -329,7 +333,7 @@ export class MemmyMemoryHook extends AgentHook implements MemmyMemoryToolRuntime
           this.assertCurrentTurn(turn);
           // Only take images from this request, before recall packets are injected.
           if (response.projectImagesEnabled === true && !internalTurnContext) {
-            turn.projectImages = currentProjectImages(messages.at(-1));
+            turn.projectImages = query.images.length ? query.images : undefined;
           }
           this.prepareProjectRecall(ctx, messages, turn, sessionKey, sessionId, memoryTurnContext, response.projectMemory);
           turn.recallApplied = this.injectMemoryContext(messages, response?.injectedContext, memoryTurnContext);
@@ -1092,11 +1096,15 @@ function arrayOfStrings(value: any): string[] | undefined {
   return items.length ? items : undefined;
 }
 
-function messageContentText(content: any): string {
+function messageContentText(content: any, includeInlineImages = false): string {
   if (typeof content === "string") return content;
   if (Array.isArray(content)) {
     return content.map((item) => {
       if (item?.type === "image_url") {
+        // For the current user only, let the shared extractor number text and
+        // attachment images together in their original order.
+        const url = includeInlineImages && normalizeProjectImageUrl(item.image_url?.url);
+        if (url) return url;
         const mediaPath = typeof item.meta?.path === "string" ? item.meta.path : "";
         return imagePlaceholderText(mediaPath);
       }
@@ -1146,23 +1154,13 @@ function containsProtocolContext(value: string): boolean {
   return /<(?:memmy_memory_context|memmy_memory_status|memos_context|memory_context|current_user_request)(?:\s[^>]*)?>/i.test(value);
 }
 
-function currentProjectImages(message?: JsonRecord): string[] | undefined {
-  if (message?.role !== "user" || message.internal_context || !Array.isArray(message.content)) return;
-  const images: string[] = [];
-  for (const part of message.content) {
-    if (part?.type !== "image_url") continue;
-    const url = normalizeProjectImageUrl(part.image_url?.url);
-    if (url) images.push(url);
-  }
-  return images.length ? images : undefined;
-}
-
 function lastUserText(messages: JsonRecord[]): string {
   for (let index = messages.length - 1; index >= 0; index -= 1) {
     const message = messages[index];
     if (message?.role !== "user") continue;
     if (message.internal_context) continue;
-    return extractCurrentUserRequestText(stripRuntimeContext(messageContentText(message.content))).trim();
+    const text = messageContentText(message.content, index === messages.length - 1);
+    return extractCurrentUserRequestText(stripRuntimeContext(text)).trim();
   }
   return "";
 }
