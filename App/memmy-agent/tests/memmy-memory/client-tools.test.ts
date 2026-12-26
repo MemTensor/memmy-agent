@@ -101,6 +101,22 @@ describe("MemmyMemoryClient", () => {
     expect(transport).toHaveBeenCalledOnce();
   });
 
+  it("applies the configured retrieval budget without extending a shorter caller or connection timeout", async () => {
+    vi.stubEnv("MEMMY_INTERACTIVE_RETRIEVAL_TIMEOUT_MS", "12000");
+    try {
+      const transport = vi.fn(async (_url: string, _init: RequestInit) => response({}));
+      const client = new MemmyMemoryClient({ baseUrl: "http://memory.test" }, transport as any);
+      await client.search({ query: "order" });
+      await client.startTurn("turn", { query: "order" }, { timeoutMs: 9_000 });
+      client.timeoutMs = 6_000;
+      await client.search({ query: "order" });
+      expect(transport.mock.calls.map(([, init]) => new Headers(init.headers).get("x-memmy-retrieval-budget-ms")))
+        .toEqual(["12000", "9000", "6000"]);
+    } finally {
+      vi.unstubAllEnvs();
+    }
+  });
+
   it("throws structured HTTP errors", async () => {
     const client = new MemmyMemoryClient({ baseUrl: "http://memory.test", timeoutMs: 1000 }, vi.fn(async () => response({ error: { message: "bad token" } }, 401)) as any);
 

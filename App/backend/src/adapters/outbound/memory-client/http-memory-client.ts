@@ -6,6 +6,7 @@ import { PanelBrowseOutputSchema } from "@memmy/local-api-contracts";
 import { PanelTaskSummariesOutputSchema, PanelTaskDetailOutputSchema, PanelTaskFieldOutputSchema } from "@memmy/local-api-contracts";
 /** Http memory client module. */
 import {
+  interactiveRetrievalTimeoutMs,
   MemoryAgentSourceScanStateSchema,
   MemoryScanControlResponseSchema,
   MemoryAgentSourceListSchema,
@@ -48,7 +49,7 @@ import { MemoryLayerError, MemoryLayerNetworkError } from "./errors.js";
 import { buildMemoryLayerUrl, MEMORY_LAYER_PATHS } from "./memory-layer-endpoints.js";
 import { retryWithBackoff } from "./retry.js";
 import type { MemoryClient, MemoryRequestContext } from "./types.js";
-import { RETRIEVAL_BUDGET_HEADER, RETRIEVAL_TIMEOUT_MS } from "../../../utils/retrieval-budget.js";
+import { RETRIEVAL_BUDGET_HEADER } from "../../../utils/retrieval-budget.js";
 import { normalizeTimeZoneOffset } from "../../../utils/time-zone.js";
 
 export interface MemoryLayerConfig {
@@ -113,7 +114,7 @@ export function createHttpMemoryClient(
     const retrieval = pathKey === "search" || pathKey === "startTurn";
     const startedAt = performance.now();
     const deadlineAt = retrieval ? Math.min(
-      startedAt + Math.min(RETRIEVAL_TIMEOUT_MS, timeoutMs),
+      startedAt + Math.min(interactiveRetrievalTimeoutMs(process.env), timeoutMs),
       requestOptions.context?.retrievalDeadlineAt ?? Infinity
     ) : undefined;
     const deadline = retrieval ? new AbortController() : undefined;

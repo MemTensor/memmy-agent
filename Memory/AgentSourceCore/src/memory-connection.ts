@@ -1,5 +1,18 @@
 export const DEFAULT_MEMORY_URL = "http://127.0.0.1:18960";
 
+/** The request header can only shorten the configured ceiling. Zero means expired. */
+export function interactiveRetrievalTimeoutMs(
+  env: Readonly<Record<string, string | undefined>>,
+  header?: string | string[]
+): number {
+  const raw = env.MEMMY_INTERACTIVE_RETRIEVAL_TIMEOUT_MS?.trim() ?? "";
+  const ms = Number(raw);
+  // Larger values overflow Node's timer delay and would fire almost immediately.
+  const ceiling = /^\d+$/.test(raw) && ms > 0 && ms <= 2_147_483_647 ? ms : 8_000;
+  return typeof header === "string" && /^\d{1,10}$/.test(header)
+    ? Math.min(Number(header), ceiling) : ceiling;
+}
+
 export function sameHttpOrigin(target: string, configured: string): boolean {
   try {
     const url = new URL(target);

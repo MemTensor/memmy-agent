@@ -28,6 +28,7 @@ const envPath = findRepoEnvFile(moduleDir);
 const parsed = envPath ? (loadDotenv({ path: envPath, processEnv: {} }).parsed ?? {}) : {};
 const testEnv = {
   ...parsed,
+  MEMMY_INTERACTIVE_RETRIEVAL_TIMEOUT_MS: "",
   MEMMY_CLOUD_SERVICE: "https://cloud.test.invalid"
 };
 
