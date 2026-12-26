@@ -11,17 +11,18 @@ const tools: Record<string, string> = {
 const reasons: Record<string, string> = {
   model_timeout: "模型编码超时", model_missing: "模型未加载", model_error: "本地编码异常",
   no_compatible_vectors: "无兼容向量", document_error: "历史向量计算失败", no_terms: "无有效关键词",
-  rate_limit: "调用过于频繁", disconnect: "连接断开", before_input: "尚未输入", invalid_arguments: "参数异常",
-  correction: "用户改口，已取消", invalidated: "数据已变更", timeout: "检索超时", service_error: "记忆服务异常",
+  rate_limit: "并发检索已达上限（4 / 4）", duplicate: "相同查询正在执行", empty: "暂未找到相关记忆",
+  exhausted: "当前检索方向已无新增记忆", no_new_evidence: "未获得新增记忆", disconnect: "连接断开", before_input: "尚未输入", invalid_arguments: "参数异常",
+  correction: "用户改口，已取消", invalidated: "请求已失效", timeout: "本地检索超时", service_error: "记忆服务异常",
 };
 const indexLabels: Record<string, string> = {
-  loading: "正在预热", indexing: "384 维 · 建索引中", ready: "384 维 · 仅本地",
+  loading: "正在预热", indexing: "补建中", ready: "已完成",
   unavailable: "模型或索引不可用", disabled: "记忆检索已关闭",
 };
 let last: TraceView | undefined;
 let selected: number | undefined;
 let reveal: number | undefined;
-type Call = { start: TraceRow; result?: TraceRow; end?: TraceRow };
+type Call = { start: TraceRow; result?: TraceRow; end?: TraceRow; rejection?: TraceRow; accepted?: TraceRow };
 
 function callsFor(events: TraceRow[]) {
   const calls = new Map<string, Call>();
@@ -32,18 +33,26 @@ function callsFor(events: TraceRow[]) {
     const call = calls.get(event.call);
     if (!call) continue;
     if (event.stage === "retrieved") call.result = event;
-    else if (["sent", "rejected", "not_sent", "send_failed", "cancelled"].includes(event.stage)) call.end = event;
+    else if (event.stage === "rejected") call.rejection = event;
+    else if (event.stage === "result_accepted") call.accepted = event;
+    else if (["sent", "not_sent", "send_failed", "cancelled"].includes(event.stage)) call.end = event;
   }
   return [...calls.values()].reverse();
 }
 
+function outcome(call: Call) {
+  const { result, rejection } = call;
+  const reason = rejection?.reason ?? result?.reason ?? result?.metrics?.status;
+  if (typeof reason === "string" && reasons[reason]) return reasons[reason];
+  return result ? (result.count ? "命中 " + result.count + " 条" : reasons.empty)
+    : rejection ? "未执行检索" : "等待结果";
+}
+
 function status(call: Call) {
-  const { result, end } = call;
-  const reason = end?.reason ?? result?.reason;
-  if (reason) return reasons[reason] ?? reason;
-  if (!end) return result ? "正在回传" : "正在检索";
-  if (end.stage === "sent") return result?.count ? "工具结果已回传" : "空结果已回传";
-  return end.stage === "send_failed" ? "回传失败" : "未回传";
+  if (call.accepted) return "服务端已接收";
+  if (!call.end) return call.result || call.rejection ? "正在回传" : "正在检索";
+  if (call.end.stage === "sent") return "工具结果已回传";
+  return call.end.stage === "send_failed" ? "回传失败" : "未回传";
 }
 
 function render(view: TraceView) {
@@ -59,19 +68,18 @@ function render(view: TraceView) {
   text("tool", tools[view.tool] ?? "等待连接");
   $("tool").classList.toggle("warn", ["tool_unavailable", "peer_error"].includes(view.tool));
   const issue = latest?.stage === "prepare_failed" || latest?.stage === "prepare_unavailable";
-  text("model", index ? indexLabels[index.state] ?? "等待状态" : issue ? "记忆服务不可用" : "正在预热");
+  text("model", index ? index.state === "ready" && !index.modelReady ? "模型未加载" :
+    index.scanning ? "扫描中" : indexLabels[index.state] ?? "等待状态" : issue ? "记忆服务不可用" : "正在预热");
   $("model").classList.toggle("warn", issue || index?.state === "unavailable");
   const bar = $("progress") as HTMLProgressElement;
   bar.max = index?.total || 1;
   bar.value = index?.indexed || 0;
-  text("coverage", index ? index.indexed.toLocaleString() + " / " + index.total.toLocaleString() : "—");
+  text("coverage", index ? index.indexed.toLocaleString() + " / " + index.total.toLocaleString() + " 条" : "—");
   $("coverage").title = index ? "预热 " + index.warmMs + " ms，跳过 " + index.skipped + " 条" : "";
-  const building = index?.state === "indexing" || index?.state === "ready";
-  text("disk", !building ? "" : index.persistent ? "已从磁盘恢复 " + fmt(index.restored ?? 0) :
-    index.persistent === false ? "磁盘不可用，仅本次有效" : "");
-  $("disk").classList.toggle("warn", building && index.persistent === false);
-  text("remaining", !building ? "" : index.state === "ready" ? "新建 " + fmt(index.indexed - (index.restored ?? 0)) :
-    "待处理 " + fmt(index.total - index.indexed - index.skipped));
+  text("disk", index ? "关键词可查 " + fmt(index.total) : "");
+  $("disk").title = index?.persistent === false ? "磁盘不可用，仅本次有效" : "已恢复 " + fmt(index?.restored);
+  $("disk").classList.toggle("warn", index?.persistent === false);
+  text("remaining", index ? "待建 " + fmt(index.pending) + " · 失败 " + fmt(index.failed) : "");
   text("heading", current ? "历史查询" : "本次查询");
   $("latest").hidden = !current;
   const start = active?.start, result = active?.result, metrics = result?.metrics;
@@ -79,19 +87,19 @@ function render(view: TraceView) {
   text("time", start ? "#" + start.seq + "　" + time(start.at) + "." + String(start.at % 1000).padStart(3, "0") : "");
   text("query", start ? start.query ?? "调用被拒绝" : finished ? "本次任务未调用记忆工具" : "等待模型调用记忆工具");
   text("keywords", fmt(metrics?.keywords));
-  text("vectors", fmt(metrics?.scored));
+  text("vectors", fmt(metrics?.dense));
   text("elapsed", fmt(metrics?.totalMs, "ms"));
-  text("hits", result ? result.reason ? "检索中止" : "命中 " + result.count + " 条" : active?.end ? "未执行检索" : active ? "等待结果" : "尚未检索");
-  const sent = active?.end?.stage === "sent" && !result?.reason;
+  text("hits", active ? outcome(active) : "尚未检索");
+  const sent = !!active?.accepted || active?.end?.stage === "sent";
   text("delivery", active ? status(active) : view.tool === "tool_unavailable" ? "服务端未注册工具" : input ? "暂无调用" : "等待输入");
   $("delivery").classList.toggle("warn", !!active && !sent && !!active.end);
   text("notice", sent && result?.count ? "模型是否采用尚未确认" : "");
   const fallback = metrics?.fallback;
   const timing = [];
   if (fallback) timing.push((reasons[String(fallback)] ?? fallback) + "，仅关键词");
-  if (metrics?.dim === 384) timing.push("编码 " + fmt(metrics.queryMs, "ms"));
+  if (metrics?.dim === 512) timing.push("编码 " + fmt(metrics.queryMs, "ms"));
   if (metrics?.dbMs != null) timing.push("候选 " + fmt(metrics.dbMs, "ms"));
-  if (metrics?.rerankMs != null) timing.push("重排 " + fmt(metrics.rerankMs, "ms"));
+  if (metrics?.fusionMs != null) timing.push("融合 " + fmt(metrics.fusionMs, "ms"));
   if (active?.end) timing.push("工具总计 " + fmt(active.end.elapsedMs, "ms"));
   text("timing", timing.join(" · "));
   const refs = result?.references ?? [];
@@ -105,8 +113,7 @@ function render(view: TraceView) {
     row.className = "row";
     row.title = call.start.query ?? "";
     const value = document.createElement("span");
-    value.textContent = call.end?.stage === "sent" && !call.end.reason && !call.result?.reason
-      ? call.result?.count ? "命中 " + call.result.count + " 条 · 已回传" : "未命中" : status(call);
+    value.textContent = outcome(call) + " · " + status(call);
     row.append(time(call.start.at), value, fmt(call.result?.metrics?.totalMs, "ms"));
     row.onclick = () => { selected = call.start.seq; render(view); };
     return row;

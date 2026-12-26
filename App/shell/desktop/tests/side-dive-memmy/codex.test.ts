@@ -125,6 +125,13 @@ done
         const { session } = JSON.parse(String(init?.body));
         expect(session.tools.map((tool: { name: string }) => tool.name)).toEqual(
           realtimeMemory ? ["open_app", "recall_memory"] : ["open_app"]);
+        if (realtimeMemory) {
+          const args = session.tools[1].parameters;
+          expect(args.required).toEqual(["query"]);
+          expect(Object.keys(args.properties).sort()).toEqual(["mode", "progress", "query"]);
+          for (const field of Object.values(args.properties))
+            expect(field).toEqual({ type: "string", description: expect.any(String) });
+        }
         expect(session.context).toBe(realtimeMemory ? undefined : "legacy");
         expect(session).not.toHaveProperty("realtimeMemory");
         return Response.json({ transport: { type: "webrtc", sdp }, session: { id: "peer" } });

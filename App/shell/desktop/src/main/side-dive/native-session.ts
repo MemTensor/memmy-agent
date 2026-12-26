@@ -15,7 +15,7 @@ import { sameVideoDesktop } from "./desktop-picture.js";
 import { NativeCommands, oldestCaptureAgeMs } from "./native-commands.js";
 import { NativeContext, type NativeContextStream } from "./native-context.js";
 import { NativePeer } from "./native-peer.js";
-import { RealtimeMemory, recallQuery, type RealtimeMemoryPort } from "./realtime-memory.js";
+import { RecallHistory, RealtimeMemory, recallRequest, type RealtimeMemoryPort } from "./realtime-memory.js";
 import { NativeVoiceWork } from "./native-work.js";
 import { VoiceLink, type SpeechBreak } from "./voice-link.js";
 import { shortEndpointMs } from "./voice-buffer.js";
@@ -23,7 +23,7 @@ import { sideDiveDiagnostic, sideDiveErrorFields } from "./diagnostics.js";
 
 type Sample = ReturnType<typeof desktopVision>["sample"];
 type Peer = Pick<NativePeer, "offer" | "answer" | "image" | "audio" | "send" | "poll" | "close"> &
-  Partial<Pick<NativePeer, "history" | "pauseMedia">>;
+  Partial<Pick<NativePeer, "history" | "pauseMedia" | "transportStats">>;
 type Entry = NonNullable<ReturnType<NativeCommands["take"]>>;
 
 // DirectAudioDevice allows 9,600 pending frames at 48 kHz. Express the
@@ -113,6 +113,18 @@ class NativeChannel {
   private openApp = false;
   private readonly recall?: RealtimeMemory;
   private recallEnabled = false;
+  private lastPoll = 0;
+  private stalledSince = 0;
+  private stallStage = 0;
+  private inputRevision?: number;
+  private topology?: number;
+  private lastControl = 0;
+  private readonly pendingWrites = new Map<symbol, number>();
+  private lastStats?: { audioPackets?: number; videoFrames?: number };
+  private closeReason?: string;
+  private maxPollGap = 0;
+  private maxPollMs = 0;
+  private lastTransport = 0;
   private disconnected = false;
   private admitted = false;
   private continuing = false;
@@ -146,6 +158,9 @@ class NativeChannel {
     private context: NativeContext,
     private voice?: {
       work: NativeVoiceWork;
+      history: RecallHistory;
+      recovery: { attempted: boolean };
+      halt(): void;
       canContinue(offered: boolean): boolean;
       readMemory?: Request["readMemory"];
       current(): boolean;
@@ -157,13 +172,14 @@ class NativeChannel {
     memory?: RealtimeMemoryPort,
   ) {
     this.peer = make();
-    if (memory && connection.negotiate) this.recall = new RealtimeMemory(memory, this.life.signal);
+    if (memory && connection.negotiate) this.recall = new RealtimeMemory(memory, this.life.signal, voice?.history);
   }
   private check() {
     if (this.failure) throw this.failure;
     if (this.life.signal.aborted || !this.connection.current() || this.voice?.current() === false)
       throw new ModelError("connection");
   }
+  get closeReasonForRecovery() { return this.closeReason; }
   get connected() { return this.ready && !this.life.signal.aborted; }
   get speechActive() { return this.onset.active || this.onset.rising; }
   get speechQuietMs() { return this.onset.quiet; }
@@ -193,7 +209,10 @@ class NativeChannel {
   }
   close(error?: unknown) {
     if (this.life.signal.aborted) return;
-    this.recall?.trace(error ? "peer_error" : "peer_closed");
+    this.recall?.trace(error ? "peer_error" : "peer_closed", {
+      reason: this.closeReason ?? (error instanceof ModelError ? error.reason : error ? "failure" : "closed"),
+      metrics: { ...this.recallState(), pendingWrites: this.pendingWrites.size, disconnected: Number(this.disconnected) },
+    });
     // Pending computer actions say nothing about lost speech. The new
     // peer restores the committed conversation and can ask for context
     // itself. Prompt locally only when microphone audio was cut off.
@@ -207,7 +226,7 @@ class NativeChannel {
       });
     }
     if (this.voice && !this.settingUp && error) {
-      const eligible = this.stream && (this.admitted || this.continuing) && !interrupted &&
+      const eligible = !this.pendingWrites.size && this.stream && (this.admitted || this.continuing) && !interrupted &&
         !this.paused && !this.takeover && !this.pendingText && !this.draining &&
         this.voice.canContinue(!!this.offered && this.offered !== this.confirmedUnsent);
       this.voice.work.suspend(eligible ? this.last : undefined);
@@ -298,6 +317,12 @@ class NativeChannel {
         if (!this.ready) await delay(25);
       }
       this.settingUp = false;
+      if (this.voice && this.recall) {
+        this.progress(false);
+        const monitor = setInterval(() => this.checkStall(), 250);
+        monitor.unref();
+        this.life.signal.addEventListener("abort", () => clearInterval(monitor), { once: true });
+      }
       if (request) await this.append(request, this.life.signal);
       sideDiveDiagnostic("native.connected", { audio: !!this.voice }, request?.submissionID);
       void this.pump().catch((e) => this.close(e));
@@ -311,7 +336,7 @@ class NativeChannel {
   async append(request: Request, signal: AbortSignal) {
     this.check();
     if (!this.ready || this.paused || this.pendingText) throw new ModelError("connection");
-    this.recall?.reset();
+    this.recall?.typed(request.submissionID);
     this.recall?.trace("typing");
     this.active = true;
     this.betweenTurns = false;
@@ -385,10 +410,13 @@ class NativeChannel {
     const speaking = this.onset.active;
     this.onset.sample(pcm, false);
     if (!speaking && this.onset.active) {
-      this.recall?.reset();
       this.recall?.trace("voice");
     }
     if (this.onset.quiet >= shortEndpointMs) {
+      // This is a local silence estimate. It does not end the server's task.
+      if (this.onset.active) this.recall?.trace("voice_quiet", {
+        diskOnly: true, metrics: { quietMs: this.onset.quiet },
+      });
       this.onset.reset();
       if (this.takeover) this.takeover = "quiet";
     }
@@ -408,8 +436,38 @@ class NativeChannel {
     }).catch((e) => this.close(e));
   }
   private async read() {
-    const { failed, disconnected, grid, queuedMs, messages } = await this.peer.poll();
+    const poll = performance.now();
+    const { failed, failure, disconnected, grid, queuedMs, bufferedAmount, messages } = await this.peer.poll();
+    const received = performance.now();
+    if (this.recall) {
+      this.maxPollGap = Math.max(this.maxPollGap, this.lastPoll ? poll - this.lastPoll : 0);
+      this.lastPoll = poll;
+      this.maxPollMs = Math.max(this.maxPollMs, received - poll);
+      if (messages.length || received - this.lastTransport > 2000) {
+        this.recall.trace("transport", { diskOnly: true, metrics: {
+          queuedMs: queuedMs ?? 0, packets: messages.length, bufferedAmount: bufferedAmount ?? 0,
+          disconnected: Number(!!disconnected),
+          maxPollGapMs: Math.round(this.maxPollGap), maxPollMs: Math.round(this.maxPollMs),
+        } });
+        this.maxPollGap = this.maxPollMs = 0;
+      }
+      if (this.ready && this.peer.transportStats && received - this.lastTransport > 2000) {
+        this.lastTransport = received;
+        void this.peer.transportStats().then(stats => {
+          if (this.life.signal.aborted) return;
+          const previous = this.lastStats;
+          const metrics: Record<string, number> = {};
+          for (const key of ["audioPackets", "videoFrames", "videoPackets", "audioLoss", "videoLoss", "rttMs"] as const)
+            if (stats[key] != null) metrics[key] = stats[key];
+          for (const key of ["audioPackets", "videoFrames"] as const)
+            if (stats[key] != null && previous?.[key] != null) metrics[key + "Delta"] = stats[key] - previous[key];
+          this.lastStats = stats;
+          this.recall?.trace("network", { diskOnly: true, metrics });
+        }).catch(() => {});
+      }
+    }
     this.check();
+    if (messages.length) this.lastControl = performance.now();
     this.disconnected = !!disconnected;
     // A final error and dc.onclose can arrive in one poll. Honor the
     // reason first, without dispatching any work from the rejected peer.
@@ -450,9 +508,18 @@ class NativeChannel {
               sideDiveDiagnostic("native.task_resumed", { revision: this.stream.offer.state_snapshot.revision });
             }
           }
+          if (this.stream && this.recall) {
+            const { history, state_snapshot } = this.stream.offer;
+            this.recall.restore(history.id, history.resume && this.continuing, state_snapshot.tasks);
+            if (this.voice?.recovery.attempted) {
+              this.recall.trace("recovery_connected", { diskOnly: true, reason: this.continuing ? "confirmed" : "unconfirmed" });
+              if (!this.continuing) return this.voice.halt();
+            }
+          }
           this.openApp = Array.isArray(packet.session.tools) && packet.session.tools.includes("open_app");
           this.recallEnabled = !!this.recall && Array.isArray(packet.session.tools) && packet.session.tools.includes("recall_memory");
-          this.recall?.trace(this.recallEnabled ? "registered" : "tool_unavailable");
+          this.recall?.trace(this.recallEnabled ? "registered" : "tool_unavailable",
+            { metrics: { resumed: Number(!!this.stream?.offer.history.resume), continuing: Number(this.continuing) } });
           sideDiveDiagnostic("native.capabilities", { openApp: this.openApp, recall: this.recallEnabled });
           this.ready = true;
           break;
@@ -462,7 +529,27 @@ class NativeChannel {
         case "memory.attachment.request":
           if (this.ready || (!failed && !rejection)) {
             const changes = this.stream?.receive(packet);
-            if (changes && this.voice) this.voice.work.update(changes, this.admitted);
+            if (changes && this.voice) {
+              const before = this.voice.work.taskKey;
+              this.voice.work.update(changes, this.admitted);
+              if (this.recall && before !== this.voice.work.taskKey) this.progress(!this.voice.work.pending);
+            }
+            if (changes && this.recall) {
+              for (const id of changes.removed) {
+                this.recall.task("task_removed", id);
+                this.recall.trace("task_removed", { diskOnly: true, metrics: { taskId: id } });
+              }
+              for (const task of changes.tasks) {
+                const stage = task.state === "done" ? "task_done" : task.hidden ? "task_hidden" :
+                  task.state === "active" ? "task_active" : task.state === "queued" ? "task_queued" : "task_inactive";
+                this.recall.task(stage, Number(task.id), typeof task.title === "string" ? task.title : undefined, task.submission_id);
+                this.recall.trace(stage, {
+                  diskOnly: true, reason: task.source === "spoken_summary" ? "spoken_summary" :
+                    task.source === "typed" ? "typed" : "other",
+                  metrics: { taskId: Number(task.id), hasTitle: Number(!!task.title), hasRequest: Number(!!task.request) },
+                });
+              }
+            }
           }
           break;
         case "computer.commands":
@@ -478,6 +565,8 @@ class NativeChannel {
     }
     if (rejection) throw rejection;
     if (failed) {
+      if (failure && /^(?:control_(closed|error|overflow)|rtc_(closed|failed|disconnected))$/.test(failure))
+        this.closeReason = failure;
       sideDiveDiagnostic("native.peer_failed", { disconnected: this.disconnected, starting: this.settingUp });
       throw new ModelError("connection");
     }
@@ -487,6 +576,7 @@ class NativeChannel {
         case "computer.input.nack":
           throw new ModelError("connection");
         case "input.accepted":
+          this.recall?.accepted(packet.client_event_id);
           if (this.pendingText && packet.client_event_id === this.pendingText) {
             this.recall?.trace("input_accepted");
             this.admitted = true;
@@ -499,23 +589,44 @@ class NativeChannel {
             const reason = this.commands!.reserveTool(packet.call_id,
               this.inputAllowed && !this.betweenTurns && !this.pendingText && !this.paused);
             if (reason === "duplicate") { this.recall.trace("duplicate", { call: packet.call_id }); break; }
-            const query = recallQuery(packet.arguments);
-            if (reason || !query) {
-              this.recall.trace("rejected", { call: packet.call_id, reason: reason ?? "invalid_arguments" });
-              await this.toolResult(packet.call_id, false, reason ?? "invalid_arguments");
+            const request = recallRequest(packet.arguments);
+            if (reason || !request) {
+              this.recall.trace("rejected", { call: packet.call_id, reason: reason ?? "invalid_arguments",
+                metrics: this.recallState() });
+              const gate = this.paused ? "paused" : this.pendingText ? "typing" : this.takeover ? "takeover" :
+                this.betweenTurns && this.admitted ? "task_ended" : "before_input";
+              const event_id = randomUUID();
+              this.recall.trackResult(event_id, packet.call_id, this.recall.currentTurn);
+              await this.sendResult("rejected", {
+                type: "tool.result.submit", event_id, call_id: packet.call_id, status: "failed",
+                output: JSON.stringify({ reason: reason ?? "invalid_arguments", retryable: false,
+                  ...(reason === "before_input" && { gate }),
+                  nextAction: "This call is closed. Do not retry. Wait for a new valid user request." }),
+              }).catch(error => {
+                this.recall?.trace("send_failed", { call: packet.call_id });
+                throw error;
+              });
+              this.recall.trace("sent", { call: packet.call_id, metrics: { status: "unavailable" } });
               break;
             }
             // Leave the media pump free to observe corrections and disconnects.
-            void this.recall.lookup(query, async historicalReference => {
+            this.progress(false);
+            const recall = this.recall, turn = recall.currentTurn;
+            void recall.lookup(request.query, async receipt => {
               if (!this.connected || !this.connection.current() || this.voice?.current() === false) return false as const;
-              await this.peer.send({
-                type: "tool.result.submit", event_id: randomUUID(), call_id: packet.call_id,
-                status: "succeeded", output: JSON.stringify({ historicalReference }),
+              const event_id = randomUUID();
+              recall.trackResult(event_id, packet.call_id, turn);
+              await this.sendResult("recall", {
+                type: "tool.result.submit", event_id, call_id: packet.call_id,
+                status: receipt.status === "unavailable" ? "failed" : "succeeded", output: JSON.stringify(receipt),
               });
-            }, packet.call_id).catch(error => this.close(error));
+            }, packet.call_id, request).catch(error => this.close(error));
             break;
           }
           const reason = this.commands!.acceptTool(packet, this.last, this.inputAllowed, this.openApp);
+          if (packet.name === "open_app") this.recall?.trace("open_app_requested", {
+            diskOnly: true, call: packet.call_id, reason: reason ?? "queued",
+          });
           if (reason) {
             if (reason !== "duplicate") await this.toolResult(packet.call_id, false, reason);
             sideDiveDiagnostic("native.tool_declined", { reason });
@@ -535,6 +646,10 @@ class NativeChannel {
             break;
           }
           this.recall?.trace("first_action");
+          if (this.recall && Array.isArray(packet.updates)) this.recall.trace("command_received", {
+            diskOnly: true, metrics: { batch: packet.batch_seq, queuedMs: queuedMs ?? 0,
+              captureAgeMs: oldestCaptureAgeMs(packet.updates) ?? 0, dispatchDelayMs: Math.round(performance.now() - received) },
+          });
           let declined: ReturnType<NativeCommands["accept"]>, finished: string | undefined;
           try {
             const finishTask = this.voice && !this.offered ? (id: string) => { finished = id; } : undefined;
@@ -555,11 +670,11 @@ class NativeChannel {
             // The service can finish one task after it already received
             // speech for the next. A task boundary is not microphone revocation.
             await this.results([finished], true);
-            this.recall?.trace("task_finished");
             if (!this.onset.active && !this.onset.rising) {
               this.betweenTurns = true;
-              this.recall?.reset();
+              this.recall?.finish();
             }
+            this.recall?.trace("task_finished", { metrics: this.recallState() });
             // A typed submission can share the listening peer. Its only
             // response may be a stop, without a command to wake next().
             if (this.active && !this.notifying) this.received++;
@@ -639,7 +754,7 @@ class NativeChannel {
     return this.current(command) && !this.commands!.tooOld(this.offered!);
   }
   private async results(ids: string[], sent: boolean, invalid?: string, canvas?: CanvasResult) {
-    await this.peer.send({
+    await this.sendResult("command", {
       type: "computer.command.results",
       event_id: randomUUID(),
       held_modifiers: [],
@@ -662,7 +777,7 @@ class NativeChannel {
       imageRect: tile.imageRect, primary: tile.bounds[0] === 0 && tile.bounds[1] === 0,
     } }) } : { reason, ...(reason === "application_not_frontmost" &&
       { foreground: false, launchMayHaveOccurred: true }) };
-    await this.peer.send({
+    await this.sendResult("application", {
       type: "tool.result.submit", event_id: randomUUID(), call_id,
       status: sent ? "succeeded" : "failed",
       output: JSON.stringify(output),
@@ -686,6 +801,7 @@ class NativeChannel {
   }
   private revokeInput() {
     this.recall?.reset();
+    this.recall?.feedback("takeover");
     this.continuing = false;
     this.voice?.work.clear();
     this.admitted = false;
@@ -712,6 +828,11 @@ class NativeChannel {
     const entry = this.offered;
     if (!entry || entry.command !== command) throw new ModelError("format");
     this.check();
+    if (command.op !== "move" && command.op !== "wait") {
+      this.recall?.trace(sent ? "action_dispatched" : "action_declined", {
+        diskOnly: true, reason: command.op, call: entry.toolCallID,
+      });
+    }
     // A provider withdrawal between planning and dispatch is terminal.
     // The provider already cancelled the IDs, so do not invent a result.
     const stale = !sent && (reason === "stale_observation" ||
@@ -743,6 +864,7 @@ class NativeChannel {
     const recoverable = discarded !== undefined;
     this.check();
     const count = await this.respond([entry, ...(discarded ?? [])], sent, reason, foregroundDisplayID, canvas);
+    if (sent && command.op !== "wait" && command.op !== "move") this.progress(true);
     sideDiveDiagnostic("native.receipt", { count, command: command.op, sent, recoverable, takeover,
       ...(!sent && { discarded: discarded?.length, revision: this.last?.layout.revision }) });
     if (!recoverable) return false;
@@ -819,6 +941,8 @@ class NativeChannel {
         }
         const entry = this.commands!.take(current, now)!;
         this.offered = entry;
+        this.recall?.trace("command_offered", { diskOnly: true, reason: entry.command.op });
+        this.recall?.feedback("command_offered", { reason: entry.command.op });
         yield { displayCommand: entry.command, nativeView: current };
         return;
       }
@@ -836,8 +960,97 @@ class NativeChannel {
       await delay(30, undefined, { signal });
     }
   }
+  // Independent of read(), pump() and the pending command promise. Transport
+  // health, VAD and duplicate task summaries do not advance this clock.
+  private progress(completed: boolean) {
+    if (!this.recall || !this.voice) return;
+    if (this.stallStage) this.recall.trace("stall_cleared", { diskOnly: true,
+      elapsedMs: Math.round(performance.now() - this.stalledSince) });
+    if (completed) this.voice.recovery.attempted = false;
+    this.stalledSince = performance.now();
+    this.stallStage = 0;
+    this.inputRevision = this.last?.boundary?.inputRevision;
+    this.topology = this.last && (this.last.layout.topology ?? this.last.layout.generation);
+  }
+
+  private checkStall() {
+    const { voice, recall, last } = this;
+    if (!voice || !recall || !last || !this.connected || !voice.current() || !this.connection.current()) return;
+    const writing = this.pendingWrites.size > 0;
+    const eligible = !this.paused && !this.takeover && !this.pendingText && !this.draining;
+    if (!writing && (!eligible || !voice.work.pending || !this.inputAllowed || this.betweenTurns ||
+        this.offered || !voice.canContinue(false))) {
+      this.stalledSince = 0;
+      this.stallStage = 0;
+      return;
+    }
+    if (!this.stalledSince) this.progress(false);
+    const now = performance.now();
+    const start = writing ? Math.min(...this.pendingWrites.values()) : this.stalledSince;
+    const elapsedMs = Math.round(now - start);
+    const stage = elapsedMs >= 15000 ? 3 : elapsedMs >= 10000 ? 2 : elapsedMs >= 6000 ? 1 : 0;
+    if (!stage || stage <= this.stallStage) return;
+    const metrics = { ...this.recallState(), pendingWrites: this.pendingWrites.size, disconnected: Number(this.disconnected),
+      controlGapMs: Math.round(now - this.lastControl), pollGapMs: Math.round(now - this.lastPoll),
+      pendingAudioBytes: this.pendingAudioBytes, attempted: Number(voice.recovery.attempted) };
+    const report = (name: string, reason: string) => recall.trace(name, { reason, diskOnly: true, elapsedMs, metrics });
+    if (stage < 3) {
+      this.stallStage = stage;
+      return report(stage === 1 ? "stall_suspected" : "stall_checked", writing ? "sending" : "silent");
+    }
+    if (this.speechActive || !eligible) return;
+    this.stallStage = stage;
+    const edge = last.boundary;
+    const unchanged = this.inputRevision != null && edge?.inputRevision === this.inputRevision &&
+      edge.keysDown === false && edge.buttonsDown === false && this.topology === (last.layout.topology ?? last.layout.generation);
+    const unsafe = writing ? "receipt_unknown" : voice.recovery.attempted ? "already_attempted" :
+      !unchanged ? "boundary_changed" : !voice.work.single ? "ambiguous_task" :
+        !this.stream || this.offered || !voice.canContinue(false) ? "not_authorized" : undefined;
+    if (unsafe) {
+      report("recovery_stopped", unsafe);
+      this.closeReason = unsafe;
+      return voice.halt();
+    }
+    report("recovery_started", "silent");
+    this.closeReason = "watchdog";
+    voice.recovery.attempted = true;
+    this.close(new ModelError("connection"));
+  }
+
+  private async sendResult(kind: string, packet: object) {
+    if (!this.recall) return this.peer.send(packet);
+    const started = performance.now();
+    const key = Symbol();
+    this.pendingWrites.set(key, started);
+    this.recall.trace("receipt_started", { diskOnly: true, reason: kind });
+    const signal = this.voice ? this.life.signal : AbortSignal.any([this.life.signal, AbortSignal.timeout(15_000)]);
+    let cancel!: () => void;
+    const closed = new Promise<never>((_, reject) => {
+      cancel = () => reject(new ModelError("connection"));
+      signal.addEventListener("abort", cancel, { once: true });
+    });
+    try {
+      this.check();
+      await Promise.race([this.peer.send(packet), closed]);
+      this.recall.trace("receipt_sent", { diskOnly: true, reason: kind, elapsedMs: Math.round(performance.now() - started) });
+    } catch (error) {
+      this.recall.trace("receipt_failed", { diskOnly: true, reason: kind, elapsedMs: Math.round(performance.now() - started) });
+      throw error;
+    } finally {
+      this.pendingWrites.delete(key);
+      signal.removeEventListener("abort", cancel);
+    }
+  }
+
   private get inputAllowed() {
     return this.admitted || (this.continuing && !!this.voice?.work.pending);
+  }
+  private recallState() {
+    return {
+      admitted: Number(this.admitted), betweenTurns: Number(this.betweenTurns), pendingText: Number(!!this.pendingText),
+      paused: Number(this.paused), continuing: Number(this.continuing), pendingTask: Number(!!this.voice?.work.pending),
+      speaking: Number(this.speechActive),
+    };
   }
   private recoverTransport() {
     if (this.stream && this.voice?.work.pending && !this.speechActive)
@@ -897,6 +1110,8 @@ export class NativeSession {
     if (this.connection.negotiate) this.memory?.preload();
     const listening = (): boolean => this.stopListening === discard && !signal.aborted &&
       current(this.microphone?.pausedForDraft) && this.connection.current();
+    const history = new RecallHistory();
+    const recovery = { attempted: false };
     const work = new NativeVoiceWork(title => runner.setNativeWork?.(title));
     const discard = () => {
       if (this.stopListening !== discard) return;
@@ -905,6 +1120,7 @@ export class NativeSession {
       link.close();
       this.microphone = undefined;
       work.clear();
+      history.clear();
     };
     const fail = (reason?: DuplexFailure) => {
       if (!listening()) return;
@@ -924,18 +1140,22 @@ export class NativeSession {
           get speechQuietMs() { return channel?.speechQuietMs; },
           open: async () => {
             const view = await freshPicture(this.sample, listening).catch(error => {
-              if (!(error instanceof CaptureUnavailable)) throw error;
+              if (!(error instanceof CaptureUnavailable)) {
+                if (recovery.attempted) { fail("recoveryStopped"); return undefined; }
+                throw error;
+              }
               fail("desktopUnavailable");
               return undefined;
             });
             if (!view || !listening()) return;
             channel = this.microphone = new NativeChannel(this.connection, this.sample, this.make, this.context, {
-              work, canContinue: offered => runner.canContinueNativeWork?.(offered) === true,
+              work, history, recovery, halt: () => fail("recoveryStopped"), canContinue: offered => runner.canContinueNativeWork?.(offered) === true,
               readMemory: this.memory?.readyPreferences,
               current: listening, writable,
               failed: (error, interrupted) => {
                 if (!listening() || this.microphone !== channel) return;
                 if (error instanceof CaptureUnavailable) return fail("desktopUnavailable");
+                if (recovery.attempted && channel?.closeReasonForRecovery !== "watchdog") return fail("recoveryStopped");
                 lost(error instanceof ModelError ? error : new ModelError("connection"), interrupted);
               },
               renew: () => queueMicrotask(() => {
@@ -945,7 +1165,11 @@ export class NativeSession {
               }),
               dispatch: life => runner.acceptNativeCommands(this, life),
             }, this.realtimeMemory);
-            await channel.start(view);
+            try { await channel.start(view); }
+            catch (error) {
+              if (recovery.attempted) return fail("recoveryStopped");
+              throw error;
+            }
           },
           push: chunk => channel?.audio(chunk),
           close: () => channel?.close(),

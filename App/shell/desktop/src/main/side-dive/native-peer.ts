@@ -58,28 +58,35 @@ async function browserPeer(width: number, height: number) {
   const messages: string[] = [];
   let bytes = 0,
     firstMessageAt: number | undefined,
+    failure: string | undefined,
     failed = false,
     frame: HTMLImageElement | undefined;
   dc.binaryType = "arraybuffer";
   dc.onmessage = ({ data }) => {
     const text = typeof data === "string" ? data : new TextDecoder().decode(data);
     if (messages.length >= 256 || (bytes += text.length) > 1048576) {
+      failure ??= "control_overflow";
       failed = true;
       return;
     }
     firstMessageAt ??= performance.now();
     messages.push(text);
   };
-  dc.onclose = dc.onerror = () => {
-    failed = true;
-  };
+  dc.onclose = () => { failure ??= "control_closed"; failed = true; };
+  dc.onerror = () => { failure ??= "control_error"; failed = true; };
   let interruption: ReturnType<typeof setTimeout> | undefined;
   pc.onconnectionstatechange = () => {
     clearTimeout(interruption);
-    if (["closed", "failed"].includes(pc.connectionState)) failed = true;
+    if (["closed", "failed"].includes(pc.connectionState)) {
+      failure ??= pc.connectionState === "closed" ? "rtc_closed" : "rtc_failed";
+      failed = true;
+    }
     if (pc.connectionState === "disconnected") {
       interruption = setTimeout(() => {
-        if (pc.connectionState === "disconnected") failed = true;
+        if (pc.connectionState === "disconnected") {
+          failure ??= "rtc_disconnected";
+          failed = true;
+        }
       }, 4000);
     }
   };
@@ -115,7 +122,7 @@ async function browserPeer(width: number, height: number) {
         bytes = 0;
         const queuedMs = firstMessageAt == null ? undefined : Math.round(performance.now() - firstMessageAt);
         firstMessageAt = undefined;
-        return { failed, grid, queuedMs, messages: messages.splice(0) };
+        return { failed, failure, grid, queuedMs, bufferedAmount: dc.bufferedAmount, messages: messages.splice(0) };
       },
       pauseMedia() {
         mediaEpoch++;
@@ -242,9 +249,11 @@ export class NativePeer {
   poll() {
     return this.call<{
       failed: boolean;
+      failure?: string;
       disconnected?: boolean;
       grid?: [number, number];
       queuedMs?: number;
+      bufferedAmount?: number;
       messages: string[];
     }>("poll");
   }
@@ -272,8 +281,11 @@ export class NativePeer {
       }
     } catch { /* A diagnostic read is optional, including during teardown. */ }
   }
+  transportStats() {
+    return this.call<SendStats>("stats");
+  }
   async stats() {
-    const stats = await this.call<SendStats>("stats");
+    const stats = await this.transportStats();
     return [stats.audioPackets, stats.videoPackets, stats.width, stats.height];
   }
   close() {

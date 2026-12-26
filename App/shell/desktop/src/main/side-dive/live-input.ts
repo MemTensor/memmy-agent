@@ -71,5 +71,5 @@ export function transcriptInput(): SpeechInput {
 
 // Only these categories may cross the microphone lease into the panel.
 // Never forward server error bodies, credentials or protocol text.
-export type DuplexFailure = "desktopUnavailable" | "limit" | "authorization" | "history";
+export type DuplexFailure = "recoveryStopped" | "desktopUnavailable" | "limit" | "authorization" | "history";
 export type ListeningFailure = "microphone" | "speech" | DuplexFailure;

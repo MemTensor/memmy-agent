@@ -19,13 +19,14 @@ export class MemoryDebug {
     this.trace = new MemoryTrace(this.directory, session);
     this.port = {
       get lifetime() { return source.lifetime; },
-      recall: (query, signal, report) => source.recall(query, signal, report),
+      recall: (query, signal, report, recheck) => source.recall(query, signal, report, recheck),
       trace: event => this.record(event),
     };
     this.record({ stage: "open" });
     let owner = source.lifetime;
     const invalidated = () => {
       this.record({ stage: "invalidated" });
+      this.port.feedback?.({ stage: "invalidated" });
       owner = source.lifetime;
       if (!owner.aborted) owner.addEventListener("abort", invalidated, { once: true, signal: this.life.signal });
     };
@@ -50,6 +51,7 @@ export class MemoryDebug {
   private record(event: RecallEvent) {
     if (this.life.signal.aborted) return;
     this.trace.record(event);
+    if (event.diskOnly) return;
     if (event.stage === "prepare_failed" || event.stage === "prepare_unavailable") this.trace.view.index = undefined;
     this.publish();
   }
@@ -61,6 +63,14 @@ export class MemoryDebug {
   }
 
   openFailed() { this.record({ stage: "panel_open_failed" }); }
+
+  visual(stage: string, reason: string, metrics: Record<string, number>) {
+    if (!this.life.signal.aborted) this.trace.visual(stage, reason, metrics);
+  }
+
+  overlay(source: "marks" | "reply" | "clarification") {
+    if (!this.life.signal.aborted) this.trace.overlay(source);
+  }
 
   show() {
     if (this.life.signal.aborted) return;
@@ -77,7 +87,8 @@ export class MemoryDebug {
         preload: join(import.meta.dirname, "../../preload/side-dive-memory.bundle.cjs"),
       },
     });
-    win.setContentProtection(true);
+    // Only the memory demo opens this window. Its desktop feed excludes our process.
+    win.setContentProtection(false);
     win.setAlwaysOnTop(true, "floating");
     win.setVisibleOnAllWorkspaces(true, { visibleOnFullScreen: true, skipTransformProcessType: true });
     win.webContents.setWindowOpenHandler(() => ({ action: "deny" }));

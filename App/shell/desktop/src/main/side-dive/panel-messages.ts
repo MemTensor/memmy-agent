@@ -49,6 +49,7 @@ export const messages = (en: boolean) =>
         noSignal: "Screen monitoring stopped. Open SideDive again.",
         microphone: "Can’t hear you. Check microphone access or type your request.",
         speech: "Voice input is unavailable. You can still type.",
+        recoveryStopped: "Task interrupted. Check the screen before continuing.",
         model: {
           size: "This request is too long. Shorten it and try again.",
           authorization: "Check your SideDive model access.",
@@ -108,6 +109,7 @@ export const messages = (en: boolean) =>
         noSignal: "屏幕监测已中断，请重新打开 SideDive",
         microphone: "无法使用麦克风，请检查麦克风权限或改用文字",
         speech: "语音暂时不可用，可以继续输入文字",
+        recoveryStopped: "任务已中断，请核对屏幕后再继续",
         model: {
           size: "这次请求太长，请精简后再试",
           authorization: "请检查 SideDive 的模型配置和访问权限",

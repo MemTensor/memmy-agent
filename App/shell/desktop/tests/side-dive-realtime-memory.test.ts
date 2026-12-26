@@ -20,15 +20,15 @@ describe("read-only SideDive recall", () => {
     release(["old"]);
     await pending;
     if (reason === "disconnect") expect(deliver).not.toHaveBeenCalled();
-    else expect(deliver).toHaveBeenCalledExactlyOnceWith(null);
+    else expect(deliver).toHaveBeenCalledExactlyOnceWith(expect.objectContaining({ historicalReference: null, retryable: false }));
   });
 
   it("returns empty on a timeout or error and lets the user ask again", async () => {
     const recall = vi.fn().mockImplementationOnce(() => new Promise(() => {}))
       .mockRejectedValueOnce(new Error("offline")).mockResolvedValueOnce(["new"]);
-    const deliver = vi.fn(async (_value: string | null) => {});
+    const deliver = vi.fn(async (_value: { historicalReference: string | null }) => {});
     const lookup = new RealtimeMemory({ lifetime: new AbortController().signal, recall }, new AbortController().signal);
     for (let i = 0; i < 3; ++i) await lookup.lookup("project", deliver);
-    expect(deliver.mock.calls).toEqual([[null], [null], ["new"]]);
+    expect(deliver.mock.calls.map(([v]) => v.historicalReference)).toEqual([null, null, "new"]);
   });
 });

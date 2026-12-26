@@ -47,15 +47,15 @@ footer{padding:10px 20px;border-top:1px solid var(--line);flex-shrink:0}
 <header><strong>SideDive 记忆调试</strong><small id="tool">等待连接</small></header>
 <main>
 <section class="index">
-  <div class="pair"><strong class="dot">本地 MiniLM</strong><span id="model">正在预热</span></div>
-  <div class="pair"><small>历史向量</small><progress id="progress" max="1" value="0"></progress><span id="coverage">准备中</span></div>
+  <div class="pair"><strong class="dot">本地 BGE · 512 维</strong><span id="model">正在预热</span></div>
+  <div class="pair"><small>向量已完成</small><progress id="progress" max="1" value="0"></progress><span id="coverage">准备中</span></div>
   <div class="pair" style="margin-top:6px"><small id="disk"></small><small id="remaining"></small></div>
 </section>
 <div class="pair"><strong id="heading">本次查询</strong><time id="time"></time></div>
 <div id="query">等待模型调用记忆工具</div>
 <section class="counts">
   <div><small>关键词候选</small><b id="keywords">—</b></div>
-  <div><small>向量评分</small><b id="vectors">—</b></div>
+  <div><small>向量候选</small><b id="vectors">—</b></div>
   <div><small>本地检索</small><b id="elapsed">—</b></div>
 </section>
 <div class="pair"><strong id="hits">尚未检索</strong><button id="reveal" disabled>查看本次原文  ›</button></div>
