@@ -311,11 +311,20 @@ it("writes evaluation messages locally and to the configured project without a d
     expect(nativeResult.projectMemory.submissions[0].project_id).toBe("evaluation-project");
     expect(submissions).toHaveLength(5);
 
+    const embedded = "data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAwMCAO+ip1sAAAAASUVORK5CYII=";
+    const picture = await post("turns/embedded/complete", {
+      ...turn, query: `Check ${embedded} here`, projectImages: ["data:image/jpeg;base64,/9j/AAAA"]
+    });
+    expect(picture.status).toBe(200);
+    expect(submissions[5]!.messages[0]!.content).toEqual([
+      { type: "text", text: "Check [image 1] here" }, { type: "image_url", image_url: { url: embedded } }
+    ]);
+
     overTokenLimit = true;
     const rejected = await post("turns/too-long/complete", turn);
     expect(rejected.status).toBe(413);
     expect((await rejected.json()).error).toMatchObject({ code: "invalid_argument", message: expect.stringContaining("40305") });
-    expect(submissions).toHaveLength(6);
+    expect(submissions).toHaveLength(7);
   } finally {
     await closeMemoryHttpServer(server);
     await gateway.close();
@@ -393,8 +402,10 @@ it("captures a Memmy turn, recalls it from Codex, and routes a native completion
   const state = createAppStateStore({ databasePath: join(root, "desktop.db") });
   const mock = createMockProjectGateway();
   const writes: unknown[] = [];
+  const searches: unknown[] = [];
   mock.addHook("preHandler", async request => {
     if (request.url === "/api/memmy/project-memory/add") writes.push(request.body);
+    if (request.url === "/api/memmy/project-memory/search") searches.push(request.body);
   });
   const gateway = await mock.listen({ host: "127.0.0.1", port: 0 });
   vi.stubEnv("MEMMY_PROJECT_MEMORY_GATEWAY_URL", gateway);
@@ -533,6 +544,24 @@ it("captures a Memmy turn, recalls it from Codex, and routes a native completion
       const completed = await post("turns/" + start.turnId + "/complete", { ...start, answer: "Recorded " + sessionId });
       expect(completed.projectMemory.submissions.map(s => s.project_id)).toEqual(boundProjects);
     }
+    const raw = image.split(",")[1]!;
+    const other = "data:image/webp;base64,UklGRh4AAABXRUJQVlA4TBEAAAAvAAAAAAfQ//73v/+BiOh/AAA=";
+    const embedded = { ...turn, turnId: "inline-image",
+      query: `<memmy_project_quote>data:image/jpeg;base64,/9j/AAAA</memmy_project_quote>比较${image}和${other}，再看${raw}` };
+    const cleanQuery = "比较[image 1]和[image 2]，再看[image 1]";
+    writes.length = 0;
+    searches.length = 0;
+    expect((await post("turns/start", embedded)).projectImagesEnabled).toBe(true);
+    expect(searches[0]).toMatchObject({ query: cleanQuery });
+    const completed = await post("turns/inline-image/complete", { ...embedded, answer, projectImages: [other, image] });
+    expect(service.storedTurnForProjectMemory(completed.rawTurnId).userText).toBe(cleanQuery);
+    expect(writes).toHaveLength(2);
+    for (const write of writes) expect(write).toMatchObject({ messages: expect.arrayContaining([
+      expect.objectContaining({ role: "user", content: [
+        { type: "text", text: cleanQuery }, { type: "image_url", image_url: { url: image } },
+        { type: "image_url", image_url: { url: other } }
+      ] })
+    ]) });
     const readOnly = { ...turn, turnId: "readonly" };
     await post("turns/start", readOnly);
     service.reloadConfig({ restartFailedProcessing: false });

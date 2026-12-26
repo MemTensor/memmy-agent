@@ -949,22 +949,24 @@ it("orders only trusted, dated project statements and keeps local positions and 
     .toEqual(["m", "memory-trace_log", "past", "recent"]);
 });
 
-it("tells the native agent when to rephrase a search without changing recall or relying on query wording", async () => {
+it("guides turn-start follow-ups only for retained project evidence, independent of query wording", async () => {
   const cloud = { project_mem: { decisions: [{ id: "d", project_id: "p", content: "Require approval." }] } };
-  const run = (agentTurn: boolean, query: string, indices: number[], budget = 3000) =>
-    mixProjectRecall(local, cloud, query, { agentTurn, budget, limit: 3,
+  const run = (mode: "turn_start" | "search", query: string, indices: number[], budget = 3000) =>
+    mixProjectRecall(local, cloud, query, { mode, budget, limit: 3,
       rank: async () => ({ indices, status: ["llm_filter:llm_filtered"] })
     });
   for (const query of ["导出流程", "What was agreed?", "Show original sources", "Update exports. Follow the latest policy."]) {
     for (const indices of [[0], [0, 1]]) {
-      const base = await run(false, query, indices);
-      const changed = await run(true, query, indices);
+      const base = await run("search", query, indices);
+      const changed = await run("turn_start", query, indices);
       const packet = changed.projectMemory!;
       expect(packet.followUp).toContain("MUST call `memmy_memory_search` once");
       expect(packet.followUp).toContain("current project rules");
       expect(packet.followUp).toContain("may have changed");
       expect(packet.followUp).toContain("missing, unclear or disputed");
       expect(packet.followUp).toContain("`tool_search`");
+      expect(packet.followUp).toContain('memmy-memory search "<query>" --limit 3');
+      expect(packet.followUp).toContain("memmy-memory get <id>");
       expect(packet.followUp).toContain("fresh query");
       expect(packet.followUp).toContain("Otherwise skip");
       expect(packet.followUp).toContain("memmy_memory_get(id)");
@@ -977,15 +979,22 @@ it("tells the native agent when to rephrase a search without changing recall or 
       expect(changed.jointRanking).toEqual(base.jointRanking);
       expect(base.projectMemory!.followUp).toBe(FOLLOW_UP_MEMORY_TOOLS);
       const budget = base.projectMemory!.tokenEstimate;
-      const tight = await run(true, query, indices, budget);
+      const tight = await run("turn_start", query, indices, budget);
       expect(tight.projectMemory!.blocks).toEqual(packet.blocks);
       expect(tight.projectMemory!.followUp).toContain("MUST call `memmy_memory_search` once");
+      expect(tight.projectMemory!.followUp).toContain('memmy-memory search "<query>" --limit 3');
       expect(tight.projectMemory!.tokenEstimate).toBeLessThanOrEqual(budget);
     }
   }
   for (const indices of [[], [1]]) {
-    expect(await run(true, "Fix exports", indices)).toEqual(await run(false, "Fix exports", indices));
+    expect(await run("turn_start", "Fix exports", indices)).toEqual(await run("search", "Fix exports", indices));
   }
+  // The ranker kept both items, but the local item consumes the entire budget.
+  const localOnly = await run("turn_start", "Fix exports", [1]);
+  const clipped = await run("turn_start", "Fix exports", [1, 0], localOnly.projectMemory!.tokenEstimate);
+  expect(clipped.projectInjections).toEqual([]);
+  expect(clipped.projectMemory?.selectedIds).toEqual([section.id]);
+  expect(clipped.projectMemory?.followUp).toBe(FOLLOW_UP_MEMORY_TOOLS);
 });
 
 it("distinguishes an implementation request from a request for a diagnostic artifact", async () => {

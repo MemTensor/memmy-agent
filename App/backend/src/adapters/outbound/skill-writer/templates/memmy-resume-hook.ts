@@ -24,6 +24,7 @@ import {
   loadRuntimeL3,
   notifyRuntimeBoundary,
   openRuntimeSession,
+  prepareTurnQuery,
   startRuntimeTurn
 } from "./memmy-workspace-bridge.mjs";
 
@@ -337,6 +338,7 @@ async function captureCodexSourceTurn(payload) {
   const parsed = await readCodexSourceTurn(transcriptPath, {
     turnId: expectedTurnId || undefined,
     conversationId: expectedConversationId || undefined,
+    projectImagesEnabled: pending?.projectImagesEnabled === true,
     stop: status === "succeeded"
   });
   if (!parsed.turn) {
@@ -434,7 +436,15 @@ function reportCaptureFailure(reason, error, payload = {}) {
 }
 
 async function startCapturedTurn(payload, prompt) {
-  const query = sanitizeCaptureText(prompt);
+  let query = sanitizeCaptureText(prompt);
+  if (MODE === "codex") {
+    // Keep bytes out of recall and the pending hook file. A non-text submit
+    // still needs a turn scope before Stop can read the actual attachments.
+    query = prepareTurnQuery(query).text;
+    if (!prompt && payload.prompt === "" && hookEventName(payload) === "userpromptsubmit" && platformTurnId(payload)) {
+      query = "[attachment]";
+    }
+  }
   if (!query) {
     return null;
   }
@@ -448,6 +458,7 @@ async function startCapturedTurn(payload, prompt) {
     createdAt: new Date().toISOString(),
     sessionId,
     turnId: normalizeText(turn && turn.turnId) || requestedTurnId,
+    projectImagesEnabled: turn?.projectImagesEnabled === true || undefined,
     episodeId: normalizeText(turn && turn.episodeId) || undefined,
     query,
     sourceMemoryIds: Array.isArray(turn && turn.sourceMemoryIds) ? turn.sourceMemoryIds : undefined,

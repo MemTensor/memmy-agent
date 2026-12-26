@@ -1,5 +1,7 @@
 # `memmy-memory search`
 
+Run this command in the project directory or any subdirectory. Memmy searches local memory and any projects bound to that path. Outside a binding, it searches local memory only. No session or turn ID is required. An existing session keeps its original workspace.
+
 Intent map:
 - retrieve relevant memories for a task -> `memmy-memory search <query>`;
 - search within a known session -> `memmy-memory search <query> --session-id <id>`;
@@ -33,7 +35,10 @@ memmy-memory search "<query>" --source <agent-source>
 Common flags:
 
 - `--query <text>`
+- `--workspace-path <path>`
 - `--session-id <id>`
+- `--turn-id <id>`
+- `--limit <positive integer>`
 - `--layers <L1,L2,L3,Skill>`
 - `--verbose`
 - `--source <agent-source>`

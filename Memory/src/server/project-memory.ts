@@ -1,11 +1,11 @@
 import { MemoryServiceError } from "../utils/error.js";
-import { projectUserContent } from "@memmy/agent-source-core/project-image";
+import { projectQueryContent } from "@memmy/agent-source-core/project-attachments";
 import { fileURLToPath } from "node:url";
 import { isAbsolute } from "node:path";
 import { z } from "zod";
 import { readRuntimeConfig, resolveDefaultRuntimeConfigPath } from "../model/token-usage.js";
 import { countSummaryTokens, truncateSummaryTextMiddle } from "../model/llm.js";
-import type { InjectedContext, JointRecallCandidate, JointRecallRanking, MemoryAddRequest, ProjectRecallReference, RecallHit, SessionOpenRequest, TurnStartRequest, TurnCompleteRequest, SourceTurnIdentity, RequestEnvelope } from "../types.js";
+import type { InjectedContext, JointRecallCandidate, JointRecallRanking, MemoryAddRequest, MemorySearchRequest, ProjectRecallReference, RecallHit, SessionOpenRequest, TurnStartRequest, TurnCompleteRequest, SourceTurnIdentity, RequestEnvelope } from "../types.js";
 import { createMemoryLogger } from "../logging/logger.js";
 import { FOLLOW_UP_MEMORY_TOOLS, RECALLED_HISTORICAL_EVIDENCE, parallelMemoryLaneLimit, type ProjectRecallPreparation } from "../service/retrieval/retrieval-service.js";
 
@@ -96,7 +96,7 @@ export class DesktopProjectMemory {
       ...this.session(request, request.sessionId), turn_id: turnId, submission_id: native?.turnId ?? turnId,
       ...(native ? { native_conversation_id: native.conversationId } : {}),
       messages: [
-        { role: "user", content: projectUserContent(request.query, request.projectImages), chat_time: native?.startedAt },
+        { role: "user", content: projectQueryContent(request.query, request.projectImages), chat_time: native?.startedAt },
         ...projectToolMessages(request.toolCalls, request.toolResults, native),
         { role: "assistant", content: request.answer, chat_time: native?.completedAt }
       ].filter(m => m.role === "tool" || "tool_calls" in m || Array.isArray(m.content) || m.content?.trim())
@@ -111,7 +111,7 @@ export class DesktopProjectMemory {
       cwd: workspacePath,
       memory_id: saved.id,
       chat_time: saved.createdAt,
-      content: sanitizeMemmyProtocolText(request.content)
+      content: projectQueryContent(sanitizeMemmyProtocolText(request.content))
     });
   }
 
@@ -137,6 +137,20 @@ export class DesktopProjectMemory {
       source: options.source, conversation_id: options.sessionId, turn_id: options.turnId, cwd: options.cwd,
       memory_id: memoryId, project_id: projectId
     }, true);
+  }
+
+  search(request: MemorySearchRequest, limit: number) {
+    if (request.sessionId && request.turnId) {
+      return this.call("search", {
+        ...this.session(request, request.sessionId), query: request.query, turn_id: request.turnId, limit
+      });
+    }
+    const cwd = string(request.workspacePath);
+    if (!isAbsolute(cwd) || cwd.includes("\0")) return undefined;
+    return this.call("search/workspace", {
+      source: string(request.source ?? request.namespace?.source).trim() || "memmy-agent",
+      conversation_id: request.sessionId, cwd, query: request.query, limit
+    });
   }
 
   searchTurn(request: TurnStartRequest, turnId: string, limit: number) {
@@ -171,21 +185,22 @@ export class EvaluationProjectMemoryWriter {
     this.credential = credential;
   }
 
-  captureTurn(turn: RawTurnRecord & { source: string }) {
+  captureTurn(turn: RawTurnRecord & { source: string }, images?: readonly string[]) {
     return this.submit(turn.source, turn.sessionId, turn.id, turn.createdAt, [
       { role: "user", content: turn.userText ?? "" },
       ...projectToolMessages(turn.toolCalls, turn.toolResults),
       { role: "assistant", content: turn.assistantText ?? "" }
-    ]);
+    ], images);
   }
 
-  async submit(source: string, sessionId: string, recordId: string, chatTime: string, input: ProjectWriteMessage[]) {
+  async submit(source: string, sessionId: string, recordId: string, chatTime: string, input: ProjectWriteMessage[], images?: readonly string[]) {
     const projectId = this.projectId;
     const conversationId = sessionId.startsWith(source + ":") ? sessionId : `${source}:${sessionId}`;
     const submissionId = stableHash(["evaluation", projectId, source, sessionId, recordId]);
     const messages = input.map((message, index) => ({
       ...message,
-      content: sanitizeMemmyProtocolText(message.content),
+      content: message.role === "user" ? projectQueryContent(sanitizeMemmyProtocolText(message.content), images)
+        : sanitizeMemmyProtocolText(message.content),
       id: stableHash(["evaluation", source, sessionId, recordId, index]),
       chat_time: chatTime
     })).filter(message => message.content || message.role === "tool" || message.tool_calls);
@@ -737,7 +752,7 @@ function additionalDecisions(
 type LocalRecall = { injectedContext: InjectedContext; hits: RecallHit[]; sourceMemoryIds: string[] };
 type MixOptions = {
   limit: number;
-  agentTurn?: boolean;
+  mode?: "turn_start" | "search";
   budget?: number;
   rank?: (descriptions: string[]) => Promise<{
     indices: number[]; status: string[];
@@ -803,21 +818,23 @@ async function rankEvidence(
 
 // The agent decides whether more evidence is needed. Never send it a
 // follow-up instruction inside the results of its own search.
+const cliSearch = '`memmy-memory search "<query>" --limit 3`';
 const projectFollowUp = [
   "## Follow-up memory tools",
   "",
   "If the user asks for current project rules, a rule may have changed, or a material project requirement is missing, unclear or disputed, " +
-    "you MUST call `memmy_memory_search` once before acting. If its schema is absent, load it first via `tool_search`. " +
-    "Write a fresh query naming the affected area and the specific uncertainty (limit 3). " +
-    "Otherwise skip the search. For details use `memmy_memory_get(id)` except for User Memory."
+    "you MUST call `memmy_memory_search` once before acting. Otherwise skip the search. " +
+    "Write a fresh query about the specific uncertainty (limit 3). Use `tool_search` if needed. " +
+    `If the tool is unavailable, run ${cliSearch} in the project directory instead. ` +
+    "For non-User-Memory details use `memmy_memory_get(id)` or `memmy-memory get <id>`."
 ].join("\n");
 
 // Fit the original footer allowance when the evidence fills the packet.
 const compactProjectFollowUp = [
   "## Follow-up memory tools",
   "",
-  "For latest, missing, unclear or conflicting project rules, you MUST call `memmy_memory_search` once with fresh topic-specific keywords (limit 3). " +
-    "Use `memmy_memory_get(id)` for non-User-Memory details."
+  "For latest, missing, unclear or conflicting project rules, you MUST call `memmy_memory_search` once with fresh keywords (limit 3). " +
+    `If unavailable, run ${cliSearch}.`
 ].join("\n");
 
 // This note describes the scope of the project records. Do not attribute
@@ -978,8 +995,11 @@ export async function mixProjectRecall(local: LocalRecall, cloud: Row, query: st
   const scoped = orderProjectDecisions(selected, blocks, query, allowPreview && !candidates.some(row => row.direct));
   const header = scoped && countSummaryTokens(join([scoped, ...blocks, FOLLOW_UP_MEMORY_TOOLS])) <= Math.min(3000, options.budget ?? 3000)
     ? scoped : blocks.length ? RECALLED_HISTORICAL_EVIDENCE : undefined;
+  const projectInjections = selected.flatMap((candidate, position) => candidate.projectReference
+    ? [{ reference: candidate.projectReference, position, content: blocks[position]! }] : []);
+  // All adapters share the same guidance, based only on evidence that survived the budget.
   let followUp = blocks.length ? FOLLOW_UP_MEMORY_TOOLS : undefined;
-  if (options.agentTurn && header && selected.some(candidate => candidate.projectReference)) {
+  if (options.mode === "turn_start" && header && projectInjections.length > 0) {
     followUp = countSummaryTokens(join([header, ...blocks, projectFollowUp])) <= Math.min(3000, options.budget ?? 3000)
       ? projectFollowUp : compactProjectFollowUp;
   }
@@ -988,8 +1008,7 @@ export async function mixProjectRecall(local: LocalRecall, cloud: Row, query: st
   return {
     hits, injectedContext: { markdown, sections: retained, tokenEstimate },
     sourceMemoryIds: localIds, degraded, rankingStatus: ranking.status, jointRanking,
-    projectInjections: selected.flatMap((candidate, position) => candidate.projectReference
-      ? [{ reference: candidate.projectReference, position, content: blocks[position]! }] : []),
+    projectInjections,
     projectMemory: { selectedIds: selected.map(c => c.key), blocks, header, followUp, tokenEstimate }
   };
 }

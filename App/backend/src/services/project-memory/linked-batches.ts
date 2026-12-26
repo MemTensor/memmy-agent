@@ -1,5 +1,5 @@
 import { createHash } from "node:crypto";
-import { projectQuestionText } from "@memmy/agent-source-core";
+import { prepareProjectQuery } from "@memmy/agent-source-core";
 import { projectUserContent } from "@memmy/agent-source-core/project-image";
 import type { Tiktoken } from "tiktoken";
 import type { LinkedMemoryTurn } from "./contracts.js";
@@ -67,8 +67,14 @@ function fragments(entry: Entry, size: Size, budget: number): Entry[] {
     const splitArgs = args.length > m.content.length;
     const value = splitArgs ? args : m.content;
     let mid = Math.floor(value.length / 2);
+    if (m.role === "user") {
+      // Never put the two halves of a numbered image reference in different Adds.
+      const start = value.lastIndexOf("[image ", mid);
+      const marker = start >= 0 && start < mid && /^\[image \d+\]/.exec(value.slice(start));
+      if (marker && start + marker[0].length > mid) mid = start || marker[0].length;
+    }
     if (mid && /[\uDC00-\uDFFF]/u.test(value[mid]!)) mid--;
-    if (!mid) throw new Error("Project memory message metadata exceeds the Add limit");
+    if (!mid || mid === value.length) throw new Error("Project memory message metadata exceeds the Add limit");
     if (call && splitArgs) {
       const slice = (v: string) => [{ ...call, function: { ...call.function, arguments: v } }];
       pending.push({ message: { ...m, content: "", tool_calls: slice(value.slice(mid)) } },
@@ -121,8 +127,8 @@ function toolBatches(entries: Entry[], size: Size, budget: number): Entry[][] {
 export function linkedBatches(envelope: Envelope, messages: Message[], images: string[] | undefined, count: (value: string) => number) {
   const entries = messages.map((message, index): Entry => {
     if (message.role !== "user") return { message };
-    const urls = index === 0 && images ? [...images] : [];
-    return { message: { ...message, content: projectQuestionText(message.content, urls) }, images: urls };
+    const query = prepareProjectQuery(message.content, index === 0 ? images : undefined);
+    return { message: { ...message, content: query.text }, images: query.images };
   });
   // MemOS parses image_url attachments separately from text. Include part
   // metadata and the request envelope, never tokenize the Base64 as prose.

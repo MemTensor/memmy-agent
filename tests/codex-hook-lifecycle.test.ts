@@ -102,7 +102,7 @@ function newProcess(home: string, payload: Record<string, unknown>): Promise<{ e
 describe.each([
   { name: "Memory", createTarget: memoryTarget, trust: memoryTrust },
   { name: "Backend", createTarget: backendTarget, trust: backendTrust }
-])("$name Codex installation lifecycle", ({ createTarget, trust }) => {
+])("$name Codex installation lifecycle", ({ name, createTarget, trust }) => {
   it("trusts a canonical hooks path returned for a linked CODEX_HOME", async () => {
     const f = fixture();
     const physical = join(f.rootDirectory, "physical"); mkdirSync(physical);
@@ -200,7 +200,8 @@ describe.each([
       res.setHeader("content-type", "application/json");
       if (req.url === "/api/v1/health") res.end(JSON.stringify({ features: {} }));
       else if (req.url === "/api/v1/sessions/open") res.end(JSON.stringify({ sessionId: "runtime-fixture" }));
-      else if (req.url === "/api/v1/turns/start") res.end(JSON.stringify({ turnId: "turn-1", episodeId: "episode-1" }));
+      else if (req.url === "/api/v1/turns/start") res.end(JSON.stringify({ turnId: "turn-1", episodeId: "episode-1", projectImagesEnabled: true }));
+      else if (req.url === "/api/v1/source-turns/codex-stop") res.end(JSON.stringify({ status: "queued" }));
       else res.end(JSON.stringify({ status: "stored", result: { rawTurnId: "raw-1" } }));
     });
     await new Promise<void>((resolve, reject) => {
@@ -214,10 +215,13 @@ describe.each([
       writeFileSync(join(f.rootDirectory, "hooks.json"), JSON.stringify({ hooks: unrelated }));
       const target = createTarget({ ...f, trustHooks: options => trust({ ...options, codexExecutable: process.execPath, appServerArguments: [fixtureProcess] }) });
       const transcript = join(f.rootDirectory, "transcript.jsonl");
+      const image = "data:image/png;base64,iVBORw0KGgo" + "a".repeat(1025);
       const records = [
         { type: "session_meta", payload: { id: "session-1", cwd: f.rootDirectory } },
         { type: "event_msg", payload: { type: "task_started", turn_id: "turn-1" } },
-        { type: "response_item", payload: { type: "message", role: "user", content: [{ text: "Fix parser" }] } },
+        { type: "response_item", payload: { type: "message", role: "user", content: [
+          { text: "Fix parser" }, { type: "input_image", image_url: image }
+        ] } },
         { type: "response_item", payload: { type: "message", role: "assistant", phase: "final_answer", content: [{ text: "Parser fixed" }] } },
         { type: "event_msg", payload: { type: "task_complete", turn_id: "turn-1" } }
       ];
@@ -228,13 +232,24 @@ describe.each([
       for (const event of events) {
         expect(await newProcess(f.rootDirectory, { ...payload, hook_event_name: event })).toEqual({ executed: 1 });
       }
-      const captures = requests.filter(request => request.path === "/api/v1/source-turns/complete");
+      const captures = requests.filter(request => ["/api/v1/source-turns/codex-stop", "/api/v1/source-turns/complete"].includes(request.path));
       expect(captures).toHaveLength(1);
-      expect(captures[0]!.body).toMatchObject({
-        adapterId: "memmy-codex-hook",
-        namespace: { source: "codex", userId: DEVICE_MEMORY_OWNER },
-      });
-      expect(JSON.stringify(captures[0]!.body)).toContain("Parser fixed");
+      if (name === "Memory") {
+        expect(captures[0]!.path).toBe("/api/v1/source-turns/codex-stop");
+        expect(captures[0]!.body).toEqual({
+          conversationId: "session-1", turnId: "turn-1", sessionId: "runtime-fixture",
+          transcriptPath: transcript, status: "succeeded", recallTurnId: "turn-1", projectImagesEnabled: true
+        });
+      } else {
+        expect(captures[0]!.path).toBe("/api/v1/source-turns/complete");
+        expect(captures[0]!.body).toMatchObject({
+          adapterId: "memmy-codex-hook",
+          namespace: { source: "codex", userId: DEVICE_MEMORY_OWNER },
+          query: "Fix parser\n[image 1]",
+          projectImages: [image],
+          answer: "Parser fixed",
+        });
+      }
       // Removal must still work when the executable is gone or its override is invalid.
       vi.stubEnv("MEMMY_CODEX_EXECUTABLE", join(f.rootDirectory, "removed-codex"));
       await target.uninstallPlugin!("codex");

@@ -268,6 +268,8 @@ describe("local session reader", () => {
       const url = "data:image/png;base64,iVBORw0KGgo" + "a".repeat(1025);
       const rows = codexRollout(conversationId, ["succeeded", "succeeded"]).trim().split("\n").map(row => JSON.parse(row));
       const user = rows[2].payload;
+      const embedded = "iVBORw0KGgo" + "b".repeat(1025);
+      user.content[0].text += ` 对比${embedded}和附件`;
       user.content.push({ type: "input_image", image_url: url },
         { type: "input_image", image_url: "data:image/png;base64,QUJD" },
         { type: "input_file", path: "/repo/spec.md", file_data: "file body" },
@@ -282,7 +284,8 @@ describe("local session reader", () => {
       expect(JSON.stringify(plain)).not.toContain(url);
       const linked = await reader.readMany({ ...input, projectMemory: true });
       const turns = linked.sessions[0]!.turns;
-      expect(turns[0]!.projectMemory?.images).toEqual([url, "data:image/jpeg;base64,/9j/AAAA"]);
+      expect(turns[0]!.projectMemory?.images).toEqual(["data:image/png;base64," + embedded, url, "data:image/jpeg;base64,/9j/AAAA"]);
+      expect(turns[0]!.projectMemory?.messages[0]?.content).toContain("对比[image 1]和附件");
       expect(turns[0]!.projectMemory?.messages[0]?.content).toContain("/repo/spec.md");
       expect(turns[1]!.projectMemory?.images).toBeUndefined();
       expect(JSON.stringify(linked)).not.toContain("file body");

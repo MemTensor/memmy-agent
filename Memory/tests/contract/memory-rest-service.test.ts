@@ -586,6 +586,79 @@ describe("MemoryService / REST contract", () => {
     db.close();
   });
 
+  it("ranks workspace search results without requiring a turn and keeps explicit turns scoped", async () => {
+    const { db, service } = createTestService();
+    const projectMemory = new DesktopProjectMemory();
+    const call = vi.spyOn(projectMemory, "call").mockImplementation(async path => path === "search/workspace"
+      ? { project_mem: { decisions: [{ id: "d", project_id: "A", content: "Require release review." }] } }
+      : {});
+    const rank = vi.spyOn(service, "rankProjectRecall").mockResolvedValue({ indices: [0], status: ["llm_filter:llm_filtered"] });
+    const server = createMemoryHttpServer({ auth: { localServiceToken: "workspace-test" }, service, projectMemory });
+    await withServerClosed(server, async () => {
+      await new Promise<void>(resolve => server.listen(0, "127.0.0.1", resolve));
+      const address = server.address();
+      if (!address || typeof address === "string") throw new Error("expected TCP address");
+      const client = new MemoryRestClient({ endpoint: `http://127.0.0.1:${address.port}`, token: "workspace-test" });
+      const request = { query: "Release review", workspacePath: join(tmpdir(), "parent", "child"), limit: 3 };
+      const result = await client.search(request) as { injectedContext: string };
+      expect(result.injectedContext).toContain("Require release review.");
+      expect(result.injectedContext).not.toContain("MUST call");
+      expect(rank).toHaveBeenCalledOnce();
+      expect(call).toHaveBeenCalledExactlyOnceWith("search/workspace", expect.objectContaining({
+        cwd: request.workspacePath, query: request.query, limit: 3, source: "memmy-agent"
+      }));
+      call.mockClear();
+      await client.search({ query: request.query });
+      await client.search({ ...request, workspacePath: "relative" });
+      expect(call).not.toHaveBeenCalled();
+      const { sessionId } = await client.openSession({ source: "codex", workspacePath: request.workspacePath }) as { sessionId: string };
+      call.mockClear();
+      await client.search({ ...request, workspacePath: tmpdir(), sessionId, turnId: "turn-1" });
+      expect(call).toHaveBeenCalledExactlyOnceWith("search", {
+        source: "codex", conversation_id: sessionId, turn_id: "turn-1", query: request.query, limit: 3
+      });
+    });
+    db.close();
+  });
+
+  it("returns the same project guidance to every turn adapter without requesting another search in search results", async () => {
+    const { db, service } = createTestService();
+    const projectMemory = new DesktopProjectMemory();
+    const evidence = { project_mem: { decisions: [
+      { id: "d", project_id: "p", content: "Require approval before release." }
+    ] } };
+    vi.spyOn(projectMemory, "call").mockImplementation(async path => path === "search" ? evidence : {});
+    vi.spyOn(service, "rankProjectRecall").mockResolvedValue({ indices: [0], status: ["llm_filter:llm_filtered"] });
+    const server = createMemoryHttpServer({ auth: { localServiceToken: "guidance-test" }, service, projectMemory });
+    await withServerClosed(server, async () => {
+      await new Promise<void>(resolve => server.listen(0, "127.0.0.1", resolve));
+      const address = server.address();
+      if (!address || typeof address === "string") throw new Error("expected TCP address");
+      const client = new MemoryRestClient({ endpoint: `http://127.0.0.1:${address.port}`, token: "guidance-test" });
+      const packets = new Set<string>();
+      for (const [source, adapterId] of [
+        ["memmy-agent", "memmy-agent"], ["codex", "memmy-codex-hook"],
+        ["claude_code", "memmy-claude_code-hook"], ["opencode", "memmy-opencode-plugin"]
+      ] as const) {
+        const { sessionId } = await client.openSession({ source, adapterId }) as { sessionId: string };
+        const request = { source, adapterId, sessionId, turnId: `turn-${source}`, query: "Prepare a release" };
+        const turn = await client.startTurn(request) as {
+          injectedContext: { markdown: string };
+          projectMemory: { header: string; blocks: string[]; followUp: string };
+        };
+        const { header, blocks, followUp } = turn.projectMemory;
+        expect(followUp, adapterId).toContain("MUST call `memmy_memory_search` once");
+        expect(turn.injectedContext.markdown).toBe([header, ...blocks, followUp].join("\n\n"));
+        packets.add(turn.injectedContext.markdown);
+        const search = await client.search({ ...request, query: "Release approvals" }) as { injectedContext: string };
+        expect(search.injectedContext).toContain("Require approval before release.");
+        expect(search.injectedContext).not.toContain("MUST call");
+      }
+      expect(packets.size).toBe(1);
+    });
+    db.close();
+  });
+
   it("checks project and local access without retrieving or ranking again", async () => {
     const { db, service } = createTestService();
     const projectMemory = new DesktopProjectMemory();

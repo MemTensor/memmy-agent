@@ -1,3 +1,5 @@
+import { renderTurnStartMemory, type TurnStartRecall } from "@memmy/local-api-contracts";
+
 export const MEMMY_MEMORY_CONTEXT_TAG = "memmy_memory_context";
 export const MEMMY_MEMORY_STATUS_TAG = "memmy_memory_status";
 export const CURRENT_USER_REQUEST_TAG = "current_user_request";
@@ -15,11 +17,7 @@ export type MemmyMemoryReplaySnapshot = { turnId: string; content: Record<string
 export type MemmyMemoryTurnContext = {
   turnId: string;
   requestOnlyContext?: string;
-  recall?: {
-    blocks: string[];
-    header?: string;
-    followUp?: string;
-  };
+  recall?: TurnStartRecall;
   snapshotKey?: string;
   history?: Map<string, string>;
   validateRecall?: () => Promise<void>;
@@ -107,15 +105,7 @@ export function withMemmyMemoryTurnContext(
 }
 
 export function renderMixedRecall(context: MemmyMemoryTurnContext): string {
-  const evidence = [...new Set((context.recall?.blocks ?? []).map(block => block.trim()).filter(Boolean))];
-  if (!evidence.length) return "";
-  const parts = evidence.map(body => body
-    .replace(/^([ \t]*)## Follow-up memory tools[ \t]*$/gim, "$1&#35;# Follow-up memory tools")
-    .replace(/<\/?(?:memmy_memory_context|memmy_runtime_context|memmy_internal_prompt|memmy_memory_ref|memmy_memory_status|current_user_request)(?=[\s/>])/gi,
-      tag => "&lt;" + tag.slice(1)));
-  if (context.recall?.header) parts.unshift(context.recall.header);
-  if (context.recall?.followUp) parts.push(context.recall.followUp);
-  return renderMemmyMemoryContext(parts.join("\n\n"), "turn_start", context.turnId);
+  return context.recall ? renderTurnStartMemory(context.recall, context.turnId) : "";
 }
 
 function appendContent(left: any, right: any): string | Record<string, any>[] {
@@ -132,6 +122,7 @@ export function turnIdAttribute(turnId?: string | null): string {
 export type MemmyMemoryContextSource = "turn_start" | "tool_search" | "tool_get" | string;
 
 export function renderMemmyMemoryContext(markdown: string, source: MemmyMemoryContextSource, turnId?: string | null): string {
+  if (source === "turn_start") return renderTurnStartMemory(markdown, turnId);
   const body = markdown.trim();
   if (!body) return "";
   return [

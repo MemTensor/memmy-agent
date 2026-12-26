@@ -539,6 +539,8 @@ export interface SubagentCompleteRequest extends RequestEnvelope {
 
 export interface MemorySearchRequest extends RequestEnvelope {
   query: string;
+  /** Absolute working directory for local CLI searches outside an active turn. */
+  workspacePath?: string;
   sessionId?: string;
   episodeId?: string;
   turnId?: string;

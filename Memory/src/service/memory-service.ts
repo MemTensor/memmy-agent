@@ -160,6 +160,7 @@ import type {
   TurnStartRequest
 } from "../types.js";
 import { MemoryServiceError } from "../utils/error.js";
+import { CodexStopQueue, type CodexDelivery } from "../agent-source/codex-stop-queue.js";
 import { newId,stableHash,stableStringify } from "../utils/id.js";
 import { isRecord,stringifyForMemory } from "../utils/json.js";
 import { memoryCaptureQaHash, normalizeMemoryCaptureSource } from "../utils/memory-capture-claim.js";
@@ -3263,6 +3264,10 @@ export class MemoryService {
       tables,
       serverTime: nowIso()
     };
+  }
+
+  createCodexStopQueue(delivery: CodexDelivery): CodexStopQueue {
+    return new CodexStopQueue(this.repos.db, delivery);
   }
 
   clearAllData(): { ok: true; cleared: Record<string, number>; clearedAt: string; serverTime: string } {

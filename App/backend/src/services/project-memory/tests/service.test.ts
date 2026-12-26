@@ -1,4 +1,4 @@
-import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { mkdirSync, mkdtempSync, readFileSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { DatabaseSync } from "node:sqlite";
@@ -65,6 +65,63 @@ it("forwards ordered user image parts, strips injected text and includes the ima
   content[0] = jpeg;
   expect((await post("add", body)).statusCode).toBe(409);
   expect(gateway).toHaveBeenCalledTimes(1);
+});
+
+it("sends the same extracted image for linked, live and imported queries without charging Base64 as text", async () => {
+  bind("A");
+  await post("search", query);
+  gateway.mockClear();
+  const raw = "iVBORw0KGgoa" + "aB3d9xQz".repeat(32_000);
+  const url = "data:image/png;base64," + raw;
+  const text = `前${raw}中${url}后`;
+  const messages = [{ role: "user" as const, content: text }, { role: "assistant" as const, content: "Done" }];
+  svc.setLinkedSessionAccess(async () => "linked");
+  await svc.queueLinkedTurns("A", "bearer-alice", origin, [{ id: "big-image", messages }], null);
+  await svc.retryPending();
+  const live = { ...add, messages };
+  expect((await post("add", live)).statusCode).toBe(200);
+  expect((await post("add", live)).statusCode).toBe(200);
+  const history = { ...origin, submission_id: "image-history", project_ids: ["A"], confirmed: true,
+    messages: messages.map((message, index) => ({ ...message, message_id: "m" + index, chat_time: "2026-11-01T00:00:00Z" })) };
+  expect((await post("import", history)).statusCode).toBe(200);
+  expect(gateway).toHaveBeenCalledTimes(3);
+  for (const call of gateway.mock.calls) {
+    expect(call[3].messages[0].content).toEqual([{ type: "text", text: "前[image 1]中[image 1]后" }, imagePart(url)]);
+    expect(call[3].messages[1].content).toBe("Done");
+  }
+});
+
+it("extracts only visible user images from multimodal text without duplicating explicit parts", async () => {
+  bind("A");
+  await post("search", query);
+  gateway.mockClear();
+  const hidden = "data:image/jpeg;base64,/9j/AAAA";
+  const content = [
+    { type: "text", text: `Look ${png.image_url.url} here <memmy_project_quote>${hidden}` },
+    { type: "text", text: `${hidden}</memmy_project_quote>Done` }, png
+  ];
+  const body = { ...add, messages: [{ role: "user", content }, { role: "assistant", content: hidden }] };
+  expect((await post("add", body)).statusCode).toBe(200);
+  expect(gateway.mock.lastCall![3].messages.map(m => m.content)).toEqual([
+    [{ type: "text", text: "Look [image 1] here" }, png, { type: "text", text: "Done" }], hidden
+  ]);
+});
+
+it("numbers images across text and image parts, starting over in each user message", async () => {
+  bind("A");
+  await post("search", query);
+  gateway.mockClear();
+  const jpeg = imagePart("data:image/jpeg;base64,/9j/AAAA");
+  const content = [
+    png, { type: "text", text: `Compare with ${jpeg.image_url.url}` },
+    { type: "text", text: `再检查${png.image_url.url}` }
+  ];
+  const body = { ...add, messages: [{ role: "user", content }, { role: "user", content: jpeg.image_url.url }] };
+  expect((await post("add", body)).statusCode).toBe(200);
+  expect(gateway.mock.lastCall![3].messages.map(m => m.content)).toEqual([
+    [png, { type: "text", text: "Compare with [image 2]" }, jpeg, { type: "text", text: "再检查[image 1]" }],
+    [{ type: "text", text: "[image 1]" }, jpeg]
+  ]);
 });
 
 it("accepts image-only manual project adds above the default Fastify body limit", async () => {
@@ -482,6 +539,69 @@ it("deletes one topic through the owner-only gateway endpoint", async () => {
   expect((await app.inject({ method: "DELETE", url: "/api/project-memory/topics/topic_1",
     headers: { "x-memmy-local-token": "local" } })).statusCode).toBe(400);
   expect((await app.inject({ method: "DELETE", url: "/api/project-memory/topics/topic_1?project_id=A" })).statusCode).toBe(401);
+});
+
+it("uses the same directory boundaries for standalone project search, add and get", async () => {
+  const root = mkdtempSync(join(tmpdir(), "memmy-cli-project-"));
+  try {
+    const parent = join(root, "parent");
+    const child = join(parent, "child", "nested");
+    const sibling = join(root, "parent-old");
+    mkdirSync(child, { recursive: true });
+    mkdirSync(sibling);
+    const outsideLink = join(parent, "outside");
+    symlinkSync(sibling, outsideLink, "junction");
+    bind("A", [parent]);
+    const item = { project_id: "A", memory_id: "d", kind: "decision", content: "Review before release" };
+    const cases = [[parent, true], [child, true], [sibling, false], [outsideLink, false]] as const;
+    for (const [i, [cwd, bound]] of cases.entries()) {
+      const request = { source: "codex", cwd };
+      gateway.mockClear();
+      const result = await post("search/workspace", { ...request, query: "release", limit: 3 });
+      expect(result.statusCode).toBe(200);
+      expect(result.json().project_mem.topics).toEqual(bound ? [{ project_id: "A", id: "A" }] : []);
+      if (bound) {
+        expect(gateway.mock.lastCall?.[3]).toEqual({
+          project_ids: ["A"], query: "release", limit: 3, conversation_id: expect.stringMatching(/^codex:/)
+        });
+        gateway.mockResolvedValueOnce(item);
+      }
+      const detail = await post("read/workspace", { ...request, memory_id: item.memory_id });
+      expect(detail.statusCode).toBe(bound ? 200 : 404);
+      const saved = await post("add", { ...request, memory_id: "note-" + i,
+        chat_time: "2026-12-01T00:00:00Z", content: "Review before release" });
+      expect(saved.json().submissions).toHaveLength(bound ? 1 : 0);
+      expect(gateway.mock.calls.map(call => call[2])).toEqual(bound ? ["search", "items/d?project_id=A", "add"] : []);
+      expect(JSON.stringify(gateway.mock.calls)).not.toContain(root);
+    }
+  } finally {
+    rmSync(root, { recursive: true, force: true });
+  }
+});
+
+it("rechecks bindings after workspace search and does not create a conversation or turn", async () => {
+  bind("A");
+  const input = { source: "claude_code", cwd: "/work/repo/src", query: "release" };
+  expect((await post("search/workspace", { ...input, cwd: "relative" })).statusCode).toBe(400);
+  expect((await post("search/workspace", { ...input, project_ids: ["other"] })).statusCode).toBe(400);
+  expect(gateway).not.toHaveBeenCalled();
+  gateway.mockImplementationOnce(async () => {
+    bind("A", []);
+    return projectMemory([{ project_id: "A", id: "private" }]);
+  });
+  expect((await post("search/workspace", input)).json().project_mem.topics).toEqual([]);
+  expect(gateway).toHaveBeenCalledTimes(1);
+  expect(db.prepare("SELECT count(*) AS n FROM project_memory_sessions").get()?.n).toBe(0);
+  expect(db.prepare("SELECT count(*) AS n FROM project_memory_turns").get()?.n).toBe(0);
+});
+
+it("keeps the opened workspace when an explicit session searches from another directory", async () => {
+  bind("A");
+  bind("B", ["/other"]);
+  await post("sessions/open", origin);
+  const result = await post("search/workspace", { ...origin, cwd: "/other", query: "release" });
+  expect(result.json().project_mem.topics).toEqual([{ project_id: "A", id: "A" }]);
+  expect(gateway.mock.lastCall?.[3]).toMatchObject({ project_ids: ["A"], conversation_id: "codex:s" });
 });
 
 it("reads exact IDs from the bound workspace without creating a session or widening the existing turn scope", async () => {
@@ -985,6 +1105,23 @@ it("moves inline images into multimodal content and never copies a named file bo
   ]);
 });
 
+it("keeps a numbered image marker whole at a split boundary and sends each image once", async () => {
+  svc.setLinkedSessionAccess(async () => "linked");
+  const side = " word".repeat(23_000);
+  const jpeg = "data:image/jpeg;base64,/9j/AAAA";
+  const content = `${png.image_url.url}${side} ${jpeg} ${side}123456789`;
+  await svc.queueLinkedTurns("A", "bearer-alice", origin, [{ id: "images", messages: [
+    { role: "user", content }, { role: "assistant", content: "Done" }
+  ] }], null);
+  await svc.retryPending();
+  const messages = gateway.mock.calls.flatMap(call => call[3].messages).filter(m => m.role === "user");
+  const texts = messages.map(m => typeof m.content === "string" ? m.content : m.content[0].text);
+  expect(texts.length).toBeGreaterThan(1);
+  expect(texts.flatMap(value => value.match(/\[image \d+\]/g) ?? [])).toEqual(["[image 1]", "[image 2]"]);
+  expect(texts.join("")).toBe(`[image 1]${side} [image 2] ${side}123456789`);
+  expect(messages.flatMap(m => Array.isArray(m.content) ? m.content.slice(1) : [])).toEqual([png, imagePart(jpeg)]);
+});
+
 it("separates raw image data from a long user request and splits a large tool argument without duplicating the image", async () => {
   svc.setLinkedSessionAccess(async () => "linked");
   const query = " analyze".repeat(45_000);
@@ -1001,7 +1138,7 @@ it("separates raw image data from a long user request and splits a large tool ar
   const messages = sent.flatMap(body => body.messages);
   expect(JSON.stringify(sent).split(url)).toHaveLength(2);
   expect(messages.filter(m => m.role === "user").map(m => typeof m.content === "string" ? m.content : m.content[0].text)
-    .join("")).toBe("[图片]" + query);
+    .join("")).toBe("[image 1]" + query);
   expect(messages.flatMap(m => m.tool_calls ?? []).map(c => c.function.arguments).join("")).toBe(args);
   expect(messages.at(-1)).toMatchObject({ content: "done" });
   expect(sent.length).toBeGreaterThanOrEqual(5);

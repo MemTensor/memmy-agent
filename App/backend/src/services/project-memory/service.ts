@@ -1,12 +1,12 @@
-import { createHash } from "node:crypto";
+import { createHash, randomUUID } from "node:crypto";
 import type { DatabaseSync } from "node:sqlite";
-import { redactSecrets } from "@memmy/agent-source-core";
+import { cleanProjectMessage as cleanMessage, projectQueryContent, projectQuestionText, redactSecrets } from "@memmy/agent-source-core";
 import { isStructuredProjectMemoryId } from "@memmy/local-api-contracts";
 import type { CloudClient } from "../../adapters/outbound/cloud-client/types.js";
 import { ProjectMemoryScope } from "./scope.js";
 import { recordProjectCall } from "./activity.js";
 import { ADD_TOKEN_LIMIT, linkedBatches, linkedEncoder } from "./linked-batches.js";
-import { record, records, type HistoryImport, type LinkedMemoryTurn, type ManualProjectAdd, type ProjectAdd, type ProjectSearch, type Session, type TurnRead, type WorkspaceRead } from "./contracts.js";
+import { record, records, type HistoryImport, type LinkedMemoryTurn, type ManualProjectAdd, type ProjectAdd, type ProjectSearch, type Session, type TurnRead, type WorkspaceRead, type WorkspaceSearch } from "./contracts.js";
 
 type Data = Record<string, unknown>;
 type Account = { id: string; credential: string };
@@ -36,31 +36,25 @@ function interleave(batches: { items: Data[] }[]) {
     .sort((a, b) => a.rank - b.rank).map(({ item }) => item);
 }
 
-function cleanMessage(text: string, packet?: { open?: string }) {
-  // Only host-visible dialogue is eligible. Also strip packets quoted by an assistant.
-  if (packet?.open) text = `<${packet.open}>` + text;
-  return text.replace(/<(memmy_memory_context|memmy_memory_status|memos_context|memory_context|project_memory_context|memmy_project_quote|memmy_internal_prompt)\b[^>]*>[\s\S]*?(?:(<\/\1\s*>)|$)/gi,
-    (_, tag, close) => {
-      if (packet) packet.open = close ? undefined : tag;
-      return "";
-    })
-    .replace(/<memmy_(?:runtime_context|memory_ref)\b[^>]*\/?>/gi, "")
-    .replace(/<\/?current_user_request\b[^>]*>/gi, "").trim();
-}
-
 type AddMessage = ProjectAdd["messages"][number];
 
-function cleanContent(content: AddMessage["content"]) {
-  if (typeof content === "string") return cleanMessage(content);
+function cleanContent({ role, content }: AddMessage): AddMessage["content"] {
+  if (typeof content === "string") return role === "user" ? projectQueryContent(content) : cleanMessage(content);
   // A quoted packet may open in one text part and end after an image in another.
   const packet: { open?: string } = {};
   const parts: typeof content = [];
+  const images: string[] = [];
   for (const part of content) {
     if (part.type === "image_url") {
-      if (!packet.open) parts.push(part);
+      if (!packet.open && !images.includes(part.image_url.url)) {
+        images.push(part.image_url.url);
+        parts.push(part);
+      }
     } else {
-      const text = cleanMessage(part.text, packet);
+      const start = images.length;
+      const text = projectQuestionText(part.text, images, packet);
       if (text) parts.push({ type: "text", text });
+      for (const url of images.slice(start)) parts.push({ type: "image_url", image_url: { url } });
     }
   }
   return parts.length ? parts : "";
@@ -95,7 +89,7 @@ function linkedMessages(turn: LinkedMemoryTurn, start: string | undefined) {
 function liveLinkedTurn(s: ProjectAdd, times: { started: string; completed: string }): LinkedMemoryTurn {
   const images: string[] = [];
   const messages = s.messages.map(m => {
-    const content = cleanContent(m.content);
+    const content = cleanContent(m);
     const text = typeof content === "string" ? content : content.flatMap(part => {
       if (part.type === "text") return [part.text];
       images.push(part.image_url.url);
@@ -225,6 +219,20 @@ export class ProjectMemoryService {
     }) };
   }
 
+  async searchWorkspace(a: Account, s: WorkspaceSearch) {
+    // Resolve the folder locally. A standalone lookup needs no persistent session, turn or references.
+    const session = s.conversation_id ? { source: s.source, conversation_id: s.conversation_id } : undefined;
+    const allowed = () => this.scope.workspaceProjects(a.id, s.cwd, session);
+    const found = await this.readBatches(a, await allowed(), "search", {
+      conversation_id: conversationId(session ?? { source: s.source, conversation_id: randomUUID() }),
+      query: s.query, limit: s.limit
+    }, PROJECT_GROUPS, allowed);
+    return {
+      project_mem: Object.fromEntries(PROJECT_GROUPS.map(group => [group, found.lists[group]!.slice(0, s.limit)])),
+      degraded: found.degraded
+    };
+  }
+
   async search(a: Account, s: ProjectSearch, linkedOnly = false) {
     const started = Date.now();
     this.scope.open(a.id, s, true);
@@ -279,13 +287,15 @@ export class ProjectMemoryService {
   async importHistory(a: Account, s: HistoryImport) {
     const { get_encoding } = await import("tiktoken");
     const encoder = get_encoding("cl100k_base");
-    const batches: HistoryImport["messages"][] = [];
+    const batches: AddMessage[][] = [];
     let size = 0;
     try {
       for (const m of [...s.messages].sort((x,y) => Date.parse(x.chat_time) - Date.parse(y.chat_time))) {
-        const message = { ...m, content: cleanMessage(m.content) };
+        const message = { ...m, content: cleanContent(m) };
         if (!message.content && message.role !== "tool" && !message.tool_calls?.length) continue;
-        const n = encoder.encode(JSON.stringify(message), [], []).length + 2;
+        // Count the same image metadata as a linked Add without tokenizing its Base64.
+        const measured = JSON.stringify(message, (key, value) => key === "image_url" ? { url: "" } : value);
+        const n = encoder.encode(measured, [], []).length + 2;
         if (n > ADD_TOKEN_LIMIT) throw error("invalid_argument", "A history message exceeds 40000 tokens");
         if (!batches.length || size + n > ADD_TOKEN_LIMIT) { batches.push([]); size = 0; }
         batches[batches.length - 1]!.push(message);
@@ -321,7 +331,7 @@ export class ProjectMemoryService {
     const linkedTurns = !hooks ? [] : s.source === "codex" || s.source === "cursor"
       ? [liveLinkedTurn(s, timestamps)] : await this.readLinkedTurns?.(scope.native) ?? [];
     const messages = !hooks || ids.some(id => !scope.links.get(id))
-      ? projectMessages(s, s.messages.map(m => ({ ...m, content: cleanContent(m.content) })), timestamps) : [];
+      ? projectMessages(s, s.messages.map(m => ({ ...m, content: cleanContent(m) })), timestamps) : [];
     const submissions = await Promise.all(ids.map(async project_id => {
       if (!await this.canSubmitTask(a, project_id, s)) return null;
       const link = scope.links.get(project_id);
