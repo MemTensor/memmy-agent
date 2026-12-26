@@ -508,10 +508,7 @@ describe("OpenAI Responses consumeSdkStream", () => {
     });
 
     expect(deltas).toEqual([
-      { call_id: "c1", name: "write_file", arguments_delta: "" },
-      { call_id: "c1", name: "write_file", arguments_delta: '{"path":"a.txt","content":"' },
-      { call_id: "c1", name: "write_file", arguments_delta: "hello\\n" },
-      { call_id: "c1", name: "write_file", arguments_delta: '"}' },
+      { call_id: "c1", name: "write_file", arguments_delta: JSON.stringify({ path: "a.txt", content: "hello\n" }) },
     ]);
   });
 
@@ -534,10 +531,9 @@ describe("OpenAI Responses consumeSdkStream", () => {
       { id: "c1|fc1", name: "get_weather", args: { city: "SF" } },
       { id: "c2|fc2", name: "get_time", args: { zone: "UTC" } },
     ]);
-    expect(deltas.slice(2)).toEqual([
-      { call_id: "c1", name: "get_weather", arguments_delta: '{"city":' },
+    expect(deltas).toEqual([
+      { call_id: "c1", name: "get_weather", arguments_delta: '{"city":"SF"}' },
       { call_id: "c2", name: "get_time", arguments_delta: '{"zone":"UTC"}' },
-      { call_id: "c1", name: "get_weather", arguments_delta: '"SF"}' },
     ]);
   });
 
@@ -630,15 +626,15 @@ describe("OpenAI Responses consumeSdkStream", () => {
     expect(response.errorCategory).toBe("quota_exhausted");
   });
 
-  it("repairs malformed streaming tool arguments when possible", async () => {
-    const [, toolCalls] = await consumeSdkStream(streamFrom([
+  it("rejects malformed streaming tool arguments without releasing callbacks", async () => {
+    const onToolCallDelta = vi.fn();
+    await expect(consumeSdkStream(streamFrom([
       { type: "response.output_item.added", item: { type: "function_call", call_id: "c1", id: "fc1", name: "f", arguments: "" } },
       { type: "response.function_call_arguments.done", call_id: "c1", arguments: "{bad" },
       { type: "response.output_item.done", item: { type: "function_call", call_id: "c1", id: "fc1", name: "f", arguments: "{bad" } },
       { type: "response.completed", response: { status: "completed", usage: null, output: [] } },
-    ]));
-
-    expect(toolCalls[0].arguments).toEqual({ bad: null });
+    ]), { onToolCallDelta })).rejects.toThrow("invalid function arguments");
+    expect(onToolCallDelta).not.toHaveBeenCalled();
   });
 });
 

@@ -18,11 +18,11 @@
  *
  * The reproduced payloads stay aligned with sendMessageSync,
  * createStreamingCardSync, streamUpdateTextSync, and closeStreamingModeSync in
- * src/integrations/channels/feishu.ts. Any step failure fails the expectation
+ * src/integrations/channels/providers/feishu/channel.ts. Any step failure fails the expectation
  * and prints the reason.
  */
 import { describe, expect, it, beforeAll } from "vitest";
-import { describeFeishuError } from "../../../src/integrations/channels/feishu.js";
+import { describeFeishuError } from "../../../src/integrations/channels/providers/feishu/channel.js";
 
 const APP_ID = process.env.FEISHU_APP_ID;
 const APP_SECRET = process.env.FEISHU_APP_SECRET;

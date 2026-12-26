@@ -53,6 +53,12 @@ vi.mock("../infrastructure/memmy-config/index.js", async (importOriginal) => {
   };
 });
 
+// Local API fixtures own their Cloud and Memory clients; keep plugin discovery local too.
+vi.mock("../adapters/outbound/plugin-registry/index.js", async (importOriginal) => {
+  const actual = await importOriginal<typeof import("../adapters/outbound/plugin-registry/index.js")>();
+  return { ...actual, createHttpPluginRegistry: () => actual.createInMemoryPluginRegistry([]) };
+});
+
 let tempDir: string | undefined;
 let backend: LocalBackend | undefined;
 let integrationServer: ReturnType<typeof createServer> | undefined;
@@ -96,7 +102,8 @@ function prepareMcpBridgeLock(serverName: "composio" | "plugins", failures = 1) 
   const staleBridge = { type: "streamableHttp", url: "http://127.0.0.1:1/old-bridge", headers: { "x-memmy-mcp-token": "old-token" } };
   writeFileSync(memmyConfigPath, YAML.stringify({
     memmyMemory: { domain: "keep" },
-    tools: { mcpServers: { legacyCustom, composio: staleBridge, plugins: staleBridge } }
+    tools: { mcpServers: { legacyCustom, composio: staleBridge, plugins: staleBridge,
+      memmy_personal: { type: "streamableHttp", url: "http://127.0.0.1:9001/mcp/personal", headers: { "x-memmy-mcp-token": "old-token" } } } }
   }), "utf8");
   let remaining = failures;
   mcpBridgeWrites.beforePatch = (name) => {
@@ -184,6 +191,57 @@ describe("local api", () => {
       ).rejects.toThrow("memmyConfigPath or MEMMY_CONFIG is required");
     } finally {
       restoreOptionalEnv("MEMMY_CONFIG", previousMemmyConfig);
+    }
+  });
+
+  it("recovers a refused permission after a failed save response and backend restart", async () => {
+    // Startup now reconciles the plugin catalog; keep this permission test offline.
+    const realFetch = globalThis.fetch;
+    const fetchMock = vi.spyOn(globalThis, "fetch").mockImplementation((input, init) => {
+      const url = new URL(input instanceof Request ? input.url : String(input));
+      if (url.pathname === "/api/v1/plugins") return Promise.resolve(Response.json([]));
+      return realFetch(input, init);
+    });
+    try {
+      tempDir = mkdtempSync(join(tmpdir(), "memmy-backend-refusal-restart-"));
+      const databasePath = join(tempDir, "app.sqlite");
+      const memmyConfigPath = join(tempDir, "config.yaml");
+      const initial = createAppStateStore({ databasePath });
+      initial.repositories.bootstrap.updateOnboarding({ scanPermission: "scan_only" });
+      initial.close();
+      const baseClient = createMockMemoryClient();
+      const options = {
+        databasePath, memmyConfigPath,
+        runtimeConfigPath: join(tempDir, "runtime.json"),
+        localToken: "test-token",
+        cloudClient: createMockCloudClient(),
+        memoryClient: {
+          ...baseClient,
+          async reloadConfig(input: Parameters<MemoryClient["reloadConfig"]>[0]) {
+            if (input?.reason === "scan_permission_saved") throw new Error("simulated Memory offline");
+            return baseClient.reloadConfig(input);
+          }
+        }
+      };
+      backend = await createLocalBackend(options);
+      const response = await fetch(`${backend.runtimeConfig.baseUrl}/api/app/onboarding`, {
+        method: "PATCH", headers: { "x-memmy-local-token": "test-token", "content-type": "application/json" },
+        body: JSON.stringify({ scanPermission: "none", currentStep: "product_tour_required" })
+      });
+      expect(response.status).toBe(500);
+      expect(YAML.parse(readFileSync(memmyConfigPath, "utf8")).memmyMemory.agentAccess).toMatchObject({
+        scanPermission: "none", autoScanKnownAgents: false, watchFileChanges: false
+      });
+      await backend.close();
+      backend = await createLocalBackend({ ...options, memoryClient: baseClient });
+      const restored = createAppStateStore({ databasePath });
+      try {
+        expect(restored.repositories.bootstrap.getOnboardingState()).toMatchObject({
+          scanPermission: "none", currentStep: "scan_permission_required"
+        });
+      } finally { restored.close(); }
+    } finally {
+      fetchMock.mockRestore();
     }
   });
 
@@ -431,7 +489,7 @@ describe("local api", () => {
     backend = await createLocalBackend(fixture.options);
     expect(fixture.reload).not.toHaveBeenCalled();
     expect(fixture.timers.scheduled).toHaveLength(1);
-    fixture.timers.scheduled[0].run();
+    fixture.timers.scheduled[0]!.run();
 
     await vi.waitFor(() => expect(fixture.reload).toHaveBeenCalledOnce());
     const config = YAML.parse(readFileSync(fixture.memmyConfigPath, "utf8"));
@@ -442,6 +500,7 @@ describe("local api", () => {
     expect(servers.composio.headers["x-memmy-mcp-token"]).toMatch(/^mmt_/);
     expect(servers.composio.headers["x-memmy-mcp-token"]).not.toBe("old-token");
     expect(servers.plugins.headers).toEqual(servers.composio.headers);
+    expect(servers.memmy_personal).toBeUndefined();
     expect(fixture.reloadSnapshots).toEqual([config]);
     expect(mcpBridgeWrites.events.slice(-3)).toEqual(["written:composio", "written:plugins", "reload"]);
     expect(fixture.timers.scheduled).toHaveLength(1);
@@ -452,7 +511,7 @@ describe("local api", () => {
     const warn = vi.spyOn(console, "warn").mockImplementation(() => undefined);
     backend = await createLocalBackend(fixture.options);
     expect(fixture.timers.scheduled).toHaveLength(1);
-    fixture.timers.scheduled[0].run();
+    fixture.timers.scheduled[0]!.run();
 
     await vi.waitFor(() => expect(warn).toHaveBeenCalledWith(
       expect.stringContaining("MCP bridge config retry failed after backend startup")
@@ -466,7 +525,7 @@ describe("local api", () => {
   it("retries current bridge configuration without reloading an Agent that the caller will start", async () => {
     const fixture = prepareMcpBridgeLock("plugins");
     backend = await createLocalBackend({ ...fixture.options, skipAgentMcpReload: true });
-    fixture.timers.scheduled[0].run();
+    fixture.timers.scheduled[0]!.run();
 
     await vi.waitFor(() => expect(mcpBridgeWrites.events.slice(-2)).toEqual(["written:composio", "written:plugins"]));
     const config = YAML.parse(readFileSync(fixture.memmyConfigPath, "utf8"));
@@ -477,7 +536,7 @@ describe("local api", () => {
   it("cancels the pending bridge retry when Backend closes, including an already queued callback", async () => {
     const fixture = prepareMcpBridgeLock("plugins");
     backend = await createLocalBackend(fixture.options);
-    const retry = fixture.timers.scheduled[0];
+    const retry = fixture.timers.scheduled[0]!;
     await backend.close();
     backend = undefined;
     expect(fixture.timers.clear).toHaveBeenCalledWith(retry.handle);
@@ -497,7 +556,7 @@ describe("local api", () => {
       runtimeConfigPath: join(notDirectory, "runtime.json")
     })).rejects.toThrow(/EEXIST|ENOTDIR/);
 
-    const retry = fixture.timers.scheduled[0];
+    const retry = fixture.timers.scheduled[0]!;
     expect(fixture.timers.clear).toHaveBeenCalledWith(retry.handle);
     const calls = [...mcpBridgeWrites.calls];
     retry.run();
@@ -516,7 +575,7 @@ describe("local api", () => {
     mcpBridgeWrites.beforePatch = async () => { markStarted(); await heldWrite; };
 
     try {
-      fixture.timers.scheduled[0].run();
+      fixture.timers.scheduled[0]!.run();
       await started;
       await backend.close();
       backend = undefined;
@@ -540,7 +599,7 @@ describe("local api", () => {
     mcpBridgeWrites.afterCommitGuard = async () => { markCommitting(); await heldCommit; };
 
     try {
-      fixture.timers.scheduled[0].run();
+      fixture.timers.scheduled[0]!.run();
       await committing;
       let closed = false;
       const closing = backend.close().then(() => { closed = true; });
@@ -702,6 +761,43 @@ describe("local api", () => {
       baseUrl: "http://127.0.0.1:18960",
       timeoutMs: 20_000
     });
+  });
+
+  it("ignores empty credential aliases instead of hiding the active service token", () => {
+    expect(readMemoryLayerConfig({ MEMMY_MEMORY_URL: "http://127.0.0.1:18960", MEMMY_MEMORY_LAYER_TOKEN: " ", MEMMY_MEMORY_TOKEN: "", MEMORY_SERVICE_TOKEN: "configured-token" })).toMatchObject({ token: "configured-token" });
+  });
+
+  it.each(["MEMMY_MEMORY_LAYER_URL", "MEMMY_MEMORY_URL", "MEMORY_SERVICE_URL"])("uses only matching credentials for %s", (urlKey) => {
+    tempDir = mkdtempSync(join(tmpdir(), "memory-origin-"));
+    const configPath = join(tempDir, "config.yaml");
+    writeFileSync(configPath, "memmyMemory: { storage: { endpoint: 'https://NEW.test:443', token: new-token } }");
+    const env = {
+      MEMMY_CONFIG: configPath,
+      [urlKey]: "https://new.test/",
+      MEMORY_SERVICE_TOKEN: "old-token",
+      ...(urlKey !== "MEMORY_SERVICE_URL" ? { MEMORY_SERVICE_URL: "https://old.test" } : {}),
+      MEMMY_MEMORY_LAYER_TOKEN: "",
+      MEMMY_MEMORY_TOKEN: ""
+    };
+    expect(readMemoryLayerConfig(env)?.token).toBe(urlKey === "MEMORY_SERVICE_URL" ? "old-token" : "new-token");
+    // A token without its own URL belongs to the file origin, not whichever URL won precedence.
+    expect(readMemoryLayerConfig({ MEMMY_CONFIG: configPath, MEMMY_MEMORY_URL: "http://other.test", MEMMY_MEMORY_LAYER_TOKEN: "unpaired-file-token" })?.token).toBe("");
+    expect(readMemoryLayerConfig({ ...env, MEMMY_MEMORY_LAYER_URL: "https://layer.test", MEMMY_MEMORY_LAYER_TOKEN: "layer-token" })?.token).toBe("layer-token");
+  });
+
+  it("rereads initialized and rotated file credentials while rejecting cross-origin fallback", () => {
+    tempDir = mkdtempSync(join(tmpdir(), "memory-token-refresh-"));
+    const configPath = join(tempDir, "config.yaml");
+    const env = { MEMMY_CONFIG: configPath, MEMMY_MEMORY_LAYER_URL: "http://memory.test" };
+    expect(readMemoryLayerConfig(env)?.token).toBe("");
+    for (const token of ["initialized", "rotated"]) {
+      writeFileSync(configPath, JSON.stringify({ memmyMemory: { storage: { endpoint: "http://MEMORY.test:80/", token } } }));
+      expect(readMemoryLayerConfig(env)?.token).toBe(token);
+    }
+    for (const endpoint of ["https://memory.test", "http://other.test", "http://memory.test:81"]) {
+      writeFileSync(configPath, JSON.stringify({ memmyMemory: { storage: { endpoint, token: "unrelated" } } }));
+      expect(readMemoryLayerConfig(env)?.token).toBe("");
+    }
   });
 
   it("accepts Memory service URL aliases for the writable Memory Layer client", () => {
@@ -993,6 +1089,7 @@ describe("local api", () => {
     backend = await createTempBackend({
       memoryClient: createMockMemoryClient({
         health: {
+          ...await createMockMemoryClient().health(),
           ok: false,
           version: "test-0.0.0",
           uptimeMs: 0,
@@ -1624,7 +1721,7 @@ describe("local api", () => {
     }
   });
 
-  it("exposes the ten built-in agent sources in registry order", async () => {
+  it("exposes the built-in agent sources in registry order", async () => {
     backend = await createTempBackend();
 
     const response = await fetch(`${backend.runtimeConfig.baseUrl}/api/agent-sources`, {
@@ -1639,6 +1736,7 @@ describe("local api", () => {
       expect.objectContaining({ sourceId: "cursor", displayName: "Cursor" }),
       expect.objectContaining({ sourceId: "claude_code", displayName: "Claude Code" }),
       expect.objectContaining({ sourceId: "codex", displayName: "Codex" }),
+      expect.objectContaining({ sourceId: "antigravity", displayName: "Antigravity" }),
       expect.objectContaining({ sourceId: "opencode", displayName: "Opencode" }),
       expect.objectContaining({ sourceId: "openclaw", displayName: "OpenClaw" }),
       expect.objectContaining({ sourceId: "hermes", displayName: "Hermes" }),
@@ -1701,7 +1799,7 @@ function createRecordingCloudClient() {
 
     async deleteIntegrationConnection(input: { machineComposioToken?: string; id: string }): Promise<{ ok: true }> {
       calls.push(`deleteIntegrationConnection:${input.machineComposioToken ?? "no-machine-token"}:${input.id}`);
-      return { ok: true };
+      return { ok: true as const };
     }
   };
 }

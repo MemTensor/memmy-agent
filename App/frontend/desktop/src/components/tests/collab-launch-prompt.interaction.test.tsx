@@ -156,35 +156,37 @@ describe("collab launch prompt", () => {
   it("shows one page with the moving stage and the first caption", async () => {
     await renderHost();
 
-    // 标题只剩读屏用的一份，卡面上直接是画面。
+    // The title is left only for screen readers; the card itself shows the scene directly.
     expect(title()).toBe("项目协作");
     expect(stage()).not.toBeNull();
-    // 画面本身对辅助技术隐藏：舞台里只有画面，进度条是例外。
+    // The scene itself is hidden from assistive technology: the stage holds only the scene, and the progress bar is
+    // the exception.
     expect(stage()?.querySelector(".collab-launch-world")?.getAttribute("aria-hidden")).toBe("true");
     expect(caption()).toBe("人与各自的 Agent，组成独当一面的超级个体");
     expect(captionSub()).toBe("思考与执行的完整脉络，都沉淀在各自的原始会话里");
-    // 只有一页：没有翻页、进度点，也没有旧版右侧示例。
+    // One page only: no paging, no progress dots, and none of the old right-side preview.
     expect(document.querySelector(".collab-launch-count")).toBeNull();
     expect(document.querySelector(".collab-launch-dots")).toBeNull();
     expect(document.querySelector(".collab-launch-prev")).toBeNull();
     expect(document.querySelector(".collab-launch-visual")).toBeNull();
-    // 原型里用来对照文案的切换条不进产品。
+    // The switcher the prototype used to compare copy does not ship in the product.
     expect(document.querySelector(".copy-switch")).toBeNull();
     expect(document.querySelector("[data-copy-switch]")).toBeNull();
-    // 卡面不再有授权结果、重试、错误行与脚注。
+    // The card no longer has an authorization result, retry, error line or footnote.
     expect(document.querySelector("#collab-launch-footnote")).toBeNull();
     expect(document.querySelector(".collab-launch-status")).toBeNull();
   });
 
-  it("keeps the picture hidden while the four progress pieces stay reachable", async () => {
+  it("keeps the picture hidden while the five progress pieces stay reachable", async () => {
     await renderHost();
 
     const progress = document.querySelector<HTMLElement>(".collab-launch-progress");
     expect(progress).not.toBeNull();
-    expect(document.querySelectorAll(".collab-launch-progress__segment")).toHaveLength(4);
-    // 四段可点，所以不在舞台的 aria-hidden 里；画面本身仍然不报给辅助技术。
+    expect(document.querySelectorAll(".collab-launch-progress__segment")).toHaveLength(5);
+    // The five pieces are clickable and so sit outside the stage's aria-hidden; the scene itself is still not
+    // reported to assistive technology.
     expect(progress?.closest("[aria-hidden='true']")).toBeNull();
-    expect(progress?.querySelectorAll("button")).toHaveLength(4);
+    expect(progress?.querySelectorAll("button")).toHaveLength(5);
   });
 
   it("says which language the card is written in, for the browser's own text layout", async () => {
@@ -367,7 +369,8 @@ describe("collab launch card", () => {
     await render();
     await flush();
 
-    // 授权只在引导的「关联会话」那一站发生：大卡上不再有问号，也没有任何后台授权。
+    // Authorization happens only at the guide's "link sessions" stop: the card no longer has a question mark and
+    // grants nothing in the background.
     expect(primary()?.textContent?.trim()).toBe("新建项目");
     expect(document.querySelector(".collab-launch-help")).toBeNull();
     expect(document.querySelector(".collab-launch-popover")).toBeNull();
@@ -380,26 +383,26 @@ describe("collab launch card", () => {
     await render();
     await flush();
 
-    // 卡面上不再有「重播」按钮，重看靠左下角的四段进度。
+    // The card no longer has a replay button; replaying goes through the five progress pieces at the bottom left.
     expect(document.querySelector(".collab-launch-replay")).toBeNull();
     const pieces = Array.from(document.querySelectorAll<HTMLButtonElement>(".collab-launch-progress__segment"));
-    expect(pieces).toHaveLength(4);
+    expect(pieces).toHaveLength(5);
     expect(pieces[0]?.getAttribute("aria-label")).toBe("从第 1 段重新播放：人与各自的 Agent，组成独当一面的超级个体");
-    expect(pieces[3]?.getAttribute("aria-label")).toBe("从第 4 段重新播放：Agent 时代超级个体的协作方式");
+    expect(pieces[4]?.getAttribute("aria-label")).toBe("从第 5 段重新播放：Agent 时代超级个体的协作方式");
 
-    // 第四段是收尾一幕。
+    // The fourth piece is member assist.
     await click(pieces[3] ?? null);
 
-    // 跳到最后一幕的第一帧，字幕跟着换。
-    expect(caption()).toBe("Agent 时代超级个体的协作方式");
-    expect(captionSub()).toBe("协作不止于人的沟通，而是记忆在 Agent 之间直接流转");
+    // Jumping to the first frame of the fourth act switches the caption with it.
+    expect(caption()).toBe("需要跨端配合时，直接请成员的 Agent 协助执行");
+    expect(captionSub()).toBe("本人只需确认授权，任务即可在对方本机完成并传回结果");
     expect(dialog()).not.toBeNull();
     expect(close).not.toHaveBeenCalled();
     expect(createProject).not.toHaveBeenCalled();
   });
 
   it("drops the second line on the scene that has no subcaption", async () => {
-    // 第三段只有主句。
+    // The third piece has a main line only.
     expect(COLLAB_LAUNCH_CAPTIONS[2]).toEqual({ main: "collabLaunch.scene3Main", sub: null });
 
     const frames: FrameRequestCallback[] = [];
@@ -413,7 +416,7 @@ describe("collab launch card", () => {
       await flush();
       expect(caption()).toBe("人与各自的 Agent，组成独当一面的超级个体");
 
-      // 每帧最多推进 0.1 秒，走一百帧落在第三段。
+      // Each frame advances at most 0.1 s, so a hundred frames land inside the third piece.
       const start = performance.now();
       for (let index = 0; index < 100; index += 1) {
         const callback = frames.shift();

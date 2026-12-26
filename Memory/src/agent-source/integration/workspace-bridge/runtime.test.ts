@@ -3,11 +3,13 @@ import { createServer, type IncomingMessage, type ServerResponse } from "node:ht
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { pathToFileURL } from "node:url";
-import { afterEach, describe, expect, it } from "vitest";
+import { afterEach, describe, expect, it, vi } from "vitest";
 import { loadMemmyWorkspaceBridgeRuntimeAsset } from "./runtime-loader.js";
 import type { SourceTurn } from "@memmy/agent-source-core";
 import {
   completeSourceTurn,
+  createRuntimeDeadline,
+  loadRuntimeL3,
   notifyRuntimeBoundary,
   openRuntimeSession,
   readRuntimeConfig,
@@ -44,6 +46,7 @@ describe("Memory lifecycle runtime", () => {
     ].join("\n"));
 
     await expect(readRuntimeConfig(configUrl, true)).resolves.toEqual({
+      configUrl: configUrl.href,
       endpoint: "http://127.0.0.1:18888",
       token: "test-token",
       userId: "__memmy_device_memory__",
@@ -246,7 +249,7 @@ describe("Memory lifecycle runtime", () => {
     const reason = new Error("test caller cancellation");
     const input = {
       configUrl: runtimeConfig(fixture, endpoint),
-      source: "codex",
+      source: "deepseek-harness",
       sessionKey: "cancelled-session",
       transition: "allow_legacy_rollover" as const,
     };
@@ -279,6 +282,55 @@ describe("Memory lifecycle runtime", () => {
         signal: new AbortController().signal,
       })).rejects.toMatchObject({ cause: { name: "TimeoutError" } });
       expect(started).toBe(true);
+    } finally {
+      server.closeAllConnections();
+      await close(server);
+    }
+  });
+
+  it("uses the caller's abort reason when loading a legacy session", async () => {
+    const session = { ...runtimeSession("fixture-workspace", "https://memory.example.test"), protocol: "legacy" } as const;
+    const reason = new Error("fixture recall cancelled");
+    await expect(loadRuntimeL3(session, { signal: AbortSignal.abort(reason) })).rejects.toBe(reason);
+  });
+
+  it("does not schedule a deadline when the caller has already cancelled", () => {
+    const signal = AbortSignal.abort(new Error("fixture recall cancelled"));
+    vi.useFakeTimers({ toFake: ["setTimeout", "clearTimeout"] });
+    try {
+      const deadline = createRuntimeDeadline(3_000, signal);
+      expect(deadline.signal.reason).toBe(signal.reason);
+      expect(vi.getTimerCount()).toBe(0);
+      deadline.dispose();
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  it("refreshes credentials only while the session endpoint matches", async () => {
+    const fixture = createFixture();
+    const received: Array<string | undefined> = [];
+    const server = createServer((request, response) => {
+      received.push(request.headers.authorization);
+      json(response, 200, { turnId: "fixture-turn" });
+    });
+    const endpoint = await listen(server);
+    const configUrl = runtimeConfig(fixture, endpoint);
+    const session = runtimeSession(fixture, endpoint);
+    session.config.configUrl = configUrl.href;
+    const writeSnapshot = (baseUrl: string) => writeFileSync(configUrl, JSON.stringify({
+      endpoint: baseUrl,
+      token: "fixture-rotated",
+      memmy_config_path: join(fixture, "missing.yaml"),
+    }));
+    try {
+      writeSnapshot(endpoint);
+      await startRuntimeTurn(session, "fixture-turn", "fixture query");
+      expect(received).toEqual(["Bearer fixture-rotated"]);
+      writeSnapshot("https://other-memory.example.test");
+      await expect(startRuntimeTurn(session, "fixture-turn", "fixture query"))
+        .rejects.toThrow("Memory endpoint changed");
+      expect(received).toHaveLength(1);
     } finally {
       server.closeAllConnections();
       await close(server);

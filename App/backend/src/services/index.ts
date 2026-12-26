@@ -1,4 +1,8 @@
 import { createPluginSkillContentService, type PluginSkillContentService } from "./plugin-skill-content-service.js";
+import { MEMMY_VERSION } from "../project-version.js";
+import { createGeneratedPluginSkills } from "./plugin-generated-skills.js";
+import { createPluginNativeHostServices } from "./plugin-native-host-services.js";
+import { createPluginUpdateService } from "./plugin-update-service.js";
 import type { AccountChannel } from "@memmy/local-api-contracts";
 import { homedir } from "node:os";
 import { dirname, join, resolve } from "node:path";
@@ -40,7 +44,9 @@ import { createAgentSourceAutoInjectService, type AgentSourceAutoInjectService }
 import { createBuiltinAgentSourceRegistry } from "./builtin-agent-source-registry.js";
 import { createBuiltinSkillTargetRegistry } from "./builtin-skill-target-registry.js";
 import { createAppConfigService, type AppConfigService } from "./app-config-service.js";
+import { createPersonalToolsRepository, type PersonalToolsRepository } from "../infrastructure/app-state-store/repositories/personal-tools-repo.js";
 import { createAccountService, type AccountService } from "./account-service.js";
+import { createCreditsService, type CreditsService } from "./credits-service.js";
 import { createAsrService, type AsrService } from "./asr-service.js";
 import { createAsrStreamService, type AsrStreamService } from "./asr-stream-service.js";
 import { createTokenQuotaService, type TokenQuotaService } from "./token-quota-service.js";
@@ -92,6 +98,7 @@ import { createPluginHostServiceRouter } from "./plugin-host-service-router.js";
 import { resolvePluginModelSelection } from "./plugin-model-policy.js";
 
 export interface BackendServices {
+  credits: CreditsService;
   memoryClient: MemoryClient;
   agentAdapterRegistry: AgentAdapterRegistry;
   bootstrap: BootstrapService;
@@ -99,6 +106,7 @@ export interface BackendServices {
   account: AccountService;
   /** Integrations. */
   integrations: IntegrationService;
+  personalTools: PersonalToolsRepository;
   /** Channels. */
   channels: ChannelService;
   localData: LocalDataService;
@@ -124,6 +132,7 @@ export interface BackendServices {
   collabInstructions: CollabInstructionsService;
   /** Third-party plugins. */
   plugins: PluginService;
+  pluginLifecycle?: { start(): Promise<void>; startUpdates(): void; close(): Promise<void> };
   /** 给其他 Agent 写技能的入口：协作项目的 `memmy-project` 由授权状态决定装与不装。 */
   skillDistribution: SkillDistributionService;
   pluginSkillContent?: PluginSkillContentService;
@@ -147,6 +156,10 @@ export interface CreateBackendServicesOptions {
   /** Canonical resource roots trusted to provide immutable bundled plugin archives. */
   trustedBundledPluginRoots?: readonly string[];
   pluginRuntimeHost?: PluginRuntimeHost;
+  pluginPlatform?: NodeJS.Platform;
+  trustedNativeRegistryOrigins?: readonly string[];
+  agentGatewayReady?: Promise<void>;
+  personalToolsChanged?: () => Promise<void>;
   /** Optional Host-service dispatcher, primarily for embedding and tests. */
   pluginHostServices?: PluginHostServiceInvoker;
   /** Exact hosts local command plugins may request. Defaults to MEMMY_COMMAND_PLUGIN_NETWORK_ALLOWLIST. */
@@ -192,6 +205,7 @@ export function createBackendServices(options: CreateBackendServicesOptions): Ba
     cloudClient: options.cloudClient
   });
   const asrStreamService = createAsrStreamService({
+    getSession: asrService.getSession,
     bootstrapRepository: options.appStateStore.repositories.bootstrap,
     accountSessionRepository: options.appStateStore.repositories.accountSession,
     cloudBaseUrl: resolveCloudClientConfig(process.env).baseUrl
@@ -222,6 +236,15 @@ export function createBackendServices(options: CreateBackendServicesOptions): Ba
       ? (input, inferenceOptions) => options.memoryClient.embeddingInference!(input, inferenceOptions)
       : undefined
   });
+  const memmyAgentAdminClient =
+    options.memmyAgentAdminClient ??
+    createHttpMemmyAgentAdminClient({ bootstrapSecret: options.memmyAgentAdminBootstrapSecret });
+  const pluginDataRoot = join(dirname(options.appStateStore.databasePath), "plugin-data");
+  const generated = createGeneratedPluginSkills(pluginDataRoot,
+    join(dirname(options.appStateStore.databasePath), "plugin-skills", "active.json"), join(agentWorkspace, "skills"));
+  const native = createPluginNativeHostServices({ repository: pluginRepository, admin: memmyAgentAdminClient,
+    dataRoot: pluginDataRoot, legacyDataRoot: join(resolveAgentDataRoot(process.env), "plugin-data"), generated,
+    language: () => options.appStateStore.repositories.bootstrap.getAppSettings().language });
   const pluginHostServices = options.pluginHostServices ?? createPluginHostServiceRouter([
     { services: ["model-inference", "embedding-inference"], invoker: pluginModelInference },
     { services: ["asset-key"], invoker: createPluginAssetKeyService({
@@ -230,16 +253,33 @@ export function createBackendServices(options: CreateBackendServicesOptions): Ba
       authHeaders: pluginRegistryAuthHeaders,
       isEntitlementGranted
     }) },
-    {
-      services: ["asr"],
-      invoker: createPluginAsrService({ asr: asrService, audioRoots: pluginAudioRoots })
-    }
+    { services: ["asr"], invoker: createPluginAsrService({ asr: asrService, audioRoots: pluginAudioRoots }) },
+    { services: ["plugin-context", "skills", "event-sessions"], invoker: native.hostServices }
   ]);
-  const memmyAgentAdminClient =
-    options.memmyAgentAdminClient ??
-    createHttpMemmyAgentAdminClient({ bootstrapSecret: options.memmyAgentAdminBootstrapSecret });
+  const staticPluginSkills = createPluginSkillManager({ skillsRoot: join(agentWorkspace, "skills") });
+  const pluginSkills = {
+    async activate(plugin: import("../adapters/outbound/plugin-runtime/types.js").PluginRuntimeRecord) {
+      await generated.assertStaticNames(plugin.id, (plugin.manifest.skills ?? []).map(skill => skill.id));
+      await staticPluginSkills.activate(plugin);
+    },
+    deactivate: (id: string) => staticPluginSkills.deactivate(id)
+  };
+  const trustedNativeOrigins = [...(options.trustedNativeRegistryOrigins ?? [new URL(resolveCloudClientConfig(process.env).baseUrl).origin])];
+  if (process.env.MEMMY_TRUST_LOCAL_PLUGIN_REGISTRY === "1" && process.env.MEMMY_PLUGIN_REGISTRY_URL) {
+    const local = new URL(process.env.MEMMY_PLUGIN_REGISTRY_URL);
+    if (local.protocol === "http:" && ["127.0.0.1", "localhost", "[::1]"].includes(local.hostname)) {
+      trustedNativeOrigins.push(local.origin);
+    }
+  }
   const pluginRuntimeHost = options.pluginRuntimeHost ?? createPluginRuntimeHost(new PluginAdapterRegistry([
-    createMcpPluginAdapter(),
+    createMcpPluginAdapter({ platform: options.pluginPlatform, pluginDataRoot,
+      trustedNativeOrigins, hostServices: pluginHostServices, onExit(id, expected) {
+      if (expected) return;
+      void pluginRuntimeHost.deactivate(id).catch(() => undefined);
+      const record = pluginRepository.get(id);
+      if (record && ["active", "enabling"].includes(record.state)) pluginRepository.setState(id, "failed", "Plugin process exited");
+      void Promise.allSettled([native.release(id), pluginSkills.deactivate(id)]);
+    } }),
     createHttpPluginAdapter(),
     createCommandPluginAdapter({
       allowedNetworkHosts: options.commandPluginNetworkAllowlist ?? resolveCommandPluginNetworkAllowlist(process.env),
@@ -255,6 +295,10 @@ export function createBackendServices(options: CreateBackendServicesOptions): Ba
       if (!memmyAgentAdminClient.hasActiveTasks) throw new Error("Agent task activity is unavailable; update the runtime and retry");
       return memmyAgentAdminClient.hasActiveTasks(signal);
     },
+    tryAcquireAgentUpdateLease: async signal => {
+      if (!memmyAgentAdminClient.tryAcquirePluginUpdateLease) throw new Error("Agent update coordination is unavailable; update deferred");
+      return memmyAgentAdminClient.tryAcquirePluginUpdateLease(signal);
+    },
     secretStore: options.appStateStore.secretStore,
     registry: options.pluginRegistry ?? unavailablePluginRegistry,
     runtimeHost: pluginRuntimeHost,
@@ -265,7 +309,11 @@ export function createBackendServices(options: CreateBackendServicesOptions): Ba
       authHeaders: pluginRegistryAuthHeaders
     }),
     onSkillContentInvalidated: (id) => pluginSkillContent.clear(id),
-    skillManager: createPluginSkillManager({ skillsRoot: join(resolveAgentWorkspace(process.env), "skills") }),
+    skillManager: pluginSkills,
+    hostVersion: MEMMY_VERSION, platform: options.pluginPlatform, hasResourceLease: native.isBusy,
+    releaseResources: native.release, activateGeneratedSkills: id => generated.activate(id),
+    gatewayReady: options.agentGatewayReady,
+    onRestored: () => memmyAgentAdminClient.reloadMcpConfig(),
     localArtifactService: createPluginLocalArtifactService({
       pluginDataRoot: join(dirname(options.appStateStore.databasePath), "plugin-data"),
       resolveWorkspace: async (conversationId) => {
@@ -281,11 +329,30 @@ export function createBackendServices(options: CreateBackendServicesOptions): Ba
     isEntitlementGranted,
     catalogPluginIds: () => entitledPluginIds(accountSessionRepository.getEntitlements())
   });
+  const pluginUpdates = createPluginUpdateService(plugins, () => memmyAgentAdminClient.reloadMcpConfig());
+  const pluginLifecycle = {
+    async start() {
+      await generated.reset();
+      for (const plugin of pluginRepository.list()) await pluginSkills.deactivate(plugin.id);
+      native.start();
+    },
+    startUpdates() { pluginUpdates.start(); },
+    async close() {
+      const updatesClosing = pluginUpdates.close();
+      try { await plugins.shutdown(); }
+      finally { await updatesClosing; await native.close(); }
+    }
+  };
   const pluginToolSignature = () => JSON.stringify(plugins.list()
     .filter((plugin) => plugin.state === "active" && plugin.eligibility?.canUse !== false)
     .map((plugin) => [plugin.id, plugin.version, plugin.manifest.capabilities])
     .sort((a, b) => String(a[0]).localeCompare(String(b[0]))));
   let publishedPluginTools = pluginToolSignature();
+  const activeOwner = () => {
+    const session = accountSessionRepository.get();
+    return session.authenticated ? session.profile.userId : null;
+  };
+  let toolOwner = activeOwner();
   const sourceRegistry =
     options.sourceRegistry ??
     createBuiltinAgentSourceRegistry();
@@ -346,6 +413,7 @@ export function createBackendServices(options: CreateBackendServicesOptions): Ba
 
   return {
     memoryClient: options.memoryClient,
+    credits: createCreditsService(options.cloudClient, options.appStateStore.repositories.accountSession),
     agentAdapterRegistry: options.agentAdapterRegistry,
     bootstrap: createBootstrapService({
       ...options,
@@ -368,6 +436,11 @@ export function createBackendServices(options: CreateBackendServicesOptions): Ba
       memoryClient: options.memoryClient,
       accountChannel: options.accountChannel,
       onAccountGrantsRefreshed: async () => {
+        const owner = activeOwner();
+        if (owner !== toolOwner) {
+          toolOwner = owner;
+          await options.personalToolsChanged?.();
+        }
         pluginSkillContent.clear();
         const failures = await reconcileEntitledPlugins({
           plugins,
@@ -390,6 +463,7 @@ export function createBackendServices(options: CreateBackendServicesOptions): Ba
         }
       }
     }),
+    personalTools: createPersonalToolsRepository(options.appStateStore),
     integrations: createIntegrationService({
       cloudClient: options.cloudClient,
       composioMachineTokenRepository: options.appStateStore.repositories.composioMachineToken,
@@ -407,6 +481,11 @@ export function createBackendServices(options: CreateBackendServicesOptions): Ba
     agentSources,
     agentSourceAutoInject: createAgentSourceAutoInjectService({
       agentSources,
+      isScanAllowed: () => {
+        const permission = options.scanPreferencesStore?.getScanPermission()
+          ?? options.appStateStore.repositories.bootstrap.getOnboardingState().scanPermission;
+        return permission === "scan_only" || permission === "scan_and_write_skill";
+      },
       permissionManager: options.permissionManager,
       isAutoInjectSuppressed: (sourceId) => options.appStateStore.repositories.agentSources.isAutoInjectSuppressed(sourceId),
       getScanPreferences: () => options.scanPreferencesStore?.getScanPreferences()
@@ -461,6 +540,7 @@ export function createBackendServices(options: CreateBackendServicesOptions): Ba
       memmyConfigPath: options.memmyConfigPath ?? join(homedir(), ".memmy", "config.yaml")
     }),
     plugins,
+    pluginLifecycle,
     pluginSkillContent,
     skillDistribution: skillDistributionService
   };

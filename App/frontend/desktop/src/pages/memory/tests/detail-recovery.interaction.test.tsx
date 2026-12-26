@@ -3,7 +3,7 @@ import {PanelVisibilityContext} from "../panel-visibility.js";
 import {act} from "react";
 import {createRoot} from "react-dom/client";
 import {afterEach,expect,it,vi} from "vitest";
-import {createHttpMemoryRuntimeClient} from "../../../api/memory-runtime-client.js";
+import {createHttpMemoryRuntimeClient, createUnavailableMemoryRuntimeClient} from "../../../api/memory-runtime-client.js";
 import {MemoriesSubPage} from "../memories-sub-page.js";
 import {AppStateProvider} from "../../../state/app-state.js";
 import {I18nProvider} from "../../../i18n/i18n-provider.js";
@@ -21,6 +21,7 @@ it.each(["failure","close","late","hidden"])("detail cancellation and bounded fr
    return new Response("{}",{status:503});
  });vi.stubGlobal("fetch",fetch);
  const client=createHttpMemoryRuntimeClient({baseUrl:"http://synthetic.invalid",localToken:"synthetic"});
+ client.health = createUnavailableMemoryRuntimeClient().health;
  client.listPanelItems=async()=>panelItemsOutput([memoryDetailFixture.item]);client.checkPanelView=async()=>({updated:false});
  const container=document.createElement("div"),root=createRoot(container);
  try{

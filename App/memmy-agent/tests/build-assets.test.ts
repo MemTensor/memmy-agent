@@ -2,17 +2,35 @@ import fs from "node:fs";
 import path from "node:path";
 import os from "node:os";
 import { execFileSync } from "node:child_process";
-import { describe, expect, it } from "vitest";
+import { describe, expect, it, onTestFinished } from "vitest";
 
-const npmBin = process.platform === "win32" ? "npm.cmd" : "npm";
-const root = path.resolve(import.meta.dirname, "..");
-const buildEnv = {
-  ...process.env,
-  MEMMY_LEGAL_CN_BASE_URL: "https://memmy.cn",
-  MEMMY_LEGAL_INTL_BASE_URL: "https://memmy.bot",
-};
+const packageRoot = path.resolve(import.meta.dirname, "..");
+const copyScript = "scripts/copy-build-assets.mjs";
+
+function copyAssets(workspace: string) {
+  execFileSync(process.execPath, [path.join(packageRoot, copyScript)], { cwd: workspace, stdio: "pipe" });
+}
+
+function stageSourceAssets(): string {
+  const workspace = fs.mkdtempSync(path.join(os.tmpdir(), "memmy-package-assets-"));
+  onTestFinished(() => fs.rmSync(workspace, { recursive: true, force: true }));
+  for (const directory of ["templates", "skills", "tools"]) {
+    fs.cpSync(path.join(packageRoot, "src", directory), path.join(workspace, "src", directory), {
+      recursive: true,
+    });
+  }
+  return workspace;
+}
 
 describe("build runtime assets", () => {
+  it("runs the asset copy step after the TypeScript build", () => {
+    const pkg = JSON.parse(fs.readFileSync(path.join(packageRoot, "package.json"), "utf8"));
+    const steps: string[] = pkg.scripts.build.split("&&").map((step: string) => step.trim());
+    const compile = steps.indexOf("tsc -p tsconfig.build.json");
+    expect(compile).toBeGreaterThanOrEqual(0);
+    expect(steps.slice(compile + 1)).toContain(`node ${copyScript}`);
+  });
+
   it("excludes Office skills and removes stale renderer payload without deleting source", () => {
     const fixture = fs.mkdtempSync(path.join(os.tmpdir(), "memmy-slim-assets-"));
     const write = (relativePath: string, content: string) => {
@@ -30,15 +48,19 @@ describe("build runtime assets", () => {
       write("src/skills/computer-history/SKILL.md", "retained history");
       write("src/skills/skill-creator/SKILL.md", "retained skill creator");
       write("src/templates/agent/example.md", "retained template");
-      write("src/tools/computer-history/mac/human-recorder.swift", "retained helper");
+      write("src/tools/computer-history/mac/main.swift", "standalone entrypoint");
+      write("dist/tools/computer-history/mac/human-recorder.swift", "stale recorder");
       write("src/tools/computer-history/win/win11-observer.ps1", "retained Windows helper");
       write("src/tools/computer-history/win/app-icon.ps1", "retained Windows icon helper");
       write("dist/extra-dependencies/office-rendering/linux-x64/bin/soffice", "stale renderer");
       write("dist/extra-dependencies/docx-rendering/bin/soffice", "stale legacy renderer");
 
-      execFileSync(process.execPath, [path.join(root, "scripts/copy-build-assets.mjs")], {
-        cwd: fixture, stdio: "pipe",
-      });
+      copyAssets(fixture);
+
+      const mac = path.join(fixture, "dist/tools/computer-history/mac");
+      const shared = path.resolve(packageRoot, "../native-computer-use/apps/OpenComputerUse/Sources/MemmyComputerHistoryKit/HistoryRecorder.swift");
+      expect(fs.readFileSync(path.join(mac, "human-recorder.swift")).equals(fs.readFileSync(shared))).toBe(true);
+      expect(fs.readFileSync(path.join(mac, "main.swift"), "utf8")).toBe("standalone entrypoint");
 
       for (const skill of ["docx", "pdf", "pptx", "xlsx"]) {
         expect(fs.existsSync(path.join(fixture, "dist/skills", skill))).toBe(false);
@@ -52,7 +74,7 @@ describe("build runtime assets", () => {
       }
       for (const retained of [
         "skills/computer-history/SKILL.md", "skills/skill-creator/SKILL.md",
-        "templates/agent/example.md", "tools/computer-history/mac/human-recorder.swift",
+        "templates/agent/example.md",
         "tools/computer-history/win/win11-observer.ps1",
         "tools/computer-history/win/app-icon.ps1",
       ]) expect(fs.existsSync(path.join(fixture, "dist", retained))).toBe(true);
@@ -62,6 +84,7 @@ describe("build runtime assets", () => {
   });
 
   it("copies templates and builtin skill resources into dist", () => {
+    const root = stageSourceAssets();
     const staleFiles = [
       "dist/skills/memory/SKILL.md",
       "dist/skills/my/SKILL.md",
@@ -71,20 +94,30 @@ describe("build runtime assets", () => {
       "dist/core/agent-runtime/tools/runtime-state.js",
       "dist/core/agent-runtime/tools/runtime-state.js.map",
       "dist/core/agent-runtime/tools/runtime-state.d.ts",
+      "dist/integrations/channels/wecom.js",
+      "dist/integrations/channels/webui-assist-run.d.ts",
+      "dist/integrations/channels/dingtalk-registration.js.map",
+      "dist/integrations/channels/retired/dingtalk-connector.js",
+      "dist/integrations/channels/retired-delivery/im-gateway.js",
+      "dist/integrations/office/office-integrations-runtime.js",
+      "dist/integrations/office/native-copy.d.ts",
     ];
     for (const relativePath of staleFiles) {
       const staleFile = path.join(root, relativePath);
       fs.mkdirSync(path.dirname(staleFile), { recursive: true });
       fs.writeFileSync(staleFile, "stale build output", "utf8");
     }
+    const currentModules = ["integrations/channels/index", "integrations/channels/providers/dingtalk/channel", "integrations/office/runtime"];
+    for (const module of currentModules) {
+      const source = path.join(root, "src", module + ".ts");
+      fs.mkdirSync(path.dirname(source), { recursive: true });
+      fs.writeFileSync(source, "export {};");
+      const output = path.join(root, "dist", module + ".js");
+      fs.mkdirSync(path.dirname(output), { recursive: true });
+      fs.writeFileSync(output, "export {};");
+    }
 
-    execFileSync(
-      process.platform === "win32" ? (process.env.ComSpec ?? "cmd.exe") : npmBin,
-      process.platform === "win32"
-        ? ["/d", "/s", "/c", "npm.cmd run --ignore-scripts build"]
-        : ["run", "--ignore-scripts", "build"],
-      { cwd: root, env: buildEnv, stdio: "pipe" },
-    );
+    copyAssets(root);
 
     expect(
       fs.existsSync(path.join(root, "dist/templates/agent/file-memory.md")),
@@ -95,6 +128,9 @@ describe("build runtime assets", () => {
     expect(fs.existsSync(path.join(root, "dist/skills/my"))).toBe(false);
     for (const relativePath of staleFiles.slice(2)) {
       expect(fs.existsSync(path.join(root, relativePath))).toBe(false);
+    }
+    for (const module of currentModules) {
+      expect(fs.existsSync(path.join(root, "dist", module + ".js"))).toBe(true);
     }
     expect(fs.existsSync(path.join(root, "dist/templates/agent/subagent-announce.md"))).toBe(true);
     expect(fs.existsSync(path.join(root, "dist/templates/agent/verification-contract.md"))).toBe(true);
@@ -119,12 +155,13 @@ describe("build runtime assets", () => {
   }, 60_000);
 });
 
-// Keep shared-dist build cases in one file so Vitest file parallelism cannot race them.
 describe("document skill CLIs", () => {
   it("preserves Office source CLIs without distributing their skills by default", () => {
+    const root = stageSourceAssets();
     const skills = ["docx", "pptx", "xlsx"];
     const sources = skills.map((skill) => fs.readFileSync(path.join(root, "src/skills", skill, "SKILL.md"), "utf8"));
-    execFileSync(process.platform === "win32" ? "npm.cmd" : "npm", ["run", "--ignore-scripts", "build"], { cwd: root, env: buildEnv, stdio: "pipe" });
+    copyAssets(root);
+    expect(fs.existsSync(path.join(root, "dist/skills/skill-creator/SKILL.md"))).toBe(true);
     for (const [index, skill] of skills.entries()) {
       expect(fs.existsSync(path.join(root, "dist/skills", skill))).toBe(false);
       expect(fs.readFileSync(path.join(root, "src/skills", skill, "SKILL.md"), "utf8")).toBe(sources[index]);

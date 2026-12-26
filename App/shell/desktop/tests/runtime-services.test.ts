@@ -7,12 +7,12 @@ import { dirname, join, resolve } from "node:path";
 import { PassThrough } from "node:stream";
 import YAML from "yaml";
 import { afterEach, describe, expect, it, vi } from "vitest";
+import { PERSONAL_TOOLS_READY, PERSONAL_TOOLS_SYNC, PERSONAL_TOOLS_APPLIED } from "@memmy/local-api-contracts";
 import {
   AgentGatewaySupervisor,
   bundledMemoryInstallArguments,
   createAgentGatewayStarter,
   ensureMemoryService,
-  hasMemoryOwnerProgressed,
   matchesMemoryServiceCommandLine,
   preparePackagedBrowser,
   preparePackagedRuntimeConfig,
@@ -24,7 +24,6 @@ import {
   resolveRuntimeEntryPaths,
   runPackagedMigrationCommand,
   restartExternalMemoryService,
-  sampleMemoryOwnerProgress,
   spawnNodeService,
   startAgentGatewayWithRecovery,
   startPackagedBrowserPreparation,
@@ -35,7 +34,7 @@ import {
   type ManagedChild,
   type PackagedRuntimeConfig,
   type RuntimeEntryPaths,
-  type StartPackagedRuntimeServicesOptions
+  type StartManagedRuntimeServicesOptions
 } from "../src/main/runtime-services.js";
 
 const tempRoots: string[] = [];
@@ -138,7 +137,7 @@ describe("packaged desktop runtime config", () => {
         agentWorkspace: "/memmy/workspace",
         memoryDatabasePath: "/memmy/memory.sqlite",
         memoryBaseUrl: "http://127.0.0.1:18960",
-        memoryToken: "",
+        memoryToken: "fixture-secret",
         memoryListenHost: "127.0.0.1",
         memoryListenPort: 18960,
         agentGatewayBaseUrl: "http://127.0.0.1:18980",
@@ -171,8 +170,12 @@ describe("packaged desktop runtime config", () => {
       "const server = http.createServer((request, response) => {",
       "  if (request.url === '/api/v1/health') {",
       "    response.writeHead(200, { 'content-type': 'application/json' });",
-      "    response.end(JSON.stringify({ ok: true, protocolVersion: 1 }));",
+      "    response.end(JSON.stringify({ ok: true, storage: { ready: true }, protocolVersion: 1 }));",
       "    return;",
+      "  }",
+      "  if (request.url === '/api/v1/auth/check') {",
+      "    response.writeHead(request.headers.authorization === 'Bearer ' + process.env.MEMMY_MEMORY_TOKEN ? 200 : 401);",
+      "    response.end(JSON.stringify({ authenticated: true, authVersion: 1 })); return;",
       "  }",
       "  response.writeHead(404);",
       "  response.end();",
@@ -217,7 +220,7 @@ describe("packaged desktop runtime config", () => {
       agentWorkspace: join(home, "workspace"),
       memoryDatabasePath: join(home, "memory.sqlite"),
       memoryBaseUrl: "http://127.0.0.1:" + port,
-      memoryToken: "",
+      memoryToken: "fixture-secret",
       memoryListenHost: "127.0.0.1",
       memoryListenPort: port,
       agentGatewayBaseUrl: "http://127.0.0.1:18980",
@@ -365,13 +368,18 @@ describe("packaged desktop runtime config", () => {
 
     const startServer = async () => {
       activeServer = createServer((request, response) => {
-        expect(request.headers.authorization).toBe("Bearer memory-token");
+        if (request.url === "/api/v1/auth/check") {
+          response.writeHead(request.headers.authorization === "Bearer memory-token" ? 200 : 401);
+          response.end(JSON.stringify({ authenticated: true, authVersion: 1 })); return;
+        }
         if (request.method === "GET" && request.url === "/api/v1/health") {
+          expect(request.headers.authorization).toBeUndefined();
           response.writeHead(200, { "content-type": "application/json" });
-          response.end(JSON.stringify({ ok: true }));
+          response.end(JSON.stringify({ ok: true, storage: { ready: true }, protocolVersion: 1 }));
           return;
         }
         if (request.method === "POST" && request.url === "/api/v1/admin/shutdown") {
+          expect(request.headers.authorization).toBe("Bearer memory-token");
           shutdownRequests += 1;
           response.writeHead(200, { "content-type": "application/json" });
           response.end(JSON.stringify({ accepted: true }));
@@ -528,6 +536,53 @@ describe("packaged desktop runtime config", () => {
     expect(recordValue(recordValue(await readYaml(configPath), "memmyMemory"), "storage")).not.toHaveProperty("token");
   });
 
+  it("probes two origins with only the credentials configured for each", async () => {
+    const root = await makeTempRoot();
+    async function listener(token: string) {
+      const requests: [string | undefined, string | undefined][] = [];
+      const server = createServer((req, res) => {
+        requests.push([req.url, req.headers.authorization]);
+        const health = req.url === "/api/v1/health";
+        const authenticated = req.headers.authorization === `Bearer ${token}`;
+        res.writeHead(health || authenticated ? 200 : 401, { "content-type": "application/json" });
+        res.end(JSON.stringify(health ? { ok: true, storage: { ready: true }, protocolVersion: 1 } : { authenticated, authVersion: 1 }));
+      });
+      testServers.push(server);
+      await new Promise<void>(resolve => server.listen(0, "127.0.0.1", resolve));
+      const address = server.address();
+      if (!address || typeof address === "string") throw new Error("expected TCP address");
+      return { endpoint: `http://127.0.0.1:${address.port}`, requests };
+    }
+    const a = await listener("file-a");
+    const b = await listener("legacy-b");
+    const configPath = join(root, "config.yaml");
+    await writeFile(configPath, YAML.stringify({ memmyMemory: { endpoint: a.endpoint, token: "file-a" } }));
+    const probe = async (env: NodeJS.ProcessEnv) => {
+      const config = await preparePackagedRuntimeConfig({ env: { MEMMY_HOME: root, ...env } });
+      await ensureMemoryService({ memoryEntry: "unused", agentEntry: "unused" }, config, [], {
+        appPath: root, appDatabaseFile: join(root, "app.sqlite"), resourcesPath: root, logDirectory: root, logLevel: "info"
+      });
+    };
+    await expect(probe({ MEMMY_MEMORY_URL: b.endpoint })).rejects.toThrow(/credential/);
+    expect(b.requests).toEqual([]);
+    const legacy = { MEMORY_SERVICE_URL: b.endpoint, MEMORY_SERVICE_TOKEN: "legacy-b" };
+    await probe({ ...legacy, MEMMY_MEMORY_URL: a.endpoint });
+    await probe(legacy);
+    for (const [service, token] of [[a, "file-a"], [b, "legacy-b"]] as const) {
+      expect(service.requests).toEqual([["/api/v1/health", undefined], ["/api/v1/auth/check", undefined],
+        ["/api/v1/auth/check", `Bearer ${token}`]]);
+    }
+    // An unreachable environment override must not start a local child or reconfigure A.
+    const unavailable = createServer();
+    await new Promise<void>(resolve => unavailable.listen(0, "127.0.0.1", resolve));
+    const address = unavailable.address();
+    if (!address || typeof address === "string") throw new Error("expected TCP address");
+    await new Promise<void>(resolve => unavailable.close(() => resolve()));
+    await expect(probe({ MEMMY_MEMORY_URL: `http://127.0.0.1:${address.port}`, MEMMY_MEMORY_TOKEN: "external" }))
+      .rejects.toThrow(/overridden Memory endpoint is unreachable/i);
+    expect(await readYaml(configPath)).toMatchObject({ memmyMemory: { storage: { endpoint: a.endpoint, token: "file-a" } } });
+  });
+
   it("does not provision a local token when the endpoint is overridden to a remote service", async () => {
     const memmyHome = await makeTempRoot();
     const runtime = await preparePackagedRuntimeConfig({
@@ -582,9 +637,13 @@ describe("packaged desktop runtime config", () => {
       sqlitePath: databasePath
     }));
 
-    const server = createServer((_request, response) => {
+    const server = createServer((request, response) => {
+      if (request.url === "/api/v1/auth/check") {
+        response.writeHead(request.headers.authorization === "Bearer fixture-secret" ? 200 : 401);
+        response.end(JSON.stringify({ authenticated: true, authVersion: 1 })); return;
+      }
       response.writeHead(200, { "content-type": "application/json" });
-      response.end(JSON.stringify({ ok: true, protocolVersion: 1 }));
+      response.end(JSON.stringify({ ok: true, storage: { ready: true }, protocolVersion: 1 }));
     });
     testServers.push(server);
     setTimeout(() => server.listen(port, "127.0.0.1"), 100);
@@ -597,7 +656,7 @@ describe("packaged desktop runtime config", () => {
         agentWorkspace: join(root, "workspace"),
         memoryDatabasePath: databasePath,
         memoryBaseUrl: `http://127.0.0.1:${port}`,
-        memoryToken: "",
+        memoryToken: "fixture-secret",
         memoryListenHost: "127.0.0.1",
         memoryListenPort: port,
         agentGatewayBaseUrl: "http://127.0.0.1:18980",
@@ -621,10 +680,14 @@ describe("packaged desktop runtime config", () => {
   it("reuses a compatible degraded Memory service started by dev-start", async () => {
     const root = await makeTempRoot();
     const databasePath = join(root, "memory.sqlite");
-    const server = createServer((_request, response) => {
+    const server = createServer((request, response) => {
+      if (request.url === "/api/v1/auth/check") {
+        response.writeHead(request.headers.authorization === "Bearer fixture-secret" ? 200 : 401);
+        response.end(JSON.stringify({ authenticated: true, authVersion: 1 })); return;
+      }
       response.writeHead(200, { "content-type": "application/json" });
       response.end(JSON.stringify({
-        ok: false,
+        ok: false, storage: { ready: true },
         protocolVersion: 1,
         serviceVersion: "2.1.3",
         models: { summary: { lastError: "model unavailable" } }
@@ -643,7 +706,7 @@ describe("packaged desktop runtime config", () => {
         agentWorkspace: join(root, "workspace"),
         memoryDatabasePath: databasePath,
         memoryBaseUrl: `http://127.0.0.1:${address.port}`,
-        memoryToken: "",
+        memoryToken: "fixture-secret",
         memoryListenHost: "127.0.0.1",
         memoryListenPort: address.port,
         agentGatewayBaseUrl: "http://127.0.0.1:18980",
@@ -1136,6 +1199,24 @@ describe("AgentGatewaySupervisor", () => {
   afterEach(() => {
     vi.useRealTimers();
     vi.restoreAllMocks();
+  });
+
+  it("syncs private tool settings only with the managed child and matches acknowledgements", async () => {
+    const readPersonalTools = vi.fn(() => []);
+    const { supervisor, spawned } = createSupervisorHarness({ readPersonalTools });
+    await supervisor.syncPersonalTools();
+    expect(readPersonalTools).not.toHaveBeenCalled();
+    await supervisor.ensureStarted();
+    const child = spawned[0]!.process;
+    const send = vi.fn();
+    Object.assign(child, { connected: true, send });
+    const listeners = child.listenerCount("message");
+    child.emit("message", { type: PERSONAL_TOOLS_READY });
+    expect(send).toHaveBeenCalledWith({ type: PERSONAL_TOOLS_SYNC, requestId: expect.any(String), tools: [] }, expect.any(Function));
+    child.emit("message", { type: PERSONAL_TOOLS_APPLIED, requestId: "unrelated" });
+    expect(child.listenerCount("message")).toBe(listeners + 1);
+    child.emit("message", { type: PERSONAL_TOOLS_APPLIED, requestId: send.mock.calls[0]![0].requestId });
+    expect(child.listenerCount("message")).toBe(listeners);
   });
 
   it("defers Agent startup until requested and shares one in-flight attempt", async () => {
@@ -1914,47 +1995,6 @@ describe("spawnNodeService 落盘与 env 注入", () => {
   });
 });
 
-describe("Memory lock owner progress", () => {
-  it("accounts for the database and its journal companions", async () => {
-    const root = await makeTempRoot();
-    const databasePath = join(root, "memory.sqlite");
-    await writeFile(databasePath, "a");
-    await writeFile(`${databasePath}-wal`, "bb");
-
-    const sample = sampleMemoryOwnerProgress(process.pid, databasePath);
-
-    expect(sample.databaseBytes).toBe(3);
-    expect(sample.databaseMtimeMs).toBeGreaterThan(0);
-    expect(sample.cpuMs).toBeGreaterThanOrEqual(0);
-  });
-
-  it("treats a database write as progress", async () => {
-    const root = await makeTempRoot();
-    const databasePath = join(root, "memory.sqlite");
-    await writeFile(databasePath, "a");
-    const previous = sampleMemoryOwnerProgress(process.pid, databasePath);
-
-    await writeFile(`${databasePath}-wal`, "growing");
-
-    expect(hasMemoryOwnerProgressed(previous, sampleMemoryOwnerProgress(process.pid, databasePath))).toBe(true);
-  });
-
-  it("treats accumulated cpu time alone as progress", () => {
-    const idle = { cpuMs: 5_000, databaseBytes: 10, databaseMtimeMs: 100 };
-    expect(hasMemoryOwnerProgressed(idle, { ...idle, cpuMs: 6_200 })).toBe(true);
-    expect(hasMemoryOwnerProgressed(idle, { ...idle, cpuMs: 5_100 })).toBe(false);
-  });
-
-  it("reports no progress once the process and the database go quiet", async () => {
-    const root = await makeTempRoot();
-    const databasePath = join(root, "memory.sqlite");
-    await writeFile(databasePath, "a");
-    const previous = sampleMemoryOwnerProgress(process.pid, databasePath);
-
-    expect(hasMemoryOwnerProgressed(previous, { ...previous })).toBe(false);
-  });
-});
-
 describe("Memory lock owner identification", () => {
   const home = resolve("/memmy-home");
   const serviceHome = join(home, "memory-service");
@@ -1978,6 +2018,7 @@ describe("Memory lock owner identification", () => {
   it("matches only the active pointer during a runtime takeover", () => {
     expect(matchesMemoryServiceCommandLine(`node "${previousEntry}"`, activeEntry, serviceHome, true)).toBe(false);
     expect(matchesMemoryServiceCommandLine(`node "${activeEntry}"`, activeEntry, serviceHome, true)).toBe(true);
+    expect(matchesMemoryServiceCommandLine(`node "${activeEntry}.bak"`, activeEntry, serviceHome, true)).toBe(false);
   });
 
   it("rejects a service from another home and unrelated processes", () => {
@@ -1989,6 +2030,7 @@ describe("Memory lock owner identification", () => {
 });
 
 function createSupervisorHarness(overrides: {
+  readPersonalTools?: StartManagedRuntimeServicesOptions["readPersonalTools"];
   configPath?: string;
   useRealProbe?: boolean;
   probe?: ReturnType<typeof vi.fn>;
@@ -2013,7 +2055,8 @@ function createSupervisorHarness(overrides: {
     agentGatewayHealthPort: 18970,
     agentGatewayBootstrapSecret: "gateway-secret"
   };
-  const options: StartPackagedRuntimeServicesOptions = {
+  const options: StartManagedRuntimeServicesOptions = {
+    readPersonalTools: overrides.readPersonalTools,
     appPath: "/app",
     appDatabaseFile: "/memmy/app.sqlite",
     resourcesPath: "/resources",

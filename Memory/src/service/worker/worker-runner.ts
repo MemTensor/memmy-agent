@@ -1,3 +1,8 @@
+import { MODEL_BACKGROUND_RECOVERY_MS, ModelExecutionInterruptedError } from "../../model/execution-continuity.js";
+import { creditCheckpoint, withCreditCheckpoints } from "../../model/credit-checkpoint.js";
+import { finishStartupSteps, type StartupSteps } from "./startup-reconciliation.js";
+import { WINDOWS_CRT_SHA256 } from "../../runtime-build.js";
+import { isImportedSkill } from "../../storage/imported-skill.js";
 import { ModelHttpError } from "../../model/http.js";
 /**
  * Worker scheduling and execution domain.
@@ -26,13 +31,13 @@ import {
   type EvolutionJobRecord,
   type Repositories
 } from "../../storage/repositories.js";
-import type { JobRef,MemoryRow,RequestEnvelope } from "../../types.js";
+import type { JobRef,MemoryFilter,MemoryRow,RequestEnvelope } from "../../types.js";
 import {
   SummaryModelUnconfiguredError,
   type EmbeddingJobProcessor,
   type PreparedEmbeddingJob
 } from "../embedding/embedding-job-processor.js";
-import type { PolicyEvidencePreflightReport } from "../evolution/evolution-job-processor.js";
+import type { PolicyEvidencePreflightReport, PolicyEvidenceRecovery } from "../evolution/policy-evidence-maintenance.js";
 import { turnJudgeJobFlags } from "../evolution/turn-judge.js";
 import {
   embeddingTextForMemory,
@@ -43,7 +48,12 @@ import {
 import { memoryNeedsImportSummary, summaryProcessingJobType } from "../import/import-job-processor.js";
 import {
   classifyProcessingError,
+  isQuotaProcessingErrorCode,
   type EnqueueJobInput,
+  L3_RETRY_JOB_TYPES,
+  L3_SUSPEND_MINUTES,
+  l3FailureHandling,
+  type L3FailureHandling,
   processingJobMatchesMemory,
   processingStageForJob,
   sanitizeProcessingError,
@@ -53,7 +63,6 @@ import {
 import { ObservationDependenciesPendingError } from "../evidence/observation-memory-pipeline.js";
 import { isObservationMemory, observationJobPayload, observationMemoryState, OBSERVATION_SUMMARY_MODEL_UNCONFIGURED } from "../observation-memory-state.js";
 import { externalSkillGeneration, externalSkillJobPayload } from "../evidence/history-skill-policy.js";
-import { WorkerSchedulingShadow, type WorkerSchedulingComparison } from "./worker-scheduling-shadow.js";
 import { WorkerScheduler } from "./worker-scheduler.js";
 import { claimFairWorkerBatch, createFairWorkerScan, releaseFairWorkerResources, releaseFairWorkerDependencies, FAIR_CLAIM_BATCH_LIMIT, type FairClaimedWork } from "./fair-worker-queue.js";
 import { resolveWorkerSchedulingOptions, type WorkerSchedulingOptions, type ResolvedWorkerSchedulingOptions } from "./worker-scheduling-options.js";
@@ -62,6 +71,7 @@ import { resolveWorkerLeaseOptions, type WorkerLeaseOptions } from "./worker-lea
 import { WorkerConcurrencyController, workerCapacityKey, type PreparedWorkerExecution, type WorkerPermit } from "./worker-concurrency.js";
 import { workerWorkRequirements, workerEmbeddingGroupKey } from "./worker-work-requirements.js";
 import { observeWorker, type WorkerObserver, type WorkerMetricOutcome } from "./worker-observability.js";
+import { isL3FieldSnapshotMemory } from "../l3-field/snapshot-memory.js";
 
 export const SUMMARY_WORKER_CONCURRENCY = 4;
 export const EMBEDDING_RETRY_LEASE_MS = 5 * 60_000;
@@ -141,9 +151,10 @@ type EmbeddingRetryResult = {
  * that the scheduler invokes.
  */
 export interface WorkerRunnerDeps {
-  repos: Pick<Repositories, "transaction" | "memories" | "processing" | "runtime"> & Partial<Pick<Repositories, "l3WorldModels">>;
-  // Mark exhausted judgment attempts; durable assignment waits for an explicit retry.
-  onTurnJudgeDeadLetter?: (job: EvolutionJobRecord) => void;
+  repos: Pick<Repositories, "isImportedSkillEligibleForEmbedding" | "transaction" | "memories" | "processing" | "runtime"> & Partial<Pick<Repositories, "l3WorldModels">>;
+  onJobSettled?: (job: EvolutionJobRecord, at: string) => void;
+  recoverDependencies?: (at: string) => Generator<void>;
+  reconcileObservation?: (job: EvolutionJobRecord, at: string) => void;
   embedder: Embedder;
   capture: { embedAfterCapture: boolean };
   embeddingRetryWorkerId: string;
@@ -154,6 +165,7 @@ export interface WorkerRunnerDeps {
   memoryBudgetNextWakeAtMs: () => number;
   memoryBudgetNextReconcileAtMs?: () => number | undefined;
   summaryModelConfigured: () => boolean;
+  canResumeCredits?: (jobType: string) => Promise<boolean>;
   configurationFingerprint?: () => string;
   beforeRun?: (request?: { targetMemoryIds?: readonly string[] }) => Promise<void>;
   maintenanceNextRunAtMs?: () => number | undefined;
@@ -164,10 +176,6 @@ export interface WorkerRunnerDeps {
   observer?: WorkerObserver;
   prepareExecution?: (work: FairClaimedWork) => PreparedWorkerExecution;
   prepareExecutionBatch?: () => (work: FairClaimedWork) => PreparedWorkerExecution;
-  schedulingShadow?: {
-    enabled?: boolean;
-    onComparison?: (comparison: WorkerSchedulingComparison) => void;
-  };
   nowIso: () => string;
   nowMs?: () => number;
   encodeChangeCursor: (changeSeq: number) => string;
@@ -175,8 +183,13 @@ export interface WorkerRunnerDeps {
   runWorkerNoWrite: (request: RequestEnvelope) => Promise<WorkerRunSummary>;
   restartFailedProcessing: (at: string, limit: number) => number;
   enqueueObservationBackfill?: (limit: number, at: string) => number;
+  recoverL3Startup?: (at: string) => Generator<void>;
+  /** Whether the new L3 is on; while off its jobs stay queued and are not leased. */
+  l3FieldActive?: () => boolean;
+  /** Without an evolution model, L3 jobs stay queued (not leased, no attempt used) until one is configured. */
+  evolutionModelConfigured?: () => boolean;
   previewPolicyEvidenceReconciliation: (limit: number) => PolicyEvidencePreflightReport;
-  reconcileOrphanedPolicies: (at: string, limit: number) => number;
+  reconcileOrphanedPolicies: (at: string, limit: number, preflight: PolicyEvidencePreflightReport) => number;
   enqueueJob: (input: EnqueueJobInput) => EvolutionJobRecord;
   enqueueEmbeddingRetry: (
     memory: MemoryRow,
@@ -213,9 +226,9 @@ export class WorkerRunner {
   private readonly executionConfiguration = new WeakMap<object, string>();
   private readonly observedFinished = new WeakSet<object>();
   private readonly observedStarted = new WeakSet<object>();
-  private readonly schedulingShadow: WorkerSchedulingShadow;
   private readonly concurrency: WorkerConcurrencyController;
   private readonly wakeListeners = new Set<() => void>();
+  private nextCreditCheckAt = 0;
   private wakeVersion = 0;
   private stopping = false;
   private readonly unsubscribeConcurrency: () => void;
@@ -225,7 +238,6 @@ export class WorkerRunner {
     // Environment settings are fixed at process launch. Reject invalid startup
     // configuration instead of repeatedly waking an un-runnable worker.
     resolveWorkerSchedulingOptions(deps.scheduling);
-    this.schedulingShadow = new WorkerSchedulingShadow(deps.repos.runtime);
     this.concurrency = deps.concurrency ?? new WorkerConcurrencyController();
     this.unsubscribeConcurrency = this.concurrency.subscribe(() => this.notifyWorkAvailable());
   }
@@ -236,26 +248,35 @@ export class WorkerRunner {
     }
     this.refreshConfigurationBlockedJobs();
     const reconcileAt = this.deps.memoryBudgetNextReconcileAtMs?.();
-    const heldSummaryJobs = this.summaryJobsHeld();
+    const creditCheckAt = this.deps.canResumeCredits &&
+      (this.deps.repos.runtime.creditPausedJobs(1).length || this.deps.repos.runtime.creditPausedEmbeddingRetries(1).length)
+      ? Math.max(this.nowMs(), this.nextCreditCheckAt) : undefined;
+    // Wake only for jobs leasing would actually take, or a held job's runAfter spins the worker.
+    const heldJobs = this.excludedLeaseJobTypes();
     if (this.deps.memoryBudgetPaused()) {
       const allowed = allowedMemoryBudgetJobTypes(this.deps.memoryBudgetModelSources())
-        .filter((jobType) => !heldSummaryJobs?.includes(jobType));
+        .filter((jobType) => !heldJobs?.includes(jobType));
       const allowedAt = this.deps.repos.runtime.nextWorkerRunAt({
         jobTypes: allowed,
+        ...(heldJobs ? { excludedJobTypes: heldJobs } : {}),
         includeEmbeddingRetries: !this.deps.memoryBudgetJobConsumes("embedding")
       });
       const midnight = this.deps.memoryBudgetNextWakeAtMs();
-      const times = [allowedAt, midnight, reconcileAt].filter((time): time is number => Number.isFinite(time));
+      const times = [allowedAt, midnight, reconcileAt, creditCheckAt].filter((time): time is number => Number.isFinite(time));
       return times.length > 0 ? Math.min(...times) : undefined;
     }
     const scheduled = this.deps.repos.runtime.nextWorkerRunAt(
-      heldSummaryJobs ? { excludedJobTypes: heldSummaryJobs } : undefined
+      heldJobs ? { excludedJobTypes: heldJobs } : undefined
     );
-    const times = [scheduled, reconcileAt].filter((time): time is number => Number.isFinite(time));
+    const times = [scheduled, reconcileAt, creditCheckAt].filter((time): time is number => Number.isFinite(time));
     return times.length > 0 ? Math.min(...times) : undefined;
   }
 
   reconcileWorkerStartup(limit = 10000): WorkerStartupReconciliation {
+    return finishStartupSteps(this.startupRecoverySteps(limit));
+  }
+
+  *startupRecoverySteps(limit: number, policyWork?: (at: string, limit: number) => Promise<PolicyEvidenceRecovery>): StartupSteps<WorkerStartupReconciliation> {
     if (!this.deps.memoryAddEnabled()) {
       return {
         requeuedJobs: 0,
@@ -271,33 +292,45 @@ export class WorkerRunner {
 
     const at = this.deps.nowIso();
     this.refreshConfigurationBlockedJobs();
+    if (WINDOWS_CRT_SHA256 && this.deps.embedder.config.provider === "local") {
+      this.deps.repos.runtime.resumeWindowsOnnxFailures(WINDOWS_CRT_SHA256, at);
+    }
     this.deps.enqueueObservationBackfill?.(Math.min(limit, 100), at);
+    yield;
     const interruptedJobs = this.deps.repos.runtime.requeueLeasedJobsAfterRestart(at);
     observeWorker(this.deps.observer, { type: "lease", queue: "main", action: "recovered", count: interruptedJobs.length });
+    if (this.deps.recoverDependencies) yield* this.deps.recoverDependencies(at);
     const failedJobs = [...this.deps.repos.runtime.requeueFailedEpisodeAssignments(at), ...this.deps.repos.runtime.requeueFailedJobs(limit, at)];
     for (const { before, after } of [...interruptedJobs, ...failedJobs]) {
       this.deps.appendJobChange(after, "queued", before);
     }
 
+    yield;
     const embeddingRetries = this.deps.repos.runtime.requeueEmbeddingRetriesAfterRestart(Date.parse(at));
     observeWorker(this.deps.observer, { type: "lease", queue: "embedding_retry", action: "recovered", count: embeddingRetries.length });
     for (const { before, after } of embeddingRetries) {
       this.deps.appendEmbeddingRetryChange(after, "queued", before);
     }
     const restartedFailedProcessing = this.deps.restartFailedProcessing(at, limit);
-    const policyEvidencePreflight = this.deps.previewPolicyEvidenceReconciliation(limit);
-    const reconciledOrphanPolicies = this.deps.reconcileOrphanedPolicies(at, limit);
+    yield;
+    let policies: PolicyEvidenceRecovery;
+    if (policyWork) {
+      yield policyWork(at, limit).then(result => { policies = result; });
+    } else {
+      const preflight = this.deps.previewPolicyEvidenceReconciliation(limit);
+      policies = { policyEvidencePreflight: preflight, reconciledOrphanPolicies: this.deps.reconcileOrphanedPolicies(at, limit, preflight) };
+    }
+    const { policyEvidencePreflight, reconciledOrphanPolicies } = policies!;
 
     let enqueuedImportSummaries = 0;
     let enqueuedEmbeddingRepairs = 0;
     let enqueuedRetrievalReindexes = 0;
-    const activeProcessing = this.deps.repos.processing.listByStates([
-      "summary_pending",
-      "summarizing",
-      "embedding_pending",
-      "embedding"
-    ], limit);
-    for (const processing of activeProcessing) {
+    yield;
+    for (const memoryId of this.deps.repos.processing.startupRepairIds(limit)) {
+      yield;
+      if (!memoryId) continue;
+      const processing = this.deps.repos.processing.get(memoryId);
+      if (!processing || !["summary_pending", "summarizing", "embedding_pending", "embedding"].includes(processing.state)) continue;
       const memory = this.deps.repos.memories.get(processing.memoryId);
       if (!memory) continue;
       if (
@@ -320,6 +353,30 @@ export class WorkerRunner {
       if (processing.state === "summary_pending" || processing.state === "summarizing") {
         const jobType = summaryProcessingJobType(memory);
         let job = this.deps.repos.runtime.getPendingJob(memory.id, jobType, memory.contentHash ?? undefined, String(observationMemoryState(memory)?.generation ?? "") || undefined);
+        const latest = !job && (jobType === "trace_summary" || jobType === "observation_extract")
+          ? this.deps.repos.runtime.latestJobForTarget(memory.id, jobType) : undefined;
+        if (latest && (latest.status === "succeeded" || latest.status === "dead_letter") && latest.blockedReason !== "superseded") {
+          if (jobType === "observation_extract" && latest.payload.observationGeneration
+              && latest.payload.observationGeneration === observationMemoryState(memory)?.generation) {
+            // A successful extraction changes the content hash. The generation
+            // and the persisted observation, not an old job status, identify it.
+            const status = observationMemoryState(memory)?.status;
+            const stored = status === "processed" || status === "skipped";
+            this.deps.repos.processing.update(memory.id, stored ? {
+              state: this.deps.repos.memories.hasVector(memory.id, "vec_summary") ? "ready" : "ready_text_only",
+              stage: null, activeJobId: null, retryAction: "none", errorCode: null, errorMessage: null, failedAt: null, updatedAt: at
+            } : {
+              state: "failed", stage: "summary", activeJobId: null, retryAction: "none",
+              errorCode: latest.blockedReason === "credit_uncertain" ? "CREDIT_CALL_UNCERTAIN" : "missing_observation_result",
+              errorMessage: latest.lastError ?? "No stored observation for the completed job", failedAt: latest.updatedAt, updatedAt: at
+            }, ["summary_pending", "summarizing"]);
+            continue;
+          }
+          if (latest.payload.turnJudge && this.deps.onJobSettled && processingJobMatchesMemory(latest, memory)) {
+            this.deps.onJobSettled(latest, at);
+            continue;
+          }
+        }
         if (!job) {
           job = this.deps.enqueueJob({
             jobType,
@@ -330,7 +387,7 @@ export class WorkerRunner {
               source: "startup.processing_repair",
               ...observationJobPayload(memory),
               ...(jobType === "trace_summary"
-                ? turnJudgeJobFlags(this.deps.repos.runtime.latestJobForTarget(memory.id, jobType)?.payload)
+                ? turnJudgeJobFlags(latest?.payload)
                 : {})
             },
             maxAttempts: 3,
@@ -344,6 +401,22 @@ export class WorkerRunner {
           activeJobId: job.id,
           updatedAt: at
         }, ["summary_pending", "summarizing"]);
+        if (jobType === "observation_extract") this.deps.reconcileObservation?.(job, at);
+        continue;
+      }
+
+      if (isImportedSkill(memory) && !this.deps.repos.isImportedSkillEligibleForEmbedding(memory)) {
+        this.deps.repos.processing.update(memory.id, {
+          state: "ready_text_only",
+          stage: null,
+          activeJobId: null,
+          attemptCount: 0,
+          retryAction: "retry",
+          errorCode: null,
+          errorMessage: null,
+          failedAt: null,
+          updatedAt: at
+        }, ["embedding_pending", "embedding"]);
         continue;
       }
 
@@ -387,7 +460,10 @@ export class WorkerRunner {
       }, ["embedding_pending", "embedding"]);
     }
 
-    for (const memory of this.deps.repos.memories.listImportMemoriesNeedingSummary(limit)) {
+    for (const candidate of this.deps.repos.memories.listImportMemoriesNeedingSummary(limit)) {
+      yield;
+      const [memory] = this.deps.repos.memories.listImportMemoriesNeedingSummary(1, candidate.id);
+      if (!memory) continue;
       const processing = this.deps.repos.processing.get(memory.id);
       if (processing?.state === "summary_pending" || processing?.state === "summarizing") continue;
       // Startup reconciliation must not erase an explicit failure or recreate a
@@ -426,14 +502,12 @@ export class WorkerRunner {
       });
     }
 
-    const retrievalMemories = this.deps.repos.memories.list({
-      memoryLayer: ["Skill", "L3"],
-      status: ["activated", "resolving"]
-    }, limit);
-    for (const memory of retrievalMemories) {
+    const enqueueRetrievalReindex = (memory: MemoryRow): void => {
       this.deps.repos.memories.reindexFts(memory);
-      if (!this.deps.capture.embedAfterCapture || retrievalDocumentIsCurrent(memory)) continue;
-      if (this.deps.repos.runtime.hasPendingJob(memory.id, "embedding")) continue;
+      if (isL3FieldSnapshotMemory(memory)) return;
+      if (!this.deps.capture.embedAfterCapture || retrievalDocumentIsCurrent(memory)) return;
+      if (isImportedSkill(memory) && !this.deps.repos.isImportedSkillEligibleForEmbedding(memory)) return;
+      if (this.deps.repos.runtime.hasPendingJob(memory.id, "embedding")) return;
       const sourceHash = retrievalDocumentSourceHash(memory);
       this.deps.enqueueJob({
         jobType: "embedding",
@@ -449,8 +523,34 @@ export class WorkerRunner {
         createdAt: at
       });
       enqueuedRetrievalReindexes += 1;
+    };
+
+    // Page by immutable rowid; concurrent archive/delete cannot shift later records
+    // across an OFFSET. Select and reindex each authorized page in the same transaction.
+    const ordinary = this.deps.repos.memories.list({
+      memoryLayer: ["Skill", "L3"], status: ["activated", "resolving"], importedSkillsMode: "exclude"
+    }, limit);
+    for (const candidate of ordinary) {
+      yield;
+      const memory = this.deps.repos.memories.get(candidate.id);
+      if (memory && (memory.status === "activated" || memory.status === "resolving") && !isImportedSkill(memory)) enqueueRetrievalReindex(memory);
+    }
+    const importedSkillFilter: MemoryFilter = {
+      memoryLayer: "Skill", status: ["activated", "resolving"], importedSkillsMode: "only", eligibleImportedSkillsOnly: true
+    };
+    let cursor = 0;
+    for (;;) {
+      yield;
+      const last = this.deps.repos.transaction(() => {
+        const page = this.deps.repos.memories.listStartupPage(importedSkillFilter, cursor, Math.max(1, Math.min(limit, 16)));
+        for (const item of page) enqueueRetrievalReindex(item.memory);
+        return page.at(-1)?.cursor;
+      });
+      if (last === undefined) break;
+      cursor = last;
     }
 
+    if (this.deps.recoverL3Startup) yield* this.deps.recoverL3Startup(at);
     this.refreshObservationModelConfiguration();
     return {
       requeuedJobs: interruptedJobs.length + failedJobs.length,
@@ -515,6 +615,32 @@ export class WorkerRunner {
     if (!this.deps.memoryAddEnabled()) {
       return this.deps.runWorkerNoWrite(request);
     }
+    if (this.deps.canResumeCredits && this.nowMs() >= this.nextCreditCheckAt) {
+      this.nextCreditCheckAt = this.nowMs() + 30_000;
+      const readiness = new Map<string, boolean>();
+      let afterId = "";
+      while (true) {
+        const jobs = this.deps.repos.runtime.creditPausedJobs(100, afterId);
+        if (!jobs.length) break;
+        for (const job of jobs) {
+          if (!readiness.has(job.jobType)) readiness.set(job.jobType, await this.deps.canResumeCredits(job.jobType));
+          if (!readiness.get(job.jobType)) continue;
+          const resumed = this.deps.repos.runtime.resumeCreditJob(job.id, this.deps.nowIso());
+          if (resumed) {
+            if (resumed.jobType === "observation_extract") this.deps.reconcileObservation?.(resumed, this.deps.nowIso());
+            this.deps.appendJobChange(resumed, "queued", job);
+          }
+        }
+        afterId = jobs[jobs.length - 1]!.id;
+      }
+      const pausedRetries = this.deps.repos.runtime.creditPausedEmbeddingRetries();
+      if (pausedRetries.length && await this.deps.canResumeCredits("embedding")) {
+        for (const retry of pausedRetries) {
+          const resumed = this.deps.repos.runtime.resumeCreditEmbeddingRetry(retry.id, this.nowMs());
+          if (resumed) this.deps.appendEmbeddingRetryChange(resumed, "queued", retry);
+        }
+      }
+    }
     const options = resolveWorkerSchedulingOptions(this.deps.scheduling);
     const normalizedLimit = Math.max(1, Math.floor(limit));
     const targetMemoryIds = request.targetMemoryIds;
@@ -546,24 +672,6 @@ export class WorkerRunner {
         this.deps.appendJobChange(after, "queued", before);
       }
       observeWorker(this.deps.observer, { type: "lease", queue: "main", action: "recovered", count: expiredBudgeted.length });
-    }
-    // Diagnostics compare both algorithms; they never control real claims. A preview failure cannot prevent
-    // the existing worker from claiming or executing its normal selection.
-    if ((this.deps.schedulingShadow?.enabled ?? process.env.MEMMY_WORKER_SCHEDULER_SHADOW !== "0")) {
-      try {
-        const comparison = this.schedulingShadow.sample({
-          at: this.deps.nowIso(), limit: normalizedLimit, targetMemoryIds, laneWeights: options.laneWeights,
-          priorityCohortOnly: request.priorityCohortOnly,
-          allowedJobTypes: allowedWhenPaused, excludedJobTypes: this.summaryJobsHeld(),
-          includeRetries: !(this.deps.memoryBudgetPaused() && this.deps.memoryBudgetJobConsumes("embedding"))
-        });
-        if (comparison) {
-          workerLogger.info("scheduler.shadow", { ...comparison });
-          this.deps.schedulingShadow?.onComparison?.(comparison);
-        }
-      } catch (error) {
-        workerLogger.warn("scheduler.shadow_failed", memoryErrorFields(error));
-      }
     }
     return this.runFairWorkerOnce(normalizedLimit, request, options, false, execution);
   }
@@ -641,7 +749,7 @@ export class WorkerRunner {
         let previous: { key: string; permit: WorkerPermit; group: symbol; count: number } | undefined;
         const keyOf = (work: FairClaimedWork) => `${work.queue}:${work.queue === "main" ? work.job.id : work.retry.id}`;
         const paused = this.deps.memoryBudgetPaused();
-        const filters = JSON.stringify([retryOnly, paused, this.deps.memoryBudgetModelSources(), this.summaryJobsHeld(),
+        const filters = JSON.stringify([retryOnly, paused, this.deps.memoryBudgetModelSources(), this.excludedLeaseJobTypes(),
           this.deps.configurationFingerprint?.()]);
         if (!scan.more) scanDenied = scan.waiting.size > 0;
         const revision = this.deps.repos.runtime.scheduling.getDeadlineRevision();
@@ -686,7 +794,7 @@ export class WorkerRunner {
           at: this.deps.nowIso(), limit: capacity, targetMemoryIds: request.targetMemoryIds,
           priorityCohortOnly: request.priorityCohortOnly,
           allowedJobTypes: retryOnly ? [] : paused ? allowedMemoryBudgetJobTypes(this.deps.memoryBudgetModelSources()) : undefined,
-          excludedJobTypes: this.summaryJobsHeld(),
+          excludedJobTypes: this.excludedLeaseJobTypes(),
           includeRetries: !(paused && this.deps.memoryBudgetJobConsumes("embedding")),
           owner: this.leaseOwner, retryOwner: this.deps.embeddingRetryWorkerId,
           leaseSeconds: WORKER_LEASE_SECONDS,
@@ -872,7 +980,7 @@ export class WorkerRunner {
     const scheduled = this.deps.repos.runtime.nextWorkerRunAt({
       futureAfterMs: now, targetMemoryIds,
       jobTypes: retryOnly ? [] : paused ? allowedMemoryBudgetJobTypes(this.deps.memoryBudgetModelSources()) : undefined,
-      excludedJobTypes: this.summaryJobsHeld(),
+      excludedJobTypes: this.excludedLeaseJobTypes(),
       includeEmbeddingRetries: !(paused && this.deps.memoryBudgetJobConsumes("embedding"))
     });
     return scheduled;
@@ -933,7 +1041,7 @@ export class WorkerRunner {
     try {
       if (job.queueLane === "unregistered") throw new UnknownJobPolicyError(job.jobType);
       this.captureExecutionConfiguration(job);
-      await this.withJobLease(job, () => this.deps.jobHandlers.processJob(job));
+      await this.runWithJobCheckpoints(job, () => this.deps.jobHandlers.processJob(job));
       return this.completeLeasedWorkerJob(job);
     } catch (error) {
       if (error instanceof JobLeaseLostError) return this.lostLeaseResult(job);
@@ -988,6 +1096,12 @@ export class WorkerRunner {
       }
       const role = batch[0]!.role;
 
+      // Keep paid requests attached to their durable job, including across a restart.
+      if (this.deps.embedder.config?.actualModelContext?.source === "account" || batch.some(item => item.job.payload.modelSteps)) {
+        for (const item of batch) results.push(await this.runLeasedEmbeddingItem(item, true));
+        continue;
+      }
+
       try {
         for (const item of batch) this.captureExecutionConfiguration(item.job);
         const vectors = await this.deps.embedder.embed(batch.map((item) => item.text || "(empty)"), role);
@@ -1013,37 +1127,94 @@ export class WorkerRunner {
     return results;
   }
 
-  async runLeasedEmbeddingItem(item: PreparedEmbeddingJob): Promise<WorkerJobRunResult> {
+  async runLeasedEmbeddingItem(item: PreparedEmbeddingJob, checkpointed = false): Promise<WorkerJobRunResult> {
     if (this.deps.memoryBudgetPaused() && this.deps.memoryBudgetJobConsumes("embedding")) {
       return this.holdPreparedEmbeddingJobs([item])[0]!;
     }
     try {
+      const current = this.refreshImportedEmbeddingItem(item);
+      if (!current) return this.completeLeasedWorkerJob(item.job);
+      item = current;
       this.captureExecutionConfiguration(item.job);
-      const vector = await this.deps.embedder.embedOne(item.text || "(empty)", item.role);
+      const vector = checkpointed
+        ? await this.runWithJobCheckpoints(item.job, () => this.embedWithCreditCheckpoint(item.text || "(empty)", item.role))
+        : await this.deps.embedder.embedOne(item.text || "(empty)", item.role);
       this.withJobLease(item.job, () => this.deps.embeddingJobs.applyEmbeddingVector(item, vector));
       return this.completeLeasedWorkerJob(item.job);
     } catch (error) {
-      return this.finishFailedEmbeddingItem(item, error);
+      // Keep a paid vector with this job so a local write failure can reuse it.
+      return checkpointed ? this.failLeasedWorkerJob(item.job, error) : this.finishFailedEmbeddingItem(item, error);
     }
   }
 
+  private runWithJobCheckpoints<T>(job: EvolutionJobRecord, run: () => Promise<T>): Promise<T> {
+    return this.withJobLease(job, () => withCreditCheckpoints(
+      key => (this.deps.repos.runtime.getJob(job.id)?.payload.modelSteps as Record<string, unknown> | undefined)?.[key],
+      (key, value) => this.deps.repos.runtime.saveModelStep(job.id, key, value, this.deps.nowIso(), job),
+      run
+    ));
+  }
+
+  private async embedWithCreditCheckpoint(text: string, role: "document" | "query"): Promise<number[]> {
+    const checkpoint = creditCheckpoint("embedding.vector", { text, role });
+    const completed = checkpoint?.read();
+    if (completed !== undefined) return completed as number[];
+    const vector = await this.deps.embedder.embedOne(text, role);
+    // Cache hits also need a durable result before a later local write can fail.
+    checkpoint?.save(vector);
+    return vector;
+  }
+
+  private refreshImportedEmbeddingItem(item: PreparedEmbeddingJob): PreparedEmbeddingJob | null {
+    if (!isImportedSkill(item.memory)) return item;
+    return this.withJobLease(item.job, () => this.deps.repos.transaction(() => {
+      const current = this.deps.repos.memories.get(item.memory.id);
+      if (!current || !this.deps.repos.isImportedSkillEligibleForEmbedding(current)) {
+        this.deps.repos.memories.deleteVector(item.memory.id, item.vectorField);
+        this.deps.repos.runtime.deleteEmbeddingRetriesForMemory(item.memory.id);
+        this.deps.repos.processing.update(item.memory.id, {
+          state: "ready_text_only",
+          stage: null,
+          activeJobId: null,
+          errorCode: null,
+          errorMessage: null,
+          failedAt: null,
+          updatedAt: this.deps.nowIso()
+        }, ["embedding_pending", "embedding"]);
+        return null;
+      }
+      return this.deps.embeddingJobs.prepareEmbeddingJob(item.job);
+    }));
+  }
+
   finishFailedEmbeddingItem(item: PreparedEmbeddingJob, error: unknown): WorkerJobRunResult {
-    if (error instanceof JobLeaseLostError || !this.deps.repos.runtime.isJobLeaseHeld(item.job, this.deps.nowIso())) {
-      return this.lostLeaseResult(item.job);
-    }
-    if (classifyProcessingError(error).retryAction !== "retry") {
-      return this.failLeasedWorkerJob(item.job, error);
-    }
-    if (!this.withJobLease(item.job, () => this.deps.embeddingJobs.enqueueEmbeddingRetryAfterFailure(item, error))) {
-      return this.failLeasedWorkerJob(item.job, error);
-    }
-    return this.completeLeasedWorkerJob(item.job);
+    if (error instanceof ModelExecutionInterruptedError) return this.failLeasedWorkerJob(item.job, error);
+    return this.deps.repos.transaction(() => {
+      if (error instanceof JobLeaseLostError || !this.deps.repos.runtime.isJobLeaseHeld(item.job, this.deps.nowIso())) {
+        return this.lostLeaseResult(item.job);
+      }
+      const current = this.refreshImportedEmbeddingItem(item);
+      if (!current) return this.completeLeasedWorkerJob(item.job);
+      if (current.text === item.text && classifyProcessingError(error).retryAction !== "retry") {
+        return this.failLeasedWorkerJob(item.job, error);
+      }
+      if (!this.withJobLease(item.job, () => this.deps.embeddingJobs.enqueueEmbeddingRetryAfterFailure(current, error))) {
+        return this.failLeasedWorkerJob(item.job, error);
+      }
+      return this.completeLeasedWorkerJob(item.job);
+    });
   }
 
   completeLeasedWorkerJob(job: EvolutionJobRecord): WorkerJobRunResult {
     const completed = this.deps.repos.runtime.completeJob(job.id, this.deps.nowIso(), job);
     if (!completed) return this.lostLeaseResult(job);
-    this.deps.appendJobChange(completed, "succeeded", job);
+    try {
+      this.deps.appendJobChange(completed, "succeeded", job);
+      if (job.payload.turnJudge === true) this.deps.onJobSettled?.(completed, this.deps.nowIso());
+    } catch (error) {
+      // The lease-fenced completion already committed. Retrying the job would replay a paid request.
+      workerLogger.warn("job.success_notification_failed", { ...workerJobLogFields(completed), ...memoryErrorFields(error) });
+    }
     workerLogger.info("job.succeeded", workerJobLogFields(completed));
     this.observeWork({ queue: "main", job }, "finished", "succeeded");
     return {
@@ -1057,30 +1228,67 @@ export class WorkerRunner {
     if (error instanceof JobLeaseLostError || !this.deps.repos.runtime.isJobLeaseHeld(job, this.deps.nowIso())) {
       return this.lostLeaseResult(job);
     }
+    if (error instanceof ModelExecutionInterruptedError) {
+      return this.deferInterruptedWorkerJob(job, error);
+    }
     if (error instanceof ObservationDependenciesPendingError) {
       const at = this.deps.nowIso();
-      const deferred = this.deps.repos.runtime.deferProcessingJob(job.id, new Date(Date.parse(at) + 30_000).toISOString(), at, job);
+      const deferred = this.deps.repos.transaction(() => {
+        const parked = this.deps.repos.runtime.deferProcessingJob(job.id, null, at, job);
+        if (!parked) return;
+        const memory = job.targetMemoryId ? this.deps.repos.memories.get(job.targetMemoryId) : undefined;
+        if (memory && processingJobMatchesMemory(job, memory) && this.deps.repos.processing.get(memory.id)?.activeJobId === job.id) {
+          this.deps.repos.processing.update(memory.id, { state: "summary_pending", stage: "summary",
+            attemptCount: parked.attempts, updatedAt: at }, ["summary_pending", "summarizing"]);
+        }
+        // A parent may have completed between the dependency check and releasing the lease.
+        this.deps.reconcileObservation?.(parked, at);
+        return this.deps.repos.runtime.getJob(job.id);
+      });
       if (!deferred) return this.lostLeaseResult(job);
-      const memory = job.targetMemoryId ? this.deps.repos.memories.get(job.targetMemoryId) : undefined;
-      if (memory && processingJobMatchesMemory(job, memory)) {
-        this.deps.repos.processing.update(memory.id, { state: "summary_pending", stage: "summary", activeJobId: job.id,
-          attemptCount: deferred.attempts, updatedAt: at }, ["summary_pending", "summarizing"]);
-      }
       this.deps.appendJobChange(deferred, "queued", job);
       observeWorker(this.deps.observer, { type: "skipped", lane: job.queueLane, reason: "dependency" });
       this.observeWork({ queue: "main", job }, "finished", "released");
       return { succeeded: 0, failed: 0, ref: { ...jobToRef(deferred), status: "queued" } };
     }
+    const classification = classifyProcessingError(error);
+    if (classification.code === "PAUSED_CREDIT" || classification.code === "CREDIT_BALANCE_RESERVED") {
+      const at = this.deps.nowIso();
+      const paused = classification.code === "PAUSED_CREDIT";
+      const queued = paused
+        ? this.deps.repos.runtime.pauseForCredits(job.id, at, job)
+        : this.deps.repos.runtime.deferProcessingJob(job.id, new Date(Date.parse(at) + 30_000).toISOString(), at, job);
+      if (!queued) return this.lostLeaseResult(job);
+      const stage = processingStageForJob(job.jobType);
+      if (job.jobType === "observation_extract" && job.targetMemoryId
+          && this.deps.repos.processing.get(job.targetMemoryId)?.activeJobId !== job.id) {
+        this.deps.repos.runtime.supersedeObservation(job.id, at);
+      } else if (stage && job.targetMemoryId) {
+        this.deps.repos.processing.update(job.targetMemoryId, {
+          state: stage === "summary" ? "summary_pending" : "embedding_pending", stage,
+          errorCode: paused ? "PAUSED_CREDIT" : null, errorMessage: paused ? "积分不足，补足后自动继续" : null,
+          failedAt: null, retryAction: "retry", attemptCount: queued.attempts, updatedAt: at
+        }, stage === "summary" ? ["summarizing", "summary_pending"] : ["embedding", "embedding_pending"]);
+      }
+      this.deps.appendJobChange(queued, "queued", job);
+      this.observeWork({ queue: "main", job }, "finished", "released");
+      return { succeeded: 0, failed: 0, ref: jobToRef(queued) };
+    }
+    const l3Handling = l3FailureHandling(job, error);
+    if (classification.code !== "CREDIT_CALL_UNCERTAIN" && (l3Handling.kind === "retry_later" || l3Handling.kind === "suspend")) return this.rescheduleFailedL3Job(job, error, l3Handling);
     const errorMessage = processingStageForJob(job.jobType)
       ? sanitizeProcessingError(error)
       : error instanceof Error ? error.message : String(error);
-    const classification = classifyProcessingError(error);
-    const configurationBlocked = classification.retryAction === "open_settings" && classification.code !== "40309";
-    const forceDeadLetter = classification.code === "40309"
+    const quotaExhausted = isQuotaProcessingErrorCode(classification.code);
+    const configurationBlocked = classification.retryAction === "open_settings" && !quotaExhausted;
+    const forceDeadLetter = l3Handling.kind === "dead_letter" || quotaExhausted
       || classification.retryAction === "none"
       || error instanceof UnknownJobPolicyError
       || isTerminalL3WorldModelError(error)
       || /unsupported job type/i.test(errorMessage);
+    // A sent account request may have been charged, so surface the existing
+    // manual-reconciliation failure without spending a model failure attempt.
+    const interruptedAccountCall = isInterruptedAccountCall(error);
     const failureNo = (job.failureCount ?? 0) + 1;
     const availableAt = configurationBlocked || forceDeadLetter ? null
       : new Date(this.nowMs() + workerFailureBackoffMs(failureNo)).toISOString();
@@ -1090,7 +1298,7 @@ export class WorkerRunner {
       this.deps.nowIso(),
       forceDeadLetter,
       job,
-      { availableAt, blockedReason: configurationBlocked ? "configuration" : null, countFailure: !configurationBlocked }
+      { availableAt, blockedReason: classification.code === "CREDIT_CALL_UNCERTAIN" ? "credit_uncertain" : configurationBlocked ? "configuration" : null, countFailure: !configurationBlocked && !interruptedAccountCall }
     );
     if (!failedJob) return this.lostLeaseResult(job);
     const failOp = failedJob.status === "dead_letter" ? "dead_letter" : "failed";
@@ -1099,9 +1307,7 @@ export class WorkerRunner {
     const resumed = configurationBlocked && this.executionConfigurationChanged(job)
       ? this.resumeConfigurationBlockedMainJobs([job.id])[0]?.after
       : undefined;
-    if (failedJob.status === "dead_letter" && failedJob.jobType === "trace_summary" && failedJob.payload.turnJudge === true) {
-      this.deps.onTurnJudgeDeadLetter?.(failedJob);
-    }
+    if (failedJob.status === "dead_letter") this.deps.onJobSettled?.(failedJob, this.deps.nowIso());
     workerLogger.error("job.failed", {
       ...workerJobLogFields(failedJob),
       terminal: failedJob.status === "dead_letter",
@@ -1121,6 +1327,60 @@ export class WorkerRunner {
     };
   }
 
+  private deferInterruptedWorkerJob(job: EvolutionJobRecord, error: ModelExecutionInterruptedError): WorkerJobRunResult {
+    const queued = this.deps.repos.transaction(() => {
+      const at = this.deps.nowIso();
+      const runAfter = new Date(Date.parse(at) + MODEL_BACKGROUND_RECOVERY_MS).toISOString();
+      const deferred = this.deps.repos.runtime.deferProcessingJob(job.id, runAfter, at, job);
+      if (!deferred) return undefined;
+      const memory = job.targetMemoryId ? this.deps.repos.memories.get(job.targetMemoryId) : undefined;
+      const stage = processingStageForJob(job.jobType);
+      if (stage && memory && this.deps.repos.processing.get(memory.id)?.activeJobId === job.id &&
+          processingJobMatchesMemory(job, memory)) {
+        this.deps.repos.processing.update(memory.id, {
+          state: stage === "summary" ? "summary_pending" : "embedding_pending",
+          attemptCount: deferred.attempts, updatedAt: at
+        }, stage === "summary" ? ["summarizing", "summary_pending"] : ["embedding", "embedding_pending"]);
+      }
+      this.deps.appendJobChange(deferred, "queued", job);
+      return deferred;
+    });
+    if (!queued) return this.lostLeaseResult(job);
+    workerLogger.info("job.execution_interrupted", { ...workerJobLogFields(queued), ...memoryErrorFields(error) });
+    this.observeWork({ queue: "main", job }, "finished", "released");
+    return { succeeded: 0, failed: 0, ref: jobToRef(queued) };
+  }
+
+  /** Temporary trouble waits and retries; a configuration problem waits for a fix without using an attempt. */
+  private rescheduleFailedL3Job(
+    job: EvolutionJobRecord,
+    error: unknown,
+    handling: Extract<L3FailureHandling, { kind: "retry_later" | "suspend" }>
+  ): WorkerJobRunResult {
+    const at = this.deps.nowIso();
+    const minutes = handling.kind === "retry_later" ? handling.delayMinutes : L3_SUSPEND_MINUTES;
+    const rescheduled = this.deps.repos.runtime.rescheduleFailedJob(job.id, {
+      runAfter: new Date(Date.parse(at) + minutes * 60_000).toISOString(),
+      error: sanitizeProcessingError(error),
+      refundAttempt: handling.kind === "suspend",
+      minMaxAttempts: handling.kind === "retry_later" ? handling.maxAttempts : undefined,
+      at
+    }, job);
+    if (!rescheduled) return this.lostLeaseResult(job);
+    this.deps.appendJobChange(rescheduled, "queued", job);
+    workerLogger.warn(handling.kind === "suspend" ? "job.suspended" : "job.retry_scheduled", {
+      ...workerJobLogFields(rescheduled),
+      retryInMinutes: minutes,
+      ...memoryErrorFields(error)
+    });
+    this.observeWork({ queue: "main", job }, "finished", handling.kind === "suspend" ? "released" : "failed");
+    return {
+      succeeded: 0,
+      failed: handling.kind === "suspend" ? 0 : 1,
+      ref: { ...jobToRef(rescheduled), status: "queued" }
+    };
+  }
+
   markProcessingJobLeased(job: EvolutionJobRecord): void {
     if (!this.deps.repos.runtime.isJobLeaseHeld(job, this.deps.nowIso())) throw new JobLeaseLostError(job.id);
     if (!job.targetMemoryId) return;
@@ -1130,12 +1390,13 @@ export class WorkerRunner {
     if (!memory || !processingJobMatchesMemory(job, memory)) return;
     const state = stage === "summary" ? "summarizing" : "embedding";
     const processing = this.deps.repos.processing.get(job.targetMemoryId);
+    if (job.jobType === "observation_extract" && processing?.activeJobId && processing.activeJobId !== job.id) return;
     this.deps.repos.processing.update(job.targetMemoryId, {
       state,
       stage,
       activeJobId: job.id,
       attemptCount: job.attempts,
-      ...(processing?.errorCode === OBSERVATION_SUMMARY_MODEL_UNCONFIGURED.errorCode
+      ...((processing?.errorCode === OBSERVATION_SUMMARY_MODEL_UNCONFIGURED.errorCode || processing?.errorCode === "PAUSED_CREDIT")
         ? { retryAction: "retry" as const, errorCode: null, errorMessage: null, failedAt: null }
         : {}),
       updatedAt: this.deps.nowIso()
@@ -1150,6 +1411,7 @@ export class WorkerRunner {
     if (!stage || !this.deps.repos.processing.get(job.targetMemoryId)) return;
     const memory = this.deps.repos.memories.get(job.targetMemoryId);
     if (!memory || !processingJobMatchesMemory(job, memory)) return;
+    if (job.jobType === "observation_extract" && this.deps.repos.processing.get(memory.id)?.activeJobId !== job.id) return;
     const message = sanitizeProcessingError(error);
     const terminal = job.status === "dead_letter";
     const classification = classifyProcessingError(error);
@@ -1213,6 +1475,7 @@ export class WorkerRunner {
         results.push({ succeeded: 0, failed: 0, item: null });
         continue;
       }
+      if (this.settleImportedSkillRetry(retry, claim, results)) continue;
       claimed.push({ retry, claim, attemptNo: retry.attempts + 1 });
     }
     const stopHeartbeat = prefetchedClaims ? () => {} : this.startEmbeddingRetryHeartbeat(claimed);
@@ -1222,6 +1485,12 @@ export class WorkerRunner {
         if (batch.length === 0) continue;
         if (this.deps.memoryBudgetPaused() && this.deps.memoryBudgetJobConsumes("embedding")) {
           for (const item of batch) results.push(this.holdUnstartedEmbeddingRetry(item.retry));
+          continue;
+        }
+
+        if (this.deps.embedder.config?.actualModelContext?.source === "account" ||
+            batch.some(item => this.deps.repos.runtime.getEmbeddingRetryModelSteps(item.retry.id))) {
+          for (const item of batch) results.push(await this.runClaimedEmbeddingRetryItem(item.retry, item.claim, item.attemptNo));
           continue;
         }
 
@@ -1272,13 +1541,64 @@ export class WorkerRunner {
       return this.holdUnstartedEmbeddingRetry(retry);
     }
     try {
+      const settled: EmbeddingRetryResult[] = [];
+      if (this.settleImportedSkillRetry(retry, claim, settled)) return settled[0]!;
       this.observeWork({ queue: "embedding_retry", retry }, "started");
       this.captureExecutionConfiguration(claim);
-      const vector = await this.deps.embedder.embedOne(retry.sourceText || "(empty)", retry.embedRole);
+      const vector = await withJobLeaseGuard(retry, () => this.isEmbeddingRetryLeaseHeld(retry, claim), () =>
+        withCreditCheckpoints(
+          key => this.deps.repos.runtime.getEmbeddingRetryModelSteps(retry.id)?.[key],
+          (key, value) => this.deps.repos.runtime.saveEmbeddingRetryModelStep(retry.id, claim, key, value, this.nowMs()),
+          () => this.embedWithCreditCheckpoint(retry.sourceText || "(empty)", retry.embedRole)
+        )
+      );
       return this.applyEmbeddingRetryVector(retry, claim, vector);
     } catch (error) {
       return this.failClaimedEmbeddingRetry(retry, claim, attemptNo, error);
     }
+  }
+
+  /**
+   * Recheck imported skills before a request and when its result arrives.
+   * Restricted targets lose retry work without logging the stale body again.
+   * Active targets with outdated text get a retry for the current text.
+   */
+  private settleImportedSkillRetry(
+    retry: EmbeddingRetryRecord,
+    claim: EmbeddingRetryClaim,
+    results: EmbeddingRetryResult[]
+  ): boolean {
+    if (retry.targetKind !== "skill") return false;
+    return this.deps.repos.transaction(() => {
+      if (!this.isEmbeddingRetryLeaseHeld(retry, claim)) {
+        this.observeWork({ queue: "embedding_retry", retry }, "finished", "fenced");
+        results.push({ succeeded: 0, failed: 0, item: null });
+        return true;
+      }
+      const memory = this.deps.repos.memories.getIncludingDeleted(retry.targetId);
+      if (!memory || !isImportedSkill(memory)) return false;
+      if (!this.deps.repos.isImportedSkillEligibleForEmbedding(memory)) {
+        this.deps.repos.memories.deleteVector(memory.id, retry.vectorField);
+        this.deps.repos.runtime.deleteEmbeddingRetriesForMemory(memory.id);
+        this.observeWork({ queue: "embedding_retry", retry }, "finished", "released");
+        results.push({ succeeded: 0, failed: 0, item: null });
+        return true;
+      }
+      const currentText = embeddingTextForMemory(memory);
+      if (currentText === retry.sourceText) return false;
+      const completed = this.deps.repos.runtime.markEmbeddingRetrySucceededClaimed(retry.id, { ...claim, now: this.nowMs() });
+      if (!completed) {
+        this.observeWork({ queue: "embedding_retry", retry }, "finished", "fenced");
+        results.push({ succeeded: 0, failed: 0, item: null });
+        return true;
+      }
+      this.deps.appendEmbeddingRetryChange(completed, "succeeded", retry);
+      const replacement = this.deps.enqueueEmbeddingRetry(memory, currentText, this.deps.nowIso(), retry.vectorField);
+      this.deps.appendEmbeddingRetryChange(replacement, "queued");
+      this.observeWork({ queue: "embedding_retry", retry }, "finished", "released");
+      results.push({ succeeded: 0, failed: 0, item: embeddingRetryToRunItem(completed) });
+      return true;
+    });
   }
 
   applyEmbeddingRetryVector(
@@ -1286,63 +1606,67 @@ export class WorkerRunner {
     claim: EmbeddingRetryClaim,
     vector: number[]
   ): EmbeddingRetryResult {
-    if (!this.isEmbeddingRetryLeaseHeld(retry, claim)) {
-      this.observeWork({ queue: "embedding_retry", retry }, "finished", "fenced");
-      return { succeeded: 0, failed: 0, item: null };
-    }
-    const memory = this.deps.repos.memories.get(retry.targetId);
-    if (!memory) {
-      throw new Error(`embedding retry target not found: ${retry.targetKind}:${retry.targetId}`);
-    }
-    const currentText = retry.vectorField === "vec_action" ? traceActionEmbeddingText(memory)
-      : memory.memoryLayer === "Skill" || memory.memoryLayer === "L3" || memory.memoryLayer === "L2"
-        ? embeddingTextForMemory(memory) : undefined;
-    if (currentText !== undefined && currentText !== retry.sourceText) {
-      const completed = this.deps.repos.runtime.markEmbeddingRetrySucceededClaimed(retry.id, {
-        ...claim,
-        now: this.nowMs()
-      });
-      if (!completed) {
+    return this.deps.repos.transaction(() => {
+      if (!this.isEmbeddingRetryLeaseHeld(retry, claim)) {
         this.observeWork({ queue: "embedding_retry", retry }, "finished", "fenced");
         return { succeeded: 0, failed: 0, item: null };
       }
-      this.observeWork({ queue: "embedding_retry", retry }, "finished", "released");
-      if (completed) this.deps.appendEmbeddingRetryChange(completed, "succeeded", retry);
-      const replacement = this.deps.enqueueEmbeddingRetry(
-        memory,
-        currentText,
-        this.deps.nowIso(),
-        retry.vectorField
-      );
-      this.deps.appendEmbeddingRetryChange(replacement, "queued");
-      return { succeeded: 0, failed: 0, item: completed ? embeddingRetryToRunItem(completed) : null };
-    }
-    let completed: EmbeddingRetryRecord | undefined;
-    withJobLeaseGuard(retry, () => this.isEmbeddingRetryLeaseHeld(retry, claim), () => this.deps.embeddingJobs.persistEmbeddingVector({
-      memoryId: memory.id,
-      vectorField: retry.vectorField,
-      vector,
-      attemptCount: retry.attempts + 1,
-      source: "worker.embedding_retry",
-      sourceHash: memory.memoryLayer === "Skill" || memory.memoryLayer === "L3"
-        ? retrievalDocumentSourceHash(memory)
-        : undefined,
-      allowedProcessingStates: ["embedding_pending", "embedding"],
-      finalize: () => {
-        completed = this.deps.repos.runtime.markEmbeddingRetrySucceededClaimed(retry.id, {
+      const settled: EmbeddingRetryResult[] = [];
+      if (this.settleImportedSkillRetry(retry, claim, settled)) return settled[0]!;
+      const memory = this.deps.repos.memories.get(retry.targetId);
+      if (!memory) {
+        throw new Error(`embedding retry target not found: ${retry.targetKind}:${retry.targetId}`);
+      }
+      const currentText = retry.vectorField === "vec_action" ? traceActionEmbeddingText(memory)
+        : memory.memoryLayer === "Skill" || memory.memoryLayer === "L3" || memory.memoryLayer === "L2"
+          ? embeddingTextForMemory(memory) : undefined;
+      if (currentText !== undefined && currentText !== retry.sourceText) {
+        const completed = this.deps.repos.runtime.markEmbeddingRetrySucceededClaimed(retry.id, {
           ...claim,
           now: this.nowMs()
         });
+        if (!completed) {
+          this.observeWork({ queue: "embedding_retry", retry }, "finished", "fenced");
+          return { succeeded: 0, failed: 0, item: null };
+        }
+        this.observeWork({ queue: "embedding_retry", retry }, "finished", "released");
+        if (completed) this.deps.appendEmbeddingRetryChange(completed, "succeeded", retry);
+        const replacement = this.deps.enqueueEmbeddingRetry(
+          memory,
+          currentText,
+          this.deps.nowIso(),
+          retry.vectorField
+        );
+        this.deps.appendEmbeddingRetryChange(replacement, "queued");
+        return { succeeded: 0, failed: 0, item: completed ? embeddingRetryToRunItem(completed) : null };
       }
-    }));
-    if (completed) {
-      this.deps.appendEmbeddingRetryChange(completed, "succeeded", retry);
-      workerLogger.info("embedding_retry.succeeded", embeddingRetryLogFields(completed));
-      this.observeWork({ queue: "embedding_retry", retry }, "finished", "succeeded");
-      return { succeeded: 1, failed: 0, item: embeddingRetryToRunItem(completed) };
-    }
-    this.observeWork({ queue: "embedding_retry", retry }, "finished", "fenced");
-    return { succeeded: 0, failed: 0, item: null };
+      let completed: EmbeddingRetryRecord | undefined;
+      withJobLeaseGuard(retry, () => this.isEmbeddingRetryLeaseHeld(retry, claim), () => this.deps.embeddingJobs.persistEmbeddingVector({
+        memoryId: memory.id,
+        vectorField: retry.vectorField,
+        vector,
+        attemptCount: retry.attempts + 1,
+        source: "worker.embedding_retry",
+        sourceHash: memory.memoryLayer === "Skill" || memory.memoryLayer === "L3"
+          ? retrievalDocumentSourceHash(memory)
+          : undefined,
+        allowedProcessingStates: ["embedding_pending", "embedding"],
+        finalize: () => {
+          completed = this.deps.repos.runtime.markEmbeddingRetrySucceededClaimed(retry.id, {
+            ...claim,
+            now: this.nowMs()
+          });
+        }
+      }));
+      if (completed) {
+        this.deps.appendEmbeddingRetryChange(completed, "succeeded", retry);
+        workerLogger.info("embedding_retry.succeeded", embeddingRetryLogFields(completed));
+        this.observeWork({ queue: "embedding_retry", retry }, "finished", "succeeded");
+        return { succeeded: 1, failed: 0, item: embeddingRetryToRunItem(completed) };
+      }
+      this.observeWork({ queue: "embedding_retry", retry }, "finished", "fenced");
+      return { succeeded: 0, failed: 0, item: null };
+    });
   }
 
   failClaimedEmbeddingRetry(
@@ -1351,55 +1675,98 @@ export class WorkerRunner {
     attemptNo: number,
     error: unknown
   ): EmbeddingRetryResult {
-    if (error instanceof JobLeaseLostError || !this.isEmbeddingRetryLeaseHeld(retry, claim)) {
+    return this.deps.repos.transaction(() => {
+      if (error instanceof JobLeaseLostError || !this.isEmbeddingRetryLeaseHeld(retry, claim)) {
+        this.observeWork({ queue: "embedding_retry", retry }, "finished", "fenced");
+        return { succeeded: 0, failed: 0, item: null };
+      }
+      const settled: EmbeddingRetryResult[] = [];
+      if (this.settleImportedSkillRetry(retry, claim, settled)) return settled[0]!;
+      if (error instanceof ModelExecutionInterruptedError) {
+        const now = this.nowMs();
+        const deferred = this.deps.repos.runtime.markEmbeddingRetryRetryClaimed(retry.id, {
+          ...claim, now, nextAttemptAt: now + MODEL_BACKGROUND_RECOVERY_MS
+        });
+        if (deferred) {
+          this.deps.appendEmbeddingRetryChange(deferred, "retry", retry);
+          workerLogger.info("embedding_retry.execution_interrupted", {
+            ...embeddingRetryLogFields(deferred), ...memoryErrorFields(error)
+          });
+        }
+        this.observeWork({ queue: "embedding_retry", retry }, "finished", deferred ? "released" : "fenced");
+        return { succeeded: 0, failed: 0, item: deferred ? embeddingRetryToRunItem(deferred) : null };
+      }
+      const message = sanitizeProcessingError(error);
+      const classification = classifyProcessingError(error);
+      if (classification.code === "PAUSED_CREDIT" || classification.code === "CREDIT_BALANCE_RESERVED") {
+        const now = this.nowMs();
+        const deferred = this.deps.repos.runtime.markEmbeddingRetryRetryClaimed(retry.id, {
+          ...claim, attempts: retry.attempts, now, error: classification.code,
+          nextAttemptAt: classification.code === "PAUSED_CREDIT" ? 253402300799000 : now + 30_000
+        });
+        if (deferred) this.deps.appendEmbeddingRetryChange(deferred, "retry", retry);
+        this.observeWork({ queue: "embedding_retry", retry }, "finished", deferred ? "released" : "fenced");
+        return { succeeded: 0, failed: 0, item: deferred ? embeddingRetryToRunItem(deferred) : null };
+      }
+      const configurationBlocked = classification.retryAction === "open_settings" &&
+        !isQuotaProcessingErrorCode(classification.code);
+      const terminal = classification.retryAction !== "retry" || attemptNo >= retry.maxAttempts;
+      const updated = configurationBlocked
+        ? this.deps.repos.runtime.markEmbeddingRetryConfigurationBlockedClaimed(retry.id, {
+          ...claim, error: message, now: this.nowMs()
+        })
+        : terminal
+        ? this.deps.repos.runtime.markEmbeddingRetryFailedClaimed(retry.id, {
+          ...claim,
+          attempts: isInterruptedAccountCall(error) ? retry.attempts : attemptNo,
+          error: message,
+          now: this.nowMs()
+        })
+        : this.deps.repos.runtime.markEmbeddingRetryRetryClaimed(retry.id, {
+          ...claim,
+          attempts: attemptNo,
+          nextAttemptAt: this.nowMs() + embeddingRetryBackoffMs(attemptNo),
+          error: message,
+          now: this.nowMs()
+        });
+      if (updated) {
+        if (configurationBlocked) observeWorker(this.deps.observer, { type: "skipped", lane: retry.queueLane, reason: "configuration" });
+        this.observeWork({ queue: "embedding_retry", retry }, "finished", "failed");
+        this.deps.appendEmbeddingRetryChange(updated, terminal ? "failed" : "retry", retry);
+        const fields = {
+          ...embeddingRetryLogFields(updated),
+          terminal,
+          blockedReason: updated.blockedReason,
+          ...memoryErrorFields(error)
+        };
+        if (terminal) {
+          workerLogger.error("embedding_retry.failed", fields);
+        } else {
+          workerLogger.warn("embedding_retry.retry_scheduled", fields);
+        }
+        const resumed = configurationBlocked && this.executionConfigurationChanged(claim)
+          ? this.deps.repos.runtime.resumeConfigurationBlockedEmbeddingRetries(this.nowMs(), [retry.id])[0]?.after
+          : undefined;
+        if (resumed) this.deps.appendEmbeddingRetryChange(resumed, "queued", updated);
+        return { succeeded: 0, failed: 1, item: embeddingRetryToRunItem(resumed ?? updated) };
+      }
       this.observeWork({ queue: "embedding_retry", retry }, "finished", "fenced");
       return { succeeded: 0, failed: 0, item: null };
-    }
-    const message = sanitizeProcessingError(error);
-    const classification = classifyProcessingError(error);
-    const configurationBlocked = classification.retryAction === "open_settings" && classification.code !== "40309";
-    const terminal = classification.retryAction !== "retry" || attemptNo >= retry.maxAttempts;
-    const updated = configurationBlocked
-      ? this.deps.repos.runtime.markEmbeddingRetryConfigurationBlockedClaimed(retry.id, {
-        ...claim, error: message, now: this.nowMs()
-      })
-      : terminal
-      ? this.deps.repos.runtime.markEmbeddingRetryFailedClaimed(retry.id, {
-        ...claim,
-        attempts: attemptNo,
-        error: message,
-        now: this.nowMs()
-      })
-      : this.deps.repos.runtime.markEmbeddingRetryRetryClaimed(retry.id, {
-        ...claim,
-        attempts: attemptNo,
-        nextAttemptAt: this.nowMs() + embeddingRetryBackoffMs(attemptNo),
-        error: message,
-        now: this.nowMs()
-      });
-    if (updated) {
-      if (configurationBlocked) observeWorker(this.deps.observer, { type: "skipped", lane: retry.queueLane, reason: "configuration" });
-      this.observeWork({ queue: "embedding_retry", retry }, "finished", "failed");
-      this.deps.appendEmbeddingRetryChange(updated, terminal ? "failed" : "retry", retry);
-      const fields = {
-        ...embeddingRetryLogFields(updated),
-        terminal,
-        blockedReason: updated.blockedReason,
-        ...memoryErrorFields(error)
-      };
-      if (terminal) {
-        workerLogger.error("embedding_retry.failed", fields);
-      } else {
-        workerLogger.warn("embedding_retry.retry_scheduled", fields);
-      }
-      const resumed = configurationBlocked && this.executionConfigurationChanged(claim)
-        ? this.deps.repos.runtime.resumeConfigurationBlockedEmbeddingRetries(this.nowMs(), [retry.id])[0]?.after
-        : undefined;
-      if (resumed) this.deps.appendEmbeddingRetryChange(resumed, "queued", updated);
-      return { succeeded: 0, failed: 1, item: embeddingRetryToRunItem(resumed ?? updated) };
-    }
-    this.observeWork({ queue: "embedding_retry", retry }, "finished", "fenced");
-    return { succeeded: 0, failed: 0, item: null };
+    });
+  }
+
+  private excludedLeaseJobTypes(): readonly string[] | undefined {
+    const held = [
+      ...(this.summaryJobsHeld() ?? []),
+      ...(this.deps.evolutionModelConfigured?.() === false ? L3_RETRY_JOB_TYPES : [])
+    ];
+    // One L3 runs at a time; the other's jobs wait in the queue for the switch to turn back.
+    // Excluding l3_unit_update also holds new-L3 profile jobs, and excluding l3_world_model_update
+    // holds the old project profile jobs (see mainQueueEligibility).
+    const inactiveL3 = this.deps.l3FieldActive === undefined ? []
+      : this.deps.l3FieldActive() ? ["l3_world_model_update"] : ["l3_unit_update"];
+    const excluded = [...new Set([...held, ...inactiveL3])];
+    return excluded.length > 0 ? excluded : undefined;
   }
 
   private summaryJobsHeld(): readonly string[] | undefined {
@@ -1701,6 +2068,11 @@ function embeddingRetryLogFields(retry: EmbeddingRetryRecord): Record<string, un
     maxAttempts: retry.maxAttempts,
     nextAttemptAt: retry.nextAttemptAt
   };
+}
+
+function isInterruptedAccountCall(error: unknown): boolean {
+  return error instanceof ModelHttpError && error.errorCode === "CREDIT_CALL_UNCERTAIN"
+    && error.cause instanceof ModelExecutionInterruptedError;
 }
 
 // A rejected input can poison a whole provider request. Probe each original

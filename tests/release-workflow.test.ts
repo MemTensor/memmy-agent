@@ -1,5 +1,5 @@
 import { spawnSync } from "node:child_process";
-import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { cpSync, existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { resolve } from "node:path";
 import { pathToFileURL } from "node:url";
@@ -308,6 +308,13 @@ describe("Draft sync ID workflow wiring", () => {
     expect(signal.run).not.toContain("release delete");
     expect(draftSteps.find((step) => step.name === "Publish CodingAgent synchronization request")?.if)
       .toBe("${{ steps.sync-source.outputs.sync_ready == 'true' }}");
+    const direct = draftSteps.find((step) => step.name === "Create or reuse main synchronization PRs");
+    expect(direct?.if).toBe("${{ steps.sync-source.outputs.sync_ready == 'true' }}");
+    expect(direct?.run).toContain("scripts/main-sync/create-prs.mjs");
+    expect(direct?.env).toMatchObject({
+      GH_TOKEN: "${{ github.token }}",
+      MAIN_SYNC_REQUEST_PATH: "${{ runner.temp }}/memmy-main-sync-request/main-sync-request.json",
+    });
   });
 
   it("keeps read-only contract CI triggered by changes to the ID producer and consumer", () => {
@@ -579,7 +586,7 @@ describe("GitHub Draft Release v2 workflow", () => {
     expect(draftSource).not.toContain("Publish release as latest");
   });
 
-  it("downloads all six OSS artifacts and verifies Normal MD5 or Multipart CRC64", () => {
+  it("verifies each required OSS artifact using Normal MD5 or Multipart CRC64", () => {
     expect(draftSteps.find((step) => step.name === "Download and verify OSS artifacts")?.if).toBe(
       "${{ steps.release.outputs.preflight_level == 'full' }}",
     );
@@ -592,7 +599,6 @@ describe("GitHub Draft Release v2 workflow", () => {
     expect(download).toContain("Installer checksum verification failed");
     expect(download).toContain('[[ ! -s "release-assets/$artifact" ]]');
     expect(download).toContain("Installer download is empty");
-    expect(download.match(/Memmy-\$VERSION-/g)).toHaveLength(6);
     expect(download).toContain("MD5SUMS.txt");
     expect(download).toContain("SHA256SUMS.txt");
     expect(ossIntegritySource).toContain('metadata.objectType === "Normal"');
@@ -600,6 +606,66 @@ describe("GitHub Draft Release v2 workflow", () => {
     expect(ossIntegritySource).toContain("Content-MD5 mismatch");
     expect(ossIntegritySource).toContain("CRC64/XZ mismatch");
     expect(draftSource).toContain("ossIntegrity: $ossIntegrity[0]");
+  });
+
+  it.each([
+    { version: "1.2.901", intel: true },
+    { version: "1.3.0", intel: false },
+  ])("uses the controller's $version installer list for OSS, checksums and release links", ({ version, intel }) => {
+    const tag = "v" + version;
+    withReleaseHistory({ tags: [], noteTags: [tag] }, (fixture) => {
+      const targets = ["win32-x64", "darwin-arm64", ...(intel ? ["darwin-x64"] : [])];
+      const expected = targets.flatMap((platform) => ["cn", "intl"].map((edition) =>
+        `Memmy-${version}-${platform}-${edition}-signed.${platform === "win32-x64" ? "exe" : "dmg"}`));
+      const scripts = resolve(fixture.checkout, "scripts");
+      cpSync(resolve(repoRoot, "scripts/main-sync"), resolve(scripts, "main-sync"), { recursive: true });
+      fixture.git(["add", "scripts"]);
+      fixture.git(["commit", "-m", "Current release controller"]);
+      const controllerSha = fixture.git(["rev-parse", "HEAD"]);
+      fixture.git(["checkout", "--detach", fixture.targetSha]);
+      expect(existsSync(resolve(scripts, "main-sync/cli.mjs"))).toBe(false);
+      for (const file of ["verify-oss-object-integrity.mjs", "internal/shared/oss-object-integrity.mjs", "internal/shared/oss-crc64.mjs"]) {
+        cpSync(resolve(repoRoot, "scripts", file), resolve(scripts, file));
+      }
+      writeFileSync(resolve(fixture.bin, "curl"), `#!${process.execPath}
+const fs = require("node:fs");
+const { createHash } = require("node:crypto");
+const args = process.argv.slice(2);
+const name = new URL(args.at(-1)).pathname.split("/").pop();
+if (!JSON.parse(process.env.OSS_NAMES).includes(name)) process.exit(22);
+const contents = Buffer.from("signed fixture " + name);
+if (args.includes("--dump-header")) {
+  const md5 = createHash("md5").update(contents).digest("base64");
+  fs.writeFileSync(args[args.indexOf("--dump-header") + 1], [
+    "HTTP/1.1 200 OK", "Content-Length: " + contents.length, "Content-MD5: " + md5, "x-oss-object-type: Normal", ""
+  ].join("\\n"));
+} else {
+  fs.writeFileSync(args[args.indexOf("--output") + 1], contents);
+}
+`, { mode: 0o755 });
+      const env = { VERSION: version, PREVIOUS_TAG: "v1.2.8", GITHUB_WORKFLOW_SHA: controllerSha,
+        RUNNER_TEMP: fixture.directory, OSS_NAMES: JSON.stringify(expected) };
+      const assets = resolve(fixture.checkout, "release-assets");
+      mkdirSync(assets);
+      writeFileSync(resolve(assets, "Memmy-stale-installer.dmg"), "left over from an earlier download");
+      const download = runReleaseHistoryStep(fixture, "Download and verify OSS artifacts", tag, env);
+      expect(download.status, download.stderr).toBe(0);
+      const read = (file: string) => readFileSync(resolve(assets, file), "utf8");
+      const verification = JSON.parse(read("OSS_VERIFICATION.json")) as Array<{ artifact: string }>;
+      expect(verification.map((entry) => entry.artifact)).toEqual(expected);
+      for (const file of ["MD5SUMS.txt", "SHA256SUMS.txt"]) {
+        expect(read(file).trim().split("\n").map((line) => line.trim().split(/\s+/).at(-1))).toEqual(expected);
+      }
+      const notes = runReleaseHistoryStep(fixture, "Build release notes", tag, env);
+      expect(notes.status, notes.stderr).toBe(0);
+      const markdown = read("RELEASE_NOTES.md");
+      const links = [...markdown.matchAll(/\]\(https:\/\/github\.com\/ReleaseFixture\/memmy-agent\/releases\/download\/([^/]+)\/([^)]*)\)/g)];
+      expect(links.map(([, linkTag, file]) => [linkTag, file])).toEqual(expected.map((file) => [tag, file]));
+      expect(markdown.includes("macOS Intel")).toBe(intel);
+      for (const platform of ["Windows x64", "macOS Apple Silicon"]) {
+        for (const edition of ["China", "International"]) expect(markdown).toContain(`${platform} (${edition})`);
+      }
+    });
   });
 
   it("does not expect a nonexistent head_commit in GitHub Compare metadata", () => {
@@ -702,13 +768,6 @@ describe("GitHub Draft Release v2 workflow", () => {
     expect(releaseNotes).toContain(
       "doc-agent: source-id=memmy-official-changelog-v2",
     );
-    expect(releaseNotes).toContain(
-      "macOS Intel (China): [Memmy-$VERSION-darwin-x64-cn-signed.dmg]",
-    );
-    expect(releaseNotes).toContain(
-      "macOS Intel (International): [Memmy-$VERSION-darwin-x64-intl-signed.dmg]",
-    );
-    expect(releaseNotes).toContain("On Apple Silicon or Intel Macs");
     const uploadAudit = draftSteps.find((step) => step.name === "Upload release audit artifact");
     expect(uploadAudit?.uses).toBe("actions/upload-artifact@v4");
     expect(JSON.stringify(uploadAudit)).toContain("RELEASE_NOTES.md");
@@ -754,7 +813,7 @@ describe("GitHub Draft Release v2 workflow", () => {
   it("uses the release environment, minimal permissions, and global non-cancelling concurrency", () => {
     expect(draftWorkflow.permissions).toEqual({
       contents: "write",
-      "pull-requests": "read",
+      "pull-requests": "write",
     });
     expect(draftJob.environment).toBe("release");
     expect(draftWorkflow.concurrency).toBeUndefined();

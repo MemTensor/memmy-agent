@@ -16,3 +16,25 @@ it("locates a valid packaged extension on either desktop platform", () => {
     expect(resolveExternalBrowserExtensionDirectory(root)).not.toBe(extension);
   } finally { fs.rmSync(root, { recursive: true, force: true }); }
 });
+
+it("uses the staged dev extension only for source runs", () => {
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), "memmy-ext-dir-"));
+  const write = (directory: string) => {
+    fs.mkdirSync(directory, { recursive: true });
+    fs.writeFileSync(path.join(directory, "manifest.json"), JSON.stringify({ manifest_version: 3 }));
+    fs.writeFileSync(path.join(directory, "background.js"), "");
+  };
+  try {
+    const resources = path.join(root, "resources");
+    const staged = path.join(root, "profile", "browser-extension");
+    fs.mkdirSync(resources);
+    write(staged);
+    expect(resolveExternalBrowserExtensionDirectory(resources, { MEMMY_DEV_BROWSER_EXTENSION_DIR: staged })).toBe(staged);
+    // A relative or invalid override falls back to the source extension.
+    expect(resolveExternalBrowserExtensionDirectory(resources, { MEMMY_DEV_BROWSER_EXTENSION_DIR: "profile/browser-extension" })).not.toBe(staged);
+    expect(resolveExternalBrowserExtensionDirectory(resources, { MEMMY_DEV_BROWSER_EXTENSION_DIR: path.join(root, "missing") })).toMatch(/extensions[\\/]memmy-browser$/);
+    // An installed app keeps its packaged extension even if the variable is present.
+    write(path.join(resources, "browser-extension"));
+    expect(resolveExternalBrowserExtensionDirectory(resources, { MEMMY_DEV_BROWSER_EXTENSION_DIR: staged })).toBe(path.join(resources, "browser-extension"));
+  } finally { fs.rmSync(root, { recursive: true, force: true }); }
+});

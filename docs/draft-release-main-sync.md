@@ -27,9 +27,8 @@ agent or require a separate model credential.
 
 ## Maintained branches and PRs
 
-Maintained targets are listed in `.github/main-sync.json`: `v1.2.5`, `v1.2.6` and
-`v1.2.7`. Add or retire maintained branches by updating this list through code review.
-Historical v branches are not enrolled automatically.
+Each release sync targets only the branches in the [main sync configuration](../.github/main-sync.json).
+To add or retire a maintenance branch, update the `targets` list through code review.
 
 For each target, CodingAgent uses `sync/main-to-<target>` and creates or reuses the
 corresponding Draft PR. It merges both histories, preserves human commits and pushes

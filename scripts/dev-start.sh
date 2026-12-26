@@ -197,18 +197,19 @@ ensure_npm_dependencies() {
   write_root_dependency_stamp
 }
 
-resolve_electron_package_dir() {
-  (
-    cd "$DESKTOP_DIR"
-    node --eval 'const path = require("node:path"); process.stdout.write(path.dirname(require.resolve("electron/package.json")));'
-  )
-}
-
 electron_runtime_available() {
   (
     cd "$DESKTOP_DIR"
     node --eval 'const fs = require("node:fs"); const executable = require("electron"); if (!fs.existsSync(executable)) process.exit(1);'
   ) >/dev/null 2>&1
+}
+
+resolve_electron_package_dir() {
+  node --eval '
+    const path = require("node:path");
+    const searchRoot = process.argv[1];
+    process.stdout.write(path.dirname(require.resolve("electron/package.json", { paths: [searchRoot] })));
+  ' "$DESKTOP_DIR"
 }
 
 ensure_electron_runtime() {
@@ -380,6 +381,35 @@ user_cli_path() {
   printf '%s/%s\n' "$MEMMY_BIN_DIR" "$name"
 }
 
+is_orphaned_packaged_mac_cli() {
+  [[ "$(uname -s)" == "Darwin" ]] || return 1
+  node --input-type=module - "$1" "$2" <<'NODE'
+import { accessSync, constants, readFileSync } from "node:fs";
+import { isAbsolute, join } from "node:path";
+
+const [name, launcher] = process.argv.slice(2);
+const lines = readFileSync(launcher, "utf8").split(/\r?\n/u);
+if (lines[0] !== "#!/usr/bin/env bash" || lines[2] !== "# Memmy CLI launcher"
+  || !lines.includes('  local launcher="$app/Contents/Resources/cli/' + name + '"')) process.exit(1);
+
+const candidates = lines.filter(line => line.startsWith("search_app "));
+if (!candidates.length) process.exit(1);
+for (const line of candidates) {
+  const match = /^search_app ('.*') "\$@"$/u.exec(line);
+  if (!match) process.exit(1);
+  const quoted = match[1];
+  const app = quoted.slice(1, -1).replaceAll("'\\''", "'");
+  if (!isAbsolute(app) || quoted !== "'" + app.replaceAll("'", "'\\''") + "'") process.exit(1);
+  try {
+    accessSync(join(app, "Contents", "Resources", "cli", name), constants.X_OK);
+    process.exit(1);
+  } catch (error) {
+    if (error.code !== "ENOENT" && error.code !== "ENOTDIR") process.exit(1);
+  }
+}
+NODE
+}
+
 is_managed_user_cli_target() {
   local name="$1"
   local path="$2"
@@ -401,6 +431,14 @@ is_managed_user_cli_target() {
 
   [[ -f "$path" ]] || return 1
   contents="$(<"$path")"
+  # Match the desktop-generated launcher, not just its marker comment.
+  if [[ "$contents" == $'#!/usr/bin/env bash\nset -euo pipefail\n# Memmy CLI launcher\n'* ]] \
+    && [[ "$contents" == *$'\nsearch_app() {\n  local app="$1"\n  shift\n'* ]] \
+    && [[ "$contents" == *$'\n  local launcher="$app/Contents/Resources/cli/'"$name"$'"\n'* ]] \
+    && [[ "$contents" == *$'\n  if [ -x "$launcher" ]; then\n    exec "$launcher" "$@"\n  fi\n}\nsearch_app '* ]] \
+    && [[ "$contents" == *$'\nexit 127' ]]; then
+    return 0
+  fi
   contents="$(printf '%s' "$contents" | tr '\\' '/')"
   if [[ "$contents" == '#!/usr/bin/env bash'* ]] && [[ "$contents" == *'exec node "'*"$expected_suffix"'" "$@"'* ]]; then
     return 0
@@ -408,8 +446,24 @@ is_managed_user_cli_target() {
   if [[ "$contents" == $'#!/bin/sh\nexec env ELECTRON_RUN_AS_NODE=1 '*"$expected_suffix"*' "$@"' ]]; then
     return 0
   fi
+  if [[ "$contents" == *'# Memmy CLI launcher'* ]] && is_orphaned_packaged_mac_cli "$name" "$path"; then
+    return 0
+  fi
   [[ "$contents" == *'rem Managed by Memmy dev-start.'* ]] \
     && [[ "$contents" == *'node "'*"$expected_suffix"'" %*'* ]]
+}
+
+select_dev_cli_bin() {
+  local name target
+  for name in memmy-memory memmy memmy-project; do
+    target="$(user_cli_path "$name")"
+    if [[ -e "$target" || -L "$target" ]] && ! is_managed_user_cli_target "$name" "$target"; then
+      MEMMY_BIN_DIR="$LOG_DIR/bin"
+      export PATH="$MEMMY_BIN_DIR:$PATH"
+      log "keeping existing CLI at $target; using development commands in $MEMMY_BIN_DIR"
+      return
+    fi
+  done
 }
 
 install_user_cli_link() {
@@ -483,12 +537,12 @@ build_and_install_memory_cli() {
       --config "$MEMMY_CONFIG_PATH" \
       --endpoint "$MEMMY_MEMORY_ENDPOINT" \
       --skip-agent-skills \
-      --token "$MEMMY_MEMORY_TOKEN_VALUE" >/dev/null
+      --token "$MEMMY_MEMORY_TOKEN_VALUE"
   else
     node "$MEMORY_CLI_ENTRY" init \
       --config "$MEMMY_CONFIG_PATH" \
       --endpoint "$MEMMY_MEMORY_ENDPOINT" \
-      --skip-agent-skills >/dev/null
+      --skip-agent-skills
   fi
 
   install_user_cli_link "memmy-memory" "$MEMORY_CLI_ENTRY"
@@ -670,7 +724,7 @@ run_main() {
   if [[ "$(uname -s)" == "Darwin" ]]; then
     local computer_use_app="$ROOT_DIR/App/native-computer-use/dist/Memmy Computer Use.app"
     bash "$ROOT_DIR/scripts/internal/mac/build-memmy-computer-use.sh" "$computer_use_app" "$(uname -m)" -
-    MEMMY_DEV_COMPUTER_USE_BINARY="$(node "$ROOT_DIR/scripts/internal/mac/install-dev-computer-use.mjs" "$computer_use_app")"
+    MEMMY_DEV_COMPUTER_USE_BINARY="$(node "$ROOT_DIR/scripts/internal/mac/install-dev-computer-use.mjs" --stop-dev-agents "$computer_use_app")"
     export MEMMY_DEV_COMPUTER_USE_BINARY
   fi
   cd "$MEMMY_AGENT_DIR"
@@ -761,6 +815,7 @@ NODE
     export VITE_MEMMY_AGENT_WEBUI_URL
   fi
 
+  select_dev_cli_bin
   build_and_install_memory_cli
 
   ensure_electron_runtime
@@ -788,7 +843,7 @@ NODE
   log "starting agent API, frontend, and desktop backend; Electron manages Memory and supervises gateway"
   cd "$ROOT_DIR"
   mkdir -p "$LOG_DIR"
-  export MEMMY_STABLE_ELECTRON_DEMO="${MEMMY_STABLE_ELECTRON_DEMO:-1}"
+  export MEMMY_STABLE_ELECTRON_DEMO="${MEMMY_STABLE_ELECTRON_DEMO:-0}"
   if [[ "$MEMMY_STABLE_ELECTRON_DEMO" == "1" ]]; then
     log "frontend source watching disabled for a stable Electron demo; set MEMMY_STABLE_ELECTRON_DEMO=0 to enable it"
   fi

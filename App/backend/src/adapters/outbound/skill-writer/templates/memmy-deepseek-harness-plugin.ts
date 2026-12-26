@@ -25,10 +25,14 @@ const DEFAULT_AUTO_RECALL_TIMEOUT_MS = 3000;
 
 export function apply(ctx, config = {}) {
   const memmyConfigPath = cleanText(config.memmyConfigPath) || process.env.MEMMY_CONFIG || DEFAULT_MEMMY_CONFIG_PATH;
+  // Installers use the default. A host can override it through the plugin config.
   const requestedTimeout = config.autoRecallTimeoutMs;
-  const autoRecallTimeoutMs = Number.isInteger(requestedTimeout) && requestedTimeout > 0 && requestedTimeout <= HTTP_TIMEOUT_MS
-    ? requestedTimeout
+  const autoRecallTimeoutMs = Number.isInteger(requestedTimeout) && requestedTimeout > 0
+    ? Math.min(requestedTimeout, HTTP_TIMEOUT_MS)
     : DEFAULT_AUTO_RECALL_TIMEOUT_MS;
+  if (requestedTimeout !== undefined && requestedTimeout !== autoRecallTimeoutMs) {
+    ctx.logger.warn("memmy-memory: autoRecallTimeoutMs must be a positive integer up to " + HTTP_TIMEOUT_MS + ". Using " + autoRecallTimeoutMs + "ms");
+  }
   const memorySessionIds = new Map();
   const pendingStarts = new Map();
   const activeTurns = new Map();
@@ -103,6 +107,7 @@ export function apply(ctx, config = {}) {
     }
   });
 
+  // Session maintenance and capture have their own request deadlines.
   ctx.on("session/event", async (session, event) => {
     const sessionKey = String(session.id);
     if (event.type === "compaction/end" && !(event.data && event.data.error)) {

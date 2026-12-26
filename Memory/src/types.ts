@@ -1,4 +1,5 @@
 import type {
+  ApiErrorBody as RuntimeApiErrorBody,
   L3WorldModelFeatures,
   L3WorldModelProtocolVersion,
   L3WorldModelTransition,
@@ -84,6 +85,7 @@ export type JobType =
   | "l2_induction"
   | "l3_abstraction"
   | "l3_world_model_update"
+  | "l3_unit_update"
   | "project_environment_profile"
   | "skill_crystallization"
   | "skill_cluster_assign"
@@ -114,22 +116,7 @@ export interface RequestEnvelope {
   timeZone?: string;
 }
 
-export interface ApiErrorBody {
-  error: {
-    code:
-      | "invalid_argument"
-      | "unauthorized"
-      | "forbidden"
-      | "not_found"
-      | "conflict"
-      | "rate_limited"
-      | "memory_starting"
-      | "memory_upgrading"
-      | "internal";
-    message: string;
-    requestId?: string;
-  };
-}
+export type ApiErrorBody = RuntimeApiErrorBody;
 
 export interface JobRef {
   jobId: string;
@@ -184,6 +171,8 @@ export interface MemoryStatsRow {
   memoryLayer: MemoryLayer;
   createdAt: IsoTime;
   updatedAt: IsoTime;
+  /** Final source from the panel projection, already normalized. */
+  displayedSource?: string;
   infoSource?: unknown;
   internalSource?: unknown;
 }
@@ -208,8 +197,15 @@ export interface MemoryFilter {
   tags?: string[];
   ids?: string[];
   memoryKind?: MemoryKind | MemoryKind[];
+  excludedMemoryKinds?: MemoryKind[];
   workMemoryUserId?: string;
   workMemoryProjectId?: string | null;
+  /** Leaves out skills imported from this Agent (compared after normalizing the Agent id). */
+  excludedImportedSkillSourceAgentId?: string;
+  /** Apply source eligibility before candidate LIMITs, independently of requester installations. */
+  eligibleImportedSkillsOnly?: boolean;
+  /** Restricts Skill queries to imported Agent skills only or excludes them. */
+  importedSkillsMode?: "only" | "exclude";
 }
 
 export interface RecallHit {
@@ -272,6 +268,8 @@ export interface MemoryListItem {
     value?: number;
     alpha?: number;
     reflectionDone: boolean;
+    valuePending?: boolean;
+    alphaPending?: boolean;
   };
   metadata?: Record<string, unknown>;
   createdAt: IsoTime;
@@ -362,6 +360,7 @@ export interface TurnStartRequest extends RequestEnvelope {
   turnId?: string;
   layers?: MemoryLayer[];
   contextHints?: Record<string, unknown>;
+  /** Estimated recalled-context token limit; fixed task instructions are exempt. Default: 1800. */
   contextBudget?: number;
 }
 
@@ -396,6 +395,11 @@ export interface SourceTurnIdentity {
   completedAt: IsoTime;
   sequence?: number;
   completionEvidence: string;
+  externalImport?: {
+    sourcePath: string;
+    contentHash?: string;
+    importedThreadId: string;
+  };
 }
 
 export interface SourceTurnCompleteRequest extends Omit<TurnCompleteRequest, "sessionId"> {
@@ -510,8 +514,15 @@ export interface MemorySearchRequest extends RequestEnvelope {
   layers?: MemoryLayer[];
   tags?: string[];
   limit?: number;
+  /** Estimated recalled-context token limit; fixed task instructions are exempt. Default: 1800. */
   contextBudget?: number;
   includeInjectedContext?: boolean;
+  /**
+   * When false, skip persisting the recall event and memory_search API log.
+   * Retrieval model calls, request idempotency records and plugin analytics are unaffected,
+   * and the returned searchEventId does not resolve to a stored recall event.
+   */
+  recordEvent?: boolean;
   verbose?: boolean;
 }
 
@@ -549,8 +560,27 @@ export interface ExternalEvidenceSyncRequest extends RequestEnvelope {
   parentSourceRecordIds?: string[];
 }
 
+export interface ExternalEvidenceL1Summary {
+  revision: string;
+  title: string;
+  text: string;
+}
+
+export interface ExternalEvidenceStatusEntry {
+  sourceRecordId: string;
+  id?: string;
+  status: "activated" | "deleted" | "missing";
+  /** Current source revision and ordered dependencies read in the same snapshot as the terminal result. */
+  sourceRevision?: string;
+  parentRevisions?: Array<[string, string]>;
+  l1Summary?: ExternalEvidenceL1Summary;
+  skippedSummaryRevision?: string;
+}
+
 /** Read-only reconciliation for an optional external evidence producer. */
 export interface ExternalEvidenceStatusRequest extends RequestEnvelope {
+  /** Include processed L1 prose or the revision skipped by the observation worker. */
+  includeL1Summary?: boolean;
   source: string;
   sourceRecordIds: string[];
   skillIds?: string[];
@@ -623,6 +653,7 @@ export interface RawTurnRedactRequest extends RequestEnvelope {
 export interface HealthResponse {
   ok: boolean;
   status?: "starting" | "upgrading" | "ready" | "failed";
+  creditPaused?: boolean;
   buildId?: string;
   serviceVersion: string;
   protocolVersion: number;

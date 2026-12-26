@@ -7,7 +7,7 @@
  */
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { MessageBus } from "../../../src/core/runtime-messages/index.js";
-import { FeishuChannel } from "../../../src/integrations/channels/feishu.js";
+import { FeishuChannel } from "../../../src/integrations/channels/providers/feishu/channel.js";
 
 const larkSdkMock = vi.hoisted(() => {
   const api: any = {

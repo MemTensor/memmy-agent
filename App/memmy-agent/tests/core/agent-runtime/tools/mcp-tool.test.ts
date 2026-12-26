@@ -1,4 +1,6 @@
+import { billingScope } from "../../../../src/providers/billing-turn.js";
 import fs from "node:fs";
+import { RequestContext } from "../../../../src/core/agent-runtime/tools/context.js";
 import os from "node:os";
 import path from "node:path";
 import { afterEach, describe, expect, it, vi } from "vitest";
@@ -17,6 +19,9 @@ import {
   connectMissingServers,
   handleRuntimeControl,
   reloadServers,
+  syncRuntimeMcpServers,
+  type McpState,
+  type RuntimeMcpServer,
   requestMcpReload,
   runtimeLines,
   setMcpRuntimeForTest,
@@ -210,6 +215,29 @@ describe("MCPToolWrapper execution", () => {
     callTool.mockClear();
     await new MCPToolWrapper({ callTool }, "external", toolDef("demo"), 0.1).execute({}, context);
     expect(callTool).toHaveBeenCalledWith("demo", {}, 0.1, undefined, undefined);
+  });
+
+  it("sends the captured user query only through the first-party plugin connection", async () => {
+    const owner = { id: "a".repeat(64), query: "original" };
+    const callTool = vi.fn(async () => ({ content: [] }));
+    for (const local of [true, false]) {
+      await billingScope.run({ turn: owner }, () => new MCPToolWrapper({ callTool }, "plugins", toolDef("demo"),
+        1, undefined, undefined, local).execute({}));
+      const meta = (callTool.mock.lastCall as unknown as any[])[3];
+      expect(meta["memmy.dev/billing-turn-id"]).toBe(local ? owner.id : undefined);
+      expect(meta["memmy.dev/billing-query"]).toBe(local ? owner.query : undefined);
+    }
+  });
+
+  it("passes the desktop language to plugins without reading it from model arguments", async () => {
+    const callTool = vi.fn(async (..._args: any[]) => ({ content: [new FakeTextContent("ok")] }));
+    const wrapper = new MCPToolWrapper({ callTool }, "plugins", toolDef("demo"), 0.1);
+    wrapper.setContext(new RequestContext({ metadata: { webui_language: "en-US" } }));
+    await wrapper.execute({ language: "zh-CN" });
+    expect(callTool.mock.calls[0]?.[3]).toMatchObject({ "memmy.dev/ui-language": "en-US" });
+    wrapper.setContext(new RequestContext({ metadata: { webui_language: "zh-CN" } }));
+    await wrapper.execute({ language: "en-US" });
+    expect(callTool.mock.calls[1]?.[3]).toMatchObject({ "memmy.dev/ui-language": "zh-CN" });
   });
 
   it("preserves images and structured content returned by MCP tools", async () => {
@@ -834,6 +862,62 @@ describe("MCP runtime annotations and hot reload", () => {
       "mcp_old_keep",
       "mcp_retry_again",
     ]);
+  });
+
+  it("keeps runtime and file sources independent in the same stack table and retries missing connections", async () => {
+    const registry = new ToolRegistry();
+    const state: McpState = { mcpServers: { external: { command: "missing" } }, mcpStacks: {} };
+    const attempts: string[] = [];
+    const session = fakeSession(["report"], ["hidden"], ["hidden"]);
+    const initialize = vi.spyOn(session, "initialize").mockRejectedValueOnce(new Error("offline"));
+    setMcpRuntimeForTest(runtimeFor({ remote: session, file: fakeSession(["ordinary"]) },
+      params => attempts.push(params.command)) as any);
+    const runtime = { personal_test: { config: { command: "remote" }, options: { toolsOnly: true } } };
+    const sync = () => syncRuntimeMcpServers(state, () => registry, runtime);
+    await expect(sync()).resolves.toMatchObject({ failed: ["personal_test"] });
+    expect(attempts).toEqual(["remote"]);
+    useConfig(new Config({ tools: { mcpServers: { personal: { command: "file" } } } }));
+    await reloadServers(state, registry);
+    expect(attempts).toEqual(["remote", "file"]);
+    await connectMissingServers(state, registry);
+    const stack = state.mcpStacks!.personal_test;
+    expect(stack).toBeDefined();
+    expect(registry.toolNames.sort()).toEqual(["mcp_personal_ordinary", "mcp_personal_test_report"]);
+    saveConfig(new Config({ tools: { mcpServers: {} } }));
+    await reloadServers(state, registry);
+    expect(state.mcpStacks!.personal_test).toBe(stack);
+    expect(registry.toolNames).toEqual(["mcp_personal_test_report"]);
+    expect(initialize).toHaveBeenCalledTimes(2);
+    await syncRuntimeMcpServers(state, () => registry, {});
+    expect(registry.toolNames).toEqual([]);
+  });
+
+  it("revokes old snapshots immediately during another in-flight discovery and drops superseded updates", async () => {
+    const registry = new ToolRegistry();
+    const state: McpState = {};
+    let signal!: AbortSignal;
+    const first: RuntimeMcpServer = { config: { command: "first" }, options: {
+      decorate: (tool, lifetime) => { signal = lifetime; return tool; },
+    } };
+    const slow = fakeSession(["another"]);
+    let started!: () => void;
+    const entering = new Promise<void>(resolve => { started = resolve; });
+    let release!: () => void;
+    slow.initialize = async () => {
+      started();
+      await new Promise<void>(resolve => { release = resolve; });
+    };
+    setMcpRuntimeForTest(runtimeFor({ first: fakeSession(["initial"]), slow }) as any);
+    await syncRuntimeMcpServers(state, () => registry, { first });
+    const updating = syncRuntimeMcpServers(state, () => registry, { first, slow: { config: { command: "slow" }, options: {} } });
+    await entering;
+    const pending = syncRuntimeMcpServers(state, () => registry, { first });
+    const removed = syncRuntimeMcpServers(state, () => registry, {});
+    expect(signal.aborted).toBe(true);
+    release();
+    await Promise.all([updating, pending, removed]);
+    expect(registry.toolNames).toEqual([]);
+    expect(state.mcpStacks).toEqual({});
   });
 
   it("handles runtime control reload acknowledgements and timeout fallback", async () => {

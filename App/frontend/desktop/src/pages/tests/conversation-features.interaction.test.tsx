@@ -17,8 +17,10 @@ const mocks = vi.hoisted(() => ({
   ensureConversation: vi.fn(async (_title: string) => "created-chat" as string | null),
   send: vi.fn(async () => true), sending: false,
   messages: [] as AgentChatMessage[],
-  activeTurnIdByChatId: {} as Record<string, string | null>,
+
+activeTurnIdByChatId: {} as Record<string, string | null>,
   stopInFlightByChatId: {} as Record<string, boolean>,
+
   stageFiles: vi.fn(async () => undefined),
   stageExistingFiles: vi.fn(async () => undefined),
   draft: vi.fn(),
@@ -28,7 +30,7 @@ vi.mock("../../app/providers.js", () => ({ useApiClients: () => ({ clients: clie
 vi.mock("../../state/app-state.js", () => ({ useAppState: () => ({
   state: { agent: { currentChatId: mocks.chatId, currentSessionKey: mocks.chatId ? `websocket:${mocks.chatId}` : null, isSending: mocks.sending,
     messages: mocks.messages, activeTurnIdByChatId: mocks.activeTurnIdByChatId, stopInFlightByChatId: mocks.stopInFlightByChatId },
-    account: { userId: "test-user" }, bootstrap: { app: { userMode: "account" } } }, dispatch: mocks.dispatch
+    account: { userId: "test-user" }, bootstrap: { app: { userMode: "account" } }, navigation: { currentPath: "/main" } }, dispatch: mocks.dispatch
 }) }));
 vi.mock("../recording-entry.js", async (original) => {
   const actual = await original<typeof import("../recording-entry.js")>();
@@ -63,6 +65,7 @@ describe("conversation feature integration", () => {
     features = useConversationFeatures({ scopeKey: mocks.chatId ?? "draft-1", agentMessages: mocks.messages, onDraft: mocks.draft,
       onStageFiles: mocks.stageFiles, onStageExistingFiles: mocks.stageExistingFiles, onOpenArtifact: mocks.openArtifact,
       onSend: mocks.send, onOpenRecording: mocks.openRecording, onEnsureConversation: mocks.ensureConversation });
+
     return <>{features.recorders}<nav>{features.shortcuts}</nav><section>{features.cards}</section></>;
   }
   const render = (language = "zh-CN") => root.render(<I18nProvider language={language}><PluginUiProvider><Harness /></PluginUiProvider></I18nProvider>);
@@ -92,8 +95,10 @@ describe("conversation feature integration", () => {
     } }]);
     await act(async () => render(language));
     expect(features.commandItems).toEqual([{
-      command: "/literature-review", title, description, argHint, icon: "activity", synthetic: true
+      command: "/literature-review", title, description, argHint, icon: "activity", synthetic: true, group: "plugin",
+      skillName: "literature-review"
     }]);
+    expect(features.commandSkillIds).toEqual(["literature-review"]);
   });
 
   it("keeps legal shortcuts out of empty and unrelated conversations", async () => {

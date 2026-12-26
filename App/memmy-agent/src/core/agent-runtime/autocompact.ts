@@ -35,6 +35,7 @@ export class AutoCompact {
   }
 
   checkExpired(scheduleBackground: Scheduler, activeSessionKeys: Iterable<string> = []): void {
+    if (this.ttl <= 0) return;
     const active = new Set(activeSessionKeys);
     const now = new Date();
     for (const info of this.sessions.listSessions()) {
@@ -49,6 +50,8 @@ export class AutoCompact {
 
   async archiveExpiredSession(key: string): Promise<void> {
     try {
+      // The IM router rotates idle bindings and preserves the previous session history.
+      if (this.sessions.get(key)?.metadata.imRoute) return;
       const summary = await this.consolidator?.compactIdleSession?.(key, AutoCompact.RECENT_SUFFIX_MESSAGES);
       if (summary && summary !== "(nothing)") {
         const session = this.sessions.getOrCreate(key);
@@ -66,6 +69,7 @@ export class AutoCompact {
   }
 
   prepareSession(session: Session, key: string): [Session, string | null] {
+    if (session.metadata.imRoute) return [session, null];
     if (this.archiving.has(key) || this.isExpired(session.updatedAt)) {
       this.sessions.invalidate?.(key);
       session = this.sessions.getOrCreate(key);

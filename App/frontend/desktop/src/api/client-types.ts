@@ -7,7 +7,7 @@ import {
   createHttpByokTokenUsageClient,
   type ByokTokenUsageClient
 } from "./byok-token-usage-client.js";
-import { createHttpChannelsClient, type ChannelsClient } from "./channels-client.js";
+import { createHttpChannelsClient, type ChannelsClient } from "../pages/channels/api/channels-client.js";
 import { createHttpConfigClient, type ConfigClient } from "./config-client.js";
 import {
   createHttpIntegrationsClient,
@@ -17,10 +17,13 @@ import { createHttpLocalDataClient, type LocalDataClient } from "./local-data-cl
 import { createHttpMemoryRuntimeClient, type MemoryRuntimeClient } from "./memory-runtime-client.js";
 import { createMemmyAgentClient, type MemmyAgentClient } from "./memmy-agent-client.js";
 import { createHttpPluginsClient, type PluginsClient } from "./plugins-client.js";
+import { createPersonalToolsClient, type PersonalToolsClient } from "./personal-tools-client.js";
 import { createHttpTokenQuotaClient, type TokenQuotaClient } from "./token-quota-client.js";
 import { configureUserTimeZone } from "../lib/user-time-zone.js";
+import { createHttpCreditsClient, type CreditsClient } from "./credits-client.js";
 
 export interface AppClients {
+  credits: CreditsClient;
   runtimeConfig: RuntimeConfig;
   bootstrap: BootstrapClient;
   account: AccountClient;
@@ -29,6 +32,7 @@ export interface AppClients {
   localData: LocalDataClient;
   memoryRuntime: MemoryRuntimeClient;
   integrations: IntegrationsClient;
+  personalTools: PersonalToolsClient;
   channels: ChannelsClient;
   byokTokenUsage: ByokTokenUsageClient;
   asr: AsrClient;
@@ -48,6 +52,7 @@ export function createAppClients(input: CreateAppClientsInput): AppClients {
   configureUserTimeZone(input.runtimeConfig.timeZone);
 
   return {
+    credits: createHttpCreditsClient(input.runtimeConfig),
     runtimeConfig: input.runtimeConfig,
     bootstrap: createHttpBootstrapClient(input.runtimeConfig),
     account: createHttpAccountClient(input.runtimeConfig),
@@ -56,6 +61,7 @@ export function createAppClients(input: CreateAppClientsInput): AppClients {
     localData: createHttpLocalDataClient(input.runtimeConfig),
     memoryRuntime: createHttpMemoryRuntimeClient(input.runtimeConfig),
     integrations: createHttpIntegrationsClient(input.runtimeConfig),
+    personalTools: createPersonalToolsClient(input.runtimeConfig),
     channels: createHttpChannelsClient(input.runtimeConfig),
     byokTokenUsage: createHttpByokTokenUsageClient(input.runtimeConfig),
     asr: createHttpAsrClient(input.runtimeConfig),

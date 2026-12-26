@@ -15,11 +15,13 @@ export const ComputerHistoryWeChatReaderPreparationSchema = z.object({
 }).strict();
 export type ComputerHistoryWeChatReaderPreparation = z.infer<typeof ComputerHistoryWeChatReaderPreparationSchema>;
 
+const CaptureIssueSchema = z.object({ code: z.string(), count: z.number().int().nonnegative() }).strict();
 export const ComputerHistoryCaptureHealthSchema = z.object({
   status: z.enum(["starting", "healthy", "degraded", "reconnecting", "inactive"]),
   lastEventAt: z.string().nullable(),
   lastHeartbeatAt: z.string().nullable(),
-  issues: z.array(z.object({ code: z.string(), count: z.number().int().nonnegative() }).strict()),
+  issues: z.array(CaptureIssueSchema),
+  diagnosticTotals: z.array(CaptureIssueSchema).optional(),
   limitations: z.array(z.string()),
 }).strict();
 export type ComputerHistoryCaptureHealth = z.infer<typeof ComputerHistoryCaptureHealthSchema>;
@@ -68,7 +70,7 @@ export const ComputerHistoryEntrySchema = z.object({
   pinned: z.boolean(),
   eventStreamPath: z.string().nullable(),
   sourceType: z.enum(["captured", "rollup", "imported", "demo_fixture"]),
-  summaryStatus: z.enum(["ready", "pending"]).optional(),
+  summaryStatus: z.enum(["ready", "pending", "skipped"]).optional(),
   createdAt: z.string(),
   // Left out of what the desktop client receives: the timeline never renders a
   // summary's body, and it was most of every response. The agent reads bodies
@@ -112,6 +114,7 @@ export const ComputerHistorySnapshotSchema = z.object({
     error: z.string().nullable(),
     narrationError: z.string().nullable(),
     narrationErrorCategory: z.literal("quota_exhausted").nullable().optional(),
+    retentionDeferred: z.boolean().optional(),
     modelSource: z.enum(["account", "byok"]).nullable().optional(),
     permissions: ComputerHistoryPermissionsSchema.optional(),
     captureHealth: ComputerHistoryCaptureHealthSchema.optional(),

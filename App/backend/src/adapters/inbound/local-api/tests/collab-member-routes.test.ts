@@ -96,4 +96,24 @@ describe("collab member routes", () => {
     });
     expect(rejected.statusCode).toBe(400);
   });
+
+  it("accepts one batch of session ids and returns the individual removal outcomes", async () => {
+    const result = { removed: ["s-1"], failed: [{ id: "s-2", message: "无法删除会话" }] };
+    const removeSessions = vi.fn(async () => result);
+    app = Fastify();
+    registerCollabRoutes(app, {
+      collab: { removeSessions } as unknown as CollabService,
+      authenticateRuntimeToken: async () => undefined
+    });
+
+    const url = "/api/collab/projects/p-1/sessions/remove";
+    const response = await app.inject({ method: "POST", url, payload: { sessionIds: ["s-1", "s-2"] } });
+    expect(response.statusCode).toBe(200);
+    expect(response.json()).toEqual(result);
+    expect(removeSessions).toHaveBeenCalledWith("p-1", ["s-1", "s-2"]);
+
+    const invalid = await app.inject({ method: "POST", url, payload: { sessionIds: [] } });
+    expect(invalid.statusCode).toBe(400);
+    expect(removeSessions).toHaveBeenCalledTimes(1);
+  });
 });

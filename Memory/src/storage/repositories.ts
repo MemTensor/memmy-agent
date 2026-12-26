@@ -1,5 +1,35 @@
+import { creditFailure } from "../model/credit-failure.js";
+import {
+  agentSkillInstallationsKey,
+  agentSkillConnectionKey,
+  isImportedSkill,
+  hasImportedSkillSourceEvidence,
+  isUnverifiedLegacySkillCollision,
+  importedSkillMayEmbed,
+  type ImportedSkillEligibilityMemory,
+  currentImportedSkillVersion,
+  importedSkillArchiveReason,
+  importedSkillName,
+  importedSkillSourceIdentity,
+  importedSkillSourceState,
+  hasRestrictedImportedSkillContent,
+  hasUnobservedCodexSkillPolicy,
+  isIdentityOnlyImportedSkill,
+  normalizeSkillName,
+  stripImportedSkillBody,
+  type AgentSkillInstallation,
+  type AgentSkillInstallations
+} from "./imported-skill.js";
+import {
+  bigramMatch, indexedGramRead, indexedRead, pendingRecallIds, recallExclusions, recallSnapshot,
+  resetRecallIndex, routingReadable, searchableJsonSql, supportsSlimFilter, syncRecallIndex
+} from "./recall-index.js";
+import type { GramTable } from "./recall-grams.js";
+import { RecallValueCache, recallBodyVisibleSql, registerRecallValues, withRecallValueScan } from "./recall-values.js";
+import { tagConditions } from "./recall-routing.js";
+import { RecallVectorWindows, type SkillVectorWindows } from "./recall-vector-window.js";
 import { resetSourceGeneration } from "./source-changes.js";
-import { writeFts, repairFts, isBusy } from "./fts-maintenance.js";
+import { writeFts, repairFts, maintainMemoryFts } from "./fts-maintenance.js";
 import { sharedProjectIds, sharedProjectIdentity } from "../service/namespace/shared-project.js";
 import { DEVICE_MEMORY_OWNER } from "../service/namespace/memory-owner.js";
 import {
@@ -11,14 +41,16 @@ import {
   readProjectEnvironmentScanBoundary, recordProjectEnvironmentScanRequest,
   revokeProjectEnvironmentScans
 } from "./project-environment-scan-boundary.js";
-import { memoryDisplayedSourceSql } from "./panel-source-sql.js";
+import { memoryDisplayedSourceSql, panelMemorySourceSql } from "./panel-source-sql.js";
 import { ensurePanelCache, panelVisibleMemorySql, visibleFactSql } from "./panel-cache.js";
 import { MAIN_DEADLINE, MAIN_TIMED, MAIN_LEASED, RETRY_DEADLINE, RETRY_LEASED } from "./queue-deadline-schema.js";
+import { L2_EXTRACTION_OPERATION_PREFIXES, L2_EXTRACTION_SNAPSHOT_PREFIXES } from "./l2-extraction-keys.js";
 import type { EmbeddingMaintenanceEntry } from "./sqlite-vec-store.js";
 import { sameEmbeddingIdentity, vectorEmbeddingIdentity, type EmbeddingIdentity } from "../model/embedding-identity.js";
 import { effectiveEpisodeMemoryIds, maintainMemoryRelations, ownedEpisodeMemoryIds, ownedTaskSpanIds, RAW_SOURCE_SQL, resolveL1Source, turnMigrationMemoryIds } from "./memory-relations.js";
 import { invalidatePanelViews } from "./panel-security.js";
 import type Database from "better-sqlite3";
+import { cachedStatement } from "./cached-statement.js";
 import {
   canonicalJson,
   renderL3WorldModelFields,
@@ -30,7 +62,7 @@ import {
   type WorkspaceUri
 } from "../contracts/index.js";
 import { retrievalDocumentForMemory } from "../algorithm/plugin-algorithms.js";
-import { displayFieldsForMemory, isTraceMemory, storedTraceSummary } from "../service/read-model/display-fields.js";
+import { displayFieldsForMemory, isTraceMemory, storedBatchSkillTitle, storedTraceSummary } from "../service/read-model/display-fields.js";
 import type {
   ProjectEnvironmentKind,
   ProjectEnvironmentStateRecord
@@ -76,11 +108,20 @@ import {
   type VectorSearchCandidate
 } from "./sqlite-vec-store.js";
 import { QueueSchedulingStore, type SchedulingMetadata } from "./queue-scheduling-store.js";
-import { mainQueueEligibility, retryQueueEligibility, type QueueEligibilityOptions } from "./queue-eligibility.js";
+import {
+  l3ProfileHeldSql,
+  mainQueueEligibility,
+  retryQueueEligibility,
+  scopedJobReadySql,
+  type QueueEligibilityOptions
+} from "./queue-eligibility.js";
 import { compactHistoryChangePayload, compactHistoryChangeRow } from "./history-change-snapshot.js";
+import { L3FieldRepository } from "./l3-field-repository.js";
+import { isL3FieldSnapshotMemory } from "../service/l3-field/snapshot-memory.js";
 import { DISPLAY_MEMORY_COLUMNS, DISPLAY_USER_MEMORY_COLUMNS, PANEL_MEMORY_COLUMNS } from "./panel-projection.js";
 
 type SqlValue = string | number | Buffer | null;
+const memorySearchFunctions = new WeakSet<Database.Database>();
 const BUNDLE_TABLES = [
   "memories",
   "memory_capture_claims",
@@ -104,6 +145,10 @@ const BUNDLE_TABLES = [
   "api_logs",
   "memory_change_log",
   "l3_world_model_project_environment_state",
+  "l3_units",
+  "l3_unit_batches",
+  "l3_items",
+  "l3_user_projects",
   "evolution_jobs",
   "embedding_retry_queue",
   "memory_processing_state",
@@ -111,6 +156,7 @@ const BUNDLE_TABLES = [
   "artifacts",
   "audit_logs"
 ] as const;
+const MAX_INLINE_IMPORT_MEMORIES = 2_000;
 const CLEAR_MEMORY_TABLES = [
   ...BUNDLE_TABLES,
   "memories_fts",
@@ -383,7 +429,11 @@ export type L3WorldModelBatchTrigger =
   | "token_compaction"
   | "token_compaction_attempt"
   | "session_close"
-  | "episode_idle_close";
+  | "episode_idle_close"
+  /** A finished agent-source scan pass; new L3 only (scans stay out of the old pipeline). */
+  | "scan_pass"
+  /** A Session that went quiet without a close (its idle flush); new L3 only. */
+  | "session_idle";
 
 export type L3WorldModelTargetField = Exclude<L3WorldModelFieldName, "project_environment_profile">;
 
@@ -478,6 +528,10 @@ export interface MemorySearchIdHit {
 export type MemorySearchChannel = EmbeddingRetryVectorField | "fts" | "pattern" | "structural";
 
 export interface MemoryVectorSearchOptions {
+  windows?: RecallVectorWindows;
+  skills?: SkillVectorWindows;
+  useRouting?: boolean;
+  useIndex?: boolean;
   identity?: EmbeddingIdentity;
   anyOfTags?: string[];
   /** Internal refill metadata, never changes authorization. */
@@ -625,10 +679,46 @@ interface SqlApiLogRow {
 }
 
 export class MemoryRepository {
+  observationDependents(userId: string, parentId: string): MemoryRow[] {
+    const rows = this.db.prepare(`SELECT * FROM memories WHERE user_id=? AND memory_layer='L1' AND deleted_at IS NULL
+      AND status IN ('activated', 'archived', 'resolving')
+      AND json_array_length(properties_json, '$.internal_info.external_evidence.parentSourceRecordIds')>0
+      AND EXISTS (SELECT 1 FROM json_each(properties_json, '$.internal_info.external_evidence.parentSourceRecordIds')
+        WHERE value = ?)`).all(userId, parentId) as MemorySqlRow[];
+    return rows.map(row => this.hydrate(memoryFromSql(row)));
+  }
+
   constructor(
     private readonly db: Database.Database,
     private readonly vectors: SqliteVecStore
-  ) {}
+  ) {
+    if (!memorySearchFunctions.has(db)) {
+      registerRecallValues(db);
+      db.function("memmy_imported_skill_agent_id", { deterministic: true }, value => normalizeAgentIdKey(String(value ?? "")));
+      db.function("memmy_is_imported_skill", { deterministic: true }, (properties, info, tags, memoryKey) => {
+        const parsed = parseJson(String(properties ?? "{}"), {}) as MemoryRow["properties"];
+        const parsedInfo = parseJson(String(info ?? "{}"), {}) as MemoryRow["info"];
+        return Number(isImportedSkill({
+          memoryLayer: "Skill",
+          properties: { ...parsed, internal_info: parsed.internal_info ?? {} },
+          tags: [...asStringArray(parseJson(String(tags ?? "[]"), [])), ...asStringArray(parsed.tags), ...asStringArray(parsedInfo.tags)],
+          memoryKey: typeof memoryKey === "string" ? memoryKey : undefined
+        }));
+      });
+      db.function("memmy_imported_skill_eligible", { deterministic: true }, (properties, info, tags, memoryKey, body, status, deletedAt) => {
+        const parsed = parseJson(String(properties ?? "{}"), {}) as MemoryRow["properties"];
+        const parsedInfo = parseJson(String(info ?? "{}"), {}) as MemoryRow["info"];
+        return Number(importedSkillMayEmbed({
+          memoryLayer: "Skill", memoryValue: String(body ?? ""), status: String(status) as MemoryStatus,
+          deletedAt: typeof deletedAt === "string" ? deletedAt : undefined,
+          properties: { ...parsed, internal_info: parsed.internal_info ?? { memory_layer: "Skill" } },
+          tags: [...asStringArray(parseJson(String(tags ?? "[]"), [])), ...asStringArray(parsed.tags), ...asStringArray(parsedInfo.tags)],
+          memoryKey: typeof memoryKey === "string" ? memoryKey : undefined
+        }));
+      });
+      memorySearchFunctions.add(db);
+    }
+  }
 
   private memoryWhere(filter: MemoryFilter) {
     return buildMemoryWhere(filter, this.db);
@@ -640,8 +730,7 @@ export class MemoryRepository {
 
   private insertRow(memory: MemoryRow): MemoryRow {
     const prepared = prepareMemoryForStorage({ ...memory, userId: DEVICE_MEMORY_OWNER });
-    this.db
-      .prepare(
+    cachedStatement(this.db,
         `INSERT INTO memories (
           id, timeline, user_id, conversation_id, session_id, agent_id, app_id,
           memory_type, status, visibility, memory_key, memory_value,
@@ -669,7 +758,11 @@ export class MemoryRepository {
     return this.db.transaction(() => this.updateRow(memory, false))();
   }
 
-  private updateRow(memory: MemoryRow, bumpVersion: boolean): MemoryRow {
+  updateIfVersion(memory: MemoryRow, expectedVersion: number): MemoryRow {
+    return this.db.transaction(() => this.updateRow(memory, true, expectedVersion))();
+  }
+
+  private updateRow(memory: MemoryRow, bumpVersion: boolean, expectedVersion?: number): MemoryRow {
     const existing = this.get(memory.id);
     if (!existing) {
       throw new Error(`memory not found: ${memory.id}`);
@@ -677,9 +770,9 @@ export class MemoryRepository {
     const prepared = prepareMemoryForStorage({ ...memory, userId: existing.userId });
     const updated = {
       ...prepared.memory,
-      version: bumpVersion ? memory.version + 1 : existing.version
+      version: bumpVersion ? (expectedVersion ?? memory.version) + 1 : existing.version
     };
-    this.db
+    const write = this.db
       .prepare(
         `UPDATE memories
          SET timeline = @timeline,
@@ -701,9 +794,10 @@ export class MemoryRepository {
              version = @version,
              updated_at = @updatedAt,
              deleted_at = @deletedAt
-         WHERE id = @id`
+         WHERE id = @id AND (@expectedVersion IS NULL OR version = @expectedVersion)`
       )
-      .run(memoryToSql(updated));
+      .run({ ...memoryToSql(updated), expectedVersion: expectedVersion ?? null });
+    if (write.changes !== 1) throw new Error(`memory version changed: ${memory.id}`);
     const mergedVectors = mergeMemoryVectors(
       attachedMemoryVectorEntries(existing),
       prepared.vectorUpdates
@@ -786,11 +880,11 @@ export class MemoryRepository {
   }
 
   /** Batch variant for target progress checks; memory vectors live in a separate table. */
-  getManyWithoutVectors(ids: readonly string[]): MemoryRow[] {
+  getManyWithoutVectors(ids: readonly string[], options: { includeDeleted?: boolean } = {}): MemoryRow[] {
     if (ids.length === 0) return [];
     const statement = this.db.prepare(`
       SELECT * FROM memories
-      WHERE id IN (SELECT CAST(value AS TEXT) FROM json_each(?)) AND deleted_at IS NULL
+      WHERE id IN (SELECT CAST(value AS TEXT) FROM json_each(?)) ${options.includeDeleted ? "" : "AND deleted_at IS NULL"}
     `);
     const rows: MemorySqlRow[] = [];
     for (let offset = 0; offset < ids.length; offset += 500) {
@@ -805,6 +899,12 @@ export class MemoryRepository {
       .prepare(`SELECT * FROM memories WHERE id = ?`)
       .get(id) as MemorySqlRow | undefined;
     return row ? this.hydrate(memoryFromSql(row)) : undefined;
+  }
+
+  private getIncludingDeletedForDisplay(id: string): MemoryRow | undefined {
+    const row = this.db.prepare(`SELECT ${DISPLAY_MEMORY_COLUMNS} FROM memories WHERE id = ?`)
+      .get(id) as MemorySqlRow | undefined;
+    return row ? memoryFromSql(row) : undefined;
   }
 
   /** Read-only display data; do not use as input to storage updates. */
@@ -878,8 +978,7 @@ export class MemoryRepository {
   }
 
   getByKey(memoryLayer: MemoryLayer, key: string): MemoryRow | undefined {
-    const row = this.db
-      .prepare(
+    const row = cachedStatement(this.db,
         `SELECT *
          FROM memories
          WHERE memory_layer = ?
@@ -893,8 +992,7 @@ export class MemoryRepository {
   }
 
   getByKeyIncludingDeleted(memoryLayer: MemoryLayer, key: string): MemoryRow | undefined {
-    const row = this.db
-      .prepare(
+    const row = cachedStatement(this.db,
         `SELECT * FROM memories
          WHERE memory_layer = ? AND memory_key = ?
          ORDER BY updated_at DESC, id DESC LIMIT 1`
@@ -931,6 +1029,350 @@ export class MemoryRepository {
     return rows.map((row) => this.hydrate(memoryFromSql(row)));
   }
 
+  /** Raw old writer rows, including deleted manuals; deliberately independent of source classification. */
+  listLegacyReadOnlySkills(limit: number, offset = 0, sourceAgentId?: string, sourceSkillId?: string): MemoryRow[] {
+    const rows = this.db.prepare(`SELECT * FROM memories
+      WHERE memory_layer = 'Skill' AND json_extract(properties_json, '$.internal_info.read_only') = 1
+      ${sourceAgentId === undefined ? "" : `AND ${importedSkillAgentIdSql("json_extract(properties_json, '$.internal_info.source_agent_id')")} = ?`}
+      ${sourceSkillId === undefined ? "" : `AND ${SKILL_SOURCE_ID_SQL} = ?`}
+      ORDER BY created_at, id LIMIT ? OFFSET ?`).all(
+        ...(sourceAgentId === undefined ? [] : [normalizeAgentIdKey(sourceAgentId)]), ...(sourceSkillId === undefined ? [] : [sourceSkillId]), limit, offset
+      ) as MemorySqlRow[];
+    return rows.map(row => this.hydrate(memoryFromSql(row)));
+  }
+
+  /** All imported (read-only) Skill records of one source Agent, deleted ones included. */
+  listImportedSkillsForSource(sourceAgentId: string, options: { displayOnly?: boolean; sourceSkillId?: string } = {}): MemoryRow[] {
+    const rows = this.db.prepare(
+      `SELECT ${options.displayOnly ? DISPLAY_MEMORY_COLUMNS : "*"} FROM memories
+       WHERE memory_layer = 'Skill'
+         AND memmy_is_imported_skill(properties_json, info_json, tags_json, memory_key) = 1
+         AND ${importedSkillAgentIdSql("json_extract(properties_json, '$.internal_info.source_agent_id')")} = ?
+         ${options.sourceSkillId === undefined ? "" : `AND ${SKILL_SOURCE_ID_SQL} = ?`}
+       ORDER BY created_at, id`
+    ).all(normalizeAgentIdKey(sourceAgentId), ...(options.sourceSkillId === undefined ? [] : [options.sourceSkillId])) as MemorySqlRow[];
+    return rows.map((row) => options.displayOnly ? memoryFromSql(row) : this.hydrate(memoryFromSql(row)));
+  }
+
+  /** Candidates include already-repaired R9 rows whose false edge survives only in history. */
+  listImportedSkillsWithLegacyCollisionHistory(
+    limit: number,
+    cursor: { createdAt: string; id: string } | number = 0,
+    sourceAgentId?: string, sourceSkillId?: string
+  ): MemoryRow[] {
+    const keyset = typeof cursor === "object" && cursor !== null ? cursor : undefined;
+    const offset = typeof cursor === "number" ? cursor : 0;
+    const rows = this.db.prepare(`SELECT m.* FROM memories m
+      WHERE m.memory_layer = 'Skill'
+        AND memmy_is_imported_skill(m.properties_json, m.info_json, m.tags_json, m.memory_key) = 1
+        ${sourceAgentId === undefined ? "" : `AND ${importedSkillAgentIdSql("json_extract(m.properties_json, '$.internal_info.source_agent_id')")} = ?`}
+        ${sourceSkillId === undefined ? "" : `AND ${SKILL_SOURCE_ID_SQL} = ?`}
+        ${keyset === undefined ? "" : "AND (m.created_at > ? OR (m.created_at = ? AND m.id > ?))"}
+        AND ${LEGACY_SKILL_COLLISION_SQL}
+      ORDER BY m.created_at, m.id LIMIT ? OFFSET ?`).all(
+        ...(sourceAgentId === undefined ? [] : [normalizeAgentIdKey(sourceAgentId)]), ...(sourceSkillId === undefined ? [] : [sourceSkillId]),
+        ...(keyset === undefined ? [] : [keyset.createdAt, keyset.createdAt, keyset.id]),
+        limit,
+        offset
+      ) as MemorySqlRow[];
+    return rows.map(row => this.hydrate(memoryFromSql(row)));
+  }
+
+  /** Pure historical projection; never relabel ambiguous source-shaped rows as manual. */
+  resolveLegacyImportedSkillVersion(memory: MemoryRow, options: { displayOnly?: boolean } = {}): MemoryRow {
+    const previous = memory.properties.internal_info;
+    if (isUnverifiedLegacySkillCollision(memory)) {
+      const peers = this.listImportedSkillsForSource(String(previous.source_agent_id ?? ""), options)
+        .filter(peer => peer.id !== memory.id && !isUnverifiedLegacySkillCollision(peer)
+          && importedSkillSourceIdentity(peer) === importedSkillSourceIdentity(memory)
+          && (peer.properties.internal_info.superseded_by_skill_id === memory.id
+            || this.db.prepare(`SELECT 1 FROM memory_change_log WHERE memory_id = ?
+              AND json_extract(after_json, '$.properties.internal_info.superseded_by_skill_id') = ? LIMIT 1`)
+              .get(peer.id, memory.id)));
+      const current = currentImportedSkillVersion(peers.map(peer => this.resolveLegacyImportedSkillVersion(peer, options)));
+      const missing = current && (importedSkillArchiveReason(current) === "source_missing"
+        || current.properties.internal_info.source_state === "source_missing");
+      const status = memory.status === "deleted" || memory.deletedAt ? memory.status : "archived";
+      const internal = { ...previous, source_review_required: true,
+        source_state: missing ? "source_missing" : previous.source_state === "source_missing" ? "source_missing" : "source_review_pending",
+        archive_reason: importedSkillArchiveReason(memory) === "user" ? "user" : "source_review_pending" };
+      return { ...memory, status, properties: { ...memory.properties, status, internal_info: internal } };
+    }
+    const untrustedEdge = (row: MemoryRow): MemoryRow | undefined => {
+      const targetId = row.properties.internal_info.superseded_by_skill_id;
+      const target = typeof targetId === "string"
+        ? options.displayOnly ? this.getIncludingDeletedForDisplay(targetId) : this.getIncludingDeleted(targetId)
+        : undefined;
+      return target && target.memoryLayer === "Skill"
+        && (!hasImportedSkillSourceEvidence(target) || isUnverifiedLegacySkillCollision(target)) ? target : undefined;
+    };
+    const successor = untrustedEdge(memory);
+    // Unknown/empty/genuine successor markers retain their historical meaning.
+    if (!successor && typeof previous.superseded_by_skill_id === "string") return memory;
+    const snapshot = (json: string | null): MemoryRow | undefined => {
+      const value: unknown = json === null ? undefined : parseJson(json, undefined);
+      if (!isRecord(value) || value.id !== memory.id || value.memoryLayer !== "Skill"
+        || !isRecord(value.properties) || !isRecord(value.properties.internal_info)) return undefined;
+      const row = value as unknown as MemoryRow;
+      const fields = row.properties.internal_info;
+      if (normalizeAgentIdKey(String(fields.source_agent_id ?? "")) !== normalizeAgentIdKey(String(previous.source_agent_id ?? ""))
+        || importedSkillSourceIdentity(row) !== importedSkillSourceIdentity(memory)
+        || fields.imported_at !== previous.imported_at
+        || typeof fields.source_content_hash === "string" && typeof previous.source_content_hash === "string"
+          && fields.source_content_hash !== previous.source_content_hash) return undefined;
+      return row;
+    };
+    let provedCollision = Boolean(successor);
+    let observed: MemoryRow | undefined;
+    let laterAbsence: MemoryRow | undefined;
+    let userArchived = false;
+    let pendingUserSnapshot: MemoryRow | undefined;
+    let sourceObservationBarrier = false;
+    // Iteration uses (memory_id, seq) and stops at the nearest real observation.
+    // User archive/restore and previous repair events never establish presence.
+    for (const change of this.db.prepare(`SELECT change_type, source, before_json, after_json
+      FROM memory_change_log WHERE memory_id = ? ORDER BY seq DESC`).iterate(memory.id) as Iterable<{
+        change_type: string; source: string; before_json: string | null; after_json: string | null;
+      }>) {
+      const after = snapshot(change.after_json);
+      const before = snapshot(change.before_json);
+      const afterEdge = after && untrustedEdge(after);
+      const beforeEdge = before && untrustedEdge(before);
+      if (pendingUserSnapshot && (!after || !Number.isFinite(after.version) || !Number.isFinite(pendingUserSnapshot.version))) {
+        sourceObservationBarrier = true;
+        break;
+      }
+      if (pendingUserSnapshot && after && after.version <= pendingUserSnapshot.version) {
+        // Follow a neutral user/present snapshot to the event that produced it.
+        // A missing version may hide a later real source observation: do not
+        // carry an older absence across that pruned segment of the chain.
+        if (after.version < pendingUserSnapshot.version) { sourceObservationBarrier = true; break; }
+        pendingUserSnapshot = undefined;
+      }
+      if (after && (change.change_type === "create" || change.change_type === "update")
+        && (change.source === "memory.add" || change.source === "agent_skill.reconcile")) {
+        if (!provedCollision) return memory;
+        if (!afterEdge) observed = after;
+        else sourceObservationBarrier = true;
+        break;
+      }
+      if (after && change.change_type === "agent_skill_source_missing") laterAbsence ??= after;
+      if (!provedCollision && !afterEdge && !beforeEdge) continue;
+      provedCollision = true;
+      if (laterAbsence) { observed = laterAbsence; break; }
+      // R9 repair and archive logs can contain the bad pre-repair row but an
+      // invented after.source_state=present. Only its earlier side is evidence.
+      const candidates = change.change_type === "read_only_skill_superseded" ? [before]
+        : change.change_type === "legacy_manual_supersession_repaired" || beforeEdge && !afterEdge ? [before]
+          : [after, before];
+      for (const candidate of candidates) {
+        if (!candidate || untrustedEdge(candidate)) continue;
+        const reason = importedSkillArchiveReason(candidate);
+        if (reason === "user") {
+          userArchived = true;
+          if (typeof candidate.properties.internal_info.superseded_by_skill_id !== "string"
+            && (candidate.properties.internal_info.source_state === "present"
+              || candidate.properties.internal_info.source_state === undefined)) {
+            // R9 could synthesize present while archiving a repaired collision.
+            // Preserve the archive, but trace source facts independently.
+            pendingUserSnapshot = candidate;
+            continue;
+          }
+        }
+        if (reason === "source_review_pending" || reason === "scan_pending") continue;
+        observed = candidate;
+        break;
+      }
+      if (observed) break;
+    }
+    if (!provedCollision) return memory;
+    if (pendingUserSnapshot) sourceObservationBarrier = true;
+    const internal = { ...previous };
+    const currentReason = importedSkillArchiveReason(memory);
+    delete internal.superseded_by_skill_id;
+    if (currentReason === "superseded") delete internal.archive_reason;
+    if (userArchived && (currentReason === undefined || currentReason === "superseded")) internal.archive_reason = "user";
+    if (observed) {
+      const restored = observed.properties.internal_info;
+      const reason = importedSkillArchiveReason(observed);
+      if (typeof restored.superseded_by_skill_id === "string" && !untrustedEdge(observed)) {
+        internal.superseded_by_skill_id = restored.superseded_by_skill_id;
+      }
+      if (!userArchived && (currentReason === undefined || currentReason === "superseded") && reason !== undefined) internal.archive_reason = reason;
+      // A no-pointer R9 archive may have overwritten the source state itself.
+      // The proven false-edge chain permits replacing that synthesized value.
+      if (internal.source_state === undefined || !successor && internal.source_state === "present") {
+        if (restored.source_state !== undefined) internal.source_state = restored.source_state;
+        else if (reason === "source_missing") internal.source_state = "source_missing";
+        else if (!successor) internal.source_state = "source_review_pending";
+      }
+    } else if (sourceObservationBarrier && userArchived
+      || !successor && internal.source_state === "present" && !sourceObservationBarrier) {
+      internal.source_state = "source_review_pending";
+    }
+    const manualMissing = successor && !isUnverifiedLegacySkillCollision(successor)
+      && (importedSkillArchiveReason(successor) === "source_missing" || successor.properties.internal_info.source_state === "source_missing");
+    const laterSourceEpoch = successor && typeof previous.imported_at === "string"
+      && Number.isFinite(Date.parse(previous.imported_at)) && Number.isFinite(Date.parse(successor.updatedAt))
+      && Date.parse(previous.imported_at) > Date.parse(successor.updatedAt);
+    if (internal.source_state === undefined && manualMissing && !sourceObservationBarrier && !laterSourceEpoch && (!observed
+      || Number.isFinite(Date.parse(successor!.updatedAt)) && Number.isFinite(Date.parse(observed.updatedAt))
+        && Date.parse(successor!.updatedAt) >= Date.parse(observed.updatedAt))) internal.source_state = "source_missing";
+    return { ...memory, properties: { ...memory.properties, internal_info: internal } };
+  }
+
+  /** Seeds each installed source identity from its current version before the first scan. */
+  legacyInstalledSkillsForAgent(sourceAgentId: string): AgentSkillInstallations {
+    const groups = new Map<string, MemoryRow[]>();
+    for (const raw of this.listImportedSkillsForSource(sourceAgentId)) {
+      const memory = this.resolveLegacyImportedSkillVersion(raw);
+      const identity = importedSkillSourceIdentity(memory);
+      const versions = groups.get(identity) ?? [];
+      versions.push(memory);
+      groups.set(identity, versions);
+    }
+    const skills: AgentSkillInstallation[] = [];
+    const registrations: AgentSkillInstallation[] = [];
+    for (const [sourceSkillId, versions] of groups) {
+      const current = currentImportedSkillVersion(versions);
+      if (!current || importedSkillArchiveReason(current) === "source_missing"
+        || current.properties.internal_info.source_state === "source_missing") continue;
+      const normalizedName = importedSkillName(current);
+      if (!normalizedName) continue;
+      const entries = current.properties.internal_info.source_kind === "plugin" ? registrations : skills;
+      entries.push({ sourceSkillId, normalizedName });
+    }
+    return { version: 1, skills, registrations };
+  }
+
+  /** The same pure inventory projection is used by cold readers and transactional repair. */
+  resolvedSkillInstallationsForAgent(sourceAgentId: string, legacyManuals: readonly MemoryRow[] = []): AgentSkillInstallations {
+    const saved = this.db.prepare("SELECT value_json FROM runtime_kv WHERE key = ?")
+      .get(agentSkillInstallationsKey(sourceAgentId)) as { value_json: string } | undefined;
+    const stored = saved ? parseJson(saved.value_json, undefined) as AgentSkillInstallations | undefined : undefined;
+    if (stored?.version !== 1) return this.legacyInstalledSkillsForAgent(sourceAgentId);
+    const versions = this.listImportedSkillsForSource(sourceAgentId);
+    const manuals = new Map<string, MemoryRow>();
+    const addManual = (memory: MemoryRow) => {
+      if (memory.memoryLayer === "Skill" && !hasImportedSkillSourceEvidence(memory)) manuals.set(memory.id, memory);
+    };
+    for (const manual of legacyManuals) addManual(manual);
+    const oldManuals = this.db.prepare(`SELECT * FROM memories
+      WHERE memory_layer = 'Skill' AND json_extract(properties_json, '$.internal_info.read_only') = 1
+        AND memmy_is_imported_skill(properties_json, info_json, tags_json, memory_key) = 0
+        AND ${importedSkillAgentIdSql("json_extract(properties_json, '$.internal_info.source_agent_id')")} = ?`)
+      .all(normalizeAgentIdKey(sourceAgentId)) as MemorySqlRow[];
+    for (const row of oldManuals) addManual(this.hydrate(memoryFromSql(row)));
+    for (const version of versions) {
+      const successorId = version.properties.internal_info.superseded_by_skill_id;
+      const successor = typeof successorId === "string" ? this.getIncludingDeleted(successorId) : undefined;
+      if (successor) addManual(successor);
+    }
+    const affected = new Set<string>();
+    for (const manual of manuals.values()) {
+      for (const identity of [manual.id, manual.memoryKey, importedSkillSourceIdentity(manual)]) if (identity) affected.add(identity);
+    }
+    const groups = new Map<string, MemoryRow[]>();
+    for (const raw of versions) {
+      const identity = importedSkillSourceIdentity(raw);
+      if (manuals.has(String(raw.properties.internal_info.superseded_by_skill_id ?? ""))) affected.add(identity);
+      const resolved = this.resolveLegacyImportedSkillVersion(raw);
+      if (isUnverifiedLegacySkillCollision(raw)) { affected.add(identity); continue; }
+      if (JSON.stringify(resolved.properties.internal_info) !== JSON.stringify(raw.properties.internal_info)) affected.add(identity);
+      const group = groups.get(identity) ?? [];
+      group.push(resolved);
+      groups.set(identity, group);
+    }
+    const skills = new Map(stored.skills.map(entry => [entry.sourceSkillId, entry]));
+    const missing = (memory: MemoryRow) => importedSkillArchiveReason(memory) === "source_missing"
+      || memory.properties.internal_info.source_state === "source_missing";
+    for (const identity of affected) {
+      const group = groups.get(identity) ?? [];
+      const current = currentImportedSkillVersion(group);
+      if (current && !missing(current)) {
+        const normalizedName = importedSkillName(current);
+        if (normalizedName && current.properties.internal_info.source_kind !== "plugin") {
+          skills.set(identity, { sourceSkillId: identity, normalizedName });
+        }
+      } else if (current && missing(current) || group.length === 0 || group.every(missing)) {
+        // Equal manual/file titles do not validate a contaminated entry. Only
+        // resolved source evidence can retain it; unrelated inventory is kept.
+        skills.delete(identity);
+      }
+      // History-only/deleted groups without absence evidence do not disprove a
+      // separately recorded installation. Preserve their existing inventory.
+    }
+    return { version: 1, skills: [...skills.values()], registrations: stored.registrations };
+  }
+
+  /** Most recently modified current imported skill satisfying the request filter. */
+  latestImportedSkillsByName(names: readonly string[], filter: MemoryFilter = {}): Map<string, string> {
+    const result = new Map<string, string>();
+    if (names.length === 0) return result;
+    const built = buildMemoryWhere({ ...filter, memoryLayer: "Skill", status: ["activated", "resolving"], eligibleImportedSkillsOnly: true }, this.db);
+    const rows = recallSnapshot(this.db, () => this.db.prepare(
+        `SELECT id, json_extract(properties_json, '$.internal_info.normalized_name') AS normalizedName,
+           json_extract(properties_json, '$.internal_info.name') AS name, json_extract(info_json, '$.title') AS title
+         FROM memories
+         WHERE ${built.where}${recallExclusions(this.db)}
+           AND memmy_is_imported_skill(properties_json, info_json, tags_json, memory_key) = 1
+           AND trim(COALESCE(json_extract(properties_json, '$.internal_info.source_agent_id'), '')) != ''
+         ORDER BY COALESCE(json_extract(properties_json, '$.internal_info.source_modified_at'), timeline, created_at) DESC, id`
+      ).all(...built.params) as Array<{ id: string; normalizedName: unknown; name: unknown; title: unknown }>);
+    const wanted = new Set(names.map(normalizeSkillName));
+    for (const row of rows) {
+      const rawName = [row.normalizedName, row.name, row.title].find(value => typeof value === "string" && value.trim());
+      const name = typeof rawName === "string" ? normalizeSkillName(rawName) : "";
+      if (!wanted.has(name) || result.has(name)) continue;
+      const memory = this.get(row.id);
+      if (memory && importedSkillSourceEligible(this.db, memory)) result.set(name, row.id);
+    }
+    return result;
+  }
+
+  /** Live imported Skill records whose retrieval representation version differs from the given one. */
+  listImportedSkillsByRetrievalVersion(version: number, mode: "below" | "at", limit: number): MemoryRow[] {
+    const rows = this.db.prepare(
+      `SELECT * FROM memories
+       WHERE memory_layer = 'Skill'
+         AND deleted_at IS NULL
+         AND memmy_is_imported_skill(properties_json, info_json, tags_json, memory_key) = 1
+         AND COALESCE(json_extract(properties_json, '$.internal_info.retrieval_representation_version'), 0) ${mode === "below" ? "<" : "BETWEEN 1 AND"} ?
+       ORDER BY created_at, id
+       LIMIT ?`
+    ).all(version, limit) as MemorySqlRow[];
+    return rows.map((row) => this.hydrate(memoryFromSql(row)));
+  }
+
+  /** Page by immutable rowid. A failed group may remain eligible until the next startup. */
+  listStartupSkillGroups(after: number, limit: number, version: number, phase: "manual" | "state" | "retrieval") {
+    const condition = phase === "state" ? `AND (COALESCE(json_extract(properties_json, '$.internal_info.import_state_version'), 0) < ?
+      OR ${LEGACY_SKILL_COLLISION_SQL})` : phase === "retrieval" ? `AND deleted_at IS NULL
+      AND COALESCE(json_extract(properties_json, '$.internal_info.retrieval_representation_version'), 0) < ?` : "";
+    return this.db.prepare(`SELECT m.rowid AS cursor,
+      ${importedSkillAgentIdSql("json_extract(properties_json, '$.internal_info.source_agent_id')")} AS sourceAgentId,
+      ${SKILL_SOURCE_ID_SQL} AS sourceSkillId
+      FROM memories m WHERE m.rowid > ? AND m.memory_layer = 'Skill'
+        AND json_extract(properties_json, '$.internal_info.read_only') = 1
+        AND memmy_is_imported_skill(properties_json, info_json, tags_json, memory_key) = ?
+        ${condition}
+      ORDER BY m.rowid LIMIT ?`).all(after, phase === "manual" ? 0 : 1, ...(phase === "manual" ? [] : [version]), limit) as Array<{ cursor: number; sourceAgentId: string; sourceSkillId: string }>;
+  }
+
+  /**
+   * Rewrites the body and metadata of a row that is already soft-deleted;
+   * update() only touches live rows. Status, times and version stay as they are.
+   */
+  rewriteDeletedRow(memory: MemoryRow): void {
+    const sql = memoryToSql(prepareMemoryForStorage(memory).memory);
+    this.db.prepare(
+      `UPDATE memories
+       SET memory_value = @memoryValue, info_json = @infoJson, properties_json = @propertiesJson
+       WHERE id = @id AND (deleted_at IS NOT NULL OR status = 'deleted')`
+    ).run({ id: sql.id, memoryValue: sql.memoryValue, infoJson: sql.infoJson, propertiesJson: sql.propertiesJson });
+    this.db.prepare(`DELETE FROM memories_fts WHERE id = ?`).run(memory.id);
+  }
+
   archivePriorReadOnlySkillVersions(input: {
     sourceAgentId: string;
     sourceSkillIdentity: string;
@@ -943,15 +1385,15 @@ export class MemoryRepository {
          AND id != ?
          AND deleted_at IS NULL
          AND status IN ('activated', 'resolving')
-         AND json_extract(properties_json, '$.internal_info.read_only') = 1
-         AND json_extract(properties_json, '$.internal_info.source_agent_id') = ?
+         AND memmy_is_imported_skill(properties_json, info_json, tags_json, memory_key) = 1
+         AND ${importedSkillAgentIdSql("json_extract(properties_json, '$.internal_info.source_agent_id')")} = ?
          AND COALESCE(
            json_extract(properties_json, '$.internal_info.source_skill_id'),
            json_extract(properties_json, '$.internal_info.source_skill_path')
          ) = ?`
     ).all(
       input.currentMemoryId,
-      input.sourceAgentId,
+      normalizeAgentIdKey(input.sourceAgentId),
       input.sourceSkillIdentity
     ) as MemorySqlRow[];
     return rows.map((row) => {
@@ -976,7 +1418,7 @@ export class MemoryRepository {
     });
   }
 
-  getMany(ids: string[]): MemoryRow[] {
+  getMany(ids: string[], options: { includeVectors?: boolean } = {}): MemoryRow[] {
     if (ids.length === 0) {
       return [];
     }
@@ -984,10 +1426,10 @@ export class MemoryRepository {
     const rows = this.db
       .prepare(`SELECT * FROM memories WHERE id IN (${placeholders}) AND deleted_at IS NULL`)
       .all(...ids) as MemorySqlRow[];
-    const vectors = this.vectors.getMany(rows.map((row) => row.id));
+    const vectors = options.includeVectors === false ? undefined : this.vectors.getMany(rows.map((row) => row.id));
     const byId = new Map(rows.map((row) => {
       const memory = memoryFromSql(row);
-      attachMemoryVectors(memory, vectors.get(row.id) ?? []);
+      if (vectors) attachMemoryVectors(memory, vectors.get(row.id) ?? []);
       return [row.id, memory];
     }));
     return ids.map((id) => byId.get(id)).filter((row): row is MemoryRow => Boolean(row));
@@ -1017,6 +1459,20 @@ export class MemoryRepository {
     return row.found === distinctIds.length && row.historical === row.found;
   }
 
+  listStartupPage(filter: MemoryFilter, cursor: number, limit: number) {
+    const built = this.memoryWhere(filter);
+    const rows = this.db.prepare(`SELECT rowid AS cursor, * FROM memories
+      WHERE (${built.where}) AND rowid > ? ORDER BY rowid LIMIT ?`)
+      .all(...built.params, cursor, limit) as Array<MemorySqlRow & { cursor: number }>;
+    return rows.map(row => ({ cursor: row.cursor, memory: this.hydrate(memoryFromSql(row)) }));
+  }
+
+  listIds(filter: MemoryFilter, limit: number): string[] {
+    const { where, params } = this.memoryWhere(filter);
+    return this.db.prepare(`SELECT id FROM memories WHERE ${where}
+      ORDER BY created_at DESC, updated_at DESC, id DESC LIMIT ?`).pluck().all(...params, limit) as string[];
+  }
+
   list(filter: MemoryFilter = {}, limit = 50, offset = 0): MemoryRow[] {
     const built = this.memoryWhere(filter);
     const rows = this.db
@@ -1029,6 +1485,16 @@ export class MemoryRepository {
       )
       .all(...built.params, limit, offset) as MemorySqlRow[];
     return this.hydrateMany(rows.map(memoryFromSql));
+  }
+
+  /** Keep panel, export and maintenance reads independent of recall publication. */
+  listForRecall(filter: MemoryFilter, limit = -1): MemoryRow[] {
+    return recallSnapshot(this.db, () => {
+      const built = this.memoryWhere(filter);
+      const rows = this.db.prepare(`SELECT * FROM memories WHERE ${built.where}${recallExclusions(this.db)}
+        ORDER BY created_at DESC, updated_at DESC, id DESC LIMIT ?`).all(...built.params, limit) as MemorySqlRow[];
+      return this.hydrateMany(rows.map(memoryFromSql));
+    });
   }
 
   listStats(): MemoryStatsRow[] {
@@ -1049,11 +1515,13 @@ export class MemoryRepository {
                 memory_layer,
                 created_at,
                 updated_at,
-                ${memoryDisplayedSourceSql("CASE WHEN json_type(info_json, '$.source')='text' THEN json_extract(info_json, '$.source') END")} AS info_source,
+                ${memoryDisplayedSourceSql("NULL", "memories")} AS displayed_source,
+                CASE WHEN json_type(info_json, '$.source')='text' THEN json_extract(info_json, '$.source') END AS info_source,
                 CASE WHEN json_type(properties_json, '$.internal_info.source')='text'
                   THEN json_extract(properties_json, '$.internal_info.source') END AS internal_source
          FROM memories
-         WHERE deleted_at IS NULL`
+         WHERE deleted_at IS NULL
+           AND ${NOT_PLUGIN_REGISTRATION_SQL}`
       )
       .iterate() as IterableIterator<{
         id: string;
@@ -1065,6 +1533,7 @@ export class MemoryRepository {
         memory_layer: MemoryLayer;
         created_at: string;
         updated_at: string;
+        displayed_source: string | null;
         info_source: unknown;
         internal_source: unknown;
       }>;
@@ -1078,7 +1547,8 @@ export class MemoryRepository {
       memoryLayer: row.memory_layer,
       createdAt: row.created_at,
       updatedAt: row.updated_at,
-      infoSource: row.info_source,
+      displayedSource: row.displayed_source ?? undefined,
+      infoSource: row.displayed_source ?? row.info_source,
       internalSource: row.internal_source
     };
   }
@@ -1152,7 +1622,7 @@ export class MemoryRepository {
     return this.hydrateMany(rows.map(memoryFromSql));
   }
 
-  listImportMemoriesNeedingSummary(limit = 10000): MemoryRow[] {
+  listImportMemoriesNeedingSummary(limit = 10000, memoryId?: string): MemoryRow[] {
     const rows = this.db
       .prepare(
         `SELECT *
@@ -1160,6 +1630,7 @@ export class MemoryRepository {
          WHERE deleted_at IS NULL
            AND status != 'deleted'
            AND memory_layer = 'L1'
+           ${memoryId === undefined ? "" : "AND id = ?"}
            AND (
              json_extract(properties_json, '$.internal_info.plugin_algorithm') LIKE 'memory.add.import_async.%'
              OR EXISTS (
@@ -1176,7 +1647,7 @@ export class MemoryRepository {
          ORDER BY created_at DESC, updated_at DESC, id DESC
          LIMIT ?`
       )
-      .all(limit) as MemorySqlRow[];
+      .all(...(memoryId === undefined ? [] : [memoryId]), limit) as MemorySqlRow[];
     return this.hydrateMany(rows.map(memoryFromSql));
   }
 
@@ -1224,6 +1695,19 @@ export class MemoryRepository {
     return this.hydrateMany(rows.map(memoryFromSql));
   }
 
+  /** Cheap admission hint only. The scoped existence query remains authoritative. */
+  hasRetrievalRows(layers: readonly MemoryLayer[]): boolean {
+    if (!layers.length) return false;
+    return recallSnapshot(this.db, () => Boolean(this.db.prepare(`SELECT 1 FROM memories
+        WHERE memory_layer IN (${layers.map(() => "?").join(",")})
+          AND status IN ('activated', 'resolving') AND deleted_at IS NULL${recallExclusions(this.db)} LIMIT 1`).get(...layers)));
+  }
+
+  exists(filter: MemoryFilter = {}): boolean {
+    const built = this.memoryWhere(filter);
+    return recallSnapshot(this.db, () => Boolean(this.db.prepare(`SELECT 1 FROM memories WHERE ${built.where}${recallExclusions(this.db)} LIMIT 1`).get(...built.params)));
+  }
+
   count(filter: MemoryFilter = {}): number {
     const built = this.memoryWhere(filter);
     const row = this.db
@@ -1242,15 +1726,15 @@ export class MemoryRepository {
       status: filter.status ?? ["activated", "resolving"]
     });
     const poolLimit = Math.min(Math.max(limit + offset, limit), 500);
-    const rows = this.db
-      .prepare(
-        `SELECT *
-         FROM memories
-         WHERE ${built.where}
-         ORDER BY updated_at DESC
-         LIMIT ?`
-      )
-      .all(...built.params, poolLimit) as MemorySqlRow[];
+    const rows = recallSnapshot(this.db, () => this.db
+        .prepare(
+          `SELECT *
+           FROM memories
+           WHERE ${built.where}${recallExclusions(this.db)}
+           ORDER BY updated_at DESC
+           LIMIT ?`
+        )
+        .all(...built.params, poolLimit) as MemorySqlRow[]);
 
     const tagFilter = filter.tags?.map((tag) => tag.toLowerCase()) ?? [];
     const scored = rows
@@ -1288,7 +1772,7 @@ export class MemoryRepository {
     if (filter.panelSource && filter.panelVisible &&
         Object.entries(filter).every(([key, value]) => value === undefined || cachedKeys.has(key))) {
       ensurePanelCache(this.db, ["memories"]);
-      const clauses = [visibleFactSql("f")];
+      const clauses = [visibleFactSql("f", filter.memoryLayer === "Skill")];
       const params: SqlValue[] = [];
       const search = query?.trim() ? buildMemorySearchWhere(query, true) : undefined;
       for (const [column, value] of [
@@ -1371,13 +1855,32 @@ export class MemoryRepository {
     return Number(row?.count ?? 0);
   }
 
-  recallSourceCandidates(turnId: string, filter: MemoryFilter, limit = 10_000, stepIndex?: number): MemoryRow[] {
+  recallSourceCandidates(turnId: string, filter: MemoryFilter, limit = 10_000, stepIndex?: number) {
     const built = this.memoryWhere(filter);
-    const rows = this.db.prepare(`SELECT memories.* FROM memories WHERE ${built.where}
-      AND COALESCE(json_extract(info_json,'$.turn_id'),json_extract(properties_json,'$.internal_info.trace.turn_id'))=?
-      ${stepIndex === undefined ? "" : "AND json_extract(properties_json,'$.internal_info.trace.step_index')=?"}
-      ORDER BY memories.id LIMIT ?`).all(...built.params, turnId, ...(stepIndex === undefined ? [] : [stepIndex]), limit) as MemorySqlRow[];
-    return rows.map(row => memoryFromSql(row));
+    // A valid step identifies the unit without retaining its body. For
+    // legacy rows without a step, the original body/hash is part of the key.
+    const step = "json_extract(properties_json,'$.internal_info.trace.step_index')";
+    const rows = recallSnapshot(this.db, () => this.db.prepare(`SELECT id, memory_layer, content_hash, info_json,
+        CASE WHEN json_type(properties_json,'$.internal_info.trace.step_index') IN ('integer','real') AND ${step} >= 0 AND ${step} = CAST(${step} AS INTEGER)
+          THEN '' ELSE memory_value END AS memory_value,
+        json_object('internal_info', json_object(
+          'memory_kind', properties_json -> '$.internal_info.memory_kind',
+          'trace', json_object(
+            'turn_id', properties_json -> '$.internal_info.trace.turn_id',
+            'raw_turn_id', properties_json -> '$.internal_info.trace.raw_turn_id',
+            'step_index', properties_json -> '$.internal_info.trace.step_index',
+            'unit_version', properties_json -> '$.internal_info.trace.unit_version',
+            'sub_step_total', properties_json -> '$.internal_info.trace.sub_step_total'))) AS properties_json
+        FROM memories WHERE ${built.where}${recallExclusions(this.db)}
+        AND COALESCE(json_extract(info_json,'$.turn_id'),json_extract(properties_json,'$.internal_info.trace.turn_id'))=?
+        ${stepIndex === undefined ? "" : `AND ${step}=?`}
+        ORDER BY memories.id LIMIT ?`).all(...built.params, turnId, ...(stepIndex === undefined ? [] : [stepIndex]), limit) as
+          Array<Pick<MemorySqlRow, "id" | "memory_layer" | "content_hash" | "memory_value" | "info_json" | "properties_json">>);
+    return rows.map(row => ({
+      id: row.id, memoryLayer: row.memory_layer, contentHash: row.content_hash, memoryValue: row.memory_value,
+      info: JSON.parse(row.info_json) as MemoryRow["info"],
+      properties: JSON.parse(row.properties_json) as MemoryRow["properties"]
+    }));
   }
 
   searchVectorIds(
@@ -1388,43 +1891,71 @@ export class MemoryRepository {
     options: MemoryVectorSearchOptions = {}
   ): MemorySearchIdHit[] {
     if (query.length === 0 || limit <= 0) return [];
-    const built = this.memoryWhere({
-      ...filter,
-      status: filter.status ?? ["activated", "resolving"]
-    });
+    // Resolve the route, filter the window and read vec0 in the same snapshot.
+    return recallSnapshot(this.db, () => this.readVectorHits(query, vectorField, filter, limit, options));
+  }
+
+  private readVectorHits(
+    query: number[], vectorField: EmbeddingRetryVectorField, filter: MemoryFilter,
+    limit: number, options: MemoryVectorSearchOptions
+  ): MemorySearchIdHit[] {
+    const scoped: MemoryFilter = { ...filter, status: filter.status ?? ["activated", "resolving"] };
     const anyTag = buildAnyTagWhere(options.anyOfTags);
     const identity = options.identity ?? vectorEmbeddingIdentity(query);
     const candidateWindow = VECTOR_SEARCH_WINDOW;
-    const rows = this.db
+    const vectorParams = [vectorField, query.length, ...(identity ? [identity.provider, identity.model] : [])];
+    const parameters = [...vectorParams, ...anyTag.params];
+    if (scoped.memoryLayer === "Skill" && options.skills) {
+      const skills = options.skills;
+      const key = JSON.stringify([scoped, vectorParams, options.anyOfTags]);
+      const page = skills.read(this.db, key, () =>
+        this.originalVectorWindow(scoped, Boolean(identity), anyTag.where, parameters));
+      const window = page.rows.slice(0, candidateWindow);
+      options.onWindow?.(window.map(row => row.id), page.rows.length > candidateWindow);
+      const candidates = window.map(row => ({id: row.vector_id, memoryId: row.id, embeddingDim: row.embedding_dim}));
+      return this.vectors.search(query, candidates, limit, page.distances).map(hit => ({...hit, channel: vectorField}));
+    }
+    const indexed = options.useIndex !== false && supportsSlimFilter(scoped) ? indexedRead(this.db, () => {
+      const routed = options.useRouting !== false && routingReadable(this.db);
+      const built = buildMemoryWhere({ ...scoped, excludedIds: undefined, tags: routed ? undefined : scoped.tags },
+        this.db, routed ? "cover" : true);
+      return (options.windows ?? new RecallVectorWindows()).read(this.db, {
+        where: `${built.where} AND v.vector_field=? AND v.embedding_dim=?
+          ${identity ? "AND v.embedding_provider=? AND v.embedding_model=?" : ""}
+          ${!routed && anyTag.where ? `AND ${anyTag.where}` : ""}`,
+        params: [...built.params, ...(routed ? vectorParams : parameters)]
+      }, scoped.excludedIds, routed ? tagConditions(scoped.tags, options.anyOfTags) : undefined);
+    }) : undefined;
+    const rows = indexed ?? this.originalVectorWindow(scoped, Boolean(identity), anyTag.where, parameters);
+    options.onWindow?.(rows.slice(0, candidateWindow).map(row => row.id), rows.length > candidateWindow);
+    const candidates: VectorSearchCandidate[] = rows.slice(0, candidateWindow).map(row => ({
+      id: row.vector_id, memoryId: row.id, embeddingDim: row.embedding_dim
+    }));
+    return this.vectors.search(query, candidates, limit).map(hit => ({ ...hit, channel: vectorField }));
+  }
+
+  private originalVectorWindow(filter: MemoryFilter, identity: boolean, tags: string, params: SqlValue[]) {
+    const built = this.memoryWhere(filter);
+    return this.db
       .prepare(
         `SELECT memories.id AS id,
                 memory_vector_entries.id AS vector_id,
                 memory_vector_entries.embedding_dim AS embedding_dim
          FROM memory_vector_entries
          JOIN memories ON memories.id = memory_vector_entries.memory_id
-         WHERE ${built.where}
+         WHERE ${built.where}${recallExclusions(this.db)}
            AND memory_vector_entries.vector_field = ?
            AND memory_vector_entries.embedding_dim = ?
            ${identity ? "AND memory_vector_entries.embedding_provider = ? AND memory_vector_entries.embedding_model = ?" : ""}
-           ${anyTag.where ? `AND ${anyTag.where}` : ""}
+           ${tags ? `AND ${tags}` : ""}
          ORDER BY memory_vector_entries.updated_at DESC, memory_vector_entries.id DESC
          LIMIT ?`
       )
-      .all(...built.params, vectorField, query.length, ...(identity ? [identity.provider, identity.model] : []), ...anyTag.params, candidateWindow + 1) as Array<{
+      .all(...built.params, ...params, VECTOR_SEARCH_WINDOW + 1) as Array<{
         id: string;
         vector_id: number;
         embedding_dim: number;
       }>;
-    options.onWindow?.(rows.slice(0, candidateWindow).map(row => row.id), rows.length > candidateWindow);
-    const candidates: VectorSearchCandidate[] = rows.slice(0, candidateWindow).map((row) => ({
-      id: row.vector_id,
-      memoryId: row.id,
-      embeddingDim: row.embedding_dim
-    }));
-    return this.vectors.search(query, candidates, limit).map((hit) => ({
-      ...hit,
-      channel: vectorField
-    }));
   }
 
   hasVectorRows(filter: MemoryFilter = {}): boolean {
@@ -1432,15 +1963,15 @@ export class MemoryRepository {
       ...filter,
       status: filter.status ?? ["activated", "resolving"]
     });
-    const row = this.db
-      .prepare(
-        `SELECT 1 AS ok
-         FROM memory_vector_entries
-         JOIN memories ON memories.id = memory_vector_entries.memory_id
-         WHERE ${built.where}
-         LIMIT 1`
-      )
-      .get(...built.params) as { ok: number } | undefined;
+    const row = recallSnapshot(this.db, () => this.db
+        .prepare(
+          `SELECT 1 AS ok
+           FROM memory_vector_entries
+           JOIN memories ON memories.id = memory_vector_entries.memory_id
+           WHERE ${built.where}${recallExclusions(this.db)}
+           LIMIT 1`
+        )
+        .get(...built.params) as { ok: number } | undefined);
     return Boolean(row);
   }
 
@@ -1454,37 +1985,83 @@ export class MemoryRepository {
     return Boolean(row);
   }
 
-  searchFtsIds(ftsMatch: string | null | undefined, filter: MemoryFilter = {}, limit = 20, strict = false): MemorySearchIdHit[] {
+  searchFtsIds(ftsMatch: string | null | undefined, filter: MemoryFilter = {}, limit = 20, strict = false, useIndex = true): MemorySearchIdHit[] {
     if (!ftsMatch || limit <= 0) return [];
-    const built = this.memoryWhere({
-      ...filter,
-      status: filter.status ?? ["activated", "resolving"]
-    });
+    const scoped: MemoryFilter = { ...filter, status: filter.status ?? ["activated", "resolving"] };
+    const smallLayer = scoped.memoryLayer === "Skill" || scoped.memoryLayer === "L2" || scoped.memoryLayer === "L3";
+    const search = (slim: boolean) => {
+      const built = buildMemoryWhere(scoped, this.db, slim && !smallLayer);
+      built.where += recallExclusions(this.db, "memories.id", slim && !smallLayer);
+      if (slim && smallLayer) {
+        // FTS5's id is UNINDEXED. Looking it up for every common L1 hit
+        // loads the text pages again for each small layer. The unary + keeps
+        // MATCH as the driver instead of re-running it for every rowid.
+        // Unmapped legacy rows still pass through the canonical ID check.
+        return this.db.prepare(
+          `WITH eligible AS MATERIALIZED (
+             SELECT memories.id, f.fts_rowid FROM memories
+             LEFT JOIN memories_fts_ids f ON f.memory_id=memories.id WHERE ${built.where}
+           )
+           SELECT memories_fts.id AS id FROM memories_fts
+           WHERE memories_fts MATCH ?
+             AND (+memories_fts.rowid IN (SELECT fts_rowid FROM eligible)
+               OR +memories_fts.rowid NOT IN (SELECT fts_rowid FROM memories_fts_ids))
+             AND memories_fts.id IN (SELECT id FROM eligible)
+           ORDER BY rank, memories_fts.id LIMIT ?`
+        ).all(...built.params, ftsMatch, limit) as Array<{id: string}>;
+      }
+      if (slim && Number.isSafeInteger(limit)) {
+        // ORDER BY rank alone lets FTS5 stream matches. Resolve equal ranks
+        // with SQLite's normal ID collation, including ties across LIMIT.
+        const probe = limit + 64;
+        const rows = this.db.prepare(
+          `WITH ranked AS MATERIALIZED (
+             SELECT memories.id AS id, rank AS raw_rank
+             FROM memories_fts CROSS JOIN recall_meta_v1 AS memories ON memories.id = memories_fts.id
+             WHERE ${built.where} AND memories_fts MATCH ?
+             ORDER BY rank LIMIT ?
+           )
+           SELECT id, raw_rank FROM ranked ORDER BY raw_rank, id`
+        ).all(...built.params, ftsMatch, probe) as Array<{id: string; raw_rank: number}>;
+        if (rows.length < probe || rows[limit - 1]!.raw_rank !== rows.at(-1)!.raw_rank) {
+          return rows.slice(0, limit);
+        }
+        // An unfinished tie could contain a smaller ID. Sort the entire set.
+      }
+      return this.db.prepare(
+        `SELECT memories.id AS id, rank AS raw_rank
+         FROM memories_fts
+         JOIN ${slim ? "recall_meta_v1" : "memories"} AS memories ON memories.id = memories_fts.id
+         WHERE ${built.where} AND memories_fts MATCH ?
+         ORDER BY rank, memories.id LIMIT ?`
+      ).all(...built.params, ftsMatch, limit) as Array<{id: string}>;
+    };
     try {
-      const rows = this.db
-        .prepare(
-          `SELECT memories.id AS id, rank AS raw_rank
-           FROM memories_fts
-           JOIN memories ON memories.id = memories_fts.id
-           WHERE ${built.where}
-             AND memories_fts MATCH ?
-           ORDER BY rank, memories.id
-           LIMIT ?`
-        )
-        .all(...built.params, ftsMatch, limit) as Array<{ id: string }>;
-      return rows.map((row, index) => ({ id: row.id, score: 1 / (index + 1), channel: "fts" }));
+      const indexed = useIndex && (smallLayer || supportsSlimFilter(scoped))
+        ? indexedRead(this.db, () => search(true)) : undefined;
+      return (indexed ?? recallSnapshot(this.db, () => search(false))).map((row, index) => ({ id: row.id, score: 1 / (index + 1), channel: "fts" }));
     } catch (error) {
       if (strict) throw error;
       return [];
     }
   }
 
-  searchPatternIds(terms: string[], filter: MemoryFilter = {}, limit = 20): MemorySearchIdHit[] {
-    return this.searchLikeIds(terms, filter, limit, true, "pattern");
+  searchPatternIds(terms: string[], filter: MemoryFilter = {}, limit = 20, excludeImportedSkills = false,
+    useIndex = true, grams?: GramTable | null, values?: RecallValueCache): MemorySearchIdHit[] {
+    return this.searchLikeIds(terms, filter, limit, true, "pattern", false, excludeImportedSkills, useIndex, grams, values);
   }
 
-  searchStructuralIds(fragments: string[], filter: MemoryFilter = {}, limit = 20): MemorySearchIdHit[] {
-    return this.searchLikeIds(fragments, filter, limit, false, "structural");
+  searchImportedSkillBodyIds(terms: string[], filter: MemoryFilter = {}, limit = 20): MemorySearchIdHit[] {
+    return this.searchLikeIds(terms, { ...filter, memoryLayer: "Skill" }, limit, false, "pattern", true);
+  }
+
+  searchImportedSkillPatternIds(terms: string[], filter: MemoryFilter = {}, limit = 20): MemorySearchIdHit[] {
+    return this.searchLikeIds(terms, { ...filter, memoryLayer: "Skill" }, limit, true, "pattern", true);
+  }
+
+  searchStructuralIds(fragments: string[], filter: MemoryFilter = {}, limit = 20, useIndex = true,
+    grams?: GramTable | null, values?: RecallValueCache): MemorySearchIdHit[] {
+    return this.searchLikeIds(fragments, filter, limit, false, "structural", false, false, useIndex, grams, values);
   }
 
   archive(id: string, updatedAt = nowIso()): MemoryRow | undefined {
@@ -1528,6 +2105,7 @@ export class MemoryRepository {
          FROM memories
          WHERE deleted_at IS NULL
            AND status != 'deleted'
+           AND ${NOT_PLUGIN_REGISTRATION_SQL}
          GROUP BY memory_layer`
       )
       .all() as Array<{ layer: MemoryLayer; count: number }>;
@@ -1546,6 +2124,7 @@ export class MemoryRepository {
         `SELECT status, COUNT(*) AS count
          FROM memories
          WHERE deleted_at IS NULL
+           AND ${NOT_PLUGIN_REGISTRATION_SQL}
          GROUP BY status`
       )
       .all() as Array<{ status: MemoryStatus; count: number }>;
@@ -1575,14 +2154,13 @@ export class MemoryRepository {
   }
 
   reindexFts(memory: MemoryRow): void {
-    try {
-      writeFts(this.db,"memories",memory.id,!memory.deletedAt && memory.status !== "deleted"
-        ? [memory.id,retrievalDocumentForMemory(memory),memory.tags.join(" ")] : undefined);
-    } catch (error) {
-      if (isBusy(error)) throw error;
-      // Preserve the existing degraded-write contract, but make repairs durable.
-      this.db.prepare("INSERT OR IGNORE INTO fts_repair_queue(kind,memory_id) VALUES('memories',?)").run(memory.id);
-    }
+    syncRecallIndex(this.db, memory.id);
+    maintainMemoryFts(this.db, memory.id, () => {
+      writeFts(this.db, "memories", memory.id, !memory.deletedAt && memory.status !== "deleted"
+        && !isIdentityOnlyImportedSkill(memory) && !hasRestrictedImportedSkillContent(memory)
+        && !isL3FieldSnapshotMemory(memory)
+        ? [memory.id, retrievalDocumentForMemory(memory), memory.tags.join(" ")] : undefined);
+    });
   }
 
   private hydrate(memory: MemoryRow): MemoryRow {
@@ -1599,34 +2177,77 @@ export class MemoryRepository {
     filter: MemoryFilter,
     limit: number,
     includeTags: boolean,
-    channel: "pattern" | "structural"
+    channel: "pattern" | "structural",
+    importedSkillOnly = false,
+    excludeImportedSkills = false,
+    useIndex = true,
+    grams?: GramTable | null,
+    values?: RecallValueCache
   ): MemorySearchIdHit[] {
     const normalized = terms
       .map((term) => term.trim().toLowerCase())
       .filter(Boolean)
       .slice(0, 16);
     if (normalized.length === 0 || limit <= 0) return [];
-    const built = this.memoryWhere({
-      ...filter,
-      status: filter.status ?? ["activated", "resolving"]
-    });
-    const termColumns = normalized.map((term) => likeColumnsForTerm(term, includeTags));
+    const scoped = {...filter, status: filter.status ?? ["activated", "resolving"]};
+    const l1 = l1LikePredicate(normalized, includeTags);
+    const scan = <T>(run: () => T) => withRecallValueScan(this.db, normalized,
+      normalized.filter(term => !isShortAsciiTerm(term)), includeTags, values ?? new RecallValueCache(), run);
+    if (useIndex && supportsSlimFilter(filter) && !importedSkillOnly && !excludeImportedSkills) {
+      const indexed = scan(() => indexedGramRead(this.db, grams, table => {
+        const match = table ? bigramMatch(normalized, table) : undefined;
+        // Sparse postings use docid lookups. For dense or unsupported terms
+        // walk the recency index until LIMIT *verified* hits have been found.
+        const ordered = !match || this.db.prepare(
+          `SELECT 1 FROM ${table} WHERE ${table} MATCH ? LIMIT 1 OFFSET 256`
+        ).get(match);
+        const slim = buildMemoryWhere(scoped, this.db, true);
+        const prefilter = match ? `docid IN (SELECT rowid FROM ${table} WHERE ${table} MATCH ?) AND ` : "";
+        const rows = this.db.prepare(`SELECT memories.id
+          FROM (SELECT id AS matched, updated_at AS recency, kind FROM recall_meta_v1 AS memories
+            ${ordered ? "INDEXED BY recall_recent_v1" : ""}
+            WHERE ${prefilter}${slim.where}${recallExclusions(this.db, "memories.id", true)}) AS shortlist
+          CROSS JOIN memories ON memories.id = shortlist.matched
+          WHERE ${l1.sql(true)}
+          ORDER BY shortlist.recency DESC, shortlist.matched DESC LIMIT ?`)
+          .all(...(match ? [match] : []), ...slim.params, ...l1.params, limit) as Array<{id: string}>;
+        return rows.map((row, index) => ({id: row.id, score: 1 / (index + 1), channel}));
+      }));
+      if (indexed) return indexed;
+    }
+    const built = this.memoryWhere(scoped);
+    const termColumns = normalized.map((term) => importedSkillOnly && !includeTags
+      ? ["lower(memories.memory_value) LIKE ? ESCAPE '\\'"]
+      : likeColumnsForTerm(term, includeTags));
     const clauses = termColumns.map((columns) => `(${columns.join(" OR ")})`);
-    const params = normalized.flatMap((term, index) => {
+    const legacyParams = normalized.flatMap((term, index) => {
       const pattern = `%${escapeLikePattern(term)}%`;
       return termColumns[index]!.map(() => pattern);
     });
-    const rows = this.db
+    // A mixed-layer request still has to enforce L1 visibility for each row.
+    const layers = filter.memoryLayer;
+    const mixed = !layers || (Array.isArray(layers) && (!layers.length || layers.includes("L1")));
+    const legacy = clauses.join(" OR ");
+    const predicate = layers === "L1" ? l1.sql()
+      : mixed ? `CASE WHEN memories.memory_layer='L1' THEN (${l1.sql()}) ELSE (${legacy}) END` : legacy;
+    const params = layers === "L1" ? l1.params : mixed ? [...l1.params, ...legacyParams] : legacyParams;
+    // Only imported Skill routes use coverage; preserve legacy ranking elsewhere.
+    const coverage = clauses.map(clause => `CASE WHEN ${clause} THEN 1.0 ELSE 0.0 END`).join(" + ");
+    const imported = "memmy_is_imported_skill(memories.properties_json, memories.info_json, memories.tags_json, memories.memory_key)";
+    const read = () => this.db
       .prepare(
-        `SELECT memories.id AS id
+        `SELECT memories.id AS id ${importedSkillOnly ? `, (${coverage}) / ${normalized.length} AS coverage` : ""}
          FROM memories
-         WHERE ${built.where}
-           AND (${clauses.join(" OR ")})
-         ORDER BY memories.updated_at DESC, memories.id DESC
+         WHERE ${built.where}${recallExclusions(this.db)}
+           ${importedSkillOnly ? `AND ${imported} = 1` : ""}
+           ${excludeImportedSkills ? `AND (memories.memory_layer != 'Skill' OR ${imported} = 0)` : ""}
+           AND (${predicate})
+         ORDER BY ${importedSkillOnly ? "coverage DESC," : ""} memories.updated_at DESC, memories.id DESC
          LIMIT ?`
       )
-      .all(...built.params, ...params, limit) as Array<{ id: string }>;
-    return rows.map((row, index) => ({ id: row.id, score: 1 / (index + 1), channel }));
+      .all(...(importedSkillOnly ? params : []), ...built.params, ...params, limit) as Array<{ id: string; coverage?: number }>;
+    const rows = recallSnapshot(this.db, () => layers === "L1" || mixed ? scan(read) : read());
+    return rows.map((row, index) => ({ id: row.id, score: row.coverage ?? 1 / (index + 1), channel }));
   }
 }
 
@@ -1819,6 +2440,11 @@ export class UserMemoryRepository {
       params.push(toJson(options.excludedExpressions.map(item => ({...item, memoryTypes: [...item.memoryTypes].sort()}))));
     }
     return {where: clauses.join(" AND "), params};
+  }
+
+  hasActive(userId: string): boolean {
+    const built = this.activeWhere(userId);
+    return Boolean(this.db.prepare(`SELECT 1 FROM user_memories WHERE ${built.where} LIMIT 1`).get(...built.params));
   }
 
   countActive(userId: string): number {
@@ -2096,7 +2722,7 @@ export class MemoryProcessingRepository {
   }
 
   get(memoryId: string): MemoryProcessingRecord | undefined {
-    const row = this.db.prepare(
+    const row = cachedStatement(this.db,
       `SELECT memory_processing_state.*,
               ${AUTO_RETRY_SCHEDULED_SQL}
        FROM memory_processing_state
@@ -2120,6 +2746,35 @@ export class MemoryProcessingRepository {
       .filter((record): record is MemoryProcessingRecord => Boolean(record));
   }
 
+  /** Do not rewrite healthy bindings at startup. Return control even when a
+   * whole page was healthy so HTTP can run between indexed scans. */
+  *startupRepairIds(limit: number): Generator<string | undefined> {
+    const query = this.db.prepare(`SELECT p.memory_id, (p.state='summary_pending' AND p.stage='summary' AND EXISTS (
+        SELECT 1 FROM evolution_jobs j JOIN memories m ON m.id=p.memory_id
+        WHERE j.id=p.active_job_id AND j.target_memory_id=p.memory_id
+          AND j.status IN ('queued','failed','leased') AND j.job_type IN ('trace_summary','import_summary','observation_extract')
+          AND json_extract(j.payload_json,'$.contentHash')=m.content_hash
+          AND (j.job_type!='observation_extract' OR json_extract(j.payload_json,'$.observationGeneration')
+            =json_extract(m.properties_json,'$.internal_info.observation_memory.generation'))
+      )) AS healthy
+      FROM memory_processing_state p INDEXED BY idx_active_processing_repair
+      WHERE p.state IN ('summary_pending','summarizing','embedding_pending','embedding') AND p.memory_id>?
+      ORDER BY p.memory_id LIMIT 32`);
+    let cursor = "";
+    while (limit > 0) {
+      const page = query.all(cursor) as { memory_id: string; healthy: number | null }[];
+      if (!page.length) return;
+      for (const row of page) {
+        if (row.healthy) continue;
+        yield row.memory_id;
+        if (--limit <= 0) return;
+      }
+      if (page.length < 32) return;
+      cursor = page[page.length - 1]!.memory_id;
+      yield;
+    }
+  }
+
   listByStates(states: readonly MemoryProcessingState[], limit = 10000): MemoryProcessingRecord[] {
     if (states.length === 0) return [];
     const placeholders = states.map(() => "?").join(", ");
@@ -2135,7 +2790,7 @@ export class MemoryProcessingRepository {
 
   save(record: MemoryProcessingRecord): MemoryProcessingRecord {
     const { autoRetryScheduled: _derived, ...storedRecord } = record;
-    this.db.prepare(
+    cachedStatement(this.db,
       `INSERT INTO memory_processing_state (
          memory_id, state, stage, active_job_id, attempt_count, manual_retry_count,
          retry_action, error_code, error_message, failed_at, updated_at
@@ -2257,8 +2912,7 @@ export class RuntimeRepository {
   }
 
   getKv(key: string): { value: unknown; updatedAt: string } | undefined {
-    const row = this.db
-      .prepare(`SELECT value_json, updated_at FROM runtime_kv WHERE key = ?`)
+    const row = cachedStatement(this.db, `SELECT value_json, updated_at FROM runtime_kv WHERE key = ?`)
       .get(key) as { value_json: string; updated_at: string } | undefined;
     return row
       ? { value: parseJson(row.value_json, undefined), updatedAt: row.updated_at }
@@ -2266,9 +2920,7 @@ export class RuntimeRepository {
   }
 
   setKv(key: string, value: unknown, at = nowIso()): void {
-    this.db
-      .prepare(
-        `INSERT INTO runtime_kv (key, value_json, updated_at)
+    cachedStatement(this.db, `INSERT INTO runtime_kv (key, value_json, updated_at)
          VALUES (?, ?, ?)
          ON CONFLICT(key) DO UPDATE SET
            value_json = excluded.value_json,
@@ -2300,6 +2952,15 @@ export class RuntimeRepository {
         AND namespace_key = @namespaceKey AND conversation_id = @conversationId AND turn_id = @turnId
       ORDER BY created_at ASC, user_id ASC LIMIT 1`
     ).get({ ...scope, turnId }) as Record<string, unknown> | undefined;
+    return row ? sourceTurnCaptureFromSql(row) : undefined;
+  }
+
+  findSourceTurnCaptureByContentHash(scope: SourceTurnCaptureScope, contentHash: string): SourceTurnCaptureRecord | undefined {
+    const row = this.db.prepare(`SELECT * FROM source_turn_captures
+      WHERE user_id = @userId AND source <> @source AND profile_id = @profileId
+        AND namespace_key = @namespaceKey AND content_hash = @contentHash
+      ORDER BY created_at ASC LIMIT 1`
+    ).get({ ...scope, contentHash }) as Record<string, unknown> | undefined;
     return row ? sourceTurnCaptureFromSql(row) : undefined;
   }
 
@@ -2623,34 +3284,50 @@ export class RuntimeRepository {
   }
 
   reopenEpisode(episodeId: string, metaPatch: Record<string, unknown> = {}, at = nowIso()): EpisodeRecord | undefined {
-    const episode = this.getEpisode(episodeId);
-    if (!episode) return undefined;
-    const { reward: _staleReward, ...baseMeta } = episode.meta;
-    const meta = {
-      ...baseMeta,
-      ...metaPatch
-    };
-    this.db
-      .prepare(
-        `UPDATE episodes
-         SET status = 'open',
-             closed_at = NULL,
-             r_task = NULL,
-             reward_detail_json = '{}',
-             meta_json = ?,
-             updated_at = ?
-         WHERE id = ?`
-      )
-      .run(toJson(meta), at, episodeId);
-    return {
-      ...episode,
-      status: "open",
-      closedAt: null,
-      rTask: undefined,
-      rewardDetail: {},
-      meta,
-      updatedAt: at
-    };
+    return this.db.transaction((): EpisodeRecord | undefined => {
+      const episode = this.getEpisode(episodeId);
+      if (!episode) return undefined;
+      const { reward: _staleReward, closeReason: _closeReason, abandonReason: _abandonReason,
+        rewardInputVersion: _rewardInputVersion, ...baseMeta } = episode.meta;
+      const generation = typeof episode.meta.processingGeneration === "number"
+        && Number.isSafeInteger(episode.meta.processingGeneration) && episode.meta.processingGeneration >= 0
+        ? episode.meta.processingGeneration : 0;
+      const meta = {
+        ...baseMeta,
+        ...metaPatch,
+        processingGeneration: generation + 1,
+        rewardDirty: { reason: "episode_reopened", at }
+      };
+      this.db
+        .prepare(
+          `UPDATE episodes
+           SET status = 'open',
+               closed_at = NULL,
+               r_task = NULL,
+               reward_detail_json = '{}',
+               meta_json = ?,
+               updated_at = ?
+           WHERE id = ?`
+        )
+        .run(toJson(meta), at, episodeId);
+      const cluster = this.getSkillClusterForEpisode(episodeId);
+      if (cluster?.skillMemoryId) this.enqueueJobInTransaction({
+        id: newId("job"), jobType: "skill_batch_evolve", status: "queued",
+        dedupeKey: `skill-revalidate:${cluster.id}:${episodeId}:${generation + 1}`,
+        userId: episode.userId, sessionId: episode.sessionId, episodeId, targetMemoryId: cluster.skillMemoryId,
+        payload: { reason: "episode.reopened", clusterId: cluster.id, episodeGeneration: generation + 1 },
+        attempts: 0, maxAttempts: 3, createdAt: at, updatedAt: at
+      });
+      return {
+        ...episode,
+        status: "open",
+        closedAt: null,
+        rTask: undefined,
+        rewardDetail: {},
+        meta,
+        updatedAt: at
+      };
+    })();
   }
 
   countEpisodesByStatus(userId?: string): Record<"open" | "processing" | "closed", number> {
@@ -3027,6 +3704,7 @@ export class RuntimeRepository {
           .run({to:raw.episodeId!,from:fromEpisodeId??null,id});
         this.db.prepare("UPDATE memories SET properties_json=json_set(properties_json,'$.info.episode_id',?) WHERE id=? AND json_type(properties_json,'$.info')='object'").run(raw.episodeId,id);
         this.db.prepare("UPDATE memories SET properties_json=json_set(properties_json,'$.internal_info.episode_id',?) WHERE id=? AND json_type(properties_json,'$.internal_info.episode_id') IS NOT NULL").run(raw.episodeId,id);
+        syncRecallIndex(this.db, id);
       }
       maintainMemoryRelations(this.db,id,invalidate,migration);
       const policies=this.db.prepare(`SELECT DISTINCT l.l2_memory_id FROM trace_policy_links l JOIN memories p ON p.id=l.l2_memory_id
@@ -3157,8 +3835,21 @@ export class RuntimeRepository {
       .all(rawTurnId, rawTurnId) as Array<{ id: string }>).map(r => r.id);
   }
 
+  /** An L1 of a new-L3 batch whose summary is still being written (the batch waits for it), if any. */
+  unsummarizedL3BatchL1(batchId: string): string | undefined {
+    return this.db.prepare(
+      `SELECT batch_l1.value FROM l3_unit_batches AS unit_batch CROSS JOIN json_each(unit_batch.l1_memory_ids_json) AS batch_l1
+       CROSS JOIN memory_processing_state AS l1_state ON l1_state.memory_id = batch_l1.value
+       JOIN memories AS batch_memory ON batch_memory.id = l1_state.memory_id
+       WHERE unit_batch.id = ? AND l1_state.state IN ('summary_pending', 'summarizing')
+         AND batch_memory.deleted_at IS NULL AND batch_memory.status != 'deleted'
+       LIMIT 1`
+    ).pluck().get(batchId) as string | undefined;
+  }
+
   hasUnassignedTurns(sessionId: string): boolean {
     return Boolean(this.db.prepare(`SELECT 1 FROM raw_turns WHERE session_id = ? AND deleted_at IS NULL AND redacted_at IS NULL
+      AND json_extract(message_payload_json, '$.episode_assignment.status') IS NOT 'failed'
       AND (episode_id IS NULL OR json_extract(message_payload_json, '$.episode_assignment.status') IN ('pending', 'selected', 'applying')) LIMIT 1`).get(sessionId));
   }
 
@@ -3166,6 +3857,9 @@ export class RuntimeRepository {
     const raw = rawTurnId ? this.getRawTurn(rawTurnId) : undefined;
     if (!raw || raw.deletedAt || raw.redactedAt) return false;
     const assignment = raw.messagePayload?.episode_assignment;
+    // Ending a turn's ordering dependency does not supply attribution.
+    // Feedback, reward and reflection still need a real episode.
+    if (isRecord(assignment) && assignment.status === "failed") return true;
     return !raw.episodeId || (isRecord(assignment) && ["pending", "selected", "applying"].includes(String(assignment.status)));
   }
 
@@ -3881,6 +4575,111 @@ export class RuntimeRepository {
     return this.getRecallEvent(id);
   }
 
+  /**
+   * Removes a deleted imported skill's body from the copies kept outside the
+   * memory row: embedding retries (all states), change and audit log payloads,
+   * search logs and recall snapshots. Ids, times and event structure are kept.
+   */
+  scrubImportedSkillCopies(memoryId: string): {
+    retries: number;
+    changeLogs: number;
+    auditLogs: number;
+    apiLogs: number;
+    recallEvents: number;
+  } {
+    this.invalidateImportedSkillResponseCopies(memoryId);
+    const retries = this.deleteEmbeddingRetriesForMemory(memoryId);
+    let changeLogs = 0;
+    // Embedding retry changes are logged under the retry id with the skill id
+    // as targetId and the embedded text as sourceText.
+    for (const row of this.db.prepare(
+      `SELECT seq, before_json, after_json FROM memory_change_log
+       WHERE memory_id = ? OR entity_id = ?
+          OR json_extract(after_json, '$.targetId') = ?
+          OR json_extract(before_json, '$.targetId') = ?`
+    ).all(memoryId, memoryId, memoryId, memoryId) as Array<{ seq: number; before_json: string | null; after_json: string | null }>) {
+      this.db.prepare(`UPDATE memory_change_log SET before_json = ?, after_json = ? WHERE seq = ?`)
+        .run(redactSkillBodyJson(row.before_json), redactSkillBodyJson(row.after_json), row.seq);
+      changeLogs += 1;
+    }
+    let auditLogs = 0;
+    for (const row of this.db.prepare(
+      `SELECT id, before_json, after_json FROM audit_logs WHERE target_id = ?`
+    ).all(memoryId) as Array<{ id: string; before_json: string | null; after_json: string | null }>) {
+      this.db.prepare(`UPDATE audit_logs SET before_json = ?, after_json = ? WHERE id = ?`)
+        .run(redactSkillBodyJson(row.before_json), redactSkillBodyJson(row.after_json), row.id);
+      auditLogs += 1;
+    }
+    const needle = `%${escapeLikePattern(memoryId)}%`;
+    let apiLogs = 0;
+    for (const row of this.db.prepare(
+      `SELECT id, tool_name, input_json, output_json FROM api_logs
+       WHERE tool_name IN ('memory_search', 'memory_add') AND output_json LIKE ? ESCAPE '\\'`
+    ).all(needle) as Array<{ id: number; tool_name: string; input_json: string; output_json: string }>) {
+      const output = parseJsonRecord(row.output_json);
+      if (row.tool_name === "memory_add") {
+        // Both add writers emit one memory per log. Its input content belongs
+        // to that single details.traceId, including legacy Skill imports.
+        const details = Array.isArray(output.details) ? output.details : [];
+        if (!details.some(detail => isRecordLike(detail) && detail.traceId === memoryId)) continue;
+        this.db.prepare(`UPDATE api_logs SET input_json = ?, output_json = ? WHERE id = ?`)
+          .run(redactSkillBodyJson(row.input_json), redactSkillBodyJson(row.output_json), row.id);
+        apiLogs += 1;
+        continue;
+      }
+      let changed = false;
+      for (const key of ["candidates", "filtered", "droppedByLlm"]) {
+        const entries = output[key];
+        if (!Array.isArray(entries)) continue;
+        entries.forEach((entry, index) => {
+          if (isRecordLike(entry) && entry.refId === memoryId) {
+            entries[index] = redactSkillBody(entry);
+            changed = true;
+          }
+        });
+      }
+      if (!changed) continue;
+      this.db.prepare(`UPDATE api_logs SET output_json = ? WHERE id = ?`).run(JSON.stringify(output), row.id);
+      apiLogs += 1;
+    }
+    let recallEvents = 0;
+    for (const row of this.db.prepare(
+      `SELECT id, request_json FROM recall_events WHERE request_json LIKE ? ESCAPE '\\'`
+    ).all(needle) as Array<{ id: string; request_json: string }>) {
+      const request = parseJsonRecord(row.request_json);
+      const evidence = isRecordLike(request.recallEvidence) ? request.recallEvidence : undefined;
+      if (!evidence) continue;
+      let changed = false;
+      if (Array.isArray(evidence.hits)) {
+        const hits = evidence.hits;
+        hits.forEach((hit, index) => {
+          const memberIds = isRecordLike(hit) && Array.isArray(hit.memberMemoryIds) ? hit.memberMemoryIds : [];
+          if (isRecordLike(hit) && (hit.id === memoryId || memberIds.includes(memoryId))) {
+            hits[index] = redactSkillBody(hit);
+            changed = true;
+          }
+        });
+      }
+      if (Array.isArray(evidence.sections)) {
+        for (const section of evidence.sections) {
+          if (isRecordLike(section) && Array.isArray(section.memoryIds) && section.memoryIds.includes(memoryId)) {
+            section.content = "";
+            changed = true;
+          }
+        }
+      }
+      if (!changed) continue;
+      this.db.prepare(`UPDATE recall_events SET request_json = ? WHERE id = ?`).run(JSON.stringify(request), row.id);
+      recallEvents += 1;
+    }
+    return { retries, changeLogs, auditLogs, apiLogs, recallEvents };
+  }
+
+  deleteEmbeddingRetriesForMemory(memoryId: string): number {
+    assertCurrentJobLease();
+    return this.db.prepare(`DELETE FROM embedding_retry_queue WHERE target_id = ?`).run(memoryId).changes;
+  }
+
   appendChange(change: Omit<ChangeLogRecord, "seq">): number {
     const kind = change.kind ?? inferChangeKind(change);
     const op = change.op ?? inferChangeOp(change.changeType);
@@ -3958,7 +4757,72 @@ export class RuntimeRepository {
     }));
   }
 
-  saveIdempotency(key: string, requestHash: string, response: unknown, createdAt = nowIso()): void {
+  /** Invalidates recall snapshots and strips old add summaries without rerunning writes. */
+  invalidateImportedSkillResponseCopies(memoryId: string): void {
+    for (const row of this.db.prepare(`SELECT DISTINCT k.key, k.response_json FROM idempotency_keys k,
+      json_tree(k.response_json) j WHERE j.type = 'text' AND j.value = ?`).all(memoryId) as Array<{ key: string; response_json: string }>) {
+      if (row.key.startsWith("memory.search:") || row.key.startsWith("turn.start:")) {
+        this.db.prepare("DELETE FROM idempotency_keys WHERE key = ?").run(row.key);
+      } else if (row.key.startsWith("memory.add:")) {
+        this.db.prepare("UPDATE idempotency_keys SET response_json = ? WHERE key = ?")
+          .run(JSON.stringify(redactSkillBody(JSON.parse(row.response_json))), row.key);
+      }
+    }
+  }
+
+  /** Repairs snapshots already persisted by older releases, including current-state tombstones. */
+  *repairImportedSkillResponseCopies(pageSize: number): Generator<void> {
+    if (!this.db.prepare("SELECT 1 FROM memories WHERE memory_layer = 'Skill' LIMIT 1").get()) return;
+    const select = this.db.prepare(`SELECT rowid, key, response_json FROM idempotency_keys
+      WHERE rowid > ? AND (key LIKE 'memory.search:%' OR key LIKE 'turn.start:%' OR key LIKE 'memory.add:%')
+      ORDER BY rowid LIMIT ?`);
+    let cursor = 0;
+    for (;;) {
+      const last = this.db.transaction(() => {
+        const rows = select.all(cursor, pageSize) as Array<{ rowid: number; key: string; response_json: string }>;
+        for (const row of rows) {
+          const parsed = parseJson(row.response_json, undefined);
+          const response = this.sanitizeIdempotencyResponse(row.key, parsed);
+          if (response === undefined) this.db.prepare("DELETE FROM idempotency_keys WHERE key = ?").run(row.key);
+          else if (response !== parsed) this.db.prepare("UPDATE idempotency_keys SET response_json = ? WHERE key = ?").run(toJson(response), row.key);
+        }
+        return rows.at(-1)?.rowid;
+      })();
+      if (last === undefined) return;
+      cursor = last;
+      yield;
+    }
+  }
+
+  /** Returning undefined invalidates only a read result. Never replay a write to refresh its response. */
+  sanitizeIdempotencyResponse(key: string, response: unknown, currentAgentId?: string, installedNames?: () => ReadonlySet<string>): unknown {
+    if (!key.startsWith("memory.search:") && !key.startsWith("turn.start:") && !key.startsWith("memory.add:")) return response;
+    if (key.startsWith("memory.add:") && (!isRecordLike(response) || response.memoryLayer !== "Skill")) return response;
+    if (!key.startsWith("memory.add:") && isRecordLike(response)) {
+      const ids = [...asStringArray(response.candidateMemoryIds), ...asStringArray(response.sourceMemoryIds)];
+      for (const hit of Array.isArray(response.hits) ? response.hits : []) {
+        if (!isRecordLike(hit)) continue;
+        if (typeof hit.id === "string") ids.push(hit.id);
+        ids.push(...asStringArray(hit.memberMemoryIds));
+      }
+      if (pendingRecallIds(this.db, ids).size) return undefined;
+    }
+    if (!this.db.prepare("SELECT 1 FROM memories WHERE memory_layer = 'Skill' LIMIT 1").get()) return response;
+    const rows = this.db.prepare(`SELECT DISTINCT m.* FROM memories m JOIN json_tree(?) j ON j.value = m.id
+      WHERE m.memory_layer = 'Skill'
+        AND memmy_is_imported_skill(m.properties_json, m.info_json, m.tags_json, m.memory_key) = 1
+        AND j.type = 'text'`).all(toJson(response)) as MemorySqlRow[];
+    const installed = rows.length && currentAgentId
+      ? installedNames?.() ?? installedSkillNames(new MemoryRepository(this.db, new SqliteVecStore(this.db)), currentAgentId) : undefined;
+    const revoked = rows.map(memoryFromSql).filter(memory => isImportedSkill(memory)
+      && !importedSkillEligibleForRecall(this.db, memory, currentAgentId, installed));
+    if (revoked.length === 0) return response;
+    return key.startsWith("memory.add:") ? redactSkillBody(response) : undefined;
+  }
+
+  saveIdempotency(key: string, requestHash: string, response: unknown, createdAt = nowIso(), currentAgentId?: string, installedNames?: () => ReadonlySet<string>): void {
+    response = this.sanitizeIdempotencyResponse(key, response, currentAgentId, installedNames);
+    if (response === undefined) return;
     this.db
       .prepare(
         `INSERT INTO idempotency_keys (key, request_hash, response_json, created_at, expires_at)
@@ -3970,17 +4834,21 @@ export class RuntimeRepository {
       .run(key, requestHash, toJson(response), createdAt);
   }
 
-  getIdempotency(key: string): { requestHash: string; response: unknown } | undefined {
+  getIdempotency(key: string, currentAgentId?: string, installedNames?: () => ReadonlySet<string>): { requestHash: string; response: unknown } | undefined {
     const row = this.db
       .prepare(`SELECT request_hash, response_json FROM idempotency_keys WHERE key = ?`)
       .get(key) as { request_hash: string; response_json: string } | undefined;
     if (!row) {
       return undefined;
     }
-    return {
-      requestHash: row.request_hash,
-      response: parseJson(row.response_json, undefined)
-    };
+    const parsed = parseJson(row.response_json, undefined);
+    const response = this.sanitizeIdempotencyResponse(key, parsed, currentAgentId, installedNames);
+    if (response === undefined) {
+      this.db.prepare("DELETE FROM idempotency_keys WHERE key = ?").run(key);
+      return undefined;
+    }
+    if (response !== parsed) this.db.prepare("UPDATE idempotency_keys SET response_json = ? WHERE key = ?").run(toJson(response), key);
+    return { requestHash: row.request_hash, response };
   }
 
   enqueueJob(job: EvolutionJobRecord): EvolutionJobRecord {
@@ -3996,9 +4864,7 @@ export class RuntimeRepository {
       const updatedAt = job.updatedAt ?? nowIso();
       const payload = mergeJobPayload(existing.payload, job.payload);
       const manualRetry = existing.status === "failed" && job.payload.source === "memory.processing.manual_retry";
-      this.db
-        .prepare(
-          `UPDATE evolution_jobs
+      cachedStatement(this.db, `UPDATE evolution_jobs
            SET status = CASE WHEN @manualRetry = 1 THEN 'queued' ELSE status END,
                attempts = CASE WHEN @manualRetry = 1 THEN 0 ELSE attempts END,
                failure_count = CASE WHEN @manualRetry = 1 THEN 0 ELSE failure_count END,
@@ -4034,9 +4900,7 @@ export class RuntimeRepository {
         status: existing.status
       };
     }
-    this.db
-      .prepare(
-        `INSERT INTO evolution_jobs (
+    cachedStatement(this.db, `INSERT INTO evolution_jobs (
           id, job_type, status, dedupe_key, user_id, session_id, episode_id, target_memory_id,
           scope_key, scope_seq, payload_json, attempts, max_attempts, leased_until, last_error,
           created_at, updated_at
@@ -4216,8 +5080,9 @@ export class RuntimeRepository {
         : `AND job_type IN (${jobTypes.map(() => "?").join(", ")})`
       : "";
     const excluded = options?.excludedJobTypes?.length ? options.excludedJobTypes : undefined;
+    // Same rule as leasing: excluding an L3's update jobs also keeps its profile jobs out.
     const excludeFilter = excluded
-      ? `AND job_type NOT IN (${excluded.map(() => "?").join(", ")})`
+      ? `AND job_type NOT IN (${excluded.map(() => "?").join(", ")}) ${l3ProfileHeldSql(excluded)}`
       : "";
     const jobTypeParams = [
       ...(jobTypes && jobTypes.length > 0 ? jobTypes : []),
@@ -4229,25 +5094,23 @@ export class RuntimeRepository {
     const retryTargetFilter = targets ? `AND target_id IN (${targets.map(() => "?").join(", ")})` : "";
     const future = options?.futureAfterMs;
     const futureIso = future === undefined ? undefined : new Date(future).toISOString();
-    const mainParams = [...jobTypeParams, ...(targets ?? []), ...(futureIso ? [futureIso] : [])];
-    const queuedJob = this.db
-      .prepare(`SELECT ${MAIN_DEADLINE} AS run_after
+    // A job its scope still holds back is not a reason to wake, neither by its runAfter nor by its lease running out.
+    const mainParams = [nowIso(), ...jobTypeParams, ...(targets ?? []), ...(futureIso ? [futureIso] : [])];
+    const queuedJob = cachedStatement(this.db, `SELECT ${MAIN_DEADLINE} AS run_after
         FROM evolution_jobs INDEXED BY worker_main_deadline
-        WHERE ${MAIN_TIMED} ${jobTypeFilter} ${excludeFilter} ${targetFilter}
+        WHERE ${MAIN_TIMED} AND (blocked_reason IS NULL OR blocked_reason NOT IN ('dependency','dependency_failed'))
+          AND ${scopedJobReadySql()} ${jobTypeFilter} ${excludeFilter} ${targetFilter}
           ${futureIso ? `AND ${MAIN_DEADLINE} > ?` : ""}
         ORDER BY ${MAIN_DEADLINE} ASC LIMIT 1`)
       .get(...mainParams) as { run_after: string } | undefined;
-    const leasedJob = this.db
-      .prepare(`SELECT leased_until FROM evolution_jobs INDEXED BY worker_main_lease_deadline
-        WHERE ${MAIN_LEASED} ${jobTypeFilter} ${excludeFilter} ${targetFilter}
+    const leasedJob = cachedStatement(this.db, `SELECT leased_until FROM evolution_jobs INDEXED BY worker_main_lease_deadline
+        WHERE ${MAIN_LEASED} AND ${scopedJobReadySql()} ${jobTypeFilter} ${excludeFilter} ${targetFilter}
           ${futureIso ? "AND leased_until > ?" : ""}
         ORDER BY leased_until ASC LIMIT 1`)
       .get(...mainParams) as { leased_until: string } | undefined;
     const includeEmbeddingRetries = options?.includeEmbeddingRetries !== false;
     const pendingEmbedding = includeEmbeddingRetries
-      ? this.db
-        .prepare(
-          `SELECT next_attempt_at
+      ? cachedStatement(this.db, `SELECT next_attempt_at
            FROM embedding_retry_queue
            WHERE status = 'pending'
              ${retryTargetFilter}
@@ -4258,9 +5121,7 @@ export class RuntimeRepository {
         .get(...(targets ?? []), ...(future === undefined ? [] : [future])) as { next_attempt_at: number } | undefined
       : undefined;
     const inProgressEmbedding = includeEmbeddingRetries
-      ? this.db
-        .prepare(
-          `SELECT ${RETRY_DEADLINE} AS run_at
+      ? cachedStatement(this.db, `SELECT ${RETRY_DEADLINE} AS run_at
            FROM embedding_retry_queue INDEXED BY worker_retry_lease_deadline
            WHERE ${RETRY_LEASED}
              ${retryTargetFilter}
@@ -4280,8 +5141,7 @@ export class RuntimeRepository {
   }
 
   getJob(id: string): EvolutionJobRecord | undefined {
-    const row = this.db
-      .prepare(`SELECT * FROM evolution_jobs WHERE id = ?`)
+    const row = cachedStatement(this.db, `SELECT * FROM evolution_jobs WHERE id = ?`)
       .get(id) as SqlJobRow | undefined;
     return row ? jobFromSql(row) : undefined;
   }
@@ -4365,6 +5225,34 @@ export class RuntimeRepository {
       .get(targetMemoryId, jobType, ...(contentHash ? [contentHash] : []), ...(observationGeneration ? [observationGeneration] : []),
         ...(externalSkillGeneration ? [externalSkillGeneration] : [])) as SqlJobRow | undefined;
     return row ? jobFromSql(row) : undefined;
+  }
+
+  /** Narrow upgrade candidates: exhausted legacy aborts for the current, retryable observation source. */
+  listLegacyInterruptedObservationJobs(errorMessages: readonly string[], limit = 100): EvolutionJobRecord[] {
+    if (!errorMessages.length || limit <= 0) return [];
+    const rows = this.db.prepare(`SELECT jobs.* FROM evolution_jobs AS jobs
+      JOIN memory_processing_state AS processing ON processing.memory_id = jobs.target_memory_id
+      JOIN memories AS memory ON memory.id = jobs.target_memory_id
+      WHERE jobs.job_type = 'observation_extract'
+        AND jobs.status IN ('failed', 'dead_letter') AND jobs.failure_count >= jobs.max_attempts
+        AND jobs.attempts > 0 AND jobs.last_error IN (${errorMessages.map(() => "?").join(", ")})
+        AND processing.state = 'failed' AND processing.stage = 'summary' AND processing.retry_action = 'retry'
+        AND (processing.active_job_id IS NULL OR processing.active_job_id = jobs.id)
+        AND memory.status = 'activated' AND memory.deleted_at IS NULL AND memory.memory_layer = 'L1'
+        AND json_extract(memory.properties_json, '$.internal_info.memory_kind') = 'observed_activity'
+        AND json_extract(memory.properties_json, '$.internal_info.external_evidence.source') = 'computer_history'
+        AND json_extract(memory.properties_json, '$.internal_info.observation_memory.schema_version') = 1
+        AND json_extract(memory.properties_json, '$.internal_info.observation_memory.status') = 'pending'
+        AND json_type(memory.properties_json, '$.internal_info.observation_memory.execution_interruption_recovery_v1') IS NULL
+        AND json_extract(jobs.payload_json, '$.contentHash') = memory.content_hash
+        AND json_type(jobs.payload_json, '$.observationGeneration') = 'text'
+        AND json_extract(jobs.payload_json, '$.observationGeneration') = json_extract(memory.properties_json, '$.internal_info.observation_memory.generation')
+        AND NOT EXISTS (SELECT 1 FROM evolution_jobs AS active
+          WHERE active.target_memory_id = jobs.target_memory_id AND active.job_type = 'observation_extract'
+            AND active.status IN ('queued', 'leased')
+            AND json_extract(active.payload_json, '$.observationGeneration') = json_extract(jobs.payload_json, '$.observationGeneration'))
+      ORDER BY jobs.updated_at DESC, jobs.id DESC LIMIT ?`).all(...errorMessages, Math.min(Math.floor(limit), 1000)) as SqlJobRow[];
+    return rows.map(jobFromSql);
   }
 
   hasPendingJob(targetMemoryId: string, jobType: JobType, contentHash?: string): boolean {
@@ -4500,7 +5388,7 @@ export class RuntimeRepository {
     const leaseUntil = new Date(Date.parse(at) + (input.leaseSeconds ?? 60) * 1000).toISOString();
     const eligibility = mainQueueEligibility(at, input);
     return this.db.transaction(() => {
-      const row = this.db.prepare(`UPDATE evolution_jobs SET
+      const row = cachedStatement(this.db, `UPDATE evolution_jobs SET
           attempts = attempts + CASE WHEN status = 'leased' THEN 0 ELSE 1 END,
           lease_recovery_count = lease_recovery_count + CASE WHEN status = 'leased' THEN 1 ELSE 0 END,
           status = 'leased', leased_until = ?, lease_owner = ?, lease_token = ?,
@@ -4522,7 +5410,7 @@ export class RuntimeRepository {
   isJobLeaseHeld(job: EvolutionJobRecord, at = nowIso()): boolean {
     if (!job.leaseOwner || !job.leaseToken) return false;
     const claim = this.jobClaimWhere(job, at);
-    return Boolean(this.db.prepare(`SELECT 1 FROM evolution_jobs WHERE id = ? AND ${claim.sql}`)
+    return Boolean(cachedStatement(this.db, `SELECT 1 FROM evolution_jobs WHERE id = ? AND ${claim.sql}`)
       .get(job.id, ...claim.params));
   }
 
@@ -4537,21 +5425,111 @@ export class RuntimeRepository {
 
   completeJob(id: string, at = nowIso(), claim?: EvolutionJobRecord): EvolutionJobRecord | undefined {
     const where = this.jobClaimWhere(claim, at);
-    const result = this.db.prepare(`UPDATE evolution_jobs SET status = 'succeeded',
+    const result = cachedStatement(this.db, `UPDATE evolution_jobs SET status = 'succeeded',
+      payload_json = json_remove(payload_json, '$.modelSteps'),
       leased_until = NULL, lease_owner = NULL, lease_token = NULL,
       available_at = NULL, blocked_reason = NULL, updated_at = ?
       WHERE id = ? AND ${where.sql}`).run(at, id, ...where.params);
     return result.changes > 0 ? this.getJob(id) : undefined;
   }
 
-  /** Waiting for a dependency is not a model failure and does not consume an attempt. */
-  deferProcessingJob(id: string, runAfter: string, at = nowIso(), claim?: EvolutionJobRecord): EvolutionJobRecord | undefined {
+  /**
+   * Puts a failed job this run still holds back in the queue to run after `runAfter`. A refunded
+   * attempt means the run did not count as a failure (waiting for a configuration fix);
+   * `minMaxAttempts` raises the failure limit. Returns undefined when the run lost its lease.
+   */
+  rescheduleFailedJob(id: string, input: {
+    runAfter: string;
+    error: string;
+    refundAttempt?: boolean;
+    minMaxAttempts?: number;
+    at?: string;
+  }, claim?: EvolutionJobRecord): EvolutionJobRecord | undefined {
+    const at = input.at ?? nowIso();
     const where = this.jobClaimWhere(claim, at);
     const result = this.db.prepare(`UPDATE evolution_jobs SET status = 'queued', leased_until = NULL,
-      lease_owner = NULL, lease_token = NULL, available_at = ?, blocked_reason = NULL,
-      attempts = MAX(0, attempts - 1), updated_at = ?,
+      lease_owner = NULL, lease_token = NULL, available_at = ?, blocked_reason = NULL, last_error = ?,
+      failure_count = failure_count + CASE WHEN ? THEN 0 ELSE 1 END,
+      attempts = CASE WHEN ? THEN MAX(0, attempts - 1) ELSE attempts END,
+      max_attempts = MAX(max_attempts, ?), updated_at = ?,
       payload_json = json_set(payload_json, '$.runAfter', ?)
-      WHERE id = ? AND ${where.sql}`).run(runAfter, at, runAfter, id, ...where.params);
+      WHERE id = ? AND ${where.sql}`).run(
+      input.runAfter, input.error, input.refundAttempt ? 1 : 0, input.refundAttempt ? 1 : 0,
+      input.minMaxAttempts ?? 0, at, input.runAfter, id, ...where.params
+    );
+    return result.changes > 0 ? this.getJob(id) : undefined;
+  }
+
+  pauseForCredits(id: string, at = nowIso(), claim?: EvolutionJobRecord): EvolutionJobRecord | undefined {
+    const where = this.jobClaimWhere(claim, at);
+    const runAfter = "9999-12-31T00:00:00.000Z";
+    const result = this.db.prepare(`UPDATE evolution_jobs SET status = 'queued',
+      leased_until = NULL, lease_owner = NULL, lease_token = NULL, available_at = ?, blocked_reason = 'credits',
+      attempts = MAX(0, attempts - 1), last_error = 'PAUSED_CREDIT', updated_at = ?,
+      payload_json = json_set(payload_json, '$.creditState', 'PAUSED_CREDIT', '$.runAfter', ?)
+      WHERE id = ? AND status = 'leased' AND ${where.sql}`).run(runAfter, at, runAfter, id, ...where.params);
+    return result.changes ? this.getJob(id) : undefined;
+  }
+
+  creditPausedJobs(limit = 100, afterId = ""): EvolutionJobRecord[] {
+    return (this.db.prepare(`SELECT * FROM evolution_jobs WHERE status = 'queued'
+      AND json_extract(payload_json, '$.creditState') = 'PAUSED_CREDIT' AND id > ?
+      ORDER BY id LIMIT ?`).all(afterId, limit) as SqlJobRow[]).map(jobFromSql);
+  }
+
+  resumeCreditJob(id: string, at = nowIso()): EvolutionJobRecord | undefined {
+    const result = this.db.prepare(`UPDATE evolution_jobs SET last_error = NULL, updated_at = ?,
+      blocked_reason = NULL, available_at = NULL,
+      payload_json = json_remove(payload_json, '$.creditState', '$.runAfter')
+      WHERE id = ? AND status = 'queued' AND json_extract(payload_json, '$.creditState') = 'PAUSED_CREDIT'`).run(at, id);
+    return result.changes ? this.getJob(id) : undefined;
+  }
+
+  saveModelStep(id: string, key: string, value: unknown, at = nowIso(), claim?: EvolutionJobRecord): void {
+    if (!/^[a-f0-9]{64}_[0-9]+$/.test(key)) throw new Error("Invalid model step key");
+    const where = this.jobClaimWhere(claim, at);
+    const result = this.db.prepare(`UPDATE evolution_jobs SET updated_at = ?,
+      payload_json = json_set(payload_json, ?, json(?)) WHERE id = ? AND status = 'leased' AND ${where.sql}`)
+      .run(at, `$.modelSteps.${key}`, toJson(value), id, ...where.params);
+    if (result.changes !== 1) throw new Error("Model step lost its job lease");
+  }
+
+  // Dependency waits carry no deadline. A source update or startup reconciliation
+  // is responsible for making the current generation eligible again.
+  setObservationDependency(id: string, reason: "dependency" | "dependency_failed" | null, at: string): void {
+    this.db.prepare(`UPDATE evolution_jobs SET blocked_reason=?, updated_at=?
+      WHERE id=? AND job_type='observation_extract' AND status IN ('queued','failed')
+        AND (blocked_reason IS NULL OR blocked_reason IN ('dependency','dependency_failed'))
+        AND blocked_reason IS NOT ?`).run(reason, at, id, reason);
+  }
+
+  refreshObservationGeneration(id: string, previous: string, generation: string, dedupeKey: string, at: string): boolean {
+    const changed = this.db.prepare(`UPDATE evolution_jobs SET dedupe_key=?, updated_at=?,
+        payload_json=json_set(payload_json, '$.observationGeneration', ?)
+      WHERE id=? AND job_type='observation_extract' AND status IN ('queued','failed')
+        AND json_extract(payload_json, '$.observationGeneration')=?`).run(dedupeKey, at, generation, id, previous);
+    return changed.changes === 1;
+  }
+
+  supersedeObservation(id: string, at: string): void {
+    this.db.prepare(`UPDATE evolution_jobs SET status='dead_letter', blocked_reason='superseded', updated_at=?
+      WHERE id=? AND job_type='observation_extract' AND status IN ('queued','failed')`).run(at, id);
+  }
+
+  supersedeObservations(memoryId: string, keepId: string, at: string): void {
+    this.db.prepare(`UPDATE evolution_jobs SET status='dead_letter', blocked_reason='superseded', updated_at=?
+      WHERE target_memory_id=? AND job_type='observation_extract' AND status IN ('queued','failed') AND id IS NOT ?`)
+      .run(at, memoryId, keepId);
+  }
+
+  /** Release a claim and refund its attempt without changing prior failure history. */
+  deferProcessingJob(id: string, runAfter: string | null, at = nowIso(), claim?: EvolutionJobRecord): EvolutionJobRecord | undefined {
+    const where = this.jobClaimWhere(claim, at);
+    const result = this.db.prepare(`UPDATE evolution_jobs SET status = 'queued', leased_until = NULL,
+      lease_owner = NULL, lease_token = NULL, available_at = ?, blocked_reason = ?,
+      attempts = MAX(0, attempts - 1), updated_at = ?,
+      payload_json = CASE WHEN ? IS NULL THEN json_remove(payload_json, '$.runAfter') ELSE json_set(payload_json, '$.runAfter', ?) END
+      WHERE id = ? AND ${where.sql}`).run(runAfter, runAfter === null ? "dependency" : null, at, runAfter, runAfter, id, ...where.params);
     return result.changes > 0 ? this.getJob(id) : undefined;
   }
 
@@ -4572,16 +5550,39 @@ export class RuntimeRepository {
     })();
   }
 
+  /** A replacement can itself have terminated without ever saving a selection.
+   * Restrict the indexed search to jobs inserted after this one, including ties in created_at. */
+  hasLaterAssignment(job: EvolutionJobRecord): boolean {
+    return Boolean(this.db.prepare(`SELECT 1 FROM evolution_jobs
+      WHERE target_memory_id IS NULL AND job_type='episode_assignment'
+        AND rowid > (SELECT rowid FROM evolution_jobs WHERE id=?) AND session_id=?
+        AND json_extract(payload_json,'$.rawTurnId')=? AND json_extract(payload_json,'$.generation')=?
+      LIMIT 1`).get(job.id, job.sessionId, job.payload.rawTurnId, job.payload.generation));
+  }
+
+  setConfirmationBlocked(rawId: string, generation: string, blocked: boolean, at: string): void {
+    this.db.prepare(`UPDATE evolution_jobs SET blocked_reason=?, updated_at=?
+      WHERE job_type='episode_finalize' AND dedupe_key=? AND status='queued'
+        AND blocked_reason IS ?`).run(blocked ? "dependency_failed" : null, at,
+        `episode_finalize:${rawId}:${generation}`, blocked ? null : "dependency_failed");
+  }
+
   requeueFailedEpisodeAssignments(at = nowIso(), rawTurnId?: string): Array<{ before: EvolutionJobRecord; after: EvolutionJobRecord }> {
     return this.db.transaction(() => {
       const rows = this.db.prepare(`SELECT * FROM evolution_jobs j WHERE job_type IN ('episode_assignment','episode_finalize')
-        AND status IN ('failed','dead_letter') ${rawTurnId ? "AND json_extract(payload_json, '$.rawTurnId') = ?" : ""}
+        AND status IN ('failed','dead_letter')
+        AND COALESCE(blocked_reason,'') NOT IN ('credit_uncertain','configuration')
+        ${rawTurnId ? "AND json_extract(payload_json, '$.rawTurnId') = ?" : "AND status='dead_letter'"}
         AND EXISTS (SELECT 1 FROM raw_turns r WHERE r.id=json_extract(j.payload_json,'$.rawTurnId')
           AND r.deleted_at IS NULL AND r.redacted_at IS NULL
           AND json_extract(r.message_payload_json,'$.episode_assignment.status') <> 'assigned'
           AND json_extract(r.message_payload_json,'$.episode_assignment.generation') = json_extract(j.payload_json,'$.generation'))`)
         .all(...(rawTurnId ? [rawTurnId] : [])) as SqlJobRow[];
-      return rows.map(row => {
+      return rows.filter(row => !creditFailure(row.blocked_reason, row.last_error)).map(row => {
+        const rawId = jobFromSql(row).payload.rawTurnId;
+        this.db.prepare(`UPDATE raw_turns SET message_payload_json=json_set(message_payload_json,'$.episode_assignment.status',
+          CASE WHEN json_extract(message_payload_json,'$.episode_assignment.selection') IS NULL THEN 'pending' ELSE 'selected' END)
+          WHERE id=? AND json_extract(message_payload_json,'$.episode_assignment.status')='failed'`).run(rawId);
         this.db.prepare("UPDATE evolution_jobs SET status='queued',attempts=0,failure_count=0,leased_until=NULL,lease_owner=NULL,lease_token=NULL,available_at=NULL,blocked_reason=NULL,last_error=NULL,updated_at=?,payload_json=json_remove(payload_json,'$.runAfter') WHERE id=?").run(at,row.id);
         return { before: jobFromSql(row), after: this.getJob(row.id)! };
       });
@@ -4606,7 +5607,7 @@ export class RuntimeRepository {
            FROM evolution_jobs
            WHERE status = 'failed'
              AND failure_count < max_attempts
-             AND (blocked_reason IS NULL OR blocked_reason != 'configuration')
+             AND (blocked_reason IS NULL OR blocked_reason NOT IN ('configuration','dependency','dependency_failed'))
              AND (available_at IS NULL OR available_at <= ?)
              ${targetFilter}
            ORDER BY ${evolutionJobOrderSql()}
@@ -4780,6 +5781,14 @@ export class RuntimeRepository {
           updateL3WorldModelBatchTerminalOutcome(this.db, batchId, at);
         }
       }
+      if (status === "dead_letter" && row.job_type === "l3_unit_update") {
+        const payload = parseJson<Record<string, unknown>>(row.payload_json, {});
+        if (typeof payload.batchId === "string") {
+          this.db.prepare(
+            `UPDATE l3_unit_batches SET status = 'failed', updated_at = ? WHERE id = ? AND status = 'queued'`
+          ).run(at, payload.batchId);
+        }
+      }
       if (status === "dead_letter" && row.job_type === "project_environment_profile") {
         const payload = parseJson<Record<string, unknown>>(row.payload_json, {});
         const userId = typeof payload.userId === "string" ? payload.userId : undefined;
@@ -4824,6 +5833,11 @@ export class RuntimeRepository {
           NULL, @now, @now
         )
         ON CONFLICT(target_kind, target_id, vector_field) DO UPDATE SET
+          model_steps_json = CASE
+            WHEN embedding_retry_queue.source_text = excluded.source_text
+              AND embedding_retry_queue.embed_role = excluded.embed_role THEN embedding_retry_queue.model_steps_json
+            ELSE '{}'
+          END,
           source_text = excluded.source_text,
           embed_role = excluded.embed_role,
           status = CASE WHEN ${unchangedPending} THEN embedding_retry_queue.status ELSE 'pending' END,
@@ -4878,6 +5892,21 @@ export class RuntimeRepository {
       rows.push(...statement.all(toJson(ids.slice(offset, offset + 500))) as SqlEmbeddingRetryRow[]);
     }
     return rows.map(embeddingRetryFromSql);
+  }
+
+  saveEmbeddingRetryModelStep(id: string, claim: { workerId: string; leaseUntil: number; leaseToken: string }, key: string, value: unknown, now: number): void {
+    if (!/^[a-f0-9]{64}_[0-9]+$/.test(key)) throw new Error("Invalid model step key");
+    const result = this.db.prepare(`UPDATE embedding_retry_queue SET updated_at=?,
+      model_steps_json=json_set(model_steps_json, ?, json(?))
+      WHERE id=? AND status='in_progress' AND claimed_by=? AND lease_until=? AND lease_token=? AND lease_until>?`)
+      .run(now, `$.${key}`, toJson(value), id, claim.workerId, claim.leaseUntil, claim.leaseToken, now);
+    if (result.changes !== 1) throw new Error("Model step lost its embedding retry lease");
+  }
+
+  getEmbeddingRetryModelSteps(id: string): Record<string, unknown> | undefined {
+    const row = this.db.prepare("SELECT model_steps_json FROM embedding_retry_queue WHERE id=?")
+      .get(id) as { model_steps_json: string } | undefined;
+    return row && row.model_steps_json !== "{}" ? parseJson<Record<string, unknown>>(row.model_steps_json, {}) : undefined;
   }
 
   getEmbeddingRetryByTarget(
@@ -5103,6 +6132,30 @@ export class RuntimeRepository {
     ).get(input.targetId, input.vectorField, Date.parse(input.since), ...input.sourceTexts));
   }
 
+  // Normal processing failures already restart via restartFailedProcessing.
+  // Only revive exhausted vector tasks tied to the broken native binding, once per CRT.
+  resumeWindowsOnnxFailures(crtDigest: string, at: string): void {
+    const key = "worker.windows_onnx_recovery";
+    this.db.transaction(() => {
+      if (this.getKv(key)?.value === crtDigest) return;
+      const now = Date.parse(at);
+      this.db.prepare(`UPDATE embedding_retry_queue
+        SET status = 'pending', attempts = 0, next_attempt_at = ?, updated_at = ?
+        WHERE status = 'failed' AND blocked_reason IS NULL
+          AND instr(last_error, 'onnxruntime_binding.node') > 0`).run(now, now);
+      this.db.prepare(`UPDATE evolution_jobs AS job
+        SET status = 'queued', attempts = 0, failure_count = 0, available_at = NULL, updated_at = ?
+        WHERE job_type = 'user_memory_embedding' AND status = 'dead_letter' AND blocked_reason IS NULL
+          AND instr(last_error, 'onnxruntime_binding.node') > 0
+          AND EXISTS (SELECT 1 FROM user_memories AS m WHERE m.id = job.target_memory_id
+            AND m.status = 'active' AND m.deleted_at IS NULL AND m.embedding_json IS NULL)
+          AND NOT EXISTS (SELECT 1 FROM evolution_jobs AS other
+            WHERE other.target_memory_id = job.target_memory_id AND other.job_type = job.job_type
+              AND other.id != job.id AND (other.rowid > job.rowid OR other.status IN ('queued','leased','failed')))`).run(at);
+      this.setKv(key, crtDigest, at);
+    })();
+  }
+
   requeueEmbeddingRetriesAfterRestart(
     now = Date.now()
   ): Array<{ before: EmbeddingRetryRecord; after: EmbeddingRetryRecord }> {
@@ -5148,6 +6201,19 @@ export class RuntimeRepository {
       }));
     });
     return transaction();
+  }
+
+  creditPausedEmbeddingRetries(limit = 100): EmbeddingRetryRecord[] {
+    const rows = this.db.prepare(`SELECT * FROM embedding_retry_queue
+      WHERE status='pending' AND last_error='PAUSED_CREDIT' ORDER BY updated_at LIMIT ?`)
+      .all(limit) as SqlEmbeddingRetryRow[];
+    return rows.map(embeddingRetryFromSql);
+  }
+
+  resumeCreditEmbeddingRetry(id: string, now: number): EmbeddingRetryRecord | undefined {
+    const result = this.db.prepare(`UPDATE embedding_retry_queue SET last_error=NULL,next_attempt_at=?,updated_at=?
+      WHERE id=? AND status='pending' AND last_error='PAUSED_CREDIT'`).run(now, now, id);
+    return result.changes ? this.getEmbeddingRetry(id) : undefined;
   }
 
   claimDueEmbeddingRetries(input: {
@@ -5301,25 +6367,24 @@ export class RuntimeRepository {
     return (row?.count ?? 0) > 0;
   }
 
+  /** With no failure supplied, retain the current row's attempts and last error. */
   markEmbeddingRetryRetryClaimed(id: string, input: {
     workerId: string;
     leaseUntil: number;
     leaseToken: string;
-    attempts: number;
     nextAttemptAt: number;
-    error: string;
     now: number;
-  }): EmbeddingRetryRecord | undefined {
+  } & ({ attempts: number; error: string } | { attempts?: never; error?: never })): EmbeddingRetryRecord | undefined {
     const result = this.db
       .prepare(
         `UPDATE embedding_retry_queue
          SET status = 'pending', blocked_reason = NULL,
-             attempts = ?,
+             attempts = COALESCE(?, attempts),
              next_attempt_at = ?,
              claimed_by = NULL,
              lease_until = NULL,
              lease_token = NULL,
-             last_error = ?,
+             last_error = COALESCE(?, last_error),
              updated_at = ?
          WHERE id = ?
            AND status = 'in_progress'
@@ -5329,9 +6394,9 @@ export class RuntimeRepository {
            AND lease_until > ?`
       )
       .run(
-        input.attempts,
+        input.attempts ?? null,
         input.nextAttemptAt,
-        input.error,
+        input.error ?? null,
         input.now,
         id,
         input.workerId,
@@ -5381,6 +6446,7 @@ export class RuntimeRepository {
       .prepare(
         `UPDATE embedding_retry_queue
          SET status = 'succeeded', blocked_reason = NULL,
+             model_steps_json = '{}',
              next_attempt_at = ?,
              claimed_by = NULL,
              lease_until = NULL,
@@ -5683,8 +6749,11 @@ export class RuntimeRepository {
     now?: string;
     limit?: number;
   }): CandidatePoolRecord[] {
-    const clauses = ["status = 'pending'", "(expires_at IS NULL OR expires_at >= ?)"];
+    const clauses = ["status = 'pending'", "(expires_at IS NULL OR expires_at >= ?)",
+      "COALESCE(json_extract(evidence_json, '$.schemaVersion'), 0) != 2"];
     const params: SqlValue[] = [input.now ?? nowIso()];
+    // Preserve the legacy shared candidate pool. Unified candidates use the
+    // separately scoped listUnifiedL2Candidates method below.
     if (input.candidateKey) {
       clauses.push("candidate_key = ?");
       params.push(input.candidateKey);
@@ -5699,6 +6768,112 @@ export class RuntimeRepository {
       )
       .all(...params, input.limit ?? 1000) as SqlCandidatePoolRow[];
     return rows.map(candidatePoolFromSql);
+  }
+
+  getUnifiedL2Candidate(id: string, userId: string): CandidatePoolRecord | undefined {
+    const row = this.db.prepare(
+      `SELECT * FROM l2_candidate_pool
+       WHERE id = ? AND user_id = ? AND json_extract(evidence_json, '$.schemaVersion') = 2`
+    ).get(id, userId) as SqlCandidatePoolRow | undefined;
+    return row ? candidatePoolFromSql(row) : undefined;
+  }
+
+  /** Keep a completed candidate completed on replay, and reopen it only for changed source evidence. */
+  upsertUnifiedL2Candidate(input: Omit<CandidatePoolRecord, "status" | "expiresAt">): void {
+    this.db.prepare(
+      `INSERT INTO l2_candidate_pool (
+        id, user_id, session_id, source_memory_id, candidate_key, candidate_value,
+        score, status, evidence_json, created_at, updated_at, expires_at
+      ) VALUES (?, ?, ?, ?, ?, ?, ?, 'pending', ?, ?, ?, NULL)
+      ON CONFLICT(id) DO UPDATE SET
+        session_id = excluded.session_id,
+        candidate_key = excluded.candidate_key,
+        candidate_value = excluded.candidate_value,
+        score = excluded.score,
+        status = CASE
+          WHEN json_extract(l2_candidate_pool.evidence_json, '$.sourceVersion') =
+               json_extract(excluded.evidence_json, '$.sourceVersion')
+          THEN l2_candidate_pool.status ELSE 'pending' END,
+        evidence_json = excluded.evidence_json,
+        updated_at = excluded.updated_at,
+        expires_at = NULL
+      WHERE l2_candidate_pool.user_id = excluded.user_id
+        AND l2_candidate_pool.source_memory_id = excluded.source_memory_id`
+    ).run(input.id, input.userId, input.sessionId ?? null, input.sourceMemoryId,
+      input.candidateKey, input.candidateValue, input.score, toJson(input.evidence),
+      input.createdAt, input.updatedAt);
+  }
+
+  rejectUnifiedL2Candidate(id: string, userId: string, sourceVersion: string, at: string): void {
+    this.db.prepare(`UPDATE l2_candidate_pool SET status = 'rejected', updated_at = ?
+      WHERE id = ? AND user_id = ? AND json_extract(evidence_json, '$.sourceVersion') = ?`)
+      .run(at, id, userId, sourceVersion);
+  }
+
+  listUnifiedL2Candidates(input: {
+    userId: string;
+    episodeId: string | null;
+    limit?: number;
+  }): CandidatePoolRecord[] {
+    const rows = this.db.prepare(
+      `SELECT * FROM l2_candidate_pool
+       WHERE user_id = ? AND status = 'pending'
+         AND json_extract(evidence_json, '$.schemaVersion') = 2
+         AND json_extract(evidence_json, '$.episodeId') IS ?
+       ORDER BY created_at ASC, id ASC LIMIT ?`
+    ).all(input.userId, input.episodeId, input.limit ?? -1) as SqlCandidatePoolRow[];
+    return rows.map(candidatePoolFromSql);
+  }
+
+  markUnifiedL2CandidateProcessed(input: {
+    id: string;
+    userId: string;
+    sourceVersion: string;
+    operations: unknown;
+    at: string;
+  }): boolean {
+    const result = this.db.prepare(
+      `UPDATE l2_candidate_pool
+       SET status = 'promoted', updated_at = ?,
+           evidence_json = json_set(evidence_json, '$.processedAt', ?, '$.operations', json(?))
+       WHERE id = ? AND user_id = ? AND status = 'pending'
+         AND json_extract(evidence_json, '$.schemaVersion') = 2
+         AND json_extract(evidence_json, '$.sourceVersion') = ?`
+    ).run(input.at, input.at, toJson(input.operations ?? null), input.id, input.userId, input.sourceVersion);
+    return result.changes === 1;
+  }
+
+  /** Remove withdrawn source text while retaining committed-operation idempotency tombstones. */
+  invalidateUnifiedL2Source(sourceMemoryId: string, userId: string, at = nowIso()): {
+    candidates: number;
+    snapshots: number;
+    operations: number;
+  } {
+    return this.db.transaction(() => {
+      const candidates = this.db.prepare(
+        `DELETE FROM l2_candidate_pool WHERE source_memory_id = ? AND user_id = ?
+         AND json_extract(evidence_json, '$.schemaVersion') = 2`
+      ).run(sourceMemoryId, userId).changes;
+      const snapshots = this.db.prepare(
+        `UPDATE runtime_kv
+         SET value_json = json_set(json_remove(value_json, '$.input', '$.operations'), '$.sourceInvalidatedAt', ?),
+             updated_at = ?
+         WHERE (${L2_EXTRACTION_SNAPSHOT_PREFIXES.map(() => "key LIKE ?").join(" OR ")})
+           AND json_extract(json_extract(value_json, '$.scope'), '$[0]') = ?
+           AND EXISTS (SELECT 1 FROM json_each(value_json, '$.input.L1_RECORDS') AS source
+                       WHERE json_extract(source.value, '$.id') = ?)`
+      ).run(at, at, ...L2_EXTRACTION_SNAPSHOT_PREFIXES.map(prefix => `${prefix}%`), userId, sourceMemoryId).changes;
+      const operations = this.db.prepare(
+        `UPDATE runtime_kv
+         SET value_json = json_set(json_remove(value_json, '$.operation'), '$.sourceInvalidatedAt', ?),
+             updated_at = ?
+         WHERE (${L2_EXTRACTION_OPERATION_PREFIXES.map(() => "key LIKE ?").join(" OR ")})
+           AND EXISTS (SELECT 1 FROM memories WHERE id = ? AND user_id = ?)
+           AND EXISTS (SELECT 1 FROM json_each(value_json, '$.operation.l1_ids') AS source
+                       WHERE source.value = ?)`
+      ).run(at, at, ...L2_EXTRACTION_OPERATION_PREFIXES.map(prefix => `${prefix}%`), sourceMemoryId, userId, sourceMemoryId).changes;
+      return { candidates, snapshots, operations };
+    })();
   }
 
   pruneCandidatePool(now = nowIso()): number {
@@ -5756,6 +6931,23 @@ export class RuntimeRepository {
         input.createdAt ?? nowIso()
       );
     return id;
+  }
+
+  /** Current support links plus retained source metadata, without a per-trace global scan or LIMIT. */
+  listPolicyIdsForTraceSources(traceIds: readonly string[]): string[] {
+    if (!traceIds.length) return [];
+    return this.db.prepare(`WITH requested(id) AS (SELECT value FROM json_each(?))
+      SELECT p.id FROM memories p
+      WHERE p.memory_layer = 'L2' AND p.deleted_at IS NULL AND (
+        EXISTS (SELECT 1 FROM trace_policy_links l JOIN requested r ON r.id = l.l1_memory_id
+          WHERE l.l2_memory_id = p.id AND l.relation = CASE
+            WHEN COALESCE(json_extract(p.properties_json, '$.internal_info.policy.content_revision'), 1) <= 1
+            THEN 'supports' ELSE 'supports:r' || json_extract(p.properties_json, '$.internal_info.policy.content_revision') END)
+        OR EXISTS (SELECT 1 FROM json_each(COALESCE(json_extract(p.properties_json, '$.internal_info.policy.source_trace_ids'), '[]')) s
+          JOIN requested r ON r.id = s.value)
+        OR EXISTS (SELECT 1 FROM json_each(COALESCE(json_extract(p.properties_json, '$.internal_info.source_trace_ids'), '[]')) s
+          JOIN requested r ON r.id = s.value)
+      ) ORDER BY p.id`).pluck().all(toJson([...new Set(traceIds)])) as string[];
   }
 
   listTracePolicyLinks(input: {
@@ -5917,9 +7109,10 @@ export class RuntimeRepository {
     };
   }
 
-  exportBundleTables(includeRawText = false): Record<string, Array<Record<string, unknown>>> {
+  exportBundleTables(includeRawText = false, options: { includeApiLogs?: boolean } = {}): Record<string, Array<Record<string, unknown>>> {
     const tables: Record<string, Array<Record<string, unknown>>> = {};
     for (const table of BUNDLE_TABLES) {
+      if (table === "api_logs" && options.includeApiLogs === false) continue;
       const rows = this.db.prepare(`SELECT * FROM ${table}`).all() as Array<Record<string, unknown>>;
       tables[table] = rows.map((row) => {
         const projected = table === "memory_change_log" ? compactHistoryChangeRow(row) : row;
@@ -5962,6 +7155,12 @@ export class RuntimeRepository {
       }>
     };
     this.db.transaction(() => {
+      // Count accepted writes in bundle order, not input rows or later vector entries.
+      const writtenMemories: string[] = [];
+      const keptL3Units = this.existingL3Units(tables, conflictStrategy);
+      // Unfinished work of a kept unit that this database does not have: its Sessions' traces must be
+      // frozen again here, so their cursors are moved back below the first trace no batch here covers.
+      const droppedL3Work: Array<{ sessionId: string; startTraceSeq: number }> = [];
       const hadRuntimeData = Boolean(this.db.prepare(`SELECT EXISTS(
         SELECT 1 FROM memories UNION ALL SELECT 1 FROM sessions UNION ALL
         SELECT 1 FROM raw_turns UNION ALL SELECT 1 FROM source_turn_captures
@@ -5988,11 +7187,30 @@ export class RuntimeRepository {
       const acceptedL3Memories = new Set<string>();
       for (const table of BUNDLE_TABLES) {
         const rows = Array.isArray(tables[table]) ? tables[table] as Array<Record<string, unknown>> : [];
+        if (!rows.length) continue;
+        // The schema is stable for this transaction. Reuse it for every
+        // conflict probe and column selection, even for large bundles.
+        const tableColumns = this.tableColumns(table);
         for (const row of rows) {
           // Runtime panel tokens belong to this database instance, never to an export.
           if (table === "runtime_kv" && row.key === "panel_safety_token") continue;
           const defaults = applyBundleDefaults(table, deserializeBundleRow(row));
           const normalized = table === "memory_change_log" ? compactHistoryChangeRow(defaults) : defaults;
+          const l3UnitKey = keptL3Units.size > 0 ? bundleRowL3UnitKey(table, normalized) : null;
+          if (l3UnitKey && keptL3Units.has(l3UnitKey)) {
+            if (table === "l3_unit_batches" && normalized.status !== "applied" && typeof normalized.id === "string" &&
+                !this.rowExists("l3_unit_batches", ["id"], [normalized.id]) &&
+                typeof normalized.session_id === "string" && typeof normalized.start_trace_seq === "number" &&
+                typeof normalized.end_trace_seq === "number") {
+              const unfrozen = this.firstUnfrozenL3Trace(normalized.session_id, normalized.start_trace_seq, normalized.end_trace_seq);
+              if (unfrozen !== null) droppedL3Work.push({ sessionId: normalized.session_id, startTraceSeq: unfrozen });
+            }
+            if (table === "l3_units") {
+              result.conflicts.push({ table, primaryKey: "unit_key", sourceId: l3UnitKey, targetId: l3UnitKey, action: "skipped" });
+            }
+            result.skipped[table] = (result.skipped[table] ?? 0) + 1;
+            continue;
+          }
           // A partial/older bundle can replace a raw turn while retaining newer
           // target memories. Its captured IDs cannot certify the target database.
           if (table === "raw_turns" && typeof normalized.message_payload_json === "string") {
@@ -6006,7 +7224,7 @@ export class RuntimeRepository {
           if (identity) {
             recordMigrationMap(result.migrationMap, table, identity.sourceId, identity.sourceId);
           }
-          const existed = identity !== undefined && this.rowExists(table, identity.columns, identity.values);
+          const existed = identity !== undefined && this.rowExists(table, identity.columns, identity.values, tableColumns);
           if (table === "runtime_kv" && (isProjectEnvironmentScanBoundaryKey(normalized.key) ||
               isL3FieldDeletionBoundaryKey(normalized.key))) {
             // Local publication and deletion metadata cannot come from a bundle.
@@ -6053,18 +7271,20 @@ export class RuntimeRepository {
             throw new Error(`import conflict for ${table}.${identity!.primaryKey}=${identity!.sourceId}`);
           }
           const columns = Object.keys(normalized)
-            .filter((column) => this.tableColumns(table).includes(column));
+            .filter((column) => tableColumns.includes(column));
           if (columns.length === 0) {
             continue;
           }
           const placeholders = columns.map(() => "?").join(", ");
           const values = columns.map((column) => normalizeBundleSqlValue(normalized[column]));
           const verb = conflictStrategy === "replace" ? "INSERT OR REPLACE" : "INSERT";
-          this.db
-            .prepare(`${verb} INTO ${table} (${columns.join(", ")}) VALUES (${placeholders})`)
+          cachedStatement(this.db, `${verb} INTO ${table} (${columns.join(", ")}) VALUES (${placeholders})`)
             .run(...values);
           if (table === "l3_world_model_scopes" && typeof normalized.scope_key === "string") acceptedL3Scopes.add(normalized.scope_key);
-          if (table === "memories" && normalized.memory_layer === "L3" && typeof normalized.id === "string") acceptedL3Memories.add(normalized.id);
+          if (table === "memories" && typeof normalized.id === "string") {
+            writtenMemories.push(normalized.id);
+            if (normalized.memory_layer === "L3") acceptedL3Memories.add(normalized.id);
+          }
           if (table === "evolution_jobs" && normalized.job_type === "project_environment_profile" &&
               ["queued", "leased", "failed"].includes(String(normalized.status))) {
             const payload = parseJson<Record<string, unknown>>(String(normalized.payload_json), {});
@@ -6095,6 +7315,10 @@ export class RuntimeRepository {
           }
         }
       }
+      const rewind = this.db.prepare(
+        `UPDATE l3_world_model_session_cursors SET last_scheduled_seq = MIN(last_scheduled_seq, ?) WHERE session_id = ?`
+      );
+      for (const work of droppedL3Work) rewind.run(work.startTraceSeq - 1, work.sessionId);
       if (replacingL3Data) repairRestoredL3FieldOverrides(this.db, protectedFieldOverrides, acceptedL3Scopes, acceptedL3Memories);
       for (const projectId of importedScanProjects) {
         if (!readProjectEnvironmentScanBoundary(this.db, projectId)) {
@@ -6116,8 +7340,12 @@ export class RuntimeRepository {
           cancelL3WorldModelTraceTarget(this.db, target.batchId, target.field, nowIso());
         }
       }
-      for (const row of Array.isArray(tables.memories) ? tables.memories : []) {
-        if (row && typeof row.id === "string") { maintainMemoryRelations(this.db,row.id,false); repairFts(this.db,"memories",row.id); }
+      for (const [position, id] of writtenMemories.entries()) {
+        maintainMemoryRelations(this.db, id, false);
+        maintainMemoryFts(this.db, id, () => repairFts(this.db, "memories", id));
+        // Beyond the cap the durable content marker owns the whole row,
+        // including vectors imported in the next transaction.
+        if (position < MAX_INLINE_IMPORT_MEMORIES) syncRecallIndex(this.db, id);
       }
       for (const row of Array.isArray(tables.user_memories) ? tables.user_memories : []) {
         if (row && typeof row.id === "string") repairFts(this.db,"user_memories",row.id);
@@ -6128,6 +7356,25 @@ export class RuntimeRepository {
     this.scheduleLogTablesPrune();
     this.scheduleHistoryLogCompaction(true);
     return result;
+  }
+
+  /**
+   * Row-by-row conflict handling cannot keep an L3 unit consistent (an old item could stay active
+   * next to its imported successor), so a unit that already exists here is kept whole: the bundle's
+   * rows for it (unit, items, batches, jobs, snapshot) are all skipped, as re-importing one's own
+   * backup skips every other existing row. With conflictStrategy "error" the import fails instead.
+   */
+  private existingL3Units(tables: Record<string, unknown>, conflictStrategy: "skip" | "replace" | "error"): Set<string> {
+    const rows = Array.isArray(tables.l3_units) ? tables.l3_units as Array<Record<string, unknown>> : [];
+    const exists = this.db.prepare(`SELECT 1 FROM l3_units WHERE unit_key = ?`).pluck();
+    const kept = new Set<string>();
+    for (const row of rows) {
+      const unitKey = deserializeBundleRow(row).unit_key;
+      if (typeof unitKey !== "string" || !exists.get(unitKey)) continue;
+      if (conflictStrategy === "error") throw new Error(`import conflict: l3 unit already exists: ${unitKey}`);
+      kept.add(unitKey);
+    }
+    return kept;
   }
 
   private mergeSourceTurnActivation(
@@ -6154,13 +7401,36 @@ export class RuntimeRepository {
     return existing ? "replaced" : "inserted";
   }
 
-  private rowExists(table: BundleTableName, columns: string[], values: Array<string | number>): boolean {
-    const tableColumns = this.tableColumns(table);
+
+  /**
+   * The first trace in [start, end] that no batch of this database froze, or null when all were
+   * (an earlier import of the same bundle refroze them). A batch counts only if it froze the turn now
+   * at that position: a replace import can put another turn there, which a batch reading its frozen
+   * ids would leave out.
+   */
+  private firstUnfrozenL3Trace(sessionId: string, start: number, end: number): number | null {
+    const covered = this.db.prepare(
+      `SELECT EXISTS(
+         SELECT 1 FROM l3_world_model_input_traces t JOIN l3_unit_batches b
+           ON b.session_id = t.session_id AND b.start_trace_seq <= t.trace_seq AND b.end_trace_seq >= t.trace_seq
+         WHERE t.session_id = ? AND t.trace_seq = ?
+           AND EXISTS(SELECT 1 FROM json_each(b.l1_memory_ids_json) WHERE value = t.l1_memory_id)
+           AND EXISTS(SELECT 1 FROM json_each(b.raw_turn_ids_json) WHERE value = t.raw_turn_id)
+       )`
+    ).pluck();
+    for (let seq = start; seq <= end; seq += 1) {
+      if (!covered.get(sessionId, seq)) return seq;
+    }
+    return null;
+  }
+  private rowExists(
+    table: BundleTableName, columns: string[], values: Array<string | number>, tableColumns = this.tableColumns(table)
+  ): boolean {
     if (columns.length === 0 || columns.some((column) => !tableColumns.includes(column))) {
       return false;
     }
     const where = columns.map((column) => `${column} = ?`).join(" AND ");
-    const row = this.db.prepare(`SELECT 1 AS ok FROM ${table} WHERE ${where} LIMIT 1`).get(...values) as
+    const row = cachedStatement(this.db, `SELECT 1 AS ok FROM ${table} WHERE ${where} LIMIT 1`).get(...values) as
       | { ok: number }
       | undefined;
     return Boolean(row);
@@ -6315,11 +7585,84 @@ function repairRestoredL3FieldOverrides(db: Database.Database, keys: Set<string>
 
 const L3_FIELD_NAMES: L3WorldModelFieldName[] = ["general_rules_and_safety_constraints", "project_environment_profile", "project_contract", "domain_knowledge"];
 
+const L3_BATCH_RAW_TURNS = 20;
+
 export class L3WorldModelRepository {
+  /** When it returns a machine id, frozen batches go to the new L3 (field cognition) instead. */
+  private fieldCognitionMachineId?: () => string | null;
+
   constructor(
     private readonly db: Database.Database,
-    private readonly memories: MemoryRepository
+    private readonly memories: MemoryRepository,
+    private readonly l3Field?: L3FieldRepository
   ) {}
+
+  routeBatchesToFieldCognition(machineId: () => string | null): void {
+    this.fieldCognitionMachineId = machineId;
+  }
+
+  *recoverySessionPages(limit: number): Generator<Array<{ cursor: number; id: string }>> {
+    // Later sessions use the normal capture/close path; continuous arrivals must not prolong startup.
+    const end = this.db.prepare("SELECT MAX(rowid) FROM sessions").pluck().get() as number | null;
+    const page = this.db.prepare("SELECT rowid AS cursor, id FROM sessions WHERE rowid > ? AND rowid <= ? ORDER BY rowid LIMIT ?");
+    let cursor = 0;
+    while (end !== null && cursor < end) {
+      const rows = page.all(cursor, end, limit) as Array<{ cursor: number; id: string }>;
+      if (!rows.length) break;
+      cursor = rows[rows.length - 1]!.cursor;
+      yield rows;
+    }
+  }
+
+  /** Re-read the session and its committed cursor inside each recovery transaction. */
+  recoverUnfrozenSession(sessionId: string, armIdle: (lastActivityAt: string) => void): { pending: boolean; more: boolean } {
+    const session = this.db.prepare(`SELECT s.status, COALESCE(c.last_scheduled_seq, 0) AS cursor
+      FROM sessions s LEFT JOIN l3_world_model_session_cursors c ON c.session_id=s.id
+      WHERE s.id=? AND json_extract(s.meta_json,'$.l3_world_model_protocol_version')=2`)
+      .get(sessionId) as { status: string; cursor: number } | undefined;
+    if (!session) return { pending: false, more: false };
+    if (session.status === "open") {
+      const pending = this.db.prepare("SELECT 1 FROM l3_world_model_input_traces WHERE session_id=? AND trace_seq>? LIMIT 1")
+        .get(sessionId, session.cursor);
+      if (pending) {
+        const lastActivityAt = this.db.prepare("SELECT MAX(created_at) FROM l3_world_model_input_traces WHERE session_id=?")
+          .pluck().get(sessionId) as string;
+        armIdle(lastActivityAt);
+      }
+      return { pending: !!pending, more: false };
+    }
+
+    // Freeze one ordinary L3 batch per commit, including every adjacent trace of its last raw turn.
+    const traces = this.db.prepare(`SELECT raw_turn_id, l1_memory_id FROM l3_world_model_input_traces
+      WHERE session_id=? AND trace_seq>? ORDER BY trace_seq`).iterate(sessionId, session.cursor) as
+      Iterable<{ raw_turn_id: string; l1_memory_id: string }>;
+    let rawTurns = 0;
+    let previous: string | undefined;
+    let through: string | undefined;
+    let more = false;
+    for (const trace of traces) {
+      if (trace.raw_turn_id !== previous && ++rawTurns > L3_BATCH_RAW_TURNS) {
+        more = true;
+        break;
+      }
+      previous = trace.raw_turn_id;
+      through = trace.l1_memory_id;
+    }
+    if (through) this.freezeBatches({ sessionId, trigger: "session_close", throughL1MemoryId: through });
+    return { pending: through !== undefined, more };
+  }
+
+  /**
+   * New L3 only: hand a closed task's turns to L3. Called wherever a task closes, so a conversation that
+   * simply stops (idle, or the user ended the topic) still reaches L3; what is already frozen is skipped.
+   * With the switch off nothing changes.
+   */
+  freezeClosedTask(input: { sessionId: string; episodeId: string; trigger: L3WorldModelBatchTrigger; at?: string }): void {
+    if (!this.l3Field || !this.fieldCognitionMachineId?.()) return;
+    const row = this.db.prepare(`SELECT * FROM sessions WHERE id = ?`).get(input.sessionId) as SqlSessionRow | undefined;
+    if (!row || sessionFromSql(row).meta.l3_world_model_protocol_version !== 2) return;
+    this.freezeBatches({ sessionId: input.sessionId, trigger: input.trigger, episodeId: input.episodeId, at: input.at });
+  }
 
   getScope(userId: string, projectId?: string | null): L3WorldModelScopeRecord | undefined {
     void userId;
@@ -6420,6 +7763,35 @@ export class L3WorldModelRepository {
       episodeId: input.episodeId ?? undefined,
       createdAt
     };
+  }
+
+  /** Register retained native-scan history on its existing IDs when its Session first adopts v2. */
+  backfillSourceInputTraces(sessionId: string): number {
+    const session = this.requireV2Session(sessionId);
+    // Keep L1 outermost: resolve each retained raw-turn reference by ID, not every L1 per raw turn.
+    // A migrated capture ledger may retain the submitting account, while an old Session can contain
+    // retained account-owned turns and new device-owned turns. Require each raw/L1 pair to have the
+    // same allowed owner and native identity; never rewrite the Session or capture provenance.
+    const rows = this.db.prepare(
+      `SELECT DISTINCT r.id AS rawTurnId, r.episode_id AS episodeId, r.created_at AS createdAt, m.id AS l1MemoryId
+       FROM memories m
+       CROSS JOIN raw_turns r ON r.id IN (json_extract(m.info_json, '$.raw_turn_id'), json_extract(m.properties_json, '$.internal_info.trace.raw_turn_id'))
+         AND r.session_id = m.session_id AND r.user_id = m.user_id
+       CROSS JOIN source_turn_captures c ON c.source = ? AND c.profile_id = ?
+         AND c.namespace_key = ? AND c.conversation_id = ? AND c.turn_id = r.turn_id
+         AND c.raw_turn_id = r.id AND c.session_id = r.session_id
+       WHERE m.session_id = ? AND m.user_id IN (?, ?) AND m.memory_layer = 'L1'
+         AND r.deleted_at IS NULL AND r.redacted_at IS NULL
+         AND m.deleted_at IS NULL AND m.status != 'deleted'
+         AND json_extract(m.properties_json, '$.internal_info.capture_decision.status') IS NOT 'rejected'
+         AND NOT EXISTS (SELECT 1 FROM l3_world_model_input_traces t WHERE t.session_id = r.session_id AND t.l1_memory_id = m.id)
+       ORDER BY r.created_at, r.id, m.created_at, m.id`
+    ).all(session.source, session.profileId, session.meta.source_namespace_key ?? null,
+      session.conversationId ?? session.hostSessionKey ?? null, session.id, session.userId, DEVICE_MEMORY_OWNER) as Array<{
+      rawTurnId: string; episodeId: string | null; createdAt: string; l1MemoryId: string;
+    }>;
+    for (const row of rows) this.registerInputTrace({ sessionId, ...row });
+    return rows.length;
   }
 
   traceHead(sessionId: string): L3WorldModelTraceHeadResponse {
@@ -6809,13 +8181,20 @@ export class L3WorldModelRepository {
   }
 
   insertImmutableJob(job: EvolutionJobRecord): EvolutionJobRecord {
-    if (job.jobType !== "l3_world_model_update" && job.jobType !== "project_environment_profile") {
+    if (
+      job.jobType !== "l3_world_model_update" &&
+      job.jobType !== "project_environment_profile" &&
+      job.jobType !== "l3_unit_update"
+    ) {
       throw new TypeError("immutable L3 job must use an L3 World Model job type");
     }
     if (!job.dedupeKey) {
       throw new TypeError("immutable L3 job requires dedupeKey");
     }
-    if (job.jobType === "l3_world_model_update" && (!job.scopeKey || job.scopeSeq === undefined)) {
+    if (
+      (job.jobType === "l3_world_model_update" || job.jobType === "l3_unit_update") &&
+      (!job.scopeKey || job.scopeSeq === undefined)
+    ) {
       throw new TypeError("L3 field update job requires scopeKey and scopeSeq");
     }
     if (job.jobType === "project_environment_profile" && (job.scopeKey || job.scopeSeq !== undefined)) {
@@ -6848,6 +8227,43 @@ export class L3WorldModelRepository {
     return job;
   }
 
+  /** One new-L3 batch per chunk, run in order per machine through the l3_unit_update FIFO. */
+  private freezeL3UnitBatch(
+    session: SessionRecord,
+    machineId: string,
+    trigger: L3WorldModelBatchTrigger,
+    chunk: readonly L3WorldModelInputTraceRecord[],
+    at: string
+  ): string {
+    const batch = this.l3Field!.freezeUnitBatch({
+      userId: session.userId,
+      machineId,
+      sessionId: session.id,
+      trigger,
+      startTraceSeq: chunk[0]!.traceSeq,
+      endTraceSeq: chunk.at(-1)!.traceSeq,
+      l1MemoryIds: chunk.map((trace) => trace.l1MemoryId),
+      rawTurnIds: [...new Set(chunk.map((trace) => trace.rawTurnId))],
+      at
+    });
+    this.insertImmutableJob({
+      id: newId("job"),
+      jobType: "l3_unit_update",
+      status: "queued",
+      dedupeKey: `l3_unit_update:${batch.id}`,
+      userId: session.userId,
+      sessionId: session.id,
+      scopeKey: batch.machineUnitKey,
+      scopeSeq: batch.scopeSeq,
+      payload: { batchId: batch.id },
+      attempts: 0,
+      maxAttempts: 3,
+      createdAt: at,
+      updatedAt: at
+    });
+    return batch.id;
+  }
+
   private freezeBatchesInTransaction(input: {
     sessionId: string;
     trigger: L3WorldModelBatchTrigger;
@@ -6856,6 +8272,11 @@ export class L3WorldModelRepository {
     at?: string;
   }): FreezeL3WorldModelBatchesResult {
     const session = this.requireV2Session(input.sessionId);
+    // Scanned history only ever goes to the new L3. While it is off (switched off after the scan), the
+    // turns wait without moving the cursor, so they reach the new L3 once it is on again.
+    if (session.meta.work_memory_disabled === true && !(this.l3Field && this.fieldCognitionMachineId?.())) {
+      return { scheduled: false, batchIds: [], targetCount: 0 };
+    }
     const at = input.at ?? nowIso();
     this.db.prepare(
       `INSERT INTO l3_world_model_session_cursors (session_id, last_scheduled_seq, updated_at)
@@ -6911,7 +8332,22 @@ export class L3WorldModelRepository {
       return { scheduled: false, batchIds: [], targetCount: 0 };
     }
 
-    const chunks = splitL3TracesByRawTurn(traces, 20);
+    const chunks = splitL3TracesByRawTurn(traces, L3_BATCH_RAW_TURNS);
+    const fieldMachineId = this.l3Field ? this.fieldCognitionMachineId?.() ?? null : null;
+    if (fieldMachineId) {
+      const batchIds = chunks.map((chunk) => this.freezeL3UnitBatch(session, fieldMachineId, input.trigger, chunk, at));
+      this.db.prepare(
+        `UPDATE l3_world_model_session_cursors
+         SET last_scheduled_seq = ?, updated_at = ? WHERE session_id = ?`
+      ).run(endTraceSeq, at, session.id);
+      return {
+        scheduled: true,
+        throughL1MemoryId: traces.at(-1)?.l1MemoryId,
+        throughTraceSeq: endTraceSeq,
+        batchIds,
+        targetCount: batchIds.length
+      };
+    }
     const scope = this.ensureScope(DEVICE_MEMORY_OWNER, session.projectId, at);
     const batchIds: string[] = [];
     let targetCount = 0;
@@ -7433,6 +8869,7 @@ export class Repositories {
   readonly processing: MemoryProcessingRepository;
   readonly runtime: RuntimeRepository;
   readonly l3WorldModels: L3WorldModelRepository;
+  readonly l3Field: L3FieldRepository;
   readonly projectEnvironments: ProjectEnvironmentRepository;
   readonly vectors: SqliteVecStore;
 
@@ -7443,15 +8880,112 @@ export class Repositories {
     this.userMemories = new UserMemoryRepository(db);
     this.processing = new MemoryProcessingRepository(db);
     this.runtime = new RuntimeRepository(db);
-    this.l3WorldModels = new L3WorldModelRepository(db, this.memories);
+    this.l3Field = new L3FieldRepository(db, this.memories);
+    this.l3WorldModels = new L3WorldModelRepository(db, this.memories, this.l3Field);
     this.projectEnvironments = new ProjectEnvironmentRepository(db, this.l3WorldModels, this.runtime);
   }
 
-  transaction<T>(fn: () => T): T {
+  /** Explicit authorization wins; legacy row evidence remains authoritative until migrated. */
+  isAgentSkillSourceDisconnected(sourceAgentId: string): boolean {
+    return agentSkillSourceDisconnected(this.db, sourceAgentId);
+  }
+
+  /** Shared source gate for candidates and all embedding queues; reload after await. */
+  isImportedSkillEligibleForEmbedding(memory: MemoryRow): boolean {
+    return importedSkillSourceEligible(this.db, memory);
+  }
+
+  /** A snapshot freezes the version, never the source authorization. */
+  isSkillSnapshotAuthorized(
+    previous: MemoryRow, current: MemoryRow | undefined, connections: Map<string, boolean>
+  ): boolean {
+    if (!current || current.userId !== previous.userId || current.memoryLayer !== "Skill") return false;
+    if (!isImportedSkill(previous)) return !isImportedSkill(current);
+    const source = previous.properties.internal_info.source_agent_id;
+    if (typeof source !== "string" || !source) return false;
+    if (!connections.has(source)) connections.set(source, !this.isAgentSkillSourceDisconnected(source));
+    if (!connections.get(source)) return false;
+    // Follow a version change for policy only. Never supply its text to this request.
+    const seen = new Set<string>();
+    for (;;) {
+      if (!current || seen.has(current.id) || !isImportedSkill(current)
+        || current.userId !== previous.userId || current.properties.internal_info.source_agent_id !== source
+        || importedSkillSourceIdentity(current) !== importedSkillSourceIdentity(previous)
+        || hasRestrictedImportedSkillContent(current) || isUnverifiedLegacySkillCollision(current)) return false;
+      const next = current.properties.internal_info.superseded_by_skill_id;
+      if (typeof next !== "string" || !next) break;
+      seen.add(current.id);
+      current = this.memories.getIncludingDeleted(next);
+    }
+    // User deletion strips the body. Its empty tombstone alone is not a policy change.
+    if (current.deletedAt && current.properties.internal_info.deleted_current === true) return true;
+    return importedSkillSourceState(current) === "present";
+  }
+
+  /** Returns only Skill vector targets that belong to ineligible imported Skills or plugin registrations. */
+  ineligibleImportedSkillVectorIds(ids: readonly string[]): Set<string> {
+    const out = new Set<string>();
+    const unique = [...new Set(ids)];
+    for (let offset = 0; offset < unique.length; offset += 500) {
+      const batch = unique.slice(offset, offset + 500);
+      if (batch.length === 0) continue;
+      const rows = this.db
+        .prepare(
+          `SELECT * FROM memories
+           WHERE memory_layer = 'Skill'
+             AND id IN (${batch.map(() => "?").join(", ")})`
+        )
+        .all(...batch) as MemorySqlRow[];
+      for (const sqlRow of rows) {
+        const memory = memoryFromSql(sqlRow);
+        if (
+          memory.properties.internal_info.source_kind === "plugin"
+          || (isImportedSkill(memory) && !this.isImportedSkillEligibleForEmbedding(memory))
+        ) {
+          out.add(memory.id);
+        }
+      }
+    }
+    return out;
+  }
+
+  /** Call with a freshly loaded row at async and response-cache boundaries. */
+  isImportedSkillEligibleForRecall(memory: MemoryRow, currentAgentId?: string, installed?: ReadonlySet<string>): boolean {
+    return importedSkillEligibleForRecall(this.db, memory, currentAgentId, installed);
+  }
+
+  /** Projects cold imported skills without mutating SQLite, redacting restricted bodies. */
+  projectMemoryForRead(memory: MemoryRow): MemoryRow {
+    if (!isImportedSkill(memory)) return memory;
+    const resolved = hasImportedSkillCollisionHistory(this.db, memory)
+      ? this.memories.resolveLegacyImportedSkillVersion(memory, { displayOnly: true })
+      : memory;
+    const sourceAgentId = String(resolved.properties.internal_info.source_agent_id ?? "");
+    const sourceState = importedSkillSourceState(resolved);
+    if (agentSkillSourceDisconnected(this.db, sourceAgentId)
+      || hasRestrictedImportedSkillContent(resolved)
+      || hasUnobservedCodexSkillPolicy(resolved)
+      || isUnverifiedLegacySkillCollision(resolved)
+      || sourceState === "disconnected"
+      || sourceState === "invocation_policy"
+      || sourceState === "policy_unknown"
+      || sourceState === "scan_pending"
+      || sourceState === "source_review_pending") {
+      return stripImportedSkillBody(resolved, memory.updatedAt);
+    }
+    return resolved;
+  }
+
+  /** Scanned installation identity survives deleting its imported memory. */
+  listInstalledSkillNamesForAgent(sourceAgentId: string): Set<string> {
+    return installedSkillNames(this.memories, sourceAgentId);
+  }
+
+  transaction<T>(fn: () => T, mode: "deferred" | "immediate" = "deferred"): T {
     return this.db.transaction(() => {
       assertCurrentJobLease();
       return fn();
-    })();
+    })[mode]();
   }
 
   clearAllMemoryData(): Record<string, number> {
@@ -7465,14 +8999,34 @@ export class Repositories {
     this.db.pragma("foreign_keys = OFF");
     try {
       return this.db.transaction(() => {
+        // Clearing memory must not grant a source authorization. Before removing
+        // unmigrated rows, promote their disconnect evidence to the independent
+        // authority that this operation already preserves. Explicit reconnects win.
+        const legacySources = this.db.prepare(`SELECT DISTINCT
+            ${importedSkillAgentIdSql("json_extract(properties_json, '$.internal_info.source_agent_id')")} AS sourceAgentId
+          FROM memories WHERE memory_layer = 'Skill'
+            AND json_extract(properties_json, '$.internal_info.read_only') = 1
+            AND (json_extract(properties_json, '$.internal_info.archive_reason') = 'disconnected'
+              OR json_extract(properties_json, '$.internal_info.source_state') = 'disconnected')`)
+          .all() as Array<{ sourceAgentId: string | null }>;
+        for (const { sourceAgentId } of legacySources) {
+          if (!sourceAgentId) continue;
+          const key = agentSkillConnectionKey(sourceAgentId);
+          const explicit = this.runtime.getKv(key)?.value;
+          if (explicit !== "connected" && explicit !== "disconnected" && this.isAgentSkillSourceDisconnected(sourceAgentId)) {
+            this.runtime.setKv(key, "disconnected");
+          }
+        }
         const cleared: Record<string, number> = {};
         for (const table of tables) {
           if (table === "runtime_kv") {
-            cleared[table] = this.db.prepare(`DELETE FROM runtime_kv WHERE key != 'source_turn_capture_activated_at'`).run().changes;
+            cleared[table] = this.db.prepare(`DELETE FROM runtime_kv WHERE key != 'source_turn_capture_activated_at'
+              AND key NOT LIKE 'agent-skill-connection:%'`).run().changes;
           } else {
             cleared[table] = this.db.prepare(`DELETE FROM "${table}"`).run().changes;
           }
         }
+        if (existing.has("recall_index_state")) resetRecallIndex(this.db);
         // A full clear resets capture identities so explicitly rescanning the same
         // source history can import it again. Individual deletions keep tombstones.
         if (existing.has("sqlite_sequence")) {
@@ -7938,6 +9492,8 @@ export function titleFromValue(value: string): string {
 }
 
 function listTitleForMemory(memory: MemoryRow): string {
+  const displayTitle = storedBatchSkillTitle(memory);
+  if (displayTitle) return truncateTitle(displayTitle);
   const internal = memory.properties.internal_info;
   if (internal.memory_kind === "work_memory" && typeof internal.work_topic === "string" && internal.work_topic.trim()) {
     return internal.work_topic.trim();
@@ -8014,10 +9570,28 @@ function listMetricsForMemory(memory: MemoryRow): MemoryListItem["metrics"] | un
     return undefined;
   }
 
+  // Capture/import initializes both scores to zero before reflection and reward.
+  // Preserve genuine zero results: reward evidence and reflection are independent.
+  const isTrace = kindFromMemory(memory) === "trace";
+  const rewardRecorded = numberMetric(trace.r_human) !== undefined
+    || numberMetric(internal.r_human) !== undefined
+    || numberMetric(memory.info.r_human) !== undefined;
+  const reflectionRecorded = Boolean(reflection)
+    || typeof trace.reflection_scored_at === "string";
+  // Older plugin imports discarded r_human. Missing historical evidence must not
+  // hide a completed zero. New imports explicitly preserve null for no reward.
+  const legacyImport = recordValue(internal.legacy_import);
+  const historicalReflectedImport = Boolean(reflection)
+    && ["openclaw", "hermes", "dsh"].includes(String(legacyImport.source))
+    && typeof legacyImport.source_id === "string"
+    && trace.r_human === undefined;
+
   return {
     ...(value === undefined ? {} : { value }),
     ...(alpha === undefined ? {} : { alpha }),
-    reflectionDone: Boolean(reflection)
+    reflectionDone: Boolean(reflection),
+    ...(isTrace && value === 0 && !rewardRecorded && !historicalReflectedImport ? { valuePending: true } : {}),
+    ...(isTrace && alpha === 0 && !reflectionRecorded && !rewardRecorded ? { alphaPending: true } : {})
   };
 }
 
@@ -8230,12 +9804,33 @@ function escapeLikePattern(value: string): string {
   return value.replace(/[\\%_]/g, (match) => `\\${match}`);
 }
 
+const textLikeColumns: [string, string, string] = [
+  "lower(memories.id) LIKE ? ESCAPE '\\'",
+  "lower(COALESCE(memories.memory_key, '')) LIKE ? ESCAPE '\\'",
+  "lower(memories.memory_value) LIKE ? ESCAPE '\\'"
+];
+
+function l1LikePredicate(terms: string[], includeTags: boolean) {
+  const patterns = terms.map(term => `%${escapeLikePattern(term)}%`);
+  const [id, key, body] = textLikeColumns;
+  const params = [...patterns, ...patterns, ...patterns];
+  const any = (column: string) => patterns.map(() => column).join(" OR ");
+  const fields: string[] = [];
+  for (const [index, term] of terms.entries()) {
+    const short = isShortAsciiTerm(term);
+    if (short && !includeTags) continue;
+    fields.push(`(${short ? "field.is_tag AND " : ""}lower(field.text_value) LIKE ? ESCAPE '\\')`);
+    params.push(patterns[index]!);
+  }
+  const json = fields.length ? ` OR EXISTS (SELECT 1 FROM memmy_recall_values(memories.id, memories.info_json,
+    memories.properties_json, memories.tags_json) AS field WHERE ${fields.join(" OR ")})` : "";
+  const sql = (slim = false) => `${any(id)} OR ${any(key)} OR
+    ((${any(body)}) AND ${recallBodyVisibleSql(slim)})${json}`;
+  return {sql, params};
+}
+
 function likeColumnsForTerm(term: string, includeTags: boolean): string[] {
-  const columns = [
-    "lower(memories.id) LIKE ? ESCAPE '\\'",
-    "lower(COALESCE(memories.memory_key, '')) LIKE ? ESCAPE '\\'",
-    "lower(memories.memory_value) LIKE ? ESCAPE '\\'"
-  ];
+  const columns = [...textLikeColumns];
   // Short ASCII terms ("ts", "id", ...) are substrings of JSON keys present in
   // every row's metadata blobs, so matching them there ranks unrelated recent
   // memories above real hits. Longer terms and CJK bigrams cannot collide with
@@ -8244,14 +9839,8 @@ function likeColumnsForTerm(term: string, includeTags: boolean): string[] {
     // Raw History is retained for provenance, not as another retrieval corpus
     // after the worker has distilled the useful memory from it.
     columns.push(
-      `lower(CASE WHEN json_extract(memories.properties_json, '$.internal_info.memory_kind') = 'observed_activity'
-        THEN json_object('title', json_extract(memories.properties_json, '$.internal_info.title'),
-          'summary', json_extract(memories.properties_json, '$.internal_info.summary'))
-        ELSE memories.properties_json END) LIKE ? ESCAPE '\\'`,
-      `lower(CASE WHEN json_extract(memories.properties_json, '$.internal_info.memory_kind') = 'observed_activity'
-        THEN json_object('title', json_extract(memories.info_json, '$.title'),
-          'summary', json_extract(memories.info_json, '$.summary'))
-        ELSE memories.info_json END) LIKE ? ESCAPE '\\'`
+      `lower(${searchableJsonSql("properties_json")}) LIKE ? ESCAPE '\\'`,
+      `lower(${searchableJsonSql("info_json")}) LIKE ? ESCAPE '\\'`
     );
   }
   if (includeTags) columns.push("lower(memories.tags_json) LIKE ? ESCAPE '\\'");
@@ -8264,6 +9853,23 @@ function isShortAsciiTerm(term: string): boolean {
 
 function normalizedAgentIdSql(column: string): string {
   return `lower(replace(replace(TRIM(${column}), '-', '_'), ' ', '_'))`;
+}
+
+// Matches importedSkillSourceIdentity for persisted source identifiers.
+const SKILL_SOURCE_ID_SQL = `CAST(COALESCE(NULLIF(json_extract(properties_json, '$.internal_info.source_skill_id'), ''),
+  NULLIF(json_extract(properties_json, '$.internal_info.source_skill_path'), ''),
+  NULLIF(json_extract(properties_json, '$.internal_info.source_skill_key'), ''), id) AS TEXT)`;
+
+const LEGACY_SKILL_COLLISION_SQL = `(json_type(m.properties_json, '$.internal_info.superseded_by_skill_id') IS NOT NULL
+          OR json_extract(m.properties_json, '$.internal_info.source_review_required') = 1
+          OR (json_extract(m.properties_json, '$.internal_info.source_kind') = 'skill'
+            AND json_extract(m.properties_json, '$.internal_info.source_skill_id') = json_extract(m.properties_json, '$.internal_info.turn_id'))
+          OR EXISTS (SELECT 1 FROM memory_change_log h WHERE h.memory_id = m.id
+            AND h.change_type IN ('legacy_manual_supersession_repaired', 'read_only_skill_superseded')))`;
+
+/** Imported-source matching shares the exact canonical TypeScript normalization. */
+function importedSkillAgentIdSql(column: string): string {
+  return `memmy_imported_skill_agent_id(${column})`;
 }
 
 /**
@@ -8313,10 +9919,46 @@ function layerWeight(layer: MemoryLayer): number {
   }
 }
 
-function buildMemoryWhere(filter: MemoryFilter, db: Database.Database): { where: string; params: SqlValue[] } {
-  const clauses = ["deleted_at IS NULL"];
+// Plugin skill registrations only record which skills an Agent already has;
+// they are never listed, counted or searched as memories.
+const NOT_PLUGIN_REGISTRATION_SQL = "NOT (memory_layer = 'Skill' AND COALESCE(json_extract(properties_json, '$.internal_info.source_kind'), '') = 'plugin')";
+
+function ineligibleColdCollisionSkillIds(db: Database.Database): string[] {
+  const candidates = db
+    .prepare(
+      `SELECT memories.*
+       FROM memories
+       WHERE memories.deleted_at IS NULL
+         AND memories.memory_layer = 'Skill'
+         AND memories.status IN ('activated', 'resolving')
+         AND EXISTS (
+           SELECT 1 FROM memory_change_log AS h
+           WHERE h.memory_id = memories.id
+             AND h.change_type IN ('legacy_manual_supersession_repaired', 'read_only_skill_superseded')
+         )`
+    )
+    .all() as MemorySqlRow[];
+  if (candidates.length === 0) return [];
+  const repo = new MemoryRepository(db, new SqliteVecStore(db));
+  return candidates
+    .map(memoryFromSql)
+    .filter((row) => isImportedSkill(row) && !importedSkillMayEmbed(repo.resolveLegacyImportedSkillVersion(row)))
+    .map((row) => row.id);
+}
+
+function filterIncludesSkillLayer(layer: MemoryFilter["memoryLayer"]): boolean {
+  if (layer === undefined) return true;
+  return Array.isArray(layer) ? layer.includes("Skill") : layer === "Skill";
+}
+
+function buildMemoryWhere(filter: MemoryFilter, db: Database.Database, slim: boolean | "cover" = false): { where: string; params: SqlValue[] } {
+  const includesSkillLayer = filterIncludesSkillLayer(filter.memoryLayer);
+  const clauses = [
+    "deleted_at IS NULL",
+    ...(includesSkillLayer ? [NOT_PLUGIN_REGISTRATION_SQL] : [])
+  ];
   const params: SqlValue[] = [];
-  if (filter.panelVisible) clauses.push(panelVisibleMemorySql());
+  if (filter.panelVisible) clauses.push(panelVisibleMemorySql(filter.memoryLayer === "Skill"));
 
   // userId is legacy provenance, never a local read boundary.
   addValueClause("session_id", filter.sessionId);
@@ -8327,10 +9969,38 @@ function buildMemoryWhere(filter: MemoryFilter, db: Database.Database): { where:
   addRangeClause("created_at", "<", filter.createdAtLt);
   addArrayClause("memory_layer", filter.memoryLayer);
   addArrayClause("status", filter.status);
-  addArrayClause("id", filter.ids);
+  addArrayClause(slim === "cover" ? "v.memory_id" : "memories.id", filter.ids);
   addMemoryKindClause(filter.memoryKind);
+  addMemoryKindClause(filter.excludedMemoryKinds, true);
   addWorkMemoryScopeClause(filter.workMemoryUserId, filter.workMemoryProjectId);
   addTagClauses(filter.tags);
+  if (filter.importedSkillsMode === "only") {
+    if (!includesSkillLayer) {
+      clauses.push("0 = 1");
+    } else {
+      clauses.push("memory_layer = 'Skill'");
+      clauses.push("memmy_is_imported_skill(properties_json, info_json, tags_json, memory_key) = 1");
+    }
+  } else if (filter.importedSkillsMode === "exclude" && includesSkillLayer) {
+    clauses.push("NOT (memory_layer = 'Skill' AND memmy_is_imported_skill(properties_json, info_json, tags_json, memory_key) = 1)");
+  }
+  if (includesSkillLayer) {
+    addImportedSkillSourceExclusion(filter.excludedImportedSkillSourceAgentId);
+  }
+  if (filter.eligibleImportedSkillsOnly && includesSkillLayer) {
+    clauses.push(`CASE WHEN memory_layer = 'Skill'
+      AND memmy_is_imported_skill(properties_json, info_json, tags_json, memory_key) = 1
+      THEN memmy_imported_skill_eligible(memories.properties_json, memories.info_json, memories.tags_json, memories.memory_key, memories.memory_value, memories.status, memories.deleted_at) = 1
+        AND NOT (${agentSkillSourceDisconnectedSql("json_extract(memories.properties_json, '$.internal_info.source_agent_id')")})
+      ELSE 1 END`);
+    if (db) {
+      const ineligibleIds = ineligibleColdCollisionSkillIds(db);
+      if (ineligibleIds.length > 0) {
+        clauses.push("memories.id NOT IN (SELECT value FROM json_each(?))");
+        params.push(JSON.stringify(ineligibleIds));
+      }
+    }
+  }
   if (filter.excludedIds?.length) {
     clauses.push("memories.id NOT IN (SELECT value FROM json_each(?))");
     params.push(JSON.stringify(filter.excludedIds));
@@ -8340,6 +10010,15 @@ function buildMemoryWhere(filter: MemoryFilter, db: Database.Database): { where:
     where: clauses.join(" AND "),
     params
   };
+
+  function addImportedSkillSourceExclusion(sourceAgentId: string | undefined): void {
+    const normalized = sourceAgentId ? normalizeAgentIdKey(sourceAgentId) : undefined;
+    if (!normalized) return;
+    clauses.push(`NOT (memory_layer = 'Skill'
+      AND memmy_is_imported_skill(properties_json, info_json, tags_json, memory_key) = 1
+      AND ${importedSkillAgentIdSql("json_extract(properties_json, '$.internal_info.source_agent_id')")} = ?)`);
+    params.push(normalized);
+  }
 
   function addValueClause(column: string, value: string | undefined): void {
     if (value === undefined) {
@@ -8358,9 +10037,7 @@ function buildMemoryWhere(filter: MemoryFilter, db: Database.Database): { where:
   function addAgentIdClause(value: string | undefined, excludedValues: string[] | undefined): void {
     // The namespace owner remains Memmy; the panel filters by the producer it
     // displays, including History records written by the old HTTP envelope.
-    const displayedSource = memoryDisplayedSourceSql(filter.panelSource
-      ? "panel_source(CASE WHEN json_type(info_json, '$.source')='text' THEN json_extract(info_json, '$.source') END, CASE WHEN json_type(properties_json, '$.internal_info.source')='text' THEN json_extract(properties_json, '$.internal_info.source') END, session_id, conversation_id, agent_id, app_id)"
-      : "agent_id");
+    const displayedSource = filter.panelSource ? panelMemorySourceSql("memories") : memoryDisplayedSourceSql("agent_id");
     if (value?.trim()) {
       const match = agentIdMatchClause(displayedSource, value);
       clauses.push(match.sql);
@@ -8386,7 +10063,7 @@ function buildMemoryWhere(filter: MemoryFilter, db: Database.Database): { where:
     params.push(...values);
   }
 
-  function addMemoryKindClause(value: MemoryKind | MemoryKind[] | undefined): void {
+  function addMemoryKindClause(value: MemoryKind | MemoryKind[] | undefined, exclude = false): void {
     if (value === undefined) return;
     const values = Array.isArray(value) ? value : [value];
     if (values.length === 0) return;
@@ -8400,17 +10077,19 @@ function buildMemoryWhere(filter: MemoryFilter, db: Database.Database): { where:
         ELSE 'trace'
       END
     )`;
-    clauses.push(`${expression} IN (${values.map(() => "?").join(", ")})`);
+    clauses.push(`${expression} ${exclude ? "NOT IN" : "IN"} (${values.map(() => "?").join(", ")})`);
     params.push(...values);
   }
 
   function addWorkMemoryScopeClause(userId: string | undefined, projectId: string | null | undefined): void {
     if (projectId === undefined) return;
     void userId;
-    const normalizedProjectExpression = "NULLIF(TRIM(CAST(json_extract(info_json, '$.project_id') AS TEXT)), '')";
+    const alias = slim === "cover" ? "v" : "memories";
+    const normalizedProjectExpression = slim ? `${alias}.project_id` : "NULLIF(TRIM(CAST(json_extract(info_json, '$.project_id') AS TEXT)), '')";
+    const kind = slim ? `${alias}.kind` : "COALESCE(json_extract(properties_json, '$.internal_info.memory_kind'), 'trace')";
     const projects = sharedProjectIds(db, projectId);
     clauses.push(`(
-      COALESCE(json_extract(properties_json, '$.internal_info.memory_kind'), 'trace') != 'work_memory'
+      ${kind} != 'work_memory'
       OR (${projectId === null ? `${normalizedProjectExpression} IS NULL`
         : `${normalizedProjectExpression} IN (${projects.map(() => "?").join(",")})`})
     )`);
@@ -8966,6 +10645,7 @@ interface SqlEmbeddingRetryRow extends SqlSchedulingMetadata {
   lease_token: string | null;
   blocked_reason: string | null;
   last_error: string | null;
+  model_steps_json: string;
   created_at: number;
   updated_at: number;
 }
@@ -9355,6 +11035,31 @@ interface BundleIdentity {
   values: Array<string | number>;
 }
 
+/** The new-L3 unit a bundle row belongs to, for the tables that hold one unit's state. */
+function bundleRowL3UnitKey(table: string, row: Record<string, unknown>): string | null {
+  const record = (value: unknown): Record<string, unknown> => {
+    const parsed = typeof value === "string" ? parseJson<unknown>(value, {}) : value;
+    return parsed && typeof parsed === "object" && !Array.isArray(parsed) ? parsed as Record<string, unknown> : {};
+  };
+  const text = (value: unknown) => (typeof value === "string" && value ? value : null);
+  switch (table) {
+    case "l3_units":
+    case "l3_items":
+      return text(row.unit_key);
+    case "l3_unit_batches":
+      return text(row.machine_unit_key);
+    case "evolution_jobs": {
+      if (row.job_type === "l3_unit_update") return text(row.scope_key);
+      const payload = record(row.payload_json);
+      return row.job_type === "project_environment_profile" && payload.mode === "l3_field" ? text(payload.unitKey) : null;
+    }
+    case "memories":
+      return text(record(record(record(row.properties_json).internal_info).l3_field).unit_key);
+    default:
+      return null;
+  }
+}
+
 function bundleIdentity(
   table: BundleTableName,
   row: Record<string, unknown>
@@ -9368,7 +11073,9 @@ function bundleIdentity(
     l3_world_model_input_traces: ["session_id", "trace_seq"],
     l3_world_model_evidence_batches: ["id"],
     l3_world_model_batch_targets: ["batch_id", "target_field"],
-    l3_world_model_project_environment_state: ["user_id", "project_id"]
+    l3_world_model_project_environment_state: ["user_id", "project_id"],
+    l3_units: ["unit_key"],
+    l3_user_projects: ["user_id", "root_path"]
   };
   const newColumns = newTableIdentityColumns[table];
   if (newColumns) {
@@ -9461,9 +11168,15 @@ function normalizeRedactedL3WorldModelBundle(
     .filter((row) => terminalBatchIds.has(String(row.batch_id)));
   tables.evolution_jobs = (tables.evolution_jobs ?? []).filter((row) => {
     const jobType = row.job_type;
-    if (jobType !== "l3_world_model_update" && jobType !== "project_environment_profile") return true;
+    if (
+      jobType !== "l3_world_model_update" &&
+      jobType !== "project_environment_profile" &&
+      jobType !== "l3_unit_update"
+    ) return true;
     return row.status === "succeeded" || row.status === "dead_letter";
   });
+  // Unfinished unit batches depend on raw text that a redacted bundle no longer carries.
+  tables.l3_unit_batches = (tables.l3_unit_batches ?? []).filter((row) => row.status === "applied");
   tables.l3_world_model_project_environment_state = (
     tables.l3_world_model_project_environment_state ?? []
   ).map((row) => ({
@@ -9521,6 +11234,13 @@ function deserializeBundleRow(row: Record<string, unknown>): Record<string, unkn
 }
 
 function applyBundleDefaults(table: BundleTableName, row: Record<string, unknown>): Record<string, unknown> {
+  if (table === "evolution_jobs" || table === "embedding_retry_queue") {
+    // A queue position belongs to the database it was taken in: an imported row is numbered on
+    // insert, after what is already queued here, instead of colliding with (or, on replace,
+    // displacing) a local row that holds the same number.
+    const { enqueue_seq: _sourcePosition, ...rest } = row;
+    return rest;
+  }
   if (table === "sessions" && row.last_seen_at === undefined) {
     return {
       ...row,
@@ -9668,7 +11388,7 @@ function evolutionJobPrioritySql(): string {
              WHEN job_type = 'l2_association' THEN 40
              WHEN job_type = 'l2_induction' THEN 50
              WHEN job_type = 'project_environment_profile' THEN 55
-             WHEN job_type IN ('l3_abstraction', 'l3_world_model_update') THEN 60
+             WHEN job_type IN ('l3_abstraction', 'l3_world_model_update', 'l3_unit_update') THEN 60
              WHEN job_type = 'skill_crystallization' THEN 70
              WHEN job_type = 'skill_cluster_assign' THEN 72
              WHEN job_type = 'skill_batch_evolve' THEN 73
@@ -9729,4 +11449,116 @@ export function jobToRef(job: EvolutionJobRecord): JobRef {
     status: job.status,
     targetMemoryId: job.targetMemoryId
   };
+}
+
+/** SQL and row consumers share connection precedence without recursive SQLite calls. */
+function agentSkillSourceDisconnectedSql(sourceAgentIdExpression: string): string {
+  const normalized = importedSkillAgentIdSql(sourceAgentIdExpression);
+  return `CASE (SELECT CASE WHEN json_valid(value_json) THEN json_extract(value_json, '$') END
+    FROM runtime_kv WHERE key = 'agent-skill-connection:' || ${normalized})
+    WHEN 'connected' THEN 0 WHEN 'disconnected' THEN 1
+    ELSE EXISTS(SELECT 1 FROM memories AS source_connection_evidence
+      WHERE source_connection_evidence.memory_layer = 'Skill'
+        AND json_extract(source_connection_evidence.properties_json, '$.internal_info.read_only') = 1
+        AND ${importedSkillAgentIdSql("json_extract(source_connection_evidence.properties_json, '$.internal_info.source_agent_id')")} = ${normalized}
+        AND (json_extract(source_connection_evidence.properties_json, '$.internal_info.archive_reason') = 'disconnected'
+          OR json_extract(source_connection_evidence.properties_json, '$.internal_info.source_state') = 'disconnected')) END`;
+}
+
+function agentSkillSourceDisconnected(db: Database.Database, sourceAgentId: string): boolean {
+  const row = db.prepare(`SELECT ${agentSkillSourceDisconnectedSql("@sourceAgentId")} AS disconnected`)
+    .get({ sourceAgentId }) as { disconnected: number };
+  return row.disconnected === 1;
+}
+
+function hasImportedSkillCollisionHistory(db: Database.Database, memory: MemoryRow): boolean {
+  const internal = memory.properties.internal_info;
+  if (typeof internal.superseded_by_skill_id === "string" || internal.source_review_required === true) return true;
+  if (internal.source_kind === "skill" && typeof internal.source_skill_id === "string" && internal.source_skill_id === internal.turn_id) {
+    return true;
+  }
+  return Boolean(
+    db.prepare(
+      `SELECT 1 FROM memory_change_log
+       WHERE memory_id = ? AND change_type IN ('legacy_manual_supersession_repaired', 'read_only_skill_superseded')
+       LIMIT 1`
+    ).get(memory.id)
+  );
+}
+
+function importedSkillSourceEligible(db: Database.Database, memory: ImportedSkillEligibilityMemory): boolean {
+  if (!isImportedSkill(memory)) return true;
+  if (!importedSkillMayEmbed(memory)) return false;
+  if (agentSkillSourceDisconnected(db, String(memory.properties.internal_info.source_agent_id ?? ""))) return false;
+  if ("id" in memory && typeof (memory as Partial<MemoryRow>).id === "string" && hasImportedSkillCollisionHistory(db, memory as MemoryRow)) {
+    const resolved = new MemoryRepository(db, new SqliteVecStore(db)).resolveLegacyImportedSkillVersion(memory as MemoryRow);
+    if (!importedSkillMayEmbed(resolved)) return false;
+  }
+  return true;
+}
+
+function installedSkillNames(memories: MemoryRepository, agentId: string): Set<string> {
+  const inventory = memories.resolvedSkillInstallationsForAgent(agentId);
+  return new Set([...inventory.skills, ...inventory.registrations].map(entry => entry.normalizedName));
+}
+
+function importedSkillEligibleForRecall(db: Database.Database, memory: MemoryRow, currentAgentId?: string, installed?: ReadonlySet<string>): boolean {
+  if (!isImportedSkill(memory)) return true;
+  const internal = memory.properties.internal_info;
+  const sourceAgentId = typeof internal.source_agent_id === "string" ? internal.source_agent_id.trim() : "";
+  if (!importedSkillSourceEligible(db, memory)) return false;
+  if (!currentAgentId) return true;
+  if (normalizeAgentIdKey(sourceAgentId) === normalizeAgentIdKey(currentAgentId)) return false;
+  const names = installed ?? installedSkillNames(new MemoryRepository(db, new SqliteVecStore(db)), currentAgentId);
+  return !names.has(importedSkillName(memory));
+}
+
+const SKILL_BODY_KEYS = new Set([
+  "memoryValue",
+  "memory_value",
+  "invocation_guide",
+  "invocationGuide",
+  "procedure_json",
+  "procedureJson",
+  "content",
+  "snippet",
+  "sourceText",
+  "source_text",
+  "summary",
+  "description",
+  "skill_description",
+  "blurb",
+  "retrievalBlurb",
+  "retrieval_previous",
+  "steps",
+  "trigger"
+]);
+
+/** Blanks every skill-body field of a value, at any depth. */
+function redactSkillBody<T>(value: T): T {
+  if (Array.isArray(value)) return value.map((item) => redactSkillBody(item)) as T;
+  if (!isRecordLike(value)) return value;
+  const next: Record<string, unknown> = {};
+  for (const [key, child] of Object.entries(value)) {
+    next[key] = SKILL_BODY_KEYS.has(key) ? (typeof child === "string" ? "" : null) : redactSkillBody(child);
+  }
+  return next as T;
+}
+
+function redactSkillBodyJson(json: string | null): string | null {
+  if (json === null) return null;
+  try {
+    return JSON.stringify(redactSkillBody(JSON.parse(json) as unknown));
+  } catch {
+    return json;
+  }
+}
+
+function parseJsonRecord(json: string): Record<string, unknown> {
+  try {
+    const parsed: unknown = JSON.parse(json);
+    return isRecordLike(parsed) ? parsed : {};
+  } catch {
+    return {};
+  }
 }

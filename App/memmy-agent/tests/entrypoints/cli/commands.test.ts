@@ -16,7 +16,7 @@ import { AgentLoop } from "../../../src/core/agent-runtime/loop.js";
 import { SessionManager } from "../../../src/core/session/manager.js";
 import { InboundMessage, OutboundMessage } from "../../../src/core/runtime-messages/events.js";
 import { CronJob, CronJobState, CronPayload, CronSchedule } from "../../../src/cron/types.js";
-import { WebSocketChannel } from "../../../src/integrations/channels/websocket.js";
+import { WebSocketChannel } from "../../../src/integrations/channels/providers/websocket/channel.js";
 import {
   defaultWebuiSidebarState,
   readWebuiSidebarState,
@@ -1082,6 +1082,31 @@ describe("CLI command helpers", () => {
     }
   });
 
+  it("runs scheduled desktop prompts with the selected model, files and independent delivery status", async () => {
+    const processDirect = vi.fn(async () => ({ content: "summary", media: ["/tmp/result.pdf"] }));
+    const { runtime } = await startCronGatewayWithFakeLoop({ processDirect });
+    try {
+      const job = makeCronJob(new CronPayload({ message: "Summarize this", channel: "websocket",
+        to: "chat-1", sessionKey: "websocket:chat-1", deliver: true }));
+      job.desktop = { anchorMs: Date.now(), intent: "test", definition: {
+        name: job.name, prompt: job.payload.message, projectId: null, engineId: "memmy", instanceId: "memmy",
+        modelMode: "manual", model: "custom", modelPresetId: "preset",
+        attachments: [{ reference: "/tmp/input.txt", name: "input.txt", mime: "text/plain", bytes: 5 }],
+        rule: { kind: "daily", time: "10:00" }, timeZone: "Asia/Shanghai", activeFrom: null, activeUntil: null,
+        delivery: { enabled: true, channel: "wechat", recipientLabel: "WeChat" },
+      } };
+      const push = vi.spyOn(runtime.manager, "pushScheduleResult").mockRejectedValue(new Error("offline"));
+      await runtime.cron.executeJob(job, true);
+      expect(processDirect).toHaveBeenCalledWith("Summarize this", expect.objectContaining({
+        media: ["/tmp/input.txt"], metadata: expect.objectContaining({ model_preset: "preset" }),
+        abortSignal: expect.any(AbortSignal),
+      }));
+      expect(push).toHaveBeenCalledWith("wechat", "summary");
+      expect(job.state.runHistory[0].detail).toMatchObject({ status: "completed", trigger: "manual",
+        deliveryStatus: "failed", deliveryError: "offline", artifacts: [{ name: "result.pdf", kind: "file" }] });
+    } finally { await runtime.stop(); }
+  });
+
   it("delivers WebUI cron fallback messages as non-streaming proactive transcript messages", async () => {
     const processDirect = vi.fn(async () => ({ content: "cron final", metadata: {} }));
     const { runtime, fakeLoop, sessionsByKey } = await startCronGatewayWithFakeLoop({ processDirect });
@@ -1115,6 +1140,7 @@ describe("CLI command helpers", () => {
         chatId: "chat-1",
         metadata: {
           webui_language: "zh-CN",
+          automatedCreditUsage: true,
         },
         messageSendCallback: expect.any(Function),
       }));

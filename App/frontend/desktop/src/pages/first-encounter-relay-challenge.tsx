@@ -1,8 +1,9 @@
-import { useEffect, useMemo, useRef, useState } from "react";
+import { useEffect, useRef, useState } from "react";
 import type { AgentSourceStatus, ScanPermission } from "@memmy/local-api-contracts";
 import { ArrowRightLeft, Check, Copy, ExternalLink, Loader2 } from "lucide-react";
 import { useTranslation } from "../i18n/use-translation.js";
 import type { MessageKey, MessageValues } from "../i18n/messages.js";
+import type { DiscoveredAgent } from "./first-encounter-protocol.js";
 import { agentSourceDisplayName, agentSourceLogoUrl, normalizeAgentSourceId } from "./agent-source-logos.js";
 
 export interface RelayAgentOption {
@@ -28,7 +29,7 @@ export interface FirstEncounterRelayOptInProps {
   onOpenConnections?: () => void;
 }
 
-const RELAY_AGENT_IDS = new Set(["cursor", "claude_code", "codex", "opencode", "openclaw", "hermes", "workbuddy"]);
+const RELAY_AGENT_IDS = new Set(["cursor", "claude_code", "codex", "antigravity", "opencode", "openclaw", "hermes", "workbuddy"]);
 type RelayFeedback =
   | { kind: "copied" }
   | { kind: "copy_failed" }
@@ -46,7 +47,7 @@ export function FirstEncounterRelayChallenge(props: FirstEncounterRelayChallenge
   const [launchingSourceId, setLaunchingSourceId] = useState<string | null>(null);
   const feedbackTimerRef = useRef<number | null>(null);
   const mountedRef = useRef(true);
-  const agents = useMemo(() => relayAgentOptions(props.agents), [props.agents]);
+  const { agents } = props;
 
   useEffect(() => {
     mountedRef.current = true;
@@ -228,9 +229,7 @@ export function relayAgentOptions(agents: RelayAgentOption[]): RelayAgentOption[
   const seen = new Set<string>();
   return agents.filter((agent) => {
     const sourceId = normalizeAgentSourceId(agent.sourceId);
-    // Same presence gate as the onboarding scan list; only keep agents we can launch.
-    const present = agent.available && (agent.builtin || agent.messageCount > 0);
-    if (!present || !RELAY_AGENT_IDS.has(sourceId) || seen.has(sourceId)) {
+    if (!agent.available || agent.messageCount <= 0 || !RELAY_AGENT_IDS.has(sourceId) || seen.has(sourceId)) {
       return false;
     }
     seen.add(sourceId);
@@ -238,13 +237,22 @@ export function relayAgentOptions(agents: RelayAgentOption[]): RelayAgentOption[
   });
 }
 
-/** True when at least one launchable agent source is present on this machine. */
-export function hasDetectedRelayAgents(agents: RelayAgentOption[]): boolean {
-  return agents.some((agent) => (
-    agent.available
-    && (agent.builtin || agent.messageCount > 0)
-    && RELAY_AGENT_IDS.has(normalizeAgentSourceId(agent.sourceId))
-  ));
+/** Use sampled counts while the live source list is still catching up. */
+export function resolveReportRelayAgents(sources: RelayAgentOption[], reportAgents: DiscoveredAgent[]): RelayAgentOption[] {
+  const live = relayAgentOptions(sources);
+  if (live.length > 0) {
+    return live;
+  }
+
+  const unavailable = new Set(sources.filter((agent) => !agent.available).map((agent) => normalizeAgentSourceId(agent.sourceId)));
+  return relayAgentOptions(reportAgents.map((agent) => ({
+    sourceId: agent.sourceId,
+    displayName: agent.name,
+    available: !unavailable.has(normalizeAgentSourceId(agent.sourceId)),
+    builtin: true,
+    messageCount: agent.conversations,
+    status: "not_connected" as const
+  })));
 }
 
 export function firstEncounterFollowUpMode(permission: ScanPermission): "relay" | "connect" | null {

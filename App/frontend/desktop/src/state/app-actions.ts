@@ -1,4 +1,5 @@
 /** App actions module. */
+import { listChannelConnections } from "../pages/channels/channel-card-status.js";
 import type {
   AgentSourceView,
   AgentSourceScanUnavailable,
@@ -12,7 +13,7 @@ import type {
 } from "@memmy/local-api-contracts";
 import type { AppRoutePath, PreferredMode } from "../app/routes.js";
 import type { InvitationToastKind } from "../app/invitation-result.js";
-import type { ChannelsClient } from "../api/channels-client.js";
+import type { ChannelsClient } from "../pages/channels/api/channels-client.js";
 import type { ModelProviderConfig } from "../api/config-client.js";
 import { isIntegrationSetupDiagnosticError, logHiddenIntegrationSetupDiagnosticError } from "../api/integration-errors.js";
 import type { IntegrationsClient } from "../api/integrations-client.js";
@@ -20,7 +21,7 @@ import type { IntegrationConnection } from "../integrations/connection-state.js"
 import type { IntegrationMeta } from "../integrations/integration-meta.js";
 import type { AgentGoalControlAction, ChatModelPreset, MemmyAgentRunStatusSnapshot, MemmyAgentSessionSnapshot, MemmyAgentSessionSummary, MemmyAgentSidebarState, MemmyAgentWebuiThread, MemmyAgentWsEvent, WebuiSessionTarget } from "../api/memmy-agent-client.js";
 import type { PendingAttachment } from "./agent-composer-state.js";
-import type { ComposerMention } from "./agent-chat-slice.js";
+import type { AssistTarget, ComposerMention } from "./agent-chat-slice.js";
 import type {
   AgentAction,
   AgentChatMediaAttachment,
@@ -110,8 +111,10 @@ export type AppAction =
   | { type: "tokenUsage/updated"; tokenUsage: TokenUsageDto }
   | { type: "onboarding/updated"; onboarding: Partial<OnboardingStateDto> }
   | { type: "agentSources/loading" }
-  | { type: "agentSources/loaded"; sources: AgentSourceView[] }
-  | { type: "agentSources/refreshed"; sources: AgentSourceView[] }
+  | { type: "agentSources/refreshRequested" }
+  | { type: "agentSources/loaded"; sources: AgentSourceView[]; request: { generation: number; revision: number } }
+  | { type: "agentSources/backgroundScanStatus"; status: AgentSourceScanStatusResponse; generation: number; requestGeneration: number }
+  | { type: "agentSources/manualAdded"; source: AgentSourceView; generation: number }
   | { type: "agentSources/error"; message: string }
   | { type: "agentSources/scanAvailability"; unavailable: AgentSourceScanUnavailable | null }
   | { type: "agentSources/restartStarted"; baseGeneration: number | null }
@@ -220,13 +223,20 @@ export const appActions = {
     return { type: "agentSources/loading" };
   },
 
-  /** Handles agent sources loaded. */
-  agentSourcesLoaded(sources: AgentSourceView[]): AppAction {
-    return { type: "agentSources/loaded", sources };
+  agentSourcesRefreshRequested(): AppAction {
+    return { type: "agentSources/refreshRequested" };
   },
 
-  agentSourcesRefreshed(sources: AgentSourceView[]): AppAction {
-    return { type: "agentSources/refreshed", sources };
+  agentSourcesLoaded(sources: AgentSourceView[], request: { generation: number; revision: number }): AppAction {
+    return { type: "agentSources/loaded", sources, request };
+  },
+
+  backgroundScanStatus(status: AgentSourceScanStatusResponse, generation: number, requestGeneration: number): AppAction {
+    return { type: "agentSources/backgroundScanStatus", status, generation, requestGeneration };
+  },
+
+  agentSourceManualAdded(source: AgentSourceView, generation: number): AppAction {
+    return { type: "agentSources/manualAdded", source, generation };
   },
 
   agentSourceScanAvailability(unavailable: AgentSourceScanUnavailable | null): AppAction {
@@ -539,6 +549,11 @@ export const agentActions = {
   composerMentionsUpdated(scopeKey: string, mentions: ComposerMention[]): AppAction {
     return { type: "agent/composerMentionsUpdated", scopeKey, mentions };
   },
+
+  /** Sets or cancels the assist target for this turn; null means asking nobody and falling back to Memmy itself. */
+  assistTargetUpdated(scopeKey: string, target: AssistTarget | null): AppAction {
+    return { type: "agent/assistTargetUpdated", scopeKey, target };
+  },
   composerPendingAttachmentsUpdated(scopeKey: string, attachments: PendingAttachment[]): AppAction {
     return { type: "agent/composerPendingAttachmentsUpdated", scopeKey, attachments };
   },
@@ -647,6 +662,11 @@ export const toolsActions = {
   },
 
   /** App actions module. */
+  async refreshChannelConnections(channelsClient: ChannelsClient, dispatch: (action: ToolsAction) => void): Promise<void> {
+    const connections = await listChannelConnections(channelsClient);
+    dispatch({ type: "tools/connectionsUpdated", surface: "channel", connections });
+  },
+
   async refreshConnections(client: IntegrationsClient, channelsClient: ChannelsClient, dispatch: (action: ToolsAction) => void): Promise<void> {
     try {
       const connections = await loadToolConnectionRecords(client, channelsClient);
@@ -684,49 +704,6 @@ async function listIntegrationConnections(client: IntegrationsClient): Promise<I
     }
 
     throw error;
-  }
-}
-
-/** Handles list channel connections. */
-async function listChannelConnections(client: ChannelsClient): Promise<IntegrationConnection[]> {
-  try {
-    const response = await client.listConnections();
-    return response.connections.flatMap((connection) => {
-      const status = mapChannelStatus(connection.status);
-
-      return status
-        ? [
-            {
-              id: connection.id,
-              toolkit: connection.provider,
-              status,
-              surface: "channel",
-              lastError: connection.lastError ?? null
-            }
-          ]
-        : [];
-    });
-  } catch (error) {
-    console.warn("[tools] channel connection state unavailable:", error);
-    return [];
-  }
-}
-
-/** Maps map channel status. */
-function mapChannelStatus(status: string): string | null {
-  switch (status) {
-    case "connected":
-      return "connected";
-    case "pendingQr":
-    case "starting":
-    case "restarting":
-      return "pending";
-    case "expired":
-      return "expired";
-    case "error":
-      return "error";
-    default:
-      return null;
   }
 }
 

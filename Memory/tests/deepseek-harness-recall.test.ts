@@ -12,12 +12,12 @@ type SessionEventListener = (session: unknown, event: unknown) => Promise<void>;
 
 describe("DeepSeek Harness automatic recall", () => {
   it.each([
-    "deadline", "configured deadline", "host cancellation", "healthy response", "completed start at cancellation"
+    "deadline", "configured deadline", "clamped deadline", "host cancellation", "healthy response", "completed start at cancellation"
   ] as const)("handles %s during recall", async (scenario) => {
     const directory = mkdtempSync(join(tmpdir(), "memmy-dsh-recall-"));
     const host = new AbortController();
     const completeSourceTurn = vi.fn();
-    const timeoutMs = scenario === "configured deadline" ? 5_000 : 3_000;
+    const timeoutMs = scenario === "configured deadline" ? 5_000 : scenario === "clamped deadline" ? 45_000 : 3_000;
     const startDeadline = vi.fn(createRuntimeDeadline);
     vi.useFakeTimers({ toFake: ["setTimeout", "clearTimeout"] });
     const signals: Array<AbortSignal | undefined> = [];
@@ -74,7 +74,10 @@ describe("DeepSeek Harness automatic recall", () => {
           listeners.set(event, listener);
         },
         effect: (effect: () => () => Promise<unknown>) => { drainCaptures = effect(); }
-      }, scenario === "configured deadline" ? { autoRecallTimeoutMs: timeoutMs } : {});
+      }, {
+        autoRecallTimeoutMs: scenario === "clamped deadline" ? 60_000
+          : scenario === "configured deadline" ? timeoutMs : undefined,
+      });
 
       const messages = [{ source: { kind: "user" }, content: "Fixture query" }];
       const decision = { kind: "enter", messages };
@@ -117,8 +120,10 @@ describe("DeepSeek Harness automatic recall", () => {
       expect(signals.every((signal) => signal === signals[0])).toBe(true);
 
       expect(signals[0]?.aborted).toBe(scenario !== "healthy response");
-      const timedOut = scenario === "deadline" || scenario === "configured deadline";
-      expect(warn).toHaveBeenCalledTimes(timedOut ? 1 : 0);
+      const timedOut = scenario === "deadline" || scenario === "configured deadline" || scenario === "clamped deadline";
+      if (timedOut) expect(warn).toHaveBeenCalledWith("memmy-memory: automatic recall timed out");
+      if (scenario === "clamped deadline") expect(warn).toHaveBeenCalledWith(expect.stringContaining("45000ms"));
+      expect(warn).toHaveBeenCalledTimes(scenario === "clamped deadline" ? 2 : timedOut ? 1 : 0);
       expect(vi.getTimerCount()).toBe(0);
     } finally {
       releaseRecall();

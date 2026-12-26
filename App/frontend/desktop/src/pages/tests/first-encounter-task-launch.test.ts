@@ -47,6 +47,7 @@ describe("first encounter task launch", () => {
 
     writePendingFirstEncounterTaskLaunch(storage, "Organize my latest project", {
       assistantContent: "  Hi Xiaoyan,\n\nFirst report body.  ",
+      billingTurnId: "a".repeat(64),
       chatId: "chat-seeded",
       sessionKey: "websocket:chat-seeded",
       now: 456
@@ -55,6 +56,7 @@ describe("first encounter task launch", () => {
     expect(consumePendingFirstEncounterTaskLaunch(storage)).toEqual({
       prompt: "Organize my latest project",
       assistantContent: "Hi Xiaoyan,\n\nFirst report body.",
+      billingTurnId: "a".repeat(64),
       chatId: "chat-seeded",
       sessionKey: "websocket:chat-seeded",
       createdAt: 456

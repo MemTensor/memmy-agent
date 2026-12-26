@@ -1,6 +1,7 @@
 /** Adapter module. */
 import { access } from "node:fs/promises";
 import { resolveCodexSessionsDirectory } from "../../agent-paths.js";
+import { readSessionFile } from "../session-file-io.js";
 import { streamConversationWindow, remainingMessageCapacity } from "../conversation-window.js";
 import { redactSecrets } from "../secret-redactor.js";
 import type { ConversationMessage, ScanOptions, SourceAdapter, SourceDescriptor } from "../types.js";
@@ -70,18 +71,18 @@ export function createCodexSourceAdapter(deps: CreateCodexSourceAdapterDeps = {}
           message: session.sessionFilePath
         });
 
-        for await (const rawMessage of streamConversationWindow(
+        for await (const rawMessage of readSessionFile(session.sessionFilePath, streamConversationWindow(
           readCodexRollout(session.sessionFilePath, options.signal),
           options.since,
           options.signal,
           remainingMessageCapacity(options.maxMessages, emittedMessages),
           options.fullHistory
-        )) {
+        ), sessionsRoot)) {
           throwIfAborted(options.signal);
           options.onProgress?.({ sourceId: descriptor.sourceId, phase: "redact", current: emittedMessages, total: emittedMessages + 1 });
           emittedMessages += 1;
           options.onProgress?.({ sourceId: descriptor.sourceId, phase: "emit", current: emittedMessages, total: emittedMessages });
-          yield toConversationMessage(descriptor.sourceId, rawMessage, session.workspacePath, session.gitRoot, titles.get(rawMessage.conversationId) ?? null);
+          yield toConversationMessage(descriptor.sourceId, rawMessage, session.workspacePath, session.gitRoot, session.externalImport, titles.get(rawMessage.conversationId) ?? null);
         }
       }
 
@@ -95,8 +96,12 @@ function toConversationMessage(
   rawMessage: RawCodexMessage,
   workspacePath: string | null,
   gitRoot: string | null,
-  sessionTitle: string | null
+  externalImport?: { sourcePath: string; contentHash?: string; importedThreadId: string },
+  sessionTitle: string | null = null
 ): ConversationMessage {
+  const sourceTurn = isRecord(rawMessage.rawMeta.sourceTurn) && externalImport
+    ? { ...rawMessage.rawMeta.sourceTurn, externalImport }
+    : rawMessage.rawMeta.sourceTurn;
   return {
     messageId: rawMessage.messageId,
     sourceId,
@@ -108,7 +113,11 @@ function toConversationMessage(
     gitRoot,
     ordinal: rawMessage.ordinal,
     ...(sessionTitle ? { sessionTitle } : {}),
-    rawMeta: rawMessage.rawMeta
+    rawMeta: {
+      ...rawMessage.rawMeta,
+      ...(externalImport ? { externalImport } : {}),
+      ...(sourceTurn ? { sourceTurn } : {})
+    }
   };
 }
 
@@ -124,4 +133,8 @@ function limitReached(count: number, maxMessages: number | undefined): boolean {
 
 function isNodeError(error: unknown): error is NodeJS.ErrnoException {
   return error instanceof Error && "code" in error;
+}
+
+function isRecord(value: unknown): value is Record<string, unknown> {
+  return typeof value === "object" && value !== null && !Array.isArray(value);
 }

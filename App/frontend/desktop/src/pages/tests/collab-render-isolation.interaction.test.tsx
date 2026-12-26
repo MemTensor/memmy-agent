@@ -148,22 +148,17 @@ describe("collab board render isolation", () => {
     expect(frameRenders.count).toBe(mounted);
   });
 
-  it("still re-renders the board when the filter changes", async () => {
+  it("still re-renders the board when a section is collapsed", async () => {
     await renderBoard();
     const mounted = frameRenders.count;
-    const trigger = container.querySelector<HTMLElement>("[aria-label='按成员筛选']");
-    expect(trigger).toBeTruthy();
+    const toggle = container.querySelector<HTMLElement>("[data-collab-member-toggle]");
+    expect(toggle).toBeTruthy();
 
-    // 成员筛选现在是一个下拉：先点开，再选「我的任务」。
-    await act(async () => trigger!.click());
-    const option = Array.from(container.querySelectorAll<HTMLElement>("[role='option']"))
-      .find((element) => element.textContent?.trim() === "我的任务");
-    expect(option).toBeTruthy();
-    await act(async () => option!.click());
+    await act(async () => toggle!.click());
     await flush();
 
     // 交互本身照旧重渲染：被挡住的只有无关状态变化。
     expect(frameRenders.count).toBeGreaterThan(mounted);
-    expect(mocks.listSessions).toHaveBeenLastCalledWith(CLOUD_PROJECT.id, expect.objectContaining({ member: "me" }));
+    expect(toggle!.getAttribute("aria-expanded")).toBe("false");
   });
 });

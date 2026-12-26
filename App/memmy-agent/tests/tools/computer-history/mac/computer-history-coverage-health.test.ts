@@ -27,7 +27,11 @@ vi.mock("node:child_process", async (original) => ({
 vi.mock("../../../../src/tools/computer-history/memory-adapter.js", () => ({
   HistoryMemoryAdapter: class {
     status() { return { lastSyncedAt: null, error: null }; }
+    isSkipped() { return false; }
     memoryIdFor() { return undefined; }
+    newSourceId(id: string) { return id; }
+    evidenceRevision(_id: string, revision: string) { return revision; }
+    recordClear() {}
     schedule() {}
     remove() {}
     async close() {}
@@ -44,19 +48,19 @@ interface Internals {
   observationState: "running" | "stopped";
   writeLiveSummary(segment: FixtureSegment): void;
   writeSegmentSummary(segment: FixtureSegment, destination?: string, closed?: boolean): string | null;
+  rotateSegment(): void;
+  recorderTransition: Promise<void> | null;
   canExpireRaw(directory: string): boolean;
   retentionCheckpointPath(id: string): string | null;
-  summaryJobs: Map<string, { promise: Promise<boolean> }>;
 }
 let root: string;
 let service: ComputerHistoryDemoService;
 const internal = () => service as unknown as Internals;
-const runtime = (chat: (...args: unknown[]) => Promise<{ content: string }>) =>
-  (() => ({ model: "synthetic", provider: { chatWithRetry: chat } })) as unknown as Parameters<ComputerHistoryDemoService["setLlmRuntime"]>[0];
-const narrative = (marker: string) => ({ content: JSON.stringify({ title: marker, description: marker, body: `## Memory summary\n\n${marker}` }) });
 const checkpointPath = (segment: FixtureSegment) => `${segment.historyFile}.evidence.json`;
 
 beforeEach(() => {
+  vi.spyOn(process, "platform", "get").mockReturnValue("darwin");
+  vi.spyOn(os, "release").mockReturnValue("23.0.0");
   vi.useFakeTimers();
   vi.setSystemTime(new Date("2026-10-09T10:01:00Z"));
   transport.children.length = 0;
@@ -97,7 +101,6 @@ function append(segment: FixtureSegment, marker: string, padding = "") {
     application: { name: `Synthetic ${marker}`, bundleId: "com.example.synthetic" }, details: {},
     ax: { mode: "fullTree", text: `AXStaticText||${marker} ${padding}|||` } }) + "\n");
 }
-async function settle() { await Promise.all([...internal().summaryJobs.values()].map((job) => job.promise)); }
 function health(code: string, count?: number, timestamp = new Date().toISOString()) {
   transport.children.at(-1)!.stdout.write(`[recorder-health] ${JSON.stringify({ timestamp, code, ...(count === undefined ? {} : { count }) })}\n`);
 }
@@ -129,48 +132,19 @@ describe("live raw visibility and summary refresh", () => {
     expect(service.searchHistories("Synthetic")).toEqual([]);
   });
 
-  it("keeps the standing body while searching newer same-id raw and swaps on success", async () => {
-    const segment = active(); append(segment, "FIRST", "readable fixture ".repeat(400));
-    let finish!: (value: { content: string }) => void;
-    const chat = vi.fn(async () => narrative("FIRST_ACCOUNT"));
-    chat.mockImplementationOnce(async () => narrative("FIRST_ACCOUNT"));
-    chat.mockImplementationOnce(() => new Promise((resolve) => { finish = resolve; }));
-    service.setLlmRuntime(runtime(chat)); await settle();
-    const standing = fs.readFileSync(segment.historyFile, "utf8");
-    append(segment, "LAST_ACTION");
-    expect(service.snapshot().histories[0]).toMatchObject({ title: "FIRST_ACCOUNT", summaryStatus: "pending" });
-    const matches = service.searchHistories("LAST_ACTION");
-    expect(matches).toHaveLength(1);
-    expect(matches[0].history.markdown).toContain("LAST_ACTION");
-    expect(matches[0].history.summaryStatus).toBe("pending");
-    expect(fs.readFileSync(segment.historyFile, "utf8")).toBe(standing);
-    finish(narrative("LAST_ACTION_ACCOUNT")); await settle();
-    expect(service.snapshot().histories[0]).toMatchObject({ title: "LAST_ACTION_ACCOUNT", summaryStatus: "ready" });
-    expect(fs.existsSync(`${segment.historyFile}.staging`)).toBe(false);
-    internal().writeLiveSummary(segment); await settle();
-    expect(chat).toHaveBeenCalledTimes(2);
-  });
-
-  it("retrieves newly appended raw while an older model request is still in flight", async () => {
-    const segment = active(); append(segment, "EARLY", "evidence ".repeat(600));
-    let finish!: (value: { content: string }) => void;
-    service.setLlmRuntime(runtime(() => new Promise((resolve) => { finish = resolve; })));
-    append(segment, "WHILE_MODEL_BUSY");
-    expect(service.searchHistories("WHILE_MODEL_BUSY")[0].history.markdown).toContain("WHILE_MODEL_BUSY");
-    finish(narrative("EARLY_ACCOUNT")); await settle();
-    expect(service.snapshot().histories[0].summaryStatus).toBe("pending");
-  });
-
   it("reports a failed live write, preserves ready prose, and still locates raw", async () => {
     const segment = active(); append(segment, "EARLY", "evidence ".repeat(600));
-    service.setLlmRuntime(runtime(async () => narrative("READY_BODY"))); await settle();
+    internal().writeLiveSummary(segment);
+    fs.writeFileSync(segment.historyFile, fs.readFileSync(segment.historyFile, "utf8")
+      .replace("summary_state: pending", "summary_state: ready") + "\nEarlier readable account.\n");
     const standing = fs.readFileSync(segment.historyFile, "utf8");
     append(segment, "RAW_WRITE_FAILURE_MARKER");
     const original = fs.writeFileSync;
     const writes = vi.spyOn(fs, "writeFileSync").mockImplementation(((file, ...args) => {
-      if (String(file).startsWith(`${segment.historyFile}.staging.`)) throw Object.assign(new Error("synthetic disk full"), { code: "ENOSPC" });
+      if (String(file).startsWith(`${segment.historyFile}.`)) throw Object.assign(new Error("synthetic disk full"), { code: "ENOSPC" });
       return original(file, ...args);
     }) as typeof fs.writeFileSync);
+    internal().writeLiveSummary(segment);
     const matches = service.searchHistories("RAW_WRITE_FAILURE_MARKER");
     expect(matches[0].history.eventStreamPath).toBe(segment.eventsFile);
     expect(service.snapshot().observation.narrationError).toBe("synthetic disk full");
@@ -178,35 +152,12 @@ describe("live raw visibility and summary refresh", () => {
     writes.mockRestore();
   });
 
-  it("retries failed live narration without losing the previous readable body", async () => {
-    const segment = active(); append(segment, "EARLY", "evidence ".repeat(600));
-    const chat = vi.fn(async () => narrative("NEW_ACCOUNT"));
-    chat.mockImplementationOnce(async () => narrative("OLD_ACCOUNT"));
-    chat.mockImplementationOnce(async () => ({ content: "" }));
-    service.setLlmRuntime(runtime(chat)); await settle();
-    append(segment, "NEW_ACTION"); internal().writeLiveSummary(segment); await settle();
-    expect(service.snapshot().histories[0]).toMatchObject({ title: "OLD_ACCOUNT", summaryStatus: "pending" });
-    expect(service.snapshot().observation.narrationError).toMatch(/no content/u);
-    await vi.advanceTimersByTimeAsync(60_000); await settle();
-    expect(service.snapshot().histories[0]).toMatchObject({ title: "NEW_ACCOUNT", summaryStatus: "ready" });
-    expect(service.snapshot().observation.narrationError).toBeNull();
-  });
-
-  it("makes the missing model explicit for a prepared live summary", () => {
-    const segment = active(); append(segment, "OFFLINE", "evidence ".repeat(600));
-    service.searchHistories("OFFLINE");
-    expect(service.snapshot().observation.narrationError).toMatch(/no model runtime/u);
-    expect(service.snapshot().histories[0].summaryStatus).toBe("pending");
-  });
-
   it("preserves pending source visibility and newer same-id retrieval after stop", async () => {
     const segment = active(); append(segment, "EARLY", "evidence ".repeat(600));
-    const chat = vi.fn(async () => ({ content: "" }));
-    chat.mockImplementationOnce(async () => narrative("EARLIER_ACCOUNT"));
-    service.setLlmRuntime(runtime(chat)); await settle();
+    internal().writeLiveSummary(segment);
     append(segment, "CLOSED_LATE_ACTION");
-    await service.stopObservation(); await settle();
-    expect(service.snapshot().histories[0]).toMatchObject({ title: "EARLIER_ACCOUNT", summaryStatus: "pending" });
+    await service.stopObservation();
+    expect(service.snapshot().histories[0]).toMatchObject({ summaryStatus: "pending" });
     const matches = service.searchHistories("CLOSED_LATE_ACTION");
     expect(matches).toHaveLength(1);
     expect(matches[0].history).toMatchObject({ id: `${segment.id}-10min-summary`, summaryStatus: "pending" });
@@ -218,6 +169,39 @@ describe("live raw visibility and summary refresh", () => {
     expect(() => service.deleteHistory(`${segment.id}-10min-summary`)).toThrow(/stop recording/u);
     expect(service.pinSegment(`${segment.id}-10min-summary`, true).histories[0]).toMatchObject({ pinned: true, summaryStatus: "pending" });
     expect(fs.existsSync(segment.historyFile)).toBe(true);
+  });
+});
+
+describe("master switch cascades optional capture settings", () => {
+  function enableConsent() {
+    fs.writeFileSync(path.join(root, "wechat-consent.json"), JSON.stringify({ version: 1, enabled: true,
+      consentId: "synthetic-consent", consentedAt: new Date().toISOString(), updatedAt: new Date().toISOString() }));
+    fs.writeFileSync(path.join(root, "keys.json"), "synthetic key state");
+  }
+  it("revokes WeChat persistently, cancels setup, and disables browser capture across a stop/start", async () => {
+    active(); enableConsent();
+    fs.writeFileSync(path.join(root, "settings.json"), JSON.stringify({ observation: {
+      defaultApplicationBehavior: "observe", defaultURLBehavior: "observe", rules: [] } }));
+    expect(service.getBrowserCaptureIntent().enabled).toBe(true);
+    const connection = new SyntheticRecorder();
+    const kill = vi.spyOn(connection, "kill");
+    (service as unknown as { weChatConnectionChild: SyntheticRecorder | null }).weChatConnectionChild = connection;
+    const stopped = await service.stopObservation();
+    expect(stopped.observation.state).toBe("stopped");
+    expect(JSON.parse(fs.readFileSync(path.join(root, "wechat-consent.json"), "utf8")).enabled).toBe(false);
+    expect(fs.existsSync(path.join(root, "keys.json"))).toBe(false);
+    expect(kill).toHaveBeenCalled();
+    expect(service.getBrowserCaptureIntent().enabled).toBe(false);
+    service.startObservation();
+    expect(JSON.parse(fs.readFileSync(path.join(root, "wechat-consent.json"), "utf8")).enabled).toBe(false);
+    if (stopped.wechat) expect(service.snapshot().wechat).toMatchObject({ enabled: false, connection: "disabled" });
+  });
+  it.each(["pause", "shutdown"])("preserves optional consent on %s rather than treating it as switching off", async (action) => {
+    active(); enableConsent();
+    if (action === "pause") await service.pauseObservation();
+    else await service.shutdown();
+    expect(JSON.parse(fs.readFileSync(path.join(root, "wechat-consent.json"), "utf8")).enabled).toBe(true);
+    expect(service.getBrowserCaptureIntent().enabled).toBe(false);
   });
 });
 
@@ -241,6 +225,7 @@ describe("durable semantic evidence before raw retention", () => {
     service.snapshot();
     expect(JSON.parse(fs.readFileSync(checkpointPath(segment), "utf8")).evidence).toContain("FULL_RAW_VERSION");
     expect(fs.readFileSync(segment.historyFile, "utf8")).toContain("Earlier account.");
+    expect(fs.readFileSync(segment.historyFile + ".staging", "utf8")).toContain("FULL_RAW_VERSION");
   });
 
   it.each(["{\"recordType\":", "{}\n", JSON.stringify({ recordType: "human_event", eventType: "future_unknown", timestamp: "2026-10-09T10:02:00Z", details: { text: "UNSUPPORTED_CONTENT" } }) + "\n",
@@ -251,7 +236,50 @@ describe("durable semantic evidence before raw retention", () => {
     expired(); service.snapshot();
     expect(fs.existsSync(segment.eventsFile)).toBe(true);
     expect(fs.readFileSync(checkpointPath(segment), "utf8")).toBe(standing);
-    expect(service.snapshot().observation.narrationError).toMatch(/retention is deferred/u);
+    expect(service.snapshot().observation.retentionDeferred).toBe(true);
+    expect(service.snapshot().observation.narrationError).toBeNull();
+  });
+
+  it("migrates a self-consistent legacy archive before expiring raw and preserves quota errors", () => {
+    const segment = fixture(); append(segment, "MIGRATE_COMPLETE_EVIDENCE"); service.snapshot();
+    const file = checkpointPath(segment);
+    const legacy = JSON.parse(fs.readFileSync(file, "utf8"));
+    delete legacy.projectionVersion;
+    legacy.evidence = "Old extraction format";
+    legacy.evidenceSha256 = crypto.createHash("sha256").update(legacy.evidence).digest("hex");
+    fs.writeFileSync(file, JSON.stringify(legacy));
+    const state = service as unknown as { setNarrationError(reason: string, category: "quota_exhausted"): void };
+    state.setNarrationError("Insufficient balance", "quota_exhausted");
+    expect(internal().canExpireRaw(segment.directory)).toBe(false);
+    expired();
+    const snapshot = service.snapshot();
+    const migrated = JSON.parse(fs.readFileSync(file, "utf8"));
+    expect(migrated.projectionVersion).toBeGreaterThan(0);
+    expect(migrated.evidence).toContain("MIGRATE_COMPLETE_EVIDENCE");
+    expect(fs.existsSync(segment.eventsFile)).toBe(false);
+    expect(snapshot.observation).toMatchObject({ retentionDeferred: false,
+      narrationError: "Insufficient balance", narrationErrorCategory: "quota_exhausted" });
+  });
+
+  it("keeps a legacy archive and raw on failed migration, then retries successfully", () => {
+    const segment = fixture(); append(segment, "LEGACY_RETRY"); service.snapshot();
+    const file = checkpointPath(segment);
+    const legacy = JSON.parse(fs.readFileSync(file, "utf8"));
+    delete legacy.projectionVersion;
+    fs.writeFileSync(file, JSON.stringify(legacy));
+    const saved = fs.readFileSync(file, "utf8");
+    const original = fs.writeFileSync;
+    const writes = vi.spyOn(fs, "writeFileSync").mockImplementation(((target, ...args) => {
+      if (String(target).startsWith(`${file}.`)) throw new Error("synthetic archive failure");
+      return original(target, ...args);
+    }) as typeof fs.writeFileSync);
+    expired();
+    expect(service.snapshot().observation).toMatchObject({ retentionDeferred: true, narrationError: null });
+    expect(fs.existsSync(segment.eventsFile)).toBe(true);
+    expect(fs.readFileSync(file, "utf8")).toBe(saved);
+    writes.mockRestore();
+    expect(service.snapshot().observation.retentionDeferred).toBe(false);
+    expect(fs.existsSync(segment.eventsFile)).toBe(false);
   });
 
   it("rejects a same-byte-length replacement using the raw SHA256", () => {
@@ -338,6 +366,56 @@ describe("capture health protocol", () => {
     expect(status()).toMatchObject({ status: "healthy", lastEventAt: null, lastHeartbeatAt: new Date().toISOString() });
     for (let i = 0; i < 8; i++) { await vi.advanceTimersByTimeAsync(10_000); health("heartbeat"); }
     expect(status()).toMatchObject({ status: "healthy", lastEventAt: null, issues: [] });
+  });
+
+  it("retains reported faults and totals after recovery without extending them to unreported times", async () => {
+    active(); health("observer_ready");
+    await vi.advanceTimersByTimeAsync(1000);
+    const fault = Date.now();
+    health("ax_snapshot_failed", 4);
+    await vi.advanceTimersByTimeAsync(1000);
+    const during = Date.now();
+    await vi.advanceTimersByTimeAsync(1000);
+    health("ax_snapshot_ready");
+    health("ax_snapshot_failed", 2, new Date(during - 500).toISOString());
+    health("ax_snapshot_failed", -1);
+    health("unknown", 30);
+    const gaps = (service as unknown as { captureCoverageGaps: { within(a: number, b: number): string[] } }).captureCoverageGaps;
+    expect(status()).toMatchObject({ status: "healthy", issues: [], diagnosticTotals: [{ code: "ax_snapshot_failed", count: 6 }] });
+    expect(gaps.within(fault, fault)).toEqual(["ax_snapshot_failed"]);
+    expect(gaps.within(during, during)).toEqual([]);
+    expect(gaps.within(Date.now() + 1, Date.now() + 10)).toEqual([]);
+    await service.stopObservation();
+    expect(status().diagnosticTotals).toEqual([{ code: "ax_snapshot_failed", count: 6 }]);
+    service.startObservation();
+    expect(status().diagnosticTotals).toEqual([]);
+    expect(gaps.within(fault, fault)).toEqual(["ax_snapshot_failed"]);
+    expect(gaps.within(during, during)).toEqual([]);
+  });
+
+  it("keeps session totals separate from current issues across pause, resume and stop", async () => {
+    const code = "ax_snapshot_failed";
+    active(); health("observer_ready"); health(code, 4);
+    await vi.advanceTimersByTimeAsync(1000);
+    health("ax_snapshot_ready");
+    await service.pauseObservation();
+    expect(status()).toMatchObject({ status: "inactive", issues: [], diagnosticTotals: [{ code, count: 4 }] });
+    service.resumeObservation(); health("observer_ready");
+    expect(status()).toMatchObject({ status: "healthy", issues: [], diagnosticTotals: [{ code, count: 4 }] });
+    health(code, 2);
+    expect(status()).toMatchObject({ status: "degraded", issues: [{ code, count: 2 }], diagnosticTotals: [{ code, count: 6 }] });
+    await service.stopObservation();
+    expect(status()).toMatchObject({ status: "inactive", issues: [], diagnosticTotals: [{ code, count: 6 }] });
+    service.startObservation();
+    expect(status().diagnosticTotals).toEqual([]);
+  });
+
+  it.each(["paused", "stopped"])("clears diagnostic totals when today's history is cleared while %s", async (state) => {
+    active(); health("ax_snapshot_failed", 4);
+    if (state === "paused") await service.pauseObservation();
+    else await service.stopObservation();
+    await service.clearHistories("today");
+    expect(status().diagnosticTotals).toEqual([]);
   });
 
   it("reports missing macOS heartbeat and recovers without requiring user events", async () => {
@@ -476,6 +554,25 @@ describe("capture health protocol", () => {
       expect(status()).toMatchObject({ status: "degraded", issues: [{ code: "ax_snapshot_budget_exceeded", count: 3 }] });
       health("heartbeat"); expect(status()).toMatchObject({ status: "healthy", issues: [] });
     });
+  });
+
+  it("publishes the first activity written before continuous rotation is acknowledged", async () => {
+    active();
+    const child = transport.children[0];
+    child.stdout.write('[recorder-capabilities] {"continuousOutput":true}\n');
+    vi.setSystemTime(new Date("2026-10-09T10:10:01Z"));
+    internal().rotateSegment();
+    const command = JSON.parse(child.stdin.read().toString());
+    fs.writeFileSync(command.eventsFile, JSON.stringify({ recordType: "human_event", eventType: "mouse_click",
+      application: { name: "Notes", bundleId: "com.apple.Notes" } }) + "\n");
+    await Promise.resolve(); // Let any preparation scheduled before the acknowledgement finish.
+    child.stdout.write("[recorder-rotation] " + JSON.stringify({ id: command.id, complete: true }) + "\n");
+    await internal().recorderTransition;
+    const current = internal().segment!;
+    expect(current.eventsFile).toBe(command.eventsFile);
+    expect(fs.existsSync(current.historyFile)).toBe(true);
+    expect((await service.timelineSnapshot()).histories.find(row => row.id === current.id + "-10min-summary"))
+      .toMatchObject({ filePath: current.historyFile, summaryStatus: "pending" });
   });
 
   it("preserves Windows heartbeat support across rotation and resets it for a separate legacy run", async () => {

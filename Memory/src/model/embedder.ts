@@ -6,6 +6,7 @@ import { createRequire } from "node:module";
 import type { EmbeddingConfig } from "../config/index.js";
 import { createMemoryLogger, memoryErrorFields } from "../logging/logger.js";
 import { stableHash } from "../utils/id.js";
+import { interactiveModelSignal } from "./request-scope.js";
 import { bearer, postJsonWithRetry, trimTrailingSlash } from "./http.js";
 import {
   aggregateOpenAiEmbeddingVectors,
@@ -188,7 +189,9 @@ class HttpEmbedder implements Embedder {
       const extractor = await ensureLocalExtractor(model);
       const vectors: number[][] = [];
       for (const text of texts) {
+        interactiveModelSignal()?.throwIfAborted();
         const result = await extractor(text, { pooling: "mean", normalize: false });
+        interactiveModelSignal()?.throwIfAborted();
         if (!result.data) {
           throw new Error("local embedding extractor returned no data");
         }
@@ -271,6 +274,7 @@ class HttpEmbedder implements Embedder {
       },
       timeoutMs: this.config.timeoutMs,
       maxRetries: this.config.maxRetries,
+      ...(this.config.sourceProvider === "memmy_account" ? { businessEnvelope: "memmy_account" as const } : {}),
       body: {
         model: this.config.model,
         input: inputs,

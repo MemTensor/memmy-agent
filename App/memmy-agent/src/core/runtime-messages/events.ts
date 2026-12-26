@@ -1,3 +1,5 @@
+import type { BillingTurn } from "../../providers/billing-turn.js";
+
 export const OUTBOUND_META_AGENT_UI = "agentUi";
 export const INBOUND_META_RUNTIME_CONTROL = "runtimeControl";
 export const RUNTIME_CONTROL_ACK = "ack";
@@ -53,6 +55,7 @@ export class InboundMessage {
   turnAdmission: TurnAdmissionMode;
   expectedTurnId: string | null;
   turnSource: TurnSource | null;
+  readonly subagentBillingTurn?: BillingTurn;
   private explicitSessionKey!: string | null;
 
   constructor(init: {
@@ -71,6 +74,7 @@ export class InboundMessage {
     internal?: InboundMessageInternal | null;
     turnAdmission?: TurnAdmissionMode;
     expectedTurnId?: string | null;
+    subagentBillingTurn?: BillingTurn;
     turnSource?: TurnSource | null;
   }) {
     this.channel = init.channel;
@@ -86,6 +90,7 @@ export class InboundMessage {
     this.timestamp = normalizeTimestamp(init.timestamp);
     this.internal = init.internal ?? null;
     this.turnAdmission = init.turnAdmission ?? "queue";
+    this.subagentBillingTurn = init.subagentBillingTurn;
     this.expectedTurnId = init.expectedTurnId ?? null;
     this.turnSource = init.turnSource ? { ...init.turnSource } : null;
     Object.defineProperty(this, "explicitSessionKey", {

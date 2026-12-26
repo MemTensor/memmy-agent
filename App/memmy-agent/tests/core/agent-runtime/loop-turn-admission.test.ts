@@ -3,6 +3,7 @@ import os from "node:os";
 import path from "node:path";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { AgentLoop, UNIFIED_SESSION_KEY } from "../../../src/core/agent-runtime/loop.js";
+import { AgentRunResult } from "../../../src/core/agent-runtime/runner.js";
 import { Config } from "../../../src/config/schema.js";
 import { InboundMessage, MessageBus } from "../../../src/core/runtime-messages/index.js";
 import { SessionManager } from "../../../src/core/session/manager.js";
@@ -98,6 +99,61 @@ afterEach(() => {
 });
 
 describe("AgentLoop Turn admission", () => {
+  it.each([false, true])("delivers a child result into its waiting parent without waiting for the parent to finish (failed=%s)", async (failed) => {
+    const loop = makeLoop();
+    const sessionKey = "websocket:child-report";
+    loop.subagentPendingWaitMs = 1_500;
+    let releaseChild!: () => void;
+    const childGate = new Promise<void>(resolve => { releaseChild = resolve; });
+    loop.subagents.runner.run = vi.fn(async () => {
+      await childGate;
+      if (failed) throw new Error("Connection error.");
+      return new AgentRunResult({ finalContent: "child done", stopReason: "completed" });
+    });
+    const started: string[] = [];
+    let injections: Record<string, any>[] = [];
+    let waiting = false;
+    loop.processMessageInternal = vi.fn(async (message: InboundMessage, _key, options: any) => {
+      started.push(message.content);
+      if (message.content === "parent") {
+        options.slot.acceptingSteer = true;
+        await loop.subagents.spawn({ task: "child", originChannel: "websocket",
+          originChatId: "child-report", sessionKey, parentTurnId: options.turnId });
+        waiting = true;
+        injections = await (loop as any).drainPendingQueue(options.pendingQueue, 3, sessionKey);
+        expect(injections[0]?.internal_context).toBe("runtime_notification");
+        expect(loop.subagents.pendingResults(sessionKey)).toHaveLength(1);
+        // Simulate the successful parent request after the report was injected.
+        loop.subagents.acknowledgeResults(sessionKey, injections);
+      }
+      options.slot.stopReason = "completed";
+      return null;
+    }) as any;
+    const running = loop.run();
+    try {
+      await loop.bus.publishInbound(new InboundMessage({
+        channel: "websocket", chatId: "child-report", content: "parent",
+      }));
+      await waitUntil(() => waiting);
+      await loop.bus.publishInbound(new InboundMessage({
+        channel: "websocket", chatId: "child-report", content: "next user turn",
+      }));
+      await waitUntil(() => loop.turnSlots.get(sessionKey)?.length === 2);
+      releaseChild();
+      await waitUntil(() => injections.length === 1, 800);
+      expect(injections[0].content).toContain(failed ? "Connection error." : "child done");
+      await waitUntil(() => !loop.isSessionBusy(sessionKey));
+      expect(started).toEqual(["parent", "next user turn"]);
+      expect(loop.subagents.pendingResults(sessionKey)).toHaveLength(0);
+    } finally {
+      releaseChild();
+      await Promise.allSettled(loop.subagents.runningTasks.values());
+      await new Promise(resolve => setTimeout(resolve, injections.length ? 0 : 1_600));
+      loop.stop();
+      await running;
+    }
+  });
+
   it("creates one FIFO Turn Slot for every default message, including the same route", async () => {
     const loop = makeLoop();
     const started: string[] = [];

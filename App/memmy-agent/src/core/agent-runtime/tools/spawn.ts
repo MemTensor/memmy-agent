@@ -11,7 +11,7 @@ export class SpawnTool extends Tool {
   originMessageId: string | null = null;
   workspace: string | null = null;
   readonlySkillRoots: readonly string[];
-  private readonly requestContext = new RequestContextStore();
+  protected readonly requestContext = new RequestContextStore();
 
   constructor(options: { manager?: any; readonlySkillRoots?: readonly string[] } | any = {}) {
     super();
@@ -39,18 +39,19 @@ export class SpawnTool extends Tool {
   }
 
   get description(): string {
-    return "Spawn an independent subagent task. For parallel work in different native application windows, assign one task per window. Each task has its own Computer Use state and Stop control; stopping or failing one task leaves sibling tasks running.";
+    return "Spawn an independent subagent task. For parallel work in different native application windows, assign one task per window. Current-turn attachments are inherited. Use list_subagents to inspect saved tasks and resume_task_id to explicitly continue an interrupted task. Each task has its own Computer Use state and Stop control; stopping or failing one task leaves sibling tasks running.";
   }
 
-  get parameters() {
+  get parameters(): Tool["parameters"] {
     return {
       type: "object",
       properties: {
         task: { type: "string" },
         label: { type: "string" },
+        resume_task_id: { type: "string", description: "Continue this interrupted child from its saved conversation; task is optional when continuing." },
         temperature: { type: "number", minimum: 0, maximum: 2 },
       },
-      required: ["task"],
+      required: [],
     };
   }
 
@@ -63,8 +64,7 @@ export class SpawnTool extends Tool {
     this.workspace = ctx.workspace ?? null;
   }
 
-  async execute(params: { task?: string; label?: string; temperature?: number } = {}, context?: ToolExecutionContext): Promise<string> {
-    if (!params.task) return "Error: missing task";
+  async execute(params: { task?: string; label?: string; temperature?: number; resume_task_id?: string } = {}, context?: ToolExecutionContext): Promise<string> {
     if (!this.manager || typeof this.manager.spawn !== "function") {
       return "Error: subagent manager is unavailable; cannot spawn subagent.";
     }
@@ -76,7 +76,12 @@ export class SpawnTool extends Tool {
       : this.sessionKey;
     const originMessageId = requestContext?.messageId ?? this.originMessageId;
     const workspace = requestContext?.workspace ?? this.workspace;
-    const running = this.manager.getRunningCount?.() ?? 0;
+    const previous = params.resume_task_id
+      ? this.manager.listTasks?.(sessionKey)?.find((record: any) => record.taskId === params.resume_task_id)
+      : null;
+    if (params.resume_task_id && previous?.state !== "interrupted") return "Error: interrupted subagent not found in this parent session.";
+    if (!params.task && !previous) return "Error: missing task";
+    const running = this.manager.getRunningCountBySession?.(sessionKey) ?? this.manager.getRunningCount?.() ?? 0;
     const limit = this.manager.maxConcurrentSubagents ?? this.manager.maxConcurrent;
     if (limit != null && running >= limit) {
       return (
@@ -86,18 +91,31 @@ export class SpawnTool extends Tool {
     }
     return String(
       await this.manager.spawn({
-        task: params.task,
-        label: params.label,
+        task: params.task ?? previous?.task,
+        resumeTaskId: params.resume_task_id,
+        parentTurnId: requestContext?.metadata?.turnId ?? requestContext?.metadata?.turn_id ?? null,
+        label: params.label ?? previous?.label,
         originChannel,
         originChatId,
         sessionKey,
         originMessageId,
         temperature: params.temperature,
-        workspace,
+        workspace: previous?.workspace ?? workspace,
+        media: previous?.media ?? requestContext?.metadata?.turnAttachments ?? [],
         readonlySkillRoots: this.readonlySkillRoots,
         computerUseAuthorization: delegateSubagentComputerUse(requestContext),
         outputLocation: context?.outputLocation,
       }),
     );
+  }
+}
+
+export class ListSubagentsTool extends SpawnTool {
+  static override create(ctx: any): Tool { return new ListSubagentsTool({ manager: ctx?.subagentManager }); }
+  override get name(): string { return "list_subagents"; }
+  override get description(): string { return "List this parent session's saved subagent tasks and statuses. Interrupted tasks can be explicitly continued with spawn(resume_task_id)."; }
+  override get parameters() { return { type: "object", properties: {}, required: [] }; }
+  override async execute(): Promise<string> {
+    return JSON.stringify(this.manager?.listTasks?.(this.requestContext.get()?.sessionKey ?? this.sessionKey) ?? []);
   }
 }

@@ -14,7 +14,10 @@ import {
   createOpencodeDatabaseSource,
   type SourceTurn
 } from "@memmy/agent-source-core";
-export { readClaudeCodeSourceTurn, readCodexSourceTurn } from "@memmy/agent-source-core";
+export {
+  antigravityConversationId, antigravityUserText, findAntigravityTranscript, readAntigravityHookTurn,
+  readClaudeCodeSourceTurn, readCodexSourceTurn
+} from "@memmy/agent-source-core";
 import { createHash, randomUUID } from "node:crypto";
 import {
   resolveCursorDataPaths,
@@ -45,6 +48,7 @@ import {
 const DEFAULT_ENDPOINT = "http://127.0.0.1:18960";
 
 export interface RuntimeConfig {
+  configUrl?: string;
   endpoint: string;
   token: string;
   userId: string;
@@ -97,6 +101,7 @@ export async function readRuntimeConfig(configUrl: URL, pinnedOwner = false, sig
   const legacyStorage = objectValue(yaml.storage);
   void pinnedOwner; // Ownership is device-wide, including pinned runtime snapshots.
   return {
+    configUrl: configUrl.href,
     endpoint: text(storage.endpoint) || text(memory.endpoint) || text(legacyStorage.endpoint) || text(snapshot.endpoint) || DEFAULT_ENDPOINT,
     token: text(storage.token) || text(memory.token) || text(legacyStorage.token) || text(snapshot.token),
     userId: "__memmy_device_memory__",
@@ -185,6 +190,7 @@ export async function loadRuntimeL3(
   session: RuntimeSession,
   options: RuntimeRequestOptions = {},
 ): Promise<LoadedRuntimeSession> {
+  options.signal?.throwIfAborted();
   if (session.protocol !== "v2") return { ...session, additionalContext: "", renderedContext: "", memoryVersion: null };
   const client = new RuntimeHttpClient(session.config, options);
   const envelope = runtimeEnvelope(session.source, session.sessionKey, session.config.userId, session.projectId, session.adapterId, session.profileId);
@@ -529,13 +535,16 @@ async function resolveDeepseekHarnessSessionFile(input: {
 }
 
 export function createRuntimeDeadline(timeoutMs: number, parentSignal?: AbortSignal) {
+  if (parentSignal?.aborted) {
+    return { signal: parentSignal, dispose() {} };
+  }
   const controller = new AbortController();
   const abortFromParent = () => controller.abort(parentSignal?.reason);
   parentSignal?.addEventListener("abort", abortFromParent, { once: true });
-  if (parentSignal?.aborted) abortFromParent();
   const timer = setTimeout(() => {
     controller.abort(new DOMException("The operation timed out", "TimeoutError"));
   }, timeoutMs);
+  timer.unref();
   return {
     signal: controller.signal,
     dispose() {
@@ -566,12 +575,20 @@ class RuntimeHttpClient {
   private async request(url: URL, init: RequestInit): Promise<unknown> {
     const headers = new Headers(init.headers);
     headers.set("accept", "application/json");
-    if (this.config.token) headers.set("authorization", `Bearer ${this.config.token}`);
     const { signal: callerSignal, timeoutMs = 45_000 } = this.options;
     const deadline = createRuntimeDeadline(timeoutMs, callerSignal);
     let response: Response;
     let textValue: string;
     try {
+      deadline.signal.throwIfAborted();
+      // Refresh connection credentials while preserving the pinned session identity.
+      const current = this.config.configUrl
+        ? await readRuntimeConfig(new URL(this.config.configUrl), false, deadline.signal)
+        : this.config;
+      if (current.endpoint.replace(/\/+$/u, "") !== this.config.endpoint.replace(/\/+$/u, "")) {
+        throw new Error("Memory endpoint changed; reopen the session before sending credentials");
+      }
+      if (current.token) headers.set("authorization", "Bearer " + current.token);
       response = await fetch(url, { ...init, headers, signal: deadline.signal });
       textValue = await response.text();
     } catch (error) {

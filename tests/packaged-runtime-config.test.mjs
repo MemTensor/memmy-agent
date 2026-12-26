@@ -9,7 +9,6 @@ import {
   writeFileSync,
 } from "node:fs";
 import { tmpdir } from "node:os";
-import { finished } from "node:stream/promises";
 import { dirname, join } from "node:path";
 import { spawnSync } from "node:child_process";
 import { fileURLToPath } from "node:url";
@@ -237,6 +236,7 @@ describe("packaged desktop runtime configuration", { timeout: 20_000 }, () => {
     });
     expect(JSON.parse(readFileSync(runtimeMetadata, "utf8"))).toEqual({
       buildId: expect.stringMatching(/^[a-f0-9]{64}$/),
+      windowsCrtSha256: expect.stringMatching(/^[a-f0-9]{64}$/),
       schemaVersion: 9,
       version: "2.1.0",
       protocolVersion: 1,
@@ -787,6 +787,10 @@ async function createAsarFixture(
   writeFileSync(knowledge, "export {};\n");
   if (platform === "win32") {
     for (const relativePath of [
+      "dist/main/lock-screen-remote.js",
+      "dist/main/system-sleep-block.js",
+      "node_modules/koffi/index.cjs",
+      "node_modules/koffi/src/koffi/index.cjs",
       "dist/main/computer-use-window-capture.js",
       "dist/runtime/memmy-agent/dist/tools/computer-use/managed-ocu-session.js",
       "dist/runtime/memmy-agent/dist/tools/computer-use/native-surface-control.js",
@@ -888,7 +892,8 @@ function fixtureRoot() {
 }
 
 function seedMemoryBuildInputs(root) {
-  for (const path of ["Memory/src/storage", "Memory/viewer/src", "Memory/viewer/public", "Memory/adapters", "Memory/AgentSourceCore/src"]) {
+  for (const path of ["Memory/src/storage", "Memory/viewer/src", "Memory/viewer/public", "Memory/adapters", "Memory/AgentSourceCore/src",
+    "App/frontend/desktop/src/assets"]) {
     mkdirSync(join(root, path), { recursive: true });
   }
   for (const path of ["Memory/package.json", "Memory/tsconfig.json", "Memory/tsconfig.base.json",
@@ -897,6 +902,7 @@ function seedMemoryBuildInputs(root) {
   writeFileSync(join(root, "Memory/src/storage/schema.ts"), "export const SCHEMA_VERSION = 9;\n");
   writeFileSync(join(root, "Memory/viewer/vite.config.ts"), "export default {};\n");
   writeFileSync(join(root, "Memory/viewer/index.html"), "<html></html>\n");
+  writeFileSync(join(root, "App/frontend/desktop/src/assets/memmy-app-icon.png"), "fixture-icon");
   const relative = "scripts/internal/shared/memory-runtime-build-identity.mjs";
   mkdirSync(dirname(join(root, relative)), { recursive: true });
   writeFileSync(join(root, relative), readFileSync(join(dirname(fileURLToPath(import.meta.url)), "..", relative)));

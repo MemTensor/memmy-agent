@@ -33,7 +33,7 @@ describe("2026-06-04 prototype modals", () => {
     expect(pageSource).toContain('"checking_plugins"');
     expect(pageSource).toContain("clients.agentSources.getMemoryPluginConflicts()");
     expect(pageSource).toContain("void startFirstScanInBackground().catch((error)");
-    expect(pageSource).toContain("await startFirstScanWithAnimation()");
+    expect(pageSource).toContain("startFirstScanWithAnimation();");
     expect(pageSource).toContain("startAgentSourceScan({");
     expect(pageSource).toContain('queuedMessage: t("memory.scanQueued")');
   });
@@ -51,12 +51,13 @@ describe("2026-06-04 prototype modals", () => {
     expect(messagesSource).toContain('"tokenExhausted.applyMore": "获取更多赠送 Token"');
     expect(messagesSource).toContain('"tokenExhausted.switchApiKey": "使用自定义 API Key"');
     expect(messagesSource).toContain('"tokenExhausted.later": "稍后再说"');
-    expect(modalSource).toContain('import { Gift } from "lucide-react"');
+    expect(modalSource).toContain('import { Coins, Gift } from "lucide-react"');
     expect(modalSource).toContain('pose="sad"');
-    expect(modalSource).toContain('t("tokenExhausted.title")');
-    expect(modalSource).toContain('t("tokenExhausted.applyMore")');
-    expect(modalSource).toContain('t("tokenExhausted.switchApiKey")');
-    expect(routerSource).not.toContain("TokenExhaustedModal");
+    expect(modalSource).toContain('"tokenExhausted.title"');
+    expect(modalSource).toContain('"tokenExhausted.applyMore"');
+    expect(modalSource).toContain('"tokenExhausted.switchApiKey"');
+    expect(routerSource).toContain("<CreditsExhaustedModal");
+    expect(routerSource).toContain("useCreditsExhaustedPrompt({");
     expect(routerSource).not.toContain("shouldShowTokenExhaustedModal");
     expect(routerSource).not.toContain("writeTokenExhaustedApplyMoreRequest");
     expect(routerSource).not.toContain("emitTokenExhaustedApplyMoreRequest");
@@ -80,12 +81,13 @@ describe("2026-06-04 prototype modals", () => {
     expect(routerSource).not.toContain("setHasDismissedTokenExhaustedModal");
   });
 
-  it("Router 在主窗口和桌宠窗口都不渲染启动期额度弹窗", () => {
+  it("Router 只在主窗口监听真实积分，保留桌宠隔离", () => {
     const routerSource = readSource(resolve(appDir, "app/router.tsx"));
 
     expect(routerSource).toContain("function isPetWindow(");
     expect(routerSource).not.toContain("shouldShowTokenExhaustedModal(state.bootstrap)");
-    expect(routerSource).not.toContain("TokenExhaustedModal");
+    expect(routerSource).toContain("<CreditsExhaustedModal");
+    expect(routerSource).toContain("useCreditsExhaustedPrompt({");
   });
 });
 
@@ -135,7 +137,7 @@ describe("2026-06-09 prototype modals", () => {
     expect(stylesSource).toContain("font-weight: 600");
     expect(onboardingSource).toContain('"plugin_conflict"');
     expect(onboardingSource).toContain("void startFirstScanInBackground().catch((error)");
-    expect(onboardingSource).toContain("await startFirstScanWithAnimation()");
+    expect(onboardingSource).toContain("startFirstScanWithAnimation();");
     expect(onboardingSource).toContain("setFirstScanAnimationStartedAt(Date.now());");
     expect(onboardingSource).toContain("finishMemoryPluginConflictInstall(replace, conflicts)");
     expect(onboardingSource).not.toContain("completionPaused");
@@ -150,7 +152,7 @@ describe("2026-06-09 prototype modals", () => {
     expect(onboardingSource).toContain("function returnToScanPermission()");
     expect(onboardingSource).toContain('scanPermission: "unset"');
     expect(onboardingSource).toContain("setFirstScanStep(null)");
-    expect(onboardingSource).toContain("updateScanPreferences(preferences)");
+    expect(onboardingSource).toContain("await clients.config.updateOnboarding(onboardingPatch)");
     expect(onboardingSource).toContain("<MemoryPluginConflictModal");
     expect(onboardingSource).toContain("onBack={returnToScanPermission}");
     expect(onboardingSource).toContain("resolving={pluginConflictResolving}");

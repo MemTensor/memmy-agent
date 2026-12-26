@@ -6,10 +6,12 @@
  * functions the scan uses, so both paths see the same files in the same order.</p>
  */
 import { basename, dirname, join } from "node:path";
-import { discoverClaudeCodeSessions } from "@memmy/agent-source-readers/adapters/claude-code/project-discovery";
+import { CLAUDE_CODE_SOURCE_ID, claudeFileSessionId, discoverClaudeSessionFiles, trackClaudeFileScope, trackClaudeFileTitle } from "../claude-session-file.js";
 import { discoverCodexSessions } from "@memmy/agent-source-readers/adapters/codex/session-discovery";
 import { readJsonlObjects } from "@memmy/agent-source-readers/adapters/jsonl-lines";
-import { readJsonlSessionTitle } from "@memmy/agent-source-readers/adapters/jsonl-session-title";
+import { stat } from "node:fs/promises";
+import type { FileTitleCache } from "./file-facts-cache.js";
+import { claudeQuestionText } from "../claude-question.js";
 import { extractWorkbuddyMessage } from "@memmy/agent-source-readers/adapters/workbuddy/history-reader";
 import { discoverWorkbuddySessions } from "@memmy/agent-source-readers/adapters/workbuddy/session-discovery";
 import type { SourceAdapter } from "@memmy/agent-source-readers/adapters/types";
@@ -17,7 +19,6 @@ import { iso, redactSecrets, text } from "@memmy/agent-source-core";
 import { readLastLineWhere } from "./file-window.js";
 import type { FactSink, JsonlMetadataSource, JsonlSessionFile, ObserverContext, RowObserver } from "./jsonl-facts.js";
 
-const CLAUDE_CODE_SOURCE_ID = "claude_code";
 const WORKBUDDY_SOURCE_ID = "workbuddy";
 const CODEX_SOURCE_ID = "codex";
 
@@ -27,13 +28,21 @@ export interface JsonlMetadataPlan {
   files: JsonlSessionFile[];
 }
 
-/** Returns how to list this agent's sessions from metadata, or `null` when it has no such path. */
-export async function planJsonlSessions(adapter: SourceAdapter, window: number): Promise<JsonlMetadataPlan | null> {
+/**
+ * Returns how to list this agent's sessions from metadata, or `null` when it has no such path.
+ *
+ * @param titles Titles read last time; when given, only sessions whose file changed have their title read again.
+ */
+export async function planJsonlSessions(
+  adapter: SourceAdapter,
+  window: number,
+  titles?: FileTitleCache
+): Promise<JsonlMetadataPlan | null> {
   switch (adapter.descriptor.sourceId) {
     case CLAUDE_CODE_SOURCE_ID:
       return planClaudeCode(adapter, window);
     case WORKBUDDY_SOURCE_ID:
-      return planWorkbuddy(adapter, window);
+      return planWorkbuddy(adapter, window, titles);
     case CODEX_SOURCE_ID:
       return planCodex(adapter, window);
     default:
@@ -41,33 +50,23 @@ export async function planJsonlSessions(adapter: SourceAdapter, window: number):
   }
 }
 
+// Claude titles are read alongside the questions so inherited titles are filtered and cached with the same file.
+const CLAUDE_METADATA_TYPE = /"type"\s*:\s*"(?:user|assistant|custom-title|ai-title|agent-name)"/u;
+const CLAUDE_QUEUED_TYPE = /"type"\s*:\s*"queued_command"/u;
+
 async function planClaudeCode(adapter: SourceAdapter, window: number): Promise<JsonlMetadataPlan> {
-  const sessions = await discoverClaudeCodeSessions({
-    root: adapter.descriptor.dataPath,
-    order: "recent_first",
-    maxSessions: window
-  });
-  const files = await Promise.all(sessions.map(async (session) => ({
-    sessionFilePath: session.sessionFilePath,
-    workspacePath: session.workspacePath,
-    // The name a person sees in Claude Code lives in its own title record, read the way the scan reads it.
-    title: await readJsonlSessionTitle(session.sessionFilePath)
-  })));
+  const sessions = await discoverClaudeSessionFiles(adapter.descriptor.dataPath, window);
   return {
     source: {
       sourceId: CLAUDE_CODE_SOURCE_ID,
       createObserver: createClaudeObserver,
-      // 人的提问要看内容；助手行与回合结束行决定「最后活动时间」，也要解析（完整扫描只为它们产生的消息更新时间）。
-      // 附件、请求、记账、标题一类行在完整扫描里根本不产生消息，既不解析也不计时间。
-      wantsParse: (line) => line.includes('"type":"user"') || line.includes('"type": "user"')
-        || line.includes('"type":"assistant"') || line.includes('"type": "assistant"')
-        || line.includes('"type":"system"') || line.includes('"type": "system"')
+      wantsParse: (line) => CLAUDE_METADATA_TYPE.test(line) || CLAUDE_QUEUED_TYPE.test(line)
     },
-    files
+    files: [...sessions.values()]
   };
 }
 
-async function planWorkbuddy(adapter: SourceAdapter, window: number): Promise<JsonlMetadataPlan> {
+async function planWorkbuddy(adapter: SourceAdapter, window: number, titles?: FileTitleCache): Promise<JsonlMetadataPlan> {
   const sessions = await discoverWorkbuddySessions({
     projectsRoot: adapter.descriptor.dataPath,
     order: "recent_first",
@@ -78,15 +77,16 @@ async function planWorkbuddy(adapter: SourceAdapter, window: number): Promise<Js
   const files = await Promise.all(sessions.map(async (session) => ({
     sessionFilePath: session.sessionFilePath,
     workspacePath: session.workspacePath,
-    title: await readWorkbuddyTitle(session.sessionFilePath)
+    title: await readWorkbuddyTitleCached(session.sessionFilePath, titles)
   })));
   return {
     source: {
       sourceId: WORKBUDDY_SOURCE_ID,
       createObserver: createWorkbuddyObserver,
-      // WorkBuddy 的消息类型由 type 与 role 共同决定：message 行带 role，工具行与推理行只有 type。
-      // 完整扫描会为所有这些行产生消息并推进最后活动时间，所以它们都要解析；ai-title 决定标题。
-      // 只有明确不产生消息的行才跳过。
+      // WorkBuddy's message kind is decided by type and role together: message rows carry a role, tool and
+      // reasoning rows carry only a type. The full scan produces a message for all of them and advances the last
+      // activity time, so they all get parsed; ai-title decides the title. Only rows that clearly produce no message
+      // are skipped.
       wantsParse: (line) => {
         if (line.includes('"ai-title"')) return true;
         if (line.includes('"role"')) return true;
@@ -96,6 +96,23 @@ async function planWorkbuddy(adapter: SourceAdapter, window: number): Promise<Js
     },
     files
   };
+}
+
+/** WorkBuddy titles are cached by file state too: they are likewise only appended. */
+async function readWorkbuddyTitleCached(filePath: string, titles: FileTitleCache | undefined): Promise<string> {
+  if (!titles) return readWorkbuddyTitle(filePath);
+  const cached = titles.get(filePath);
+  try {
+    const info = await stat(filePath);
+    if (cached && cached.size === info.size && cached.mtimeMs === info.mtimeMs) {
+      return cached.title ?? "";
+    }
+    const title = await readWorkbuddyTitle(filePath);
+    titles.set(filePath, { size: info.size, mtimeMs: info.mtimeMs, title });
+    return title;
+  } catch {
+    return readWorkbuddyTitle(filePath);
+  }
 }
 
 /** The newest name WorkBuddy wrote for a conversation, or "" when it has not named one. */
@@ -122,9 +139,11 @@ async function planCodex(adapter: SourceAdapter, window: number): Promise<JsonlM
       sourceId: CODEX_SOURCE_ID,
       // Codex names its threads in one index beside the session files, keyed by thread id.
       createObserver: createCodexObserver((conversationId) => titles.get(conversationId)),
-      // 一个回合是不是用户自己发起的，写在它的行上面（turn_context 的 model），所以要正着读。
+      // Whether a turn was started by the user is written above its rows (the model in turn_context), so the file
+      // must be read forwards.
       tailScan: "forward",
-      // 记账记录（谁是本文件、回合开始结束、模型）与人的消息要解析；工具输出与助手正文只用来推时间。
+      // Bookkeeping records (which file this is, turn start and end, the model) and human messages are parsed;
+      // tool output and assistant text only serve to advance the time.
       wantsParse: (line) => {
         if (line.includes('"type":"session_meta"') || line.includes('"type":"turn_context"')
           || line.includes('"type":"event_msg"')) return true;
@@ -135,66 +154,43 @@ async function planCodex(adapter: SourceAdapter, window: number): Promise<JsonlM
   };
 }
 
-/**
- * Rows Claude Code writes for its own bookkeeping. `last-prompt` in particular is only a snapshot of the latest
- * input, so it must never be read as a question.
- */
-const CLAUDE_IGNORED_ROW_TYPES = new Set([
-  "attachment", "file-history-snapshot", "mode", "permission-mode", "atis-latch", "last-prompt", "cost-state"
-]);
+function createClaudeObserver(filePath: string, context: ObserverContext): RowObserver {
+  const conversationId = claudeFileSessionId(filePath);
+  const resume = isRecord(context.resume) ? context.resume : undefined;
+  const titles = trackClaudeFileTitle(resume?.title);
+  const scope = trackClaudeFileScope(conversationId, resume?.scope);
+  // A cached append may contain only the reply to a question already seen in the previous scan.
+  let open = context.backward || context.seedConversationId === conversationId;
+  const observe: RowObserver = (record, sink) => {
+    const question = claudeQuestionText(record);
+    const rowScope = scope.observe(record, Boolean(question));
+    if (rowScope === "skip") return;
+    const createdAt = iso(record.timestamp);
+    if (rowScope === "inherited") {
+      if (question) sink.inheritedUser(conversationId, redactSecrets(question), createdAt);
+      return;
+    }
+    const title = titles.observe(record);
+    if (title) sink.title(conversationId, title);
 
-/**
- * Claude Code writes one row per event; a row is a question only when Claude marked its origin as human, because a
- * tool result is also written as a `type: user` row.
- */
-function createClaudeObserver(_filePath: string, context: ObserverContext): RowObserver {
-  let conversationId = context.seedConversationId;
-  /**
-   * Claude stages rows only once a turn is open, so rows before the file's first question belong to no
-   * conversation. A tail read starts after that question, so everything it sees is staged.
-   */
-  let open = context.backward;
-  return (record, sink) => {
-    conversationId = text(record.sessionId) || conversationId;
     const type = text(record.type);
-    if (!type || CLAUDE_IGNORED_ROW_TYPES.has(type) || record.isSidechain === true) {
+    if (question) {
+      open = true;
+      sink.user(conversationId, redactSecrets(question), createdAt);
       return;
     }
-    // A turn_duration row closes a turn; it carries no message of its own.
-    if (type === "system") {
-      return;
-    }
+    if (!open || (type !== "user" && type !== "assistant")) return;
     const message = isRecord(record.message) ? record.message : undefined;
     const blocks = Array.isArray(message?.content) ? message.content.filter(isRecord) : [];
-    let userText = typeof message?.content === "string" ? message.content : "";
-    let assistantText = "";
-    let hasTool = false;
-    for (const block of blocks) {
+    const hasReplyOrStep = blocks.some((block) => {
       const kind = text(block.type);
-      if (kind === "text" && type === "assistant") {
-        const value = text(block.text);
-        assistantText = assistantText ? `${assistantText}\n${value}` : value;
-      } else if (kind === "text" && type === "user") {
-        const value = text(block.text);
-        userText = userText ? `${userText}\n${value}` : value;
-      } else if (kind === "tool_use" || kind === "tool_result") {
-        hasTool = true;
-      }
-    }
-    const createdAt = iso(record.timestamp);
-    const fromHuman = text(isRecord(record.origin) ? record.origin.kind : undefined) === "human";
-    const isHuman = type === "user" && fromHuman && Boolean(userText.trim());
-    if (isHuman) {
-      open = true;
-      if (conversationId) {
-        sink.user(conversationId, redactSecrets(userText), createdAt);
-      }
-      return;
-    }
-    if (open && conversationId && (assistantText || hasTool)) {
-      sink.message(conversationId, createdAt);
-    }
+      return (type === "assistant" && kind === "text" && Boolean(text(block.text)))
+        || kind === "tool_use" || kind === "tool_result";
+    });
+    if (hasReplyOrStep) sink.message(conversationId, createdAt);
   };
+  observe.resume = () => ({ title: titles.current(), scope: scope.current() });
+  return observe;
 }
 
 /** WorkBuddy writes roles, tool events and its own title record into one file; the extractor is the scan's own. */
@@ -268,8 +264,9 @@ function createCodexReader(titleOf: (conversationId: string) => string | undefin
       return;
     }
     if (type === "turn_context" || (type === "event_msg" && text(payload.type) === "task_started")) {
-      // 一个回合是不是 Codex 自己发起的，写在回合开头：辅助模型的名字，或它自建评审回合的触发标记。
-      // 两样都认，因为读到的那一行不一定带得出模型名。
+      // Whether a turn was started by Codex itself is written at the start of the turn: the name of its auxiliary
+      // model, or the trigger marker of the review turn it opened. Both are read, since the line that was read may
+      // not always yield the model name.
       const model = text(payload.model);
       const trigger = turnTrigger(payload);
       if (model) {
@@ -282,7 +279,7 @@ function createCodexReader(titleOf: (conversationId: string) => string | undefin
       return;
     }
     if (type === "event_msg" && text(payload.type) === "task_complete") {
-      // 扫描为这一条补一条 system 消息，它的时间也算进会话的最后活动时间。
+      // The scan adds a system message for this one, and its time counts toward the session's last activity time.
       if (conversationId) {
         sink.message(conversationId, timestamp);
       }
@@ -332,7 +329,8 @@ function createCodexReader(titleOf: (conversationId: string) => string | undefin
     }
   }
 
-  // 回合归属与当前回合的模型都写在文件前段的记录里，续读窗口要继承，否则评审回合会被当成人的提问。
+  // Turn ownership and the current turn's model are written in records near the front of the file, and a resuming
+  // window has to inherit them, or review turns are taken for questions a person asked.
   observer.resume = () => ({ conversationId, turnModel, turnInternal });
   return observer;
 }
@@ -366,7 +364,7 @@ async function readCodexThreadTitles(sessionsRoot: string): Promise<ReadonlyMap<
       }
     }
   } catch {
-    // 老版本 Codex 没有这份索引，标题退回人问的第一句。
+    // Older Codex versions have no such index, so the title falls back to the first question a person asked.
   }
   return titles;
 }

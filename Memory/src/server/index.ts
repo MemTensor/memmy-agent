@@ -1,4 +1,6 @@
 #!/usr/bin/env node
+import { DEFAULT_MEMORY_URL, resolveMemoryConnection, sameHttpOrigin } from "@memmy/agent-source-core/memory-connection";
+import { randomBytes } from "node:crypto";
 import { mutateMemoryConfig } from "../config/writer.js";
 import { closeSync, mkdirSync, openSync, readFileSync, realpathSync, renameSync, unlinkSync, writeFileSync } from "node:fs";
 import { dirname, join, resolve } from "node:path";
@@ -112,6 +114,8 @@ async function runMemoryService(argv: string[], lifecycle: {
     lifecycle.setStopService(requestShutdown);
 
     try {
+        const listenOrigin = `http://${host === "::1" ? "[::1]" : host}:${port}`;
+        const credential = listenerCredential(configPath, listenOrigin);
         sqliteLock = config.storage.backend === "openmem-cloud-rest"
             ? undefined
             : acquireSqliteServerLock({ sqlitePath, host, port });
@@ -123,18 +127,22 @@ async function runMemoryService(argv: string[], lifecycle: {
             port,
             mode: config.storage.mode,
             storageBackend: config.storage.backend,
-            localServiceToken: config.storage.token,
+            localServiceToken: credential.token,
             state: () => startupState,
             onShutdownRequested: lifecycle.shutdown
         });
         const { url } = startupServer;
         startupStage("http.ready");
-        if (configPath) await writeCurrentEndpoint(configPath, url);
-        writeRuntimeState(serviceHome, {
+        if (credential.initializeFrom) {
+            await initializeListenerConfig(configPath, url, credential.token, credential.initializeFrom);
+        }
+        if (config.storage.backend === "sqlite") {
+            config.storage.endpoint = url;
+            config.storage.token = credential.token;
+        }
+        const runtimeIdentity = {
             pid: process.pid,
             endpoint: url,
-            status: "starting",
-            startupPhase: startupState.phase,
             serviceVersion: MEMORY_SERVICE_VERSION,
             buildId: MEMORY_RUNTIME_BUILD_ID,
             supportedSchemaVersion: SCHEMA_VERSION,
@@ -142,7 +150,12 @@ async function runMemoryService(argv: string[], lifecycle: {
             configPath,
             sqlitePath,
             startedAt: new Date(startupStartedAt).toISOString()
+        };
+        // Preserve the last observed phase for a Desktop that reopens while HTTP is unresponsive.
+        const recordPhase = (phase: string) => writeRuntimeState(serviceHome, {
+            ...runtimeIdentity, status: startupState.status, startupPhase: phase
         });
+        recordPhase(config.storage.backend === "openmem-cloud-rest" ? startupState.phase : "storage.preparing");
 
         if (config.storage.backend !== "openmem-cloud-rest") {
             startupState.phase = "storage.preparing";
@@ -157,6 +170,10 @@ async function runMemoryService(argv: string[], lifecycle: {
                         if ((stage.currentSchemaVersion ?? 0) > 0 && (stage.currentSchemaVersion ?? SCHEMA_VERSION) < SCHEMA_VERSION) {
                             startupState.status = "upgrading";
                         }
+                        if (startupState.status === "upgrading" && stage.phase === "migration.starting") {
+                            try { recordPhase(stage.phase); }
+                            catch (error) { logger.warn("runtime_state.phase_write_failed", memoryErrorFields(error)); }
+                        }
                     }
                 });
             } catch (error) {
@@ -164,6 +181,10 @@ async function runMemoryService(argv: string[], lifecycle: {
                 startupState.status = "failed";
                 startupState.phase = "storage.failed";
                 startupState.error = error instanceof Error ? error.message : String(error);
+                // The startup HTTP server closes immediately on failure. Deliver the cause to its supervising Desktop.
+                if (process.connected && process.send) {
+                    process.send({ type: "memmy-memory:startup-failed", error: startupState.error }, () => {});
+                }
                 throw error;
             }
         }
@@ -182,6 +203,7 @@ async function runMemoryService(argv: string[], lifecycle: {
         startupStage("service.constructing");
         service = new MemoryService({
             backend,
+            startupSignal: startupController.signal,
             mode: config.storage.mode,
             configPath,
             config
@@ -198,27 +220,14 @@ async function runMemoryService(argv: string[], lifecycle: {
                     requestShutdown();
                 }
             }),
-            auth: config.storage.token
-                ? { localServiceToken: config.storage.token }
-                : { allowAnonymous: true },
+            auth: { localServiceToken: credential.token },
             configPath,
             startAgentSourceAutomation: true
         });
         startupServer.activate(serviceServer);
         startupState.phase = "ready";
         service.startPanelWarmup();
-        writeRuntimeState(serviceHome, {
-            pid: process.pid,
-            endpoint: url,
-            status: "ready",
-            serviceVersion: MEMORY_SERVICE_VERSION,
-            buildId: MEMORY_RUNTIME_BUILD_ID,
-            supportedSchemaVersion: SCHEMA_VERSION,
-            protocolVersion: MEMORY_PROTOCOL_VERSION,
-            configPath,
-            sqlitePath,
-            startedAt: new Date(startupStartedAt).toISOString()
-        });
+        writeRuntimeState(serviceHome, { ...runtimeIdentity, status: "ready" });
 
         logger.info("service.listening", {
             url,
@@ -455,22 +464,37 @@ export function assertLoopbackBindHost(host: string): void {
     }
 }
 
-export async function writeCurrentEndpoint(configPath: string, endpoint: string): Promise<void> {
-    try {
-        await mutateMemoryConfig(configPath, (root) => {
-            const memmyMemory = mutableRecord(root.memmyMemory);
-            const storage = mutableRecord(memmyMemory.storage);
-            storage.endpoint = endpoint;
-            memmyMemory.storage = storage;
-            root.memmyMemory = memmyMemory;
-        });
-    } catch (error) {
-        logger.warn("config.endpoint_write_failed", {
-            configPath,
-            endpoint,
-            ...memoryErrorFields(error)
-        });
+function listenerCredential(configPath: string, listenOrigin: string): { token: string; initializeFrom?: string } {
+    const { config } = loadMemmyConfig(configPath, {});
+    const { storage } = config;
+    const fileOrigin = storage.endpoint ?? DEFAULT_MEMORY_URL;
+    const { token } = resolveMemoryConnection(fileOrigin, storage.token, process.env, listenOrigin);
+    // A shell override for B must neither reuse nor rewrite A's saved connection.
+    if (token) return { token };
+    if (storage.token || process.env.MEMMY_MEMORY_TOKEN?.trim() || process.env.MEMORY_SERVICE_TOKEN?.trim()) {
+        throw new Error("Memory requires a credential for the listen endpoint; the configured token belongs to another origin");
     }
+    if (storage.mode !== "local" || storage.backend !== "sqlite") {
+        throw new Error("Memory service requires a configured storage token for non-local storage");
+    }
+    return { token: randomBytes(32).toString("hex"), initializeFrom: fileOrigin };
+}
+
+export async function initializeListenerConfig(configPath: string, endpoint: string, token: string, expectedOrigin: string): Promise<void> {
+    await mutateMemoryConfig(configPath, (root) => {
+        const memmyMemory = mutableRecord(root.memmyMemory);
+        const storage = mutableRecord(memmyMemory.storage);
+        // Check the effective on-disk connection under the writer lock. Legacy
+        // configs may use top-level fields or environment substitutions.
+        const saved = loadMemmyConfig(configPath, {}).config.storage;
+        if (saved.token || !sameHttpOrigin(saved.endpoint ?? DEFAULT_MEMORY_URL, expectedOrigin)) {
+            throw new Error("Memory connection changed while starting");
+        }
+        storage.token = token;
+        storage.endpoint = endpoint;
+        memmyMemory.storage = storage;
+        root.memmyMemory = memmyMemory;
+    });
 }
 
 function mutableRecord(value: unknown): Record<string, unknown> {

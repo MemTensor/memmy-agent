@@ -11,12 +11,14 @@ export function isExternalBrowserExtensionDirectory(directory: string): boolean 
 }
 
 /** Locate the load-unpacked folder in installed Mac/Windows apps and dev builds. */
-export function resolveExternalBrowserExtensionDirectory(resourcesPath: string): string | null {
+export function resolveExternalBrowserExtensionDirectory(resourcesPath: string, env: NodeJS.ProcessEnv = process.env): string | null {
   const packaged = path.join(resourcesPath, "browser-extension");
+  if (isExternalBrowserExtensionDirectory(packaged)) return packaged;
+  // Source runs only: scripts/dev-self-test.mjs --browser-extension dev stages a copy that
+  // reaches the isolated dev Host. Installed apps always use their packaged folder above.
+  const development = env.MEMMY_DEV_BROWSER_EXTENSION_DIR;
+  if (development && path.isAbsolute(development) && isExternalBrowserExtensionDirectory(development)) return development;
   const source = path.resolve(path.dirname(fileURLToPath(import.meta.url)),
     "..", "..", "extensions", "memmy-browser");
-  for (const candidate of [packaged, source]) {
-    if (isExternalBrowserExtensionDirectory(candidate)) return candidate;
-  }
-  return null;
+  return isExternalBrowserExtensionDirectory(source) ? source : null;
 }

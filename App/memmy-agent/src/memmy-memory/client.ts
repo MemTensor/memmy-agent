@@ -1,11 +1,15 @@
 import type { MemmyMemoryConnection, MemmyMemoryRequestEnvelope, JsonRecord } from "./types.js";
 import { normalizeTimeZoneOffset } from "../utils/time-zone.js";
 import {
+  L3UserProjectsReplaceResponseSchema,
   L3WorldModelBoundaryResponseSchema,
   L3WorldModelTraceHeadResponseSchema,
   MemoryHealthSnapshotSchema,
+  sameHttpOrigin,
   SessionL3WorldModelContextResponseSchema,
   l3WorldModelGetTransport,
+  type L3UserProjectsReplaceRequest,
+  type L3UserProjectsReplaceResponse,
   type L3WorldModelBoundaryRequest,
   type L3WorldModelBoundaryResponse,
   type L3WorldModelRequestEnvelope,
@@ -42,6 +46,7 @@ export const DEFAULT_MEMOS_MEMORY_TIMEOUT_MS = 60_000;
  * 30 seconds. A best-effort enrichment must never outlast the path it decorates.
  */
 export const INTERACTIVE_MEMORY_TIMEOUT_MS = 8_000;
+const RETRIEVAL_BUDGET_HEADER = "x-memmy-retrieval-budget-ms";
 
 export class MemmyMemoryClient {
   baseUrl: string;
@@ -50,7 +55,11 @@ export class MemmyMemoryClient {
   timeZone: string;
   private fetchImpl: FetchLike;
 
-  constructor(connection: MemmyMemoryConnection, fetchImpl: FetchLike = fetch) {
+  constructor(
+    connection: MemmyMemoryConnection,
+    fetchImpl: FetchLike = fetch,
+    private readonly rediscover?: () => MemmyMemoryConnection,
+  ) {
     this.baseUrl = connection.baseUrl.replace(/\/+$/, "");
     this.token = connection.token ?? null;
     this.timeoutMs = connection.timeoutMs ?? DEFAULT_MEMOS_MEMORY_TIMEOUT_MS;
@@ -74,9 +83,15 @@ export class MemmyMemoryClient {
     timeoutMs?: number;
     signal?: AbortSignal;
   } = {}): Promise<T> {
+    opts.signal?.throwIfAborted();
     const headers: Record<string, string> = { accept: "application/json", ...(opts.headers ?? {}) };
     headers["x-memmy-time-zone"] = this.timeZone;
-    if (this.token) headers.authorization = `Bearer ${this.token}`;
+    if (!this.token && this.rediscover) {
+      const connection = this.rediscover();
+      if (sameHttpOrigin(this.baseUrl, connection.baseUrl)) this.token = connection.token ?? null;
+    }
+    const requestToken = this.token;
+    if (requestToken) headers.authorization = `Bearer ${requestToken}`;
     if (opts.body !== undefined) headers["content-type"] = "application/json";
     const requestId = opts.body && typeof opts.body === "object" ? opts.body.requestId : null;
     if (requestId) headers["x-request-id"] = String(requestId);
@@ -92,6 +107,8 @@ export class MemmyMemoryClient {
     const text = await response.text();
     const parsed = text.trim() ? safeJsonParse(text) : null;
     if (!response.ok) {
+      // Rediscover before the next operation; never replay a write.
+      if (response.status === 401 && this.rediscover && this.token === requestToken) this.token = null;
       const fallback = text || `${method} ${path} failed with ${response.status}`;
       const message = parsed?.error?.message ?? parsed?.message ?? fallback;
       throw new MemmyMemoryHttpError(response.status, message, parsed ?? text);
@@ -103,7 +120,7 @@ export class MemmyMemoryClient {
     return this.request<T>("GET", path, { ...options, query });
   }
 
-  post<T = any>(path: string, body: any = {}, options: MemoryRequestOptions = {}): Promise<T> {
+  post<T = any>(path: string, body: any = {}, options: MemoryRequestOptions & { headers?: Record<string, string> } = {}): Promise<T> {
     return this.request<T>("POST", path, { ...options, body });
   }
 
@@ -124,15 +141,25 @@ export class MemmyMemoryClient {
       ...body,
       turnId,
       query: body.query,
-    }, options);
+    }, this.retrievalOptions(options));
   }
 
   completeTurn(turnId: string, body: JsonRecord & MemmyMemoryRequestEnvelope, options: MemoryRequestOptions = {}): Promise<JsonRecord> {
     return this.post(`/api/v1/turns/${encodeURIComponent(turnId)}/complete`, body, options);
   }
 
-  search(body: JsonRecord & MemmyMemoryRequestEnvelope): Promise<JsonRecord> {
-    return this.post("/api/v1/memory/search", body);
+  search(body: JsonRecord & MemmyMemoryRequestEnvelope, options: MemoryRequestOptions = {}): Promise<JsonRecord> {
+    return this.post("/api/v1/memory/search", body, this.retrievalOptions(options));
+  }
+
+  private retrievalOptions(options: MemoryRequestOptions) {
+    const timeoutMs = Math.max(0, Math.floor(Math.min(
+      options.timeoutMs ?? this.timeoutMs, this.timeoutMs, INTERACTIVE_MEMORY_TIMEOUT_MS
+    )));
+    const signal = timeoutMs === 0
+      ? AbortSignal.abort(options.signal?.reason ?? new DOMException("Memory retrieval deadline exceeded", "TimeoutError"))
+      : options.signal;
+    return { signal, timeoutMs, headers: { [RETRIEVAL_BUDGET_HEADER]: String(timeoutMs) } };
   }
 
   getMemory(id: string): Promise<JsonRecord> {
@@ -177,6 +204,13 @@ export class MemmyMemoryClient {
       { ...options, query: transport.query, headers: transport.headers }
     );
     return SessionL3WorldModelContextResponseSchema.parse(value);
+  }
+
+  async replaceL3UserProjects(
+    request: L3UserProjectsReplaceRequest,
+    options: MemoryRequestOptions = {}
+  ): Promise<L3UserProjectsReplaceResponse> {
+    return L3UserProjectsReplaceResponseSchema.parse(await this.post("/api/v1/l3/user-projects", request, options));
   }
 
 }

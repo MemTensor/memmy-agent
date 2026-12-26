@@ -19,7 +19,7 @@ describe("manual retry yields a waiting continuous drain", () => {
     const foreground = controller.runRequest({ providers, local: false }, () => foregroundGate.promise);
     const deps: WorkerRunnerDeps = { repos, concurrency: controller,
       prepareExecution: () => { denied.resolve(); return { providers, run: operation => operation() }; },
-      scheduling: { algorithm: "wrr" }, schedulingShadow: { enabled: false }, embedder: createCapturingEmbedder([]),
+      scheduling: { algorithm: "wrr" }, embedder: createCapturingEmbedder([]),
       capture: { embedAfterCapture: true }, embeddingRetryWorkerId: "manual-retry-review",
       memoryAddEnabled: () => true, memoryBudgetPaused: () => false, memoryBudgetJobConsumes: () => false,
       memoryBudgetModelSources: () => ({ embedding: { mode: "local" } }), memoryBudgetNextWakeAtMs: () => Date.now(),

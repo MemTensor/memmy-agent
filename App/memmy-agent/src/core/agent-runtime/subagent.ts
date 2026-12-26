@@ -1,5 +1,8 @@
 import { agentTaskActivity } from "./task-activity.js";
+import { billingScope } from "../../providers/billing-turn.js";
 import path from "node:path";
+import { getWorkspaceStatePath } from "../../config/paths.js";
+import { SubagentStore, type SubagentRecord } from "./subagent-store.js";
 import type { OutputDelivery } from "./tools/output-location.js";
 import { performance } from "node:perf_hooks";
 import { randomUUID } from "node:crypto";
@@ -78,19 +81,23 @@ export class SubagentHook extends AgentHook {
   taskId: string;
   status: SubagentStatus | null;
   private requestContext: RequestContext | null;
+  private checkpoint?: (messages: Record<string, any>[]) => void;
 
-  constructor(taskId: string, status: SubagentStatus | null = null, requestContext: RequestContext | null = null) {
+  constructor(taskId: string, status: SubagentStatus | null = null, requestContext: RequestContext | null = null, checkpoint?: (messages: Record<string, any>[]) => void) {
     super();
     this.taskId = taskId;
     this.status = status;
     this.requestContext = requestContext;
+    this.checkpoint = checkpoint;
   }
 
   override async beforeExecuteTools(context: AgentHookContext): Promise<void> {
+    this.checkpoint?.(context.messages);
     if (this.requestContext) bindToolExecutionRequestContext(context, this.requestContext);
   }
 
   override async afterIteration(context: AgentHookContext): Promise<void> {
+    this.checkpoint?.(context.messages);
     if (!this.status) return;
     this.status.iteration = context.iteration ?? this.status.iteration;
     this.status.toolEvents = [...(context.toolEvents ?? [])];
@@ -108,6 +115,8 @@ function renderSkillsSummaryBlock(template: string, skillsSummary: string): stri
 }
 
 type SubagentManagerInit = {
+  stateDir?: string;
+  onStateChange?: (parentSessionKey: string, records: SubagentRecord[]) => void;
   provider?: any;
   workspace?: string;
   bus?: MessageBus;
@@ -135,6 +144,8 @@ type CancelableSubagentTask = Promise<void> & {
 };
 
 export class SubagentManager {
+  readonly store: SubagentStore;
+  private readonly onStateChange?: SubagentManagerInit["onStateChange"];
   provider: any;
   workspace: string;
   bus: MessageBus;
@@ -159,6 +170,7 @@ export class SubagentManager {
   private taskOrigins = new Map<string, Record<string, any>>();
   private taskComputerUseContexts = new Map<string, RequestContext>();
   private stoppedStatuses = new WeakSet<SubagentStatus>();
+  private startingTasks = new Map<string, AbortController>();
 
   constructor(init: SubagentManagerInit = {}) {
     const defaults = new AgentDefaults();
@@ -179,6 +191,9 @@ export class SubagentManager {
     this.llmWallTimeoutForSession = init.llmWallTimeoutForSession;
     this.lifecycleHook = init.lifecycleHook ?? null;
     this.computerUseTools = init.computerUseTools ?? null;
+    this.store = new SubagentStore(init.stateDir ?? path.join(getWorkspaceStatePath(this.workspace), "subagents"));
+    this.onStateChange = init.onStateChange;
+    for (const key of new Set(this.store.list().map(record => record.parentSessionKey))) this.publishState(key);
   }
 
   private getLifecycleHook(): AgentHook | null {
@@ -273,16 +288,29 @@ export class SubagentManager {
     actualModelContext?: ActualModelContext | null;
     computerUseAuthorization?: SubagentComputerUseAuthorization | null;
     outputLocation?: OutputDelivery;
+    media?: readonly string[];
+    resumeTaskId?: string;
+    parentTurnId?: string | null;
   }, label: string | null = null, originChannel = "cli", originChatId = "direct", sessionKey: string | null = null, originMessageId: string | null = null, temperature: number | null = null): Promise<string> {
     const args = typeof input === "string" ? { task: input, label, originChannel, originChatId, sessionKey, originMessageId, temperature } : input;
+    const owner = billingScope.getStore()?.turn;
     const task = String(args.task ?? "");
-    const taskId = randomUUID().slice(0, 8);
+    const parentKey = args.sessionKey ?? sessionKey ?? `${args.originChannel ?? originChannel}:${args.originChatId ?? originChatId}`;
+    if (this.getRunningCountBySession(parentKey) >= this.maxConcurrentSubagents) {
+      return `Cannot spawn subagent: concurrency limit reached (${this.maxConcurrentSubagents}/${this.maxConcurrentSubagents} running). Wait for a running subagent to complete before spawning a new one.`;
+    }
+    const previous = args.resumeTaskId ? this.store.get(args.resumeTaskId) : undefined;
+    if (args.resumeTaskId && (!previous || previous.parentSessionKey !== parentKey || previous.state !== "interrupted")) {
+      return "Error: only an interrupted subagent belonging to this parent can be continued.";
+    }
+    const taskId = args.resumeTaskId ?? randomUUID();
     const turnId = `subagent:${randomUUID()}`;
     const displayLabel = args.label ?? (task.length > 30 ? `${task.slice(0, 30)}...` : task);
     const origin = {
       channel: args.originChannel ?? originChannel,
       chatId: args.originChatId ?? originChatId,
-      sessionKey: args.sessionKey ?? sessionKey,
+      sessionKey: parentKey,
+      media: [...(args.media ?? previous?.media ?? [])],
       workspace: path.resolve(args.workspace ?? this.workspace),
       readonlySkillRoots: Object.freeze([...(args.readonlySkillRoots ?? [])]),
       provider: args.provider ?? this.provider,
@@ -309,20 +337,47 @@ export class SubagentManager {
     this.taskOrigins.set(taskId, origin);
     const computerUseContext = resolveSubagentComputerUseAuthorization(args.computerUseAuthorization);
     if (computerUseContext) this.taskComputerUseContexts.set(taskId, computerUseContext);
+    const controller = new AbortController();
+    this.startingTasks.set(taskId, controller);
+    const siblings = this.sessionTasks.get(parentKey) ?? new Set<string>();
+    siblings.add(taskId);
+    this.sessionTasks.set(parentKey, siblings);
     try {
+      if (previous) this.store.update(taskId, { state: "running", report: null, consumed: false, resultTurnId: null });
+      else this.store.create({
+        taskId, parentSessionKey: parentKey, parentTurnId: args.parentTurnId ?? null,
+        task, label: displayLabel, state: "running", channel: origin.channel, chatId: origin.chatId,
+        workspace: origin.workspace, readonlySkillRoots: [...origin.readonlySkillRoots],
+        media: origin.media, temperature: args.temperature ?? temperature,
+        originMessageId: args.originMessageId ?? originMessageId,
+        startedAt: new Date().toISOString(), updatedAt: new Date().toISOString(), report: null, consumed: false,
+        ...(owner ? { billingTurnId: owner.id } : {}),
+      });
+      this.publishState(parentKey);
       await this.emitSubagentStart(taskId, task, displayLabel, origin, status);
+      if (controller.signal.aborted) throw new Error("Subagent cancelled before startup");
     } catch (error) {
       this.taskStatuses.delete(taskId);
       this.tasks.delete(taskId);
       this.taskOrigins.delete(taskId);
       this.taskComputerUseContexts.delete(taskId);
+      this.startingTasks.delete(taskId);
+      siblings.delete(taskId);
+      if (siblings.size === 0) this.sessionTasks.delete(parentKey);
+      this.store.update(taskId, { state: controller.signal.aborted ? "cancelled" : "interrupted" });
+      this.publishState(parentKey);
+      if (controller.signal.aborted) {
+        status.phase = SubagentStatus.CANCELLED;
+        await this.emitSubagentStop(taskId, task, displayLabel, origin, status,
+          { reason: "cancelled", finalStatus: "cancelled", result: null, error: null });
+        return `Subagent [${displayLabel}] cancelled before startup.`;
+      }
       throw error;
     }
 
-    const controller = new AbortController();
     let cancelled = false;
     let settled = false;
-    const running = this.runSubagent(
+    const running = billingScope.run({ turn: owner }, () => this.runSubagent(
       taskId,
       task,
       displayLabel,
@@ -331,7 +386,7 @@ export class SubagentManager {
       args.originMessageId ?? originMessageId,
       args.temperature ?? temperature,
       { signal: controller.signal, outputLocation: args.outputLocation?.forChild() },
-    )
+    ))
       .finally(() => {
         settled = true;
         this.runningTasks.delete(taskId);
@@ -358,6 +413,8 @@ export class SubagentManager {
     running.cancelled = () => cancelled || controller.signal.aborted;
     running.signal = controller.signal;
     this.runningTasks.set(taskId, running);
+    void running.catch(error => console.warn("Subagent execution or persistence failed", error));
+    this.startingTasks.delete(taskId);
     // The parent may not confirm delivery while a child can still write its files.
     args.outputLocation?.track(() => !settled);
     if (origin.sessionKey) {
@@ -369,7 +426,7 @@ export class SubagentManager {
   }
 
   async runSubagent(...args: Parameters<SubagentManager["runSubagentTask"]>): Promise<void> {
-    return agentTaskActivity.run(() => this.runSubagentTask(...args));
+    return agentTaskActivity.run(() => this.runSubagentTask(...args), args[7]?.signal);
   }
 
   private async runSubagentTask(
@@ -415,10 +472,13 @@ export class SubagentManager {
         : [];
       const tools = this.buildTools(workspace, null, readonlySkillRoots);
       for (const tool of this.computerUseTools?.() ?? []) tools.register(tool);
-      const messages = [
+      const history = this.store.messages(taskId);
+      const messages = history.length ? history : [
         { role: "system", content: this.buildSubagentPrompt(workspace) },
-        { role: "user", content: task },
+        { role: "user", content: new ContextBuilder({ workspace }).buildUserContent(task, origin.media) },
       ];
+      if (history.length) messages.push({ role: "user", content: `Continue the interrupted task from the saved progress. A tool call without a saved result has an unknown outcome; inspect the current state before repeating side effects.\n\nTask: ${task}` });
+      this.store.update(taskId, {}, messages);
       const provider = origin.provider ?? this.provider;
       const model = origin.model ?? this.model;
       const contextWindowTokens = origin.contextWindowTokens ?? this.contextWindowTokens;
@@ -448,7 +508,7 @@ export class SubagentManager {
         abortSignal: signal,
         turnId,
         boundary,
-        hook: new SubagentHook(taskId, status, requestContext),
+        hook: new SubagentHook(taskId, status, requestContext, messages => this.store.update(taskId, {}, messages)),
         actualModelContext: origin.actualModelContext ?? null,
       }));
       if (isCancelled()) {
@@ -490,6 +550,8 @@ export class SubagentManager {
       releaseInterrupt?.();
       boundary.close(isCancelled() ? 'aborted' : 'ended');
       await closeNativeSurfacesForTurn(surfaceScope);
+      this.store.update(taskId, { state: isCancelled() ? "cancelled" : finalStatus === "ok" ? "complete" : "failed" });
+      this.publishState(sessKey);
       await this.emitSubagentStop(taskId, task, label, origin, status, {
         reason: isCancelled() ? "cancelled" : "completed",
         result: resultText,
@@ -515,9 +577,12 @@ export class SubagentManager {
       statusText,
       task,
       result,
-    });
+    }) + `\n[Subagent result ${taskId}]`;
+    this.store.update(taskId, { report: content, consumed: false, state: status === "ok" ? "complete" : "failed" });
     const override = origin.sessionKey ?? `${origin.channel}:${origin.chatId}`;
+    const owner = billingScope.getStore()?.turn;
     const metadata: Record<string, any> = {
+      ...(owner ? { subagentBillingTurnId: owner.id } : {}),
       injectedEvent: "subagentResult",
       subagentTaskId: taskId,
       ...(origin.modelPreset
@@ -532,12 +597,54 @@ export class SubagentManager {
     const msg = new InboundMessage({
       channel: "system",
       senderId: "subagent",
+      subagentBillingTurn: owner,
       chatId: `${origin.channel}:${origin.chatId}`,
       content,
       sessionKeyOverride: override,
       metadata,
     });
-    await this.bus.publishInbound(msg);
+    try { await this.bus.publishInbound(msg); }
+    catch (error) { console.warn("Subagent report is saved; notification delivery failed", error); }
+  }
+
+  private publishState(parentSessionKey: string): void {
+    this.onStateChange?.(parentSessionKey, this.store.list(parentSessionKey));
+  }
+
+  listTasks(parentSessionKey: string): SubagentRecord[] {
+    return this.store.list(parentSessionKey);
+  }
+
+  pendingResults(parentSessionKey: string): SubagentRecord[] {
+    return this.store.list(parentSessionKey).filter(record => record.report !== null && !record.consumed);
+  }
+
+  async replayPendingResults(parentExists: (key: string) => boolean): Promise<void> {
+    const scheduled = new Set<string>();
+    for (const record of this.store.list()) {
+      if (!record.report || record.consumed || scheduled.has(record.parentSessionKey) || !parentExists(record.parentSessionKey)) continue;
+      scheduled.add(record.parentSessionKey);
+      await this.bus.publishInbound(new InboundMessage({
+        channel: "system", senderId: "subagent", chatId: `${record.channel}:${record.chatId}`,
+        content: record.report, sessionKeyOverride: record.parentSessionKey,
+        metadata: { injectedEvent: "subagentResult", subagentTaskId: record.taskId,
+          subagentBillingTurnId: record.billingTurnId, originMessageId: record.originMessageId },
+      }));
+    }
+  }
+
+  acknowledgeResults(parentSessionKey: string, messages: Record<string, any>[], resultTurnId: string | null = null): void {
+    const texts = messages.filter(message => message.role === "user" || message.role === "assistant")
+      .flatMap(message => typeof message.content === "string" ? [message.content]
+        : Array.isArray(message.content) ? message.content.filter(block => block?.type === "text").map(block => block.text) : []);
+    let changed = false;
+    for (const record of this.pendingResults(parentSessionKey)) {
+      if (texts.some(text => typeof text === "string" && text.includes(record.report!))) {
+        this.store.update(record.taskId, { consumed: true, resultTurnId });
+        changed = true;
+      }
+    }
+    if (changed) this.publishState(parentSessionKey);
   }
 
   static formatPartialProgress(result: any): string {
@@ -580,6 +687,11 @@ export class SubagentManager {
 
   async cancelTask(taskId: string, sessionKey?: string): Promise<boolean> {
     if (sessionKey && !this.sessionTasks.get(sessionKey)?.has(taskId)) return false;
+    const starting = this.startingTasks.get(taskId);
+    if (starting) {
+      starting.abort();
+      return true;
+    }
     const task = this.runningTasks.get(taskId);
     const done = typeof task?.done === 'function' ? task.done() : Boolean((task as any)?.settled);
     if (!task || done) return false;
@@ -608,7 +720,7 @@ export class SubagentManager {
   }
 
   async cancelBySession(sessionKey: string): Promise<number> {
-    const ids = [...(this.sessionTasks.get(sessionKey) ?? [])].filter((id) => this.runningTasks.has(id));
+    const ids = [...(this.sessionTasks.get(sessionKey) ?? [])].filter((id) => this.runningTasks.has(id) || this.startingTasks.has(id));
     const outcomes = await Promise.all(ids.map(id => this.cancelTask(id, sessionKey)));
     this.sessionTasks.delete(sessionKey);
     return outcomes.filter(Boolean).length;
@@ -621,6 +733,6 @@ export class SubagentManager {
   getRunningCountBySession(sessionKey?: string | null): number {
     if (!sessionKey) return 0;
     const ids = this.sessionTasks.get(sessionKey) ?? new Set<string>();
-    return [...ids].filter((id) => this.runningTasks.has(id)).length;
+    return [...ids].filter((id) => this.runningTasks.has(id) || this.startingTasks.has(id)).length;
   }
 }

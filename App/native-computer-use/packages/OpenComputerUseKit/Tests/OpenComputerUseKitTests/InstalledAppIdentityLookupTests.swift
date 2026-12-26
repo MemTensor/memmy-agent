@@ -3,6 +3,9 @@ import XCTest
 @testable import MemmyComputerUseKit
 
 final class InstalledAppIdentityLookupTests: XCTestCase {
+    // Hosted runners can take longer to read every installed bundle on a cold filesystem.
+    // The production scan deadline is covered separately with a controlled clock.
+    private let systemAppIntegrationScanBudget: TimeInterval = 15
     private var roots: [URL] = []
     override func tearDownWithError() throws {
         for root in roots { try FileManager.default.removeItem(at: root) }
@@ -162,8 +165,10 @@ final class InstalledAppIdentityLookupTests: XCTestCase {
             throw XCTSkip("System Calculator is not installed")
         }
         for query in ["Calculator", "计算器", "com.apple.calculator"] {
-            let result = InstalledAppIdentityLookup.resolve(query)
-            XCTAssertEqual(result.status, .resolved, query)
+            let started = ProcessInfo.processInfo.systemUptime
+            let result = InstalledAppIdentityLookup.resolve(query, maxDuration: systemAppIntegrationScanBudget)
+            let elapsed = ProcessInfo.processInfo.systemUptime - started
+            XCTAssertEqual(result.status, .resolved, "\(query) after \(elapsed)s")
             XCTAssertEqual(result.app?.appId, "com.apple.calculator", query)
             XCTAssertEqual(result.app?.url.path, "/System/Applications/Calculator.app", query)
         }
@@ -174,8 +179,10 @@ final class InstalledAppIdentityLookupTests: XCTestCase {
             throw XCTSkip("System Finder is not installed")
         }
         for query in ["Finder", "访达", "com.apple.finder"] {
-            let result = InstalledAppIdentityLookup.resolve(query)
-            XCTAssertEqual(result.status, .resolved, query)
+            let started = ProcessInfo.processInfo.systemUptime
+            let result = InstalledAppIdentityLookup.resolve(query, maxDuration: systemAppIntegrationScanBudget)
+            let elapsed = ProcessInfo.processInfo.systemUptime - started
+            XCTAssertEqual(result.status, .resolved, "\(query) after \(elapsed)s")
             XCTAssertEqual(result.app?.appId, "com.apple.finder", query)
             XCTAssertEqual(result.app?.url.path, "/System/Library/CoreServices/Finder.app", query)
         }

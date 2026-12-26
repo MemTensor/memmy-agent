@@ -21,6 +21,9 @@ afterEach(async () => {
 
 async function fixture(options: {
   version?: string;
+  pointerVersion?: string;
+  pointerBuildId?: string;
+  healthVersion?: string;
   buildId?: string;
   bundledBuildId?: string;
   schemaVersion?: number;
@@ -28,6 +31,7 @@ async function fixture(options: {
   bundledVersion?: string;
   delay?: number;
   independent?: boolean;
+  legacyAuth?: boolean;
   identity?: boolean;
   shutdownDelay?: number;
   wrongConfig?: boolean;
@@ -45,7 +49,13 @@ async function fixture(options: {
   const bundledVersion = options.bundledVersion ?? "2.1.1";
   const bundled = join(root, "bundled");
   const serviceHome = join(home, "memory-service");
-  const runtimeDir = join(serviceHome, "runtime", "2.1.0", "fixture");
+  const version = options.version ?? "2.1.0";
+  const pointerVersion = options.pointerVersion ?? version;
+  const pointerBuildId = options.pointerBuildId ?? options.buildId;
+  const directory = (v: string, buildId?: string) => join(serviceHome, "runtime", v, "windows-x64", buildId ?? "");
+  const runtimeDir = directory(version, options.buildId);
+  const pointerDir = directory(pointerVersion, pointerBuildId);
+  const pointerEntry = join(pointerDir, "dist", "src", "server", "index.js");
   const entry = join(runtimeDir, "dist", "src", "server", "index.js");
   const cli = join(bundled, "dist", "src", "cli", "index.js");
   const repairCallsPath = join(root, "repair-calls.jsonl");
@@ -60,13 +70,14 @@ async function fixture(options: {
   const config: PackagedRuntimeConfig = {
     configPath: join(home, "config.yaml"), agentWorkspace: join(home, "workspace"),
     memoryDatabasePath: join(home, "memory.sqlite"), memoryBaseUrl: `http://127.0.0.1:${port}`,
-    memoryToken: "", memoryListenHost: "127.0.0.1", memoryListenPort: port,
+    memoryToken: "fixture-service-token", memoryListenHost: "127.0.0.1", memoryListenPort: port,
     agentGatewayBaseUrl: "http://127.0.0.1:18980", agentGatewayHealthHost: "127.0.0.1",
     agentGatewayHealthPort: 18970, agentGatewayBootstrapSecret: "fixture",
   };
   const source = [
     "const fs = require('node:fs'); const path = require('node:path'); const http = require('node:http');",
     "const args = process.argv.slice(2); const arg = key => args[args.indexOf(key) + 1];",
+    "const buildId = process.env.FIXTURE_BUILD_ID || undefined;",
     "const db = arg('--db'); const config = arg('--config'); const port = Number(arg('--port'));",
     "const serviceHome = path.join(path.dirname(config), 'memory-service');",
     `const lock = db + '.server.lock'; const version = process.env.FIXTURE_VERSION || ${JSON.stringify(bundledVersion)};`,
@@ -75,8 +86,12 @@ async function fixture(options: {
     "  if (request.url === '/api/v1/health') {",
     "    const hasMemoryIdentity = process.env.FIXTURE_IDENTITY !== 'false' && !fs.existsSync(path.join(serviceHome, 'unexpected-service'));",
     // A non-Memory endpoint lacks the health contract; `ok: false` is valid for a degraded Memory service.
-    "    const health = hasMemoryIdentity ? { ok: true, protocolVersion: 1, serviceVersion: version } : { serviceVersion: version };",
+    "    const health = hasMemoryIdentity ? { ok: true, storage: { ready: true }, protocolVersion: 1, serviceVersion: process.env.FIXTURE_HEALTH_VERSION || version, buildId } : { serviceVersion: version };",
     "    response.setHeader('content-type', 'application/json'); response.end(JSON.stringify(health)); return;",
+    "  }",
+    "  if (request.url === '/api/v1/auth/check' && process.env.FIXTURE_LEGACY_AUTH !== 'true') {",
+    "    const authenticated = request.headers.authorization === 'Bearer fixture-service-token';",
+    "    response.writeHead(authenticated ? 200 : 401); response.end(JSON.stringify({ authenticated, authVersion: 1 })); return;",
     "  }",
     "  if (request.url === '/api/v1/admin/shutdown') { response.end('{}'); setImmediate(shutdown); return; }",
     "  response.writeHead(404); response.end();",
@@ -84,15 +99,19 @@ async function fixture(options: {
     "function shutdown() { server.close(() => { setTimeout(() => { fs.rmSync(lock, { force: true }); fs.rmSync(path.join(serviceHome, 'runtime.json'), { force: true }); process.exit(0); }, Number(process.env.FIXTURE_SHUTDOWN_DELAY || 0)); }); server.closeAllConnections(); }",
     "process.on('SIGTERM', shutdown);",
     "setTimeout(() => server.listen(port, '127.0.0.1', () => {",
-    "  fs.writeFileSync(path.join(serviceHome, 'runtime.json'), JSON.stringify({ pid: process.pid, endpoint: 'http://127.0.0.1:' + port, configPath: process.env.FIXTURE_WRONG_CONFIG === 'true' ? config + '.other' : config, sqlitePath: db, serviceVersion: version, protocolVersion: 1 }));",
+    "  fs.writeFileSync(path.join(serviceHome, 'runtime.json'), JSON.stringify({ pid: process.pid, endpoint: 'http://127.0.0.1:' + port, configPath: process.env.FIXTURE_WRONG_CONFIG === 'true' ? config + '.other' : config, sqlitePath: db, serviceVersion: version, buildId, protocolVersion: 1 }));",
     "}), Number(process.env.FIXTURE_DELAY || 0));",
   ].join("\n");
   await writeFile(entry, source);
+  if (pointerEntry !== entry) {
+    await mkdir(dirname(pointerEntry), { recursive: true });
+    await writeFile(pointerEntry, source);
+  }
   await writeFile(join(bundled, "server.cjs"), source);
   await writeFile(join(bundled, "memory-runtime.json"), JSON.stringify({ version: bundledVersion, protocolVersion: 1, buildId: options.bundledBuildId, schemaVersion: options.bundledSchemaVersion }));
   await writeFile(join(serviceHome, "current.json"), JSON.stringify({
-    version: options.version ?? "2.1.0", protocolVersion: 1, runtimeDir, entrypoint: entry,
-    buildId: options.buildId, schemaVersion: options.schemaVersion,
+    version: pointerVersion, protocolVersion: 1, target: "windows-x64", runtimeDir: pointerDir, entrypoint: pointerEntry,
+    buildId: pointerBuildId, schemaVersion: options.schemaVersion,
     runtimeExecutable: options.independent ? join(root, "independent-node") : process.execPath,
   }));
   await writeFile(cli, [
@@ -123,7 +142,9 @@ async function fixture(options: {
     "fs.writeFileSync(path.join(home, 'memory-service', 'current.json'), JSON.stringify({ version, protocolVersion: 1, runtimeDir, entrypoint, runtimeExecutable: process.execPath }));",
   ].join("\n"));
   const old = spawnNodeService("memory", entry, ["--config", config.configPath, "--db", config.memoryDatabasePath, "--port", String(port)], {
-    FIXTURE_VERSION: options.version ?? "2.1.0", FIXTURE_DELAY: String(options.delay ?? 0),
+    FIXTURE_LEGACY_AUTH: String(options.legacyAuth ?? false),
+    FIXTURE_BUILD_ID: options.buildId ?? "", FIXTURE_HEALTH_VERSION: options.healthVersion ?? "",
+    FIXTURE_VERSION: version, FIXTURE_DELAY: String(options.delay ?? 0),
     FIXTURE_IDENTITY: String(options.identity ?? true),
     FIXTURE_SHUTDOWN_DELAY: String(options.shutdownDelay ?? 0), FIXTURE_WRONG_CONFIG: String(options.wrongConfig ?? false),
   }, { executablePath: process.execPath, logFilePath: join(root, "old.log"), logLevel: "info" });
@@ -169,6 +190,33 @@ async function fixture(options: {
 }
 
 describe("bundled Memory upgrades", () => {
+  it.each([
+    { version: "2.1.0", pointerVersion: "2.1.1" },
+    { version: "2.1.1", buildId: "a".repeat(64), pointerBuildId: "b".repeat(64), bundledBuildId: "b".repeat(64) },
+  ])("replaces a surviving Windows service after current.json has advanced ($version)", async (options) => {
+    const running = await fixture({ ...options, platform: "win32", shutdownDelay: 100 });
+    await running.ensure();
+    expect(running.old.process.exitCode).toBe(0);
+    expect(running.children).toHaveLength(1);
+    expect(await running.version()).toBe("2.1.1");
+  }, 20_000);
+
+  it.each([
+    { independent: true }, { wrongConfig: true }, { version: "2.2.0" }, { platform: "darwin" as const }
+  ])("does not stop a service based only on a different Windows pointer (%o)", async (overrides) => {
+    const running = await fixture({ platform: "win32", pointerVersion: "2.1.1", ...overrides });
+    await running.ensure();
+    expect(running.old.process.exitCode).toBeNull();
+    expect(running.children).toHaveLength(0);
+  }, 15_000);
+
+  it("stops startup without shutting down a different endpoint when live versions disagree", async () => {
+    const running = await fixture({ platform: "win32", pointerVersion: "2.1.1", healthVersion: "2.1.1" });
+    await expect(running.ensure()).rejects.toThrow("Memory endpoint ownership changed");
+    expect(running.old.process.exitCode).toBeNull();
+    expect(running.children).toHaveLength(0);
+  }, 15_000);
+
   it("repairs an old Windows launcher before reusing a healthy same-version service", async () => {
     const running = await fixture({ version: "2.1.1", platform: "win32" });
     await running.ensure();
@@ -245,8 +293,15 @@ describe("bundled Memory upgrades", () => {
     expect(running.old.process.exitCode).toBeNull();
   });
 
+  it("leaves an independently launched legacy service alive when authentication cannot be verified", async () => {
+    const running = await fixture({ independent: true, legacyAuth: true });
+    await expect(running.ensure()).rejects.toThrow("its own installer");
+    expect(running.old.process.exitCode).toBeNull();
+    expect(running.children).toHaveLength(0);
+  });
+
   it("replaces a healthy older Desktop runtime before reusing its endpoint", async () => {
-    const running = await fixture();
+    const running = await fixture({ legacyAuth: true });
     await running.ensure();
     expect(await running.version()).toBe("2.1.1");
     expect(running.children).toHaveLength(1);

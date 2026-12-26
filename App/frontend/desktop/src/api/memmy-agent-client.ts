@@ -1,3 +1,4 @@
+import { isAgentCreditsError, requestCreditsExhaustedPrompt } from "../app/credits-exhausted-prompt.js";
 /**
  * memmy-agent WebUI gateway client.
  *
@@ -6,6 +7,7 @@
  * bearer tokens and a WebSocket protocol owned by memmy-agent.
  */
 import { z } from "zod";
+import { ScheduledTaskListSchema, type ScheduledTaskSnapshot, type ScheduledTaskMutation } from "@memmy/local-api-contracts";
 import {
   ApplicationIconSchema,
   ComputerHistorySnapshotSchema,
@@ -59,6 +61,18 @@ export type AgentGoalControlResult = {
   warning?: "turn_cancel_failed";
 };
 
+const AgentSubagentTaskSchema = z.object({
+  taskId: z.string(), parentTurnId: z.string().nullable(), label: z.string(),
+  state: z.enum(["running", "complete", "failed", "cancelled", "interrupted"]),
+  startedAt: z.string(), updatedAt: z.string(),
+  pendingResult: z.boolean().optional(), resultTurnId: z.string().nullable().optional(),
+});
+export type AgentSubagentTask = z.infer<typeof AgentSubagentTaskSchema>;
+export function parseSubagentTasks(value: unknown): AgentSubagentTask[] | null {
+  const result = z.array(AgentSubagentTaskSchema).safeParse(value);
+  return result.success ? result.data : null;
+}
+
 export type AgentTaskPlanItemStatus = "pending" | "in_progress" | "completed" | "blocked";
 export type AgentTaskPlanStatus = "active" | "completed" | "blocked";
 
@@ -99,7 +113,7 @@ export type ComputerHistoryEntry = {
   id: string;
   title: string;
   sourceType: ComputerHistorySourceType;
-  summaryStatus?: "ready" | "pending";
+  summaryStatus?: "ready" | "pending" | "skipped";
   createdAt: string;
   /** Not sent to the client: the timeline shows the description, never the body. */
   markdown?: string;
@@ -126,6 +140,7 @@ export type ComputerHistorySnapshot = {
     error: string | null;
     narrationError: string | null;
     narrationErrorCategory?: "quota_exhausted" | null;
+    retentionDeferred?: boolean;
     modelSource?: "account" | "byok" | null;
     permissions?: ComputerHistoryPermissions;
     captureHealth?: ComputerHistoryCaptureHealth;
@@ -424,7 +439,14 @@ const SlashCommandSchema = z.object({
 });
 
 const SlashCommandsResponseSchema = z.object({
-  commands: z.array(SlashCommandSchema)
+  commands: z.array(SlashCommandSchema),
+  // Older agents return commands only.
+  skills: z.array(z.object({
+    name: z.string(),
+    title: z.string(),
+    description: z.string(),
+    source: z.string()
+  })).optional()
 });
 
 const SidebarStateSchema = z.object({
@@ -614,6 +636,11 @@ export type MemmyAgentSlashCommand = {
   description: string;
   icon: string;
   argHint: string;
+  /** Set for a skill offered as `/name`; sending it becomes the explicit `$name` reference. */
+  kind?: "skill";
+  skillName?: string;
+  /** Where the skill comes from (`workspace`, `plugin` or `builtin`), so the menu can list the person's own skills first. */
+  source?: string;
 };
 
 export type HistoryDagSourceRef = {
@@ -798,6 +825,7 @@ export type MemmyAgentWsEvent = {
   edits?: unknown;
   goal_state?: AgentGoalState;
   task_plan_state?: AgentTaskPlanState;
+  subagent_tasks?: AgentSubagentTask[];
   goal_id?: string;
   goal_outcome?: AgentGoalStatus;
   compaction_id?: string;
@@ -913,6 +941,8 @@ export interface MemmyAgentClient {
     expectedRevision: string
   ): Promise<WorkspaceEnvironmentState>;
   listSlashCommands(): Promise<MemmyAgentSlashCommand[]>;
+  listScheduledTasks(signal?: AbortSignal): Promise<ScheduledTaskSnapshot>;
+  mutateScheduledTask(input: ScheduledTaskMutation): Promise<ScheduledTaskSnapshot>;
   readSidebarState(): Promise<MemmyAgentSidebarState>;
   writeSidebarState(
     baseUpdatedAt: string | null,
@@ -948,9 +978,13 @@ export interface MemmyAgentClient {
   ): Promise<{ moved: number }>;
   readWebuiThread(sessionKey: string): Promise<MemmyAgentWebuiThread>;
   seedWebuiChat(input: {
+    billingTurnId?: string;
     userText: string;
-    assistantText: string;
+    /** Omitted, only the user's message is written: the task holds just that message and the turn has already ended. */
+    assistantText?: string;
     title?: string;
+    /** Local project to attach to: ownership and working directory come from it, like a task created in the project. */
+    projectId?: string;
   }): Promise<MemmyAgentSeededChat>;
   readLastCompaction(sessionKey: string): Promise<MemmyAgentLastCompaction>;
   renameSession(sessionKey: string, title: string): Promise<MemmyAgentSessionSummary>;
@@ -1070,16 +1104,35 @@ export interface WebSocketLike {
   close(code?: number, reason?: string): void;
 }
 
+/** An account on this machine that still shares the local project being removed. */
+export type SharedProjectAccount = {
+  accountId: string;
+  nickname: string | null;
+  /** Masked phone number or email, already formatted for display. */
+  identifier: string | null;
+};
+
+/** Which other accounts still bind the local project being removed. */
+export type SharedProjectElsewhere = {
+  accounts: SharedProjectAccount[];
+};
+
+export type MemmyAgentRequestErrorData = {
+  sidebarState?: MemmyAgentSidebarState;
+  worktreePath?: string;
+  sharedProject?: SharedProjectElsewhere;
+};
+
 export class MemmyAgentRequestError extends Error {
   readonly status: number;
   readonly code: string | null;
-  readonly data?: { sidebarState?: MemmyAgentSidebarState; worktreePath?: string };
+  readonly data?: MemmyAgentRequestErrorData;
 
   constructor(
     message: string,
     status: number,
     code: string | null = null,
-    data?: { sidebarState?: MemmyAgentSidebarState; worktreePath?: string }
+    data?: MemmyAgentRequestErrorData
   ) {
     super(message);
     this.name = "MemmyAgentRequestError";
@@ -1507,9 +1560,17 @@ class HttpMemmyAgentClient implements MemmyAgentClient {
     );
   }
 
+  async listScheduledTasks(signal?: AbortSignal): Promise<ScheduledTaskSnapshot> {
+    return this.request("/api/webui/scheduled-tasks", ScheduledTaskListSchema, { signal });
+  }
+
+  async mutateScheduledTask(input: ScheduledTaskMutation): Promise<ScheduledTaskSnapshot> {
+    return this.request("/api/webui/scheduled-tasks", ScheduledTaskListSchema, { method: "POST", body: input });
+  }
+
   async listSlashCommands(): Promise<MemmyAgentSlashCommand[]> {
     const response = await this.request("/api/commands", SlashCommandsResponseSchema);
-    return response.commands
+    const commands: MemmyAgentSlashCommand[] = response.commands
       .map((command) => ({
         command: command.command,
         title: command.title,
@@ -1517,6 +1578,17 @@ class HttpMemmyAgentClient implements MemmyAgentClient {
         icon: command.icon,
         argHint: command.arg_hint
       }));
+    const skills: MemmyAgentSlashCommand[] = (response.skills ?? []).map((skill) => ({
+      command: `/${skill.name}`,
+      title: skill.title,
+      description: skill.description,
+      icon: "wand",
+      argHint: "",
+      kind: "skill",
+      skillName: skill.name,
+      source: skill.source
+    }));
+    return [...commands, ...skills];
   }
 
   async readSidebarState(): Promise<MemmyAgentSidebarState> {
@@ -1595,17 +1667,24 @@ class HttpMemmyAgentClient implements MemmyAgentClient {
   }
 
   async seedWebuiChat(input: {
+    billingTurnId?: string;
     userText: string;
-    assistantText: string;
+    /** Omitted, only the user's message is written: the task holds just that message and the turn has already ended. */
+    assistantText?: string;
     title?: string;
+    /** Local project to attach to: ownership and working directory come from it, like a task created in the project. */
+    projectId?: string;
   }): Promise<MemmyAgentSeededChat> {
     const title = input.title?.trim();
+    const assistantText = input.assistantText?.trim();
     return this.request("/api/webui/seed-chat", SeedWebuiChatResponseSchema, {
       method: "POST",
       body: {
         user_text: input.userText,
-        assistant_text: input.assistantText,
-        ...(title ? { title } : {})
+        ...(input.billingTurnId ? { billing_turn_id: input.billingTurnId } : {}),
+        ...(assistantText ? { assistant_text: assistantText } : {}),
+        ...(title ? { title } : {}),
+        ...(input.projectId ? { project_id: input.projectId } : {})
       }
     });
   }
@@ -3303,6 +3382,16 @@ class MemmyAgentWebSocketSession implements MemmyAgentWebSocketConnection {
   }
 
   private emitEvent(event: MemmyAgentWsEvent): void {
+    if (event.event === "message" && !event.replayed && isAgentCreditsError(event.content ?? event.text ?? "", event.model_error)) {
+      requestCreditsExhaustedPrompt();
+    }
+    if (event.event === "credits.changed") {
+      const detail = event.metadata?.creditSettlement as { userId?: unknown; accountVersion?: unknown } | undefined;
+      if (typeof window !== "undefined" && typeof detail?.userId === "string" && Number.isSafeInteger(detail.accountVersion)) {
+        window.dispatchEvent(new CustomEvent("credits.changed", { detail }));
+      }
+      return;
+    }
     this.input.onEvent?.(event);
   }
 }
@@ -3522,7 +3611,7 @@ async function errorMessage(response: Response): Promise<string> {
 async function parseRequestError(response: Response): Promise<{
   message: string;
   code: string | null;
-  data?: { sidebarState?: MemmyAgentSidebarState; worktreePath?: string };
+  data?: MemmyAgentRequestErrorData;
 }> {
   try {
     const body = await response.json();
@@ -3543,6 +3632,12 @@ async function parseRequestError(response: Response): Promise<{
       if (code === "workspace_branch_in_use" && typeof record.worktreePath === "string") {
         return { message, code, data: { worktreePath: record.worktreePath } };
       }
+      if (code === "project_shared_elsewhere" || code === "project_shared_stale") {
+        const sharedProject = parseSharedProjectElsewhere(record.data);
+        if (sharedProject) {
+          return { message, code, data: { sharedProject } };
+        }
+      }
       return { message, code };
     }
   } catch {
@@ -3552,4 +3647,30 @@ async function parseRequestError(response: Response): Promise<{
     message: `memmy-agent request failed with status ${response.status}`,
     code: null
   };
+}
+
+/**
+ * Reads which accounts still bind the project out of a failed removal response, tolerating missing fields.
+ *
+ * @param value The response's `data` field.
+ * @returns Parsed accounts, or null when there is nothing usable.
+ */
+function parseSharedProjectElsewhere(value: unknown): SharedProjectElsewhere | null {
+  if (!value || typeof value !== "object" || Array.isArray(value)) return null;
+  const record = value as Record<string, unknown>;
+  const rawAccounts = Array.isArray(record.accounts) ? record.accounts : [];
+  const accounts: SharedProjectAccount[] = [];
+  for (const raw of rawAccounts) {
+    if (!raw || typeof raw !== "object" || Array.isArray(raw)) continue;
+    const account = raw as Record<string, unknown>;
+    const accountId = typeof account.accountId === "string" ? account.accountId.trim() : "";
+    if (!accountId) continue;
+    accounts.push({
+      accountId,
+      nickname: typeof account.nickname === "string" && account.nickname.trim() ? account.nickname.trim() : null,
+      identifier: typeof account.identifier === "string" && account.identifier.trim() ? account.identifier.trim() : null
+    });
+  }
+  if (accounts.length === 0) return null;
+  return { accounts };
 }

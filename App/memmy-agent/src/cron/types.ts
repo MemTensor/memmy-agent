@@ -1,3 +1,5 @@
+import type { EnterpriseScheduleDefinition, EnterpriseScheduleRun } from "@memmy/local-api-contracts";
+
 export type CronScheduleKind = "at" | "every" | "cron";
 export type CronPayloadKind = "systemEvent" | "agentTurn" | string;
 export type CronRunStatus = "ok" | "error" | "skipped";
@@ -83,17 +85,20 @@ export class CronPayload {
 }
 
 export class CronRunRecord {
+  detail?: EnterpriseScheduleRun;
   runAtMs: number;
   durationMs: number;
   status: CronRunStatus;
   error: string | null;
 
   constructor(init: {
+    detail?: EnterpriseScheduleRun;
     runAtMs?: number;
     durationMs?: number;
     status?: CronRunStatus;
     error?: string | null;
   } = {}) {
+    this.detail = init.detail;
     this.runAtMs = init.runAtMs ?? Date.now();
     this.durationMs = init.durationMs ?? 0;
     this.status = init.status ?? "ok";
@@ -102,6 +107,7 @@ export class CronRunRecord {
 
   toObject(): Record<string, any> {
     return {
+      ...(this.detail ? { detail: this.detail } : {}),
       runAtMs: this.runAtMs,
       status: this.status,
       durationMs: this.durationMs,
@@ -111,6 +117,9 @@ export class CronRunRecord {
 }
 
 export class CronJobState {
+  scheduledRunCount: number;
+  lastScheduledStartAt?: string;
+  endReason?: "manual" | "limit" | "schedule";
   nextRunAtMs: number | null;
   lastRunAtMs: number | null;
   lastStatus: CronRunStatus | null;
@@ -118,6 +127,9 @@ export class CronJobState {
   runHistory: CronRunRecord[];
 
   constructor(init: Partial<CronJobState> = {}) {
+    this.scheduledRunCount = init.scheduledRunCount ?? init.runHistory?.filter(row => row.detail?.trigger !== "manual").length ?? 0;
+    this.lastScheduledStartAt = init.lastScheduledStartAt;
+    this.endReason = init.endReason;
     this.nextRunAtMs = init.nextRunAtMs ?? null;
     this.lastRunAtMs = init.lastRunAtMs ?? null;
     this.lastStatus = init.lastStatus ?? null;
@@ -130,6 +142,9 @@ export class CronJobState {
 
   toObject(): Record<string, any> {
     return {
+      scheduledRunCount: this.scheduledRunCount,
+      lastScheduledStartAt: this.lastScheduledStartAt,
+      endReason: this.endReason,
       nextRunAtMs: this.nextRunAtMs,
       lastRunAtMs: this.lastRunAtMs,
       lastStatus: this.lastStatus,
@@ -139,7 +154,14 @@ export class CronJobState {
   }
 }
 
+export interface DesktopSchedule {
+  definition: EnterpriseScheduleDefinition;
+  anchorMs: number;
+  intent: string;
+}
+
 export class CronJob {
+  desktop?: DesktopSchedule;
   id: string;
   name: string;
   enabled: boolean;
@@ -153,6 +175,7 @@ export class CronJob {
 
   constructor(init: {
     id: string;
+    desktop?: DesktopSchedule;
     schedule?: CronSchedule | ConstructorParameters<typeof CronSchedule>[0];
     payload?: CronPayload | ConstructorParameters<typeof CronPayload>[0];
     name?: string | null;
@@ -164,6 +187,7 @@ export class CronJob {
     deleteAfterRun?: boolean;
   }) {
     this.id = init.id;
+    this.desktop = init.desktop;
     this.name = init.name ?? "";
     this.enabled = init.enabled ?? true;
     this.schedule = init.schedule instanceof CronSchedule ? init.schedule : new CronSchedule(init.schedule ?? {});
@@ -188,6 +212,7 @@ export class CronJob {
   toObject(): Record<string, any> {
     return {
       id: this.id,
+      ...(this.desktop ? { desktop: this.desktop } : {}),
       name: this.name,
       enabled: this.enabled,
       schedule: this.schedule.toObject(),

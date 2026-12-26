@@ -1,0 +1,36 @@
+.im-channel-title-icon {
+  --im-channel-title-icon-size: 18px;
+  display: inline-flex;
+  width: var(--im-channel-title-icon-size);
+  height: var(--im-channel-title-icon-size);
+  flex: 0 0 var(--im-channel-title-icon-size);
+  align-items: center;
+  justify-content: center;
+}
+
+.im-channel-title-icon :is(.integration-logo-slot, .channel-integration-icon) {
+  width: 100%;
+  height: 100%;
+}
+
+.im-channel-title-icon :is(.integration-logo-badge, .channel-integration-icon-badge, .generic-integration-icon-badge) {
+  width: 100%;
+  height: 100%;
+  border-radius: 5px;
+  box-shadow: none;
+  outline: none;
+}
+
+.im-channel-title-icon .integration-logo-image {
+  padding: 0;
+}
+
+.im-channel-title-icon .channel-integration-icon-badge svg {
+  width: 100%;
+  height: 100%;
+}
+
+.agent-conversation-title > .im-channel-title-icon {
+  --im-channel-title-icon-size: var(--codex-leading-base);
+  margin-left: 6px;
+}

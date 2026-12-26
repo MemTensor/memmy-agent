@@ -1,4 +1,10 @@
-import { ComposerHighlightedTextarea } from "./composer-highlighted-textarea.js";
+import { AgentInterruptedTaskBar } from "./agent-interrupted-task-bar.js";
+import { AgentSubagentBar } from "./agent-subagent-bar/agent-subagent-bar.js";
+import { ComposerHighlightedTextarea, composerDisplayOffsetFromDraft, type ComposerLeadingToken } from "./composer-highlighted-textarea.js";
+import { CommandTokenCatalogContext } from "./command-token.js";
+import { HomeCheckinCard } from "./credits-in-app.js";
+import { isCreditsPreviewMode } from "../app/credits-preview-mode.js";
+import { requestCreditsExhaustedPrompt } from "../app/credits-exhausted-prompt.js";
 import { useQuestionDockLayout } from "./use-question-dock-layout.js";
 import { PluginCapabilityLabelsContext } from "./plugin-tool-activity.js";
 import { useSharedRowWidth } from "./sidebar-resize.js";
@@ -7,18 +13,22 @@ import { useConversationFeatures } from "./conversation-features.js";
 import { applySidebarRecordingAction, sidebarRecordingStatus } from "./recording-entry.js";
 import { pendingAgentQuestion, AgentQuestionCard, AgentQuestionActiveRequestContext } from "./agent-question-card.js";
 /** Home page module. */
-import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState, useSyncExternalStore, type ChangeEvent, type ClipboardEvent, type CSSProperties, type DragEvent, type KeyboardEvent, type SetStateAction, type UIEvent } from "react";
+import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState, useSyncExternalStore, type ChangeEvent, type ClipboardEvent, type CSSProperties, type DragEvent, type KeyboardEvent, type PointerEvent as ReactPointerEvent, type ReactNode, type SetStateAction, type UIEvent } from "react";
 import { resolveThinkingEnabled, resolveThinkingLevel, type AgentGatewayStartupIssue } from "@memmy/local-api-contracts";
 import { getRuntimeConfig } from "../api/runtime-config.js";
 import { createHttpCollabClient, type CollabProjectSession } from "../api/collab-client.js";
+import { CollabAssistRequestCard } from "./collab-assist-card.js";
+import { AssistProcessBlock } from "./collab-assist-process.js";
+import { parseAssistEnvelope } from "./collab-assist-message.js";
+import { CollabAssistTaskChip, CollabAssistTaskDock, useAssistTask } from "./collab-assist-task.js";
 import { collabEnabledFor } from "../app/collab-mode.js";
+import { startDemoGuideAsk } from "../app/collab-demo-ask.js";
 import {
+  demoGuideSkipStopsTurn,
   demoGuideWentBack,
   dispatchDemoGuide,
   getDemoGuideState,
-  subscribeDemoGuide,
-  type DemoGuidePhase,
-  type DemoGuideStatus
+  subscribeDemoGuide
 } from "../app/collab-demo-guide-store.js";
 import { mentionEmptyLabelKey } from "./collab-session-mention.js";
 import { CollabShareToggle } from "./collab-share-toggle.js";
@@ -61,12 +71,18 @@ import {
   type AgentAttachmentClassification,
 } from "../lib/agent-attachment.js";
 import { encodeAgentImage, type AgentImageMime } from "../lib/agent-image-encode.js";
+import type { AsrLiveLine } from "../lib/asr-live-transcription.js";
+import { mergeVoiceInputLines } from "../lib/asr-stream-transcription.js";
 import { formatConversationTitleForDisplay } from "../lib/format-conversation-title.js";
-import { ImChannelTitleIcon, imChannelTitleDisplay } from "../integrations/integration-meta.js";
+import { pluginStarterPrompt } from "../lib/plugin-starter-prompt.js";
+import { ImChannelTitleIcon, imChannelTitleDisplay } from "./channels/components/channel-display.js";
 import { useTaskBus, type TaskBusAgentMessage } from "../lib/task-bus.js";
 import type { AppAction } from "../state/app-actions.js";
 import { agentActions, appActions, createAgentOperationError } from "../state/app-actions.js";
-import { NEW_TASK_MODEL_SCOPE_KEY, type AgentChatMediaAttachment, type AgentChatMessage, type AgentState, type AgentThinkingState, type ComposerMention } from "../state/agent-chat-slice.js";
+import { shouldCreateNewAgentDraft } from "../state/agent-composer-state.js";
+import { toolsSectionHash } from "./tools-page.js";
+import { AgentContextUsageCard, contextUsageSlashCommand, parseAgentContextUsage, type AgentContextUsage } from "./agent-context-usage.js";
+import { NEW_TASK_MODEL_SCOPE_KEY, type AgentChatMediaAttachment, type AgentChatMessage, type AgentState, type AgentThinkingState, type AssistTarget, type ComposerMention } from "../state/agent-chat-slice.js";
 import { useAppState } from "../state/app-state.js";
 import { isComposingKeyboardEvent } from "../utils/keyboard.js";
 import {
@@ -86,11 +102,20 @@ import {
 } from "./collab-session-mention.js";
 import {
   AgentCommandPalette,
+  buildCommandTokenCatalog,
+  buildSentMessageTokenCatalog,
+  buildSkillSlashPrompt,
   buildVisibleSlashCommands,
-  defaultSlashCommandIndex,
+  commandTokenCatalogSignature,
+  composeSlashCommands,
+  isCommandTokenEntry,
   filterSlashCommands,
   localizeSlashCommands,
+  leadingCommandToken,
+  NO_SELECTED_COMMAND,
   readRecentSlashCommands,
+  replaceSlashQuery,
+  slashQueryMatch,
   slashQueryFromInput,
   updateRecentSlashCommands,
   writeRecentSlashCommands,
@@ -110,11 +135,11 @@ import { AgentWorkspaceContext } from "./agent-workspace-context.js";
 import { AppFrame } from "./app-frame.js";
 import {
   MicrophonePermissionError,
-  mergeVoiceTranscript,
   microphonePermissionDeniedMessageKey,
+  mergeVoiceTranscript,
   useAsrRecorder
 } from "./asr-recorder.js";
-import { FirstEncounterRelayChallenge, FirstEncounterRelayOptIn, firstEncounterFollowUpMode, hasDetectedRelayAgents, relayAgentOptions } from "./first-encounter-relay-challenge.js";
+import { FirstEncounterRelayChallenge, FirstEncounterRelayOptIn, firstEncounterFollowUpMode, relayAgentOptions } from "./first-encounter-relay-challenge.js";
 import {
   consumeFirstEncounterRelayArm,
   consumePendingFirstEncounterTaskLaunch,
@@ -130,12 +155,15 @@ import { HomeStarterActions } from "./home-starter-actions.js";
 import { LlmProviderLogo } from "./llm-provider-logo.js";
 import { Mic, Pause, Plus, Send } from "./memory/memory-prototype-icons.js";
 import { resolveWorkspaceEnvironmentScope, useWorkspaceEnvironment } from "./use-workspace-environment.js";
-import { ArrowDown, Check, Folder, MessageSquare, PanelRight, Plus as LucidePlus, RotateCw, Search, Target, X } from "lucide-react";
+import { ArrowDown, AtSign, Check, Folder, MessageSquare, PanelRight, Plus as LucidePlus, RotateCw, Search, Target, X } from "lucide-react";
 
 export { agentChatScopeKey, updateComposerDraftForScope };
 export { hydrateAgentThreadInBackground };
 export { isComposingKeyboardEvent } from "../utils/keyboard.js";
 export type { PendingAttachment, PendingAttachmentBase, PendingFileAttachment, PendingImage };
+
+/** Stable empty array: the session stream compares inserted items with ===, so with no requests a fresh array will not redraw messages. */
+const EMPTY_ASSIST_INSERTS: ReadonlyArray<{ beforeMessageId: string; node: ReactNode; autoOpen?: boolean }> = [];
 
 const AGENT_WS_SAFE_FRAME_BYTES = 1024 * 1024;
 const COMPOSER_HEIGHT_EPSILON = 2;
@@ -152,7 +180,7 @@ export function updateAgentComposerOverlayHeight(
 }
 const COMPOSER_SINGLE_LINE_HEIGHT_PX = 76;
 const COMPOSER_GOAL_COMMAND = "/goal" as const;
-const GOAL_MODE_AUXILIARY_COMMANDS = new Set(["/status", "/history-dag", "/last-compaction"]);
+const GOAL_MODE_AUXILIARY_COMMANDS = new Set(["/status"]);
 const AGENT_CONVERSATION_BOTTOM_EPSILON_PX = 4;
 const SLASH_COMMAND_RETRY_DELAYS_MS = [300, 1000, 2500];
 /**
@@ -168,6 +196,12 @@ const FIRST_ENCOUNTER_MEMORY_VERIFY_TIMEOUT_MS = 60_000;
 const FIRST_ENCOUNTER_MEMORY_VERIFY_INTERVAL_MS = 2_000;
 /** Definition for stop confirmation grace ms. */
 export const STOP_CONFIRMATION_GRACE_MS = 8000;
+/**
+ * Guide step two: once the result has been delivered back to the task and the Agent has been idle this long, the step counts as done.
+ *
+ * Delivery is usually followed by another reply turn, which advances the step on its own when it ends; this only covers the case where no next turn is left to wait for.
+ */
+const DEMO_ASK_IDLE_SETTLE_MS = 4_000;
 
 export interface ComposerCommandDraft {
   command: typeof COMPOSER_GOAL_COMMAND | null;
@@ -210,10 +244,10 @@ export function filterGoalModeSlashCommands(
   commands: SlashCommandPaletteItem[],
   hasActiveConversation: boolean
 ): SlashCommandPaletteItem[] {
+  // Listed with the conversation commands so a bare slash still shows them.
   return commands.filter((command) => (
-    GOAL_MODE_AUXILIARY_COMMANDS.has(command.command)
-    && (hasActiveConversation || command.command === "/last-compaction")
-  ));
+    hasActiveConversation && GOAL_MODE_AUXILIARY_COMMANDS.has(command.command)
+  )).map((command) => ({ ...command, group: "chat" as const }));
 }
 const TRANSLATABLE_AGENT_ERROR_KEYS = new Set<MessageKey>([
   "home.media.error.sendUnsupported",
@@ -231,6 +265,7 @@ const TRANSLATABLE_AGENT_ERROR_KEYS = new Set<MessageKey>([
   "home.goal.controlUnknown",
   "home.modelSelector.unavailable",
   "collab.share.failed",
+  "collab.share.autoFailed",
   "collab.create.shareQuotaExceeded",
   "home.queue.removeFailed",
   "home.queue.editBlocked",
@@ -262,7 +297,7 @@ export interface ComposerSubmitButtonProps {
   variant?: "empty" | "compact";
   /** On click. */
   onClick: () => void;
-  /** 新手引导的描边目标：只有演示里点发送那一步会带上。 */
+  /** Outline target for the guide: only the send step of the demo carries it. */
   demoGuideAnchor?: string;
 }
 export type StatusPanelState =
@@ -302,22 +337,6 @@ export interface RequestAgentStatusInput {
   setStatusPanel: (state: StatusPanelState) => void;
 }
 
-export interface RequestNewSessionResetInput {
-  chatId: string | null;
-  connection: {
-    getReadyGeneration(): number | null;
-    sendMessage(
-      ...args: Parameters<MemmyAgentWebSocketConnection["sendMessage"]>
-    ): ReturnType<MemmyAgentWebSocketConnection["sendMessage"]> | void;
-  } | null;
-  canSubmitOrdinaryMessage: boolean;
-  ensureChatSubscription?: (chatId: string) => void;
-  clearInput: () => void;
-  clearPendingMedia: () => void;
-  dismissSlashMenu: () => void;
-  focusInput?: () => void;
-}
-
 export interface SubmitAgentComposerMessageInput {
   chatId: string | null;
   target?: WebuiSessionTarget | null;
@@ -350,8 +369,8 @@ export interface SubmitAgentComposerMessageInput {
   onChatResolved?: (chatId: string) => void;
   onNewChatMessageSent?: (chatId: string) => void;
   /**
-   * 这一条已经发出去了：用来把任务标题显式定下来。
-   * 新手引导第二步给 Agent 的内容里带着执行提示，标题不能取正文，只能在这里写死成用户看到的那句话。
+   * This message has already gone out: used to pin the task title explicitly.
+   * The body sent to the Agent may differ from what the user wrote (references, commands, assist hints), and the title should then be the sentence the user saw.
    */
   onMessageSent?: (chatId: string) => void;
   chatSelectionEpoch?: number;
@@ -608,7 +627,7 @@ export function ComposerCommandChip(props: {
 export function ComposerMentionChip(props: {
   label: string;
   removeLabel: string;
-  /** 悬停说明：这颗 chip 代表什么（接续那条任务）。 */
+  /** Hover explanation: what this chip stands for (continuing that task). */
   hint: string;
   onRemove: () => void;
 }) {
@@ -626,6 +645,48 @@ export function ComposerMentionChip(props: {
           <X size={13} strokeWidth={2.25} aria-hidden="true" className="composer-command-chip__icon composer-command-chip__icon--remove" />
         </button>
         <span className="composer-command-chip__label">{props.label}</span>
+      </div>
+    </Tooltip>
+  );
+}
+
+/** The `/status` panel: a context usage card when the reply can be read, otherwise the reply as text. */
+export function AgentStatusPopover(props: { state: StatusPanelState; t: (key: MessageKey, values?: MessageValues) => string; onClose: () => void }) {
+  const usage = props.state.open && !props.state.loading && !props.state.error ? parseAgentContextUsage(props.state.content) : null;
+  if (usage && props.state.open) {
+    return (
+      <div style={{ width: "min(448px, 100%)" }}>
+        <AgentContextUsageCard usage={usage} raw={props.state.content} t={props.t} onClose={props.onClose} />
+      </div>
+    );
+  }
+  return <AgentStatusPanel state={props.state} closeLabel={props.t("common.close")} loadingLabel={props.t("home.contextUsage.loading")} onClose={props.onClose} />;
+}
+
+/**
+ * Assist target at the bottom left of the session composer: `@ <name>`. It means "ask her this time" rather than referencing a task, which is why the icon is @;
+ * it looks like the continue-task chip (no fill at rest, a pill on hover) except the @ becomes an x, and one click cancels this choice and hands it back to Memmy itself.
+ */
+export function ComposerAssistChip(props: {
+  name: string;
+  hint: string;
+  removeLabel: string;
+  onRemove: () => void;
+}) {
+  return (
+    <Tooltip content={props.hint}>
+      <div className="composer-command-chip composer-assist-chip">
+        <button
+          type="button"
+          className="composer-command-chip__leading"
+          aria-label={`${props.removeLabel} ${props.name}`}
+          title={`${props.removeLabel} ${props.name}`}
+          onClick={props.onRemove}
+        >
+          <AtSign size={13} strokeWidth={2} aria-hidden="true" className="composer-command-chip__icon composer-assist-chip__at" />
+          <X size={13} strokeWidth={2.25} aria-hidden="true" className="composer-command-chip__icon composer-command-chip__icon--remove" />
+        </button>
+        <span className="composer-command-chip__label">{props.name}</span>
       </div>
     </Tooltip>
   );
@@ -712,27 +773,6 @@ export function requestAgentStatusPanel(input: RequestAgentStatusInput): boolean
   }
   input.setStatusPanel({ open: true, loading: true, content: "", error: null });
   input.connection.status(input.chatId);
-  return true;
-}
-
-export function requestNewSessionReset(input: RequestNewSessionResetInput): boolean {
-  const generation = input.connection?.getReadyGeneration() ?? null;
-  if (!input.canSubmitOrdinaryMessage || !input.chatId || !input.connection || generation === null) {
-    input.focusInput?.();
-    return false;
-  }
-
-  try {
-    input.connection.sendMessage({ chatId: input.chatId, content: "/new" }, generation);
-  } catch {
-    input.focusInput?.();
-    return false;
-  }
-  input.ensureChatSubscription?.(input.chatId);
-  input.clearInput();
-  input.clearPendingMedia();
-  input.dismissSlashMenu();
-  input.focusInput?.();
   return true;
 }
 
@@ -950,8 +990,8 @@ export async function submitAgentComposerMessage(input: SubmitAgentComposerMessa
 /**
  * Renders the chat home page.
  *
- * @param props.hiddenSurface 这个首页只是被保留挂载（当前显示的是看板等别的页面）：
- *   应用级弹窗交给显示中的那个外壳渲染，避免同一份请求在两层外壳里各开一个。
+ * @param props.hiddenSurface This home page is mounted but kept hidden (the board or another page is showing):
+ *   app-level dialogs are rendered by the surface that is actually showing, so the same request is not opened in two shells.
  * @returns The chat home page node.
  */
 export function HomePage(props: { hiddenSurface?: boolean } = {}) {
@@ -980,6 +1020,8 @@ export function HomePage(props: { hiddenSurface?: boolean } = {}) {
   const { state, dispatch } = useAppState();
   const modelWorkspace = createModelWorkspace(state.modelConfig);
   const { language, t } = useTranslation();
+  const creditsPreview = isCreditsPreviewMode();
+  const showHomeCheckin = state.bootstrap?.app.userMode === "account";
   const { track } = useAnalytics();
   const { syncAgentConversation } = useTaskBus();
   const { connection, ensureChatSubscription, taskStateCoordinator } = useAgentRuntimeBridge();
@@ -992,14 +1034,19 @@ export function HomePage(props: { hiddenSurface?: boolean } = {}) {
   const slashCommandsRetryTimerRef = useRef<number | null>(null);
   const slashCommandsAttemptRef = useRef(0);
   const [slashMenuDismissed, setSlashMenuDismissed] = useState(false);
-  const [selectedCommandIndex, setSelectedCommandIndex] = useState(0);
+  // Nothing is highlighted when the palette opens: the first ↑/↓ or a click picks a row.
+  const [selectedCommandIndex, setSelectedCommandIndex] = useState(NO_SELECTED_COMMAND);
   const [selectedComposerCommandsByScope, setSelectedComposerCommandsByScope] = useState<Record<string, typeof COMPOSER_GOAL_COMMAND>>({});
   const [recentSlashCommands, setRecentSlashCommands] = useState<string[]>(() => readRecentSlashCommands());
   const [statusPanel, setStatusPanel] = useState<StatusPanelState>({ open: false });
+  // Context usage per conversation, read from `/status` replies; `messageCount` marks how current it is.
+  const [contextUsageByChat, setContextUsageByChat] = useState<Record<string, { usage: AgentContextUsage; messageCount: number }>>({});
   const [lastCompactionPanel, setLastCompactionPanel] = useState<StatusPanelState>({ open: false });
   const [historyDagPanel, setHistoryDagPanel] = useState<HistoryDagPanelState>({ open: false });
   const [isCreatingChat, setIsCreatingChat] = useState(false);
   const [projectPickerOpen, setProjectPickerOpen] = useState(false);
+  // Each increase opens the model list from the slash menu.
+  const [modelMenuSignal, setModelMenuSignal] = useState(0);
   const [firstEncounterRelayChatId, setFirstEncounterRelayChatId] = useState<string | null>(() => (
     readFirstEncounterRelayChat(typeof window === "undefined" ? undefined : window.sessionStorage)
   ));
@@ -1010,6 +1057,7 @@ export function HomePage(props: { hiddenSurface?: boolean } = {}) {
   const composerDrafts = state.agent.composerDraftsByScope;
   const pendingAttachmentsByScope = state.agent.composerPendingAttachmentsByScope;
   const inputRef = useRef<HTMLTextAreaElement | null>(null);
+  const requestedComposerCaretRef = useRef<{ value: string; caret: number } | null>(null);
   const fileInputRef = useRef<HTMLInputElement | null>(null);
   const scrollRef = useRef<HTMLDivElement | null>(null);
   const [workspaceLayoutRef, workspaceRowWidth] = useSharedRowWidth<HTMLDivElement>();
@@ -1018,6 +1066,10 @@ export function HomePage(props: { hiddenSurface?: boolean } = {}) {
   const composerOverlayRef = useRef<HTMLDivElement | null>(null);
   const [questionDockTarget, setQuestionDockTarget] = useState<HTMLDivElement | null>(null);
   const pendingStatusChatRef = useRef<string | null>(null);
+  // A `/status` request sent only to fill the usage shown in the slash menu.
+  const statusPrefetchRef = useRef<{ chatId: string; messageCount: number } | null>(null);
+  const messageCountRef = useRef(0);
+  messageCountRef.current = state.agent.messages.length;
   const pendingLastCompactionChatRef = useRef<string | null>(null);
   const pendingHistoryDagChatRef = useRef<string | null>(null);
   const lastCompactionRequestIdRef = useRef(0);
@@ -1031,8 +1083,8 @@ export function HomePage(props: { hiddenSurface?: boolean } = {}) {
   const composerDraftsRef = useRef<Record<string, string>>(composerDrafts);
 
   /**
-   * 清掉与这一句完全相同的草稿：只动引导写进去的那一版，用户自己改过的留着。
-   * 演示用它处理第二步那句请求：那一步结束（或整轮演示结束）之后，它不该留在任何会话的输入框里。
+   * Clear a draft identical to this sentence: only the version written by the guide is cleared, anything the user edited stays.
+   * The demo uses it for the sentence of step two: once that step ends (or the whole demo ends), the sentence must not linger in any composer.
    */
   function clearDraftIfUntouched(sentence: string) {
     const trimmed = sentence.trim();
@@ -1049,8 +1101,40 @@ export function HomePage(props: { hiddenSurface?: boolean } = {}) {
   const pluginConversationCreationRef = useRef<Promise<string | null> | null>(null);
   const queueRemoveLocksRef = useRef<Set<string>>(new Set());
   const queueSteerLocksRef = useRef<Set<string>>(new Set());
-  const asrRecorder = useAsrRecorder(clients?.asr, { emptyAudioMessage: t("home.asrEmptyAudio") });
+  const draftTargetRevisionRef = useRef(state.agent.draftTargetRevisionByScope);
+  draftTargetRevisionRef.current = state.agent.draftTargetRevisionByScope;
   const chatScopeKey = agentChatScopeKey(state.agent.currentChatId, state.agent.newChatRequestId);
+  const voiceInputRef = useRef<{
+    scopeKey: string;
+    lines: AsrLiveLine[];
+    range: VoiceTranscriptRange | null;
+    finishing?: boolean;
+  } | null>(null);
+  const asrRecorder = useAsrRecorder(clients?.asr, {
+    voiceInput: true,
+    emptyAudioMessage: t("home.asrEmptyAudio"),
+    live: {
+      onLine: (line) => {
+        const capture = voiceInputRef.current;
+        if (!capture) return;
+        const { scopeKey } = capture;
+        capture.lines = mergeVoiceInputLines(capture.lines, line);
+        const text = capture.lines.map((item) => item.text.trim()).filter(Boolean).join(" ");
+        setComposerDraftForScope(scopeKey, (current) => {
+          const updated = replaceVoiceTranscript(current, capture.range, text);
+          capture.range = updated.range;
+          return updated.value;
+        }, "voice");
+      }
+    }
+  });
+  const cancelVoiceInput = asrRecorder.cancel;
+  useLayoutEffect(() => {
+    if (voiceInputRef.current && voiceInputRef.current.scopeKey !== chatScopeKey) {
+      voiceInputRef.current = null;
+      cancelVoiceInput();
+    }
+  }, [chatScopeKey, cancelVoiceInput]);
   const modelSelectionScopeKey = state.agent.currentChatId ?? NEW_TASK_MODEL_SCOPE_KEY;
   const modelWorkspaceMode = state.bootstrap?.app.userMode === "byok" ? "byok" : "account";
   const pendingModelPreset = state.agent.pendingPresetByScope[modelSelectionScopeKey];
@@ -1100,27 +1184,82 @@ export function HomePage(props: { hiddenSurface?: boolean } = {}) {
   const composerInput = composerCommandDraft.text;
   // The @ menu: the caret decides which mention is being typed, so it is tracked with the text.
   const [composerCaret, setComposerCaret] = useState(0);
+  const [composerSelectionEnd, setComposerSelectionEnd] = useState(0);
 
   const [mentionIndex, setMentionIndex] = useState(0);
   const [mentionDismissed, setMentionDismissed] = useState(false);
   const collabClient = useMemo(() => (clients ? createHttpCollabClient(clients.runtimeConfig) : null), [clients]);
   const collabProjects = useSyncExternalStore(subscribeCollabProjects, getCollabProjectsSnapshot, getCollabProjectsSnapshot);
+  /**
+   * Member assist: this task is an assist executed by the receiver (the assist chip above the composer, the confirmation card and "sent to" at the bottom), or a member was asked to assist from inside it
+   * (the request card at the bottom). Only read in account mode; an ordinary task gets an empty view and nothing extra appears on the page.
+   */
+  const assistTask = useAssistTask(
+    collabClient,
+    state.agent.currentChatId,
+    collabEnabledFor(state.bootstrap?.app.userMode) && Boolean(state.account.userId)
+  );
+  /**
+   * A requester's assist request is placed inside the session instead of the fixed strip above the composer: as the receiver sees it,
+   * the order of events is "request, execution, result". Once the result message exists the request is inserted ahead of it (the result message is part of the work process itself,
+   * so inserting ahead of it puts the request into this turn's process); before it is written back the request hangs on the last work step.
+   *
+   * It relies on only two certain facts: whether the result message exists and whether the request was delivered. It never infers from tool call text which turn sent the request:
+   * operations such as `grep assist ask` or `assist ask --help` would be misread, and a misread would treat the whole turn body as process.
+   */
+  const assistFlow = useMemo(() => {
+    const requested = assistTask.view.requested;
+    if (!requested.length) return { inserts: EMPTY_ASSIST_INSERTS, pendingAssist: null as ReactNode, tail: null as ReactNode };
+    // Anchor for the result message: the id inside `<memmy_assist_result request="...">` is the request id.
+    const anchorOf = new Map<string, string>();
+    for (const message of state.agent.messages) {
+      if (message.role !== "user" || typeof message.content !== "string") continue;
+      const envelope = parseAssistEnvelope(message.content);
+      const requestId = envelope?.kind === "result" ? envelope.attrs.request : null;
+      if (envelope && requestId) anchorOf.set(requestId, message.id);
+    }
+    const inserts: Array<{ beforeMessageId: string; node: ReactNode; autoOpen?: boolean }> = [];
+    const pending: ReactNode[] = [];
+    const tail: ReactNode[] = [];
+    for (const request of requested) {
+      const node = (
+        <div key={request.id} className="min-w-0">
+          <CollabAssistRequestCard
+            request={request}
+            collab={collabClient}
+            variant="flow"
+            onChanged={() => void assistTask.refresh()}
+          />
+          <AssistProcessBlock collab={collabClient} request={request} inline />
+        </div>
+      );
+      // The result has come back: place it ahead of the result message (the anchor is stable, message ids do not change).
+      // Still waiting: hand it to pendingAssist, which hangs on the last work step.
+      const delivered = anchorOf.get(request.id);
+      if (delivered) inserts.push({ beforeMessageId: delivered, node });
+      else if (!request.delivered) pending.push(node);
+      else tail.push(node);
+    }
+    return {
+      inserts,
+      pendingAssist: pending.length ? <>{pending}</> : null,
+      tail: tail.length ? <>{tail}</> : null
+    };
+  }, [assistTask.view.requested, collabClient, state.agent.messages]);
   const mentionQuery = useMemo(
     () => (mentionDismissed ? null : mentionQueryFromInput(composerInput, composerCaret)),
     [composerInput, composerCaret, mentionDismissed]
   );
   const pendingMentions = state.agent.composerMentionsByScope[chatScopeKey] ?? [];
+  const assistTarget = state.agent.assistTargetByScope[chatScopeKey] ?? null;
   const pendingAttachments = pendingAttachmentsByScope[chatScopeKey] ?? [];
   const draftTarget = state.agent.draftTargetsByScope[chatScopeKey] ?? { kind: "standalone" as const };
   const selectedDraftProject = draftTarget.kind === "project"
     ? state.agent.projects.find((project) => project.id === draftTarget.projectId) ?? null
     : null;
-  // A reference stays inside the project the task belongs to, so the @ menu needs that project first: the
-  // draft's target for a new task, the session's project for an existing one.
+  // The composer uses the draft target, then the task's project, including before its session is listed.
   const composerLocalProjectId = selectedDraftProject?.id
-    ?? (state.agent.currentSessionKey
-      ? state.agent.sessions.find((session) => session.key === state.agent.currentSessionKey)?.projectId
-      : undefined)
+    ?? state.agent.tasks.find((task) => task.sessionKey === state.agent.currentSessionKey)?.projectId
     ?? null;
   const composerOnlineProjectId = useMemo(() => {
     if (!composerLocalProjectId) return null;
@@ -1139,13 +1278,32 @@ export function HomePage(props: { hiddenSurface?: boolean } = {}) {
     ? t("home.mention.empty", mentionEmpty.values)
     : t("home.mention.noProject");
   /**
-   * 输入框旁的共享开关：只在这条任务（或草稿）所属的项目已经开启协作共享时出现。
-   * 新建任务默认开启，选择先记在草稿上，发出第一条消息后由新会话接手（见 `onChatResolved`）。
+   * Share toggle next to the composer: shown only when the project this task (or draft) belongs to already has collaboration sharing enabled.
+   * New tasks are shared by default, the choice is recorded on the draft first and taken over by the new session after the first message is sent (see `onChatResolved`).
    */
   const sharedOnlineProject = useMemo(() => {
     if (!composerLocalProjectId) return null;
     return (collabProjects.projects ?? []).find((project) => project.localProjectId === composerLocalProjectId) ?? null;
   }, [composerLocalProjectId, collabProjects]);
+  const shareDraftTask = useCallback((draftScopeKey: string, chatId: string) => {
+    const projectId = sharedProjectFor(getCollabProjectsSnapshot().projects, composerLocalProjectId)?.id ?? null;
+    const sharing = handOffDraftShare({
+      collab: collabClient,
+      onlineProjectId: projectId,
+      draftScopeKey,
+      chatId
+    });
+    if (!sharing || !projectId) return null;
+    void sharing.then((state) => {
+      if (state?.shared) return;
+      dispatch(agentActions.operationFailed("chat", createAgentOperationError({
+        source: "send",
+        message: "collab.share.autoFailed",
+        chatId
+      })));
+    });
+    return { projectId, sharing };
+  }, [collabClient, composerLocalProjectId, dispatch]);
   const shareToggle = sharedOnlineProject && collabClient ? (
     <CollabShareToggle
       collab={collabClient}
@@ -1157,10 +1315,16 @@ export function HomePage(props: { hiddenSurface?: boolean } = {}) {
         message: "collab.share.failed",
         ...(state.agent.currentChatId ? { chatId: state.agent.currentChatId } : { scopeKey: chatScopeKey })
       })))}
+      onShared={() => {
+        const notice = state.agent.operationErrorNotice;
+        if (notice?.message === "collab.share.autoFailed" && notice.chatId === state.agent.currentChatId) {
+          dispatch(agentActions.operationErrorDismissed("chat", notice.id));
+        }
+      }}
     />
   ) : null;
   /**
-   * 标题栏只显示任务标题；项目内任务不再加「项目 / 项目名」面包屑，是否共享看输入框旁的开关。
+   * The title bar shows only the task title; tasks inside a project no longer add a "project / name" breadcrumb, and sharing is read from the toggle next to the composer.
    */
   const environmentScope = resolveWorkspaceEnvironmentScope(
     state.agent.currentSessionKey,
@@ -1231,13 +1395,8 @@ export function HomePage(props: { hiddenSurface?: boolean } = {}) {
         if (chatSelectionEpochRef.current !== selectionEpoch) return null;
         ensureChatSubscription(created.chatId);
         threadPanel.promoteScope(draftScope, created.chatId);
-        // 插件从草稿建立的会话同样是用户新建的任务：按输入框旁开关的选择决定是否共享，与发送第一条消息一致。
-        void handOffDraftShare({
-          collab: collabClient,
-          onlineProjectId: sharedProjectFor(getCollabProjectsSnapshot().projects, composerLocalProjectId)?.id ?? null,
-          draftScopeKey: draftScope,
-          chatId: created.chatId
-        });
+        // A session created by a plugin from a draft is still a task the user created: sharing follows the toggle next to the composer, same as sending the first message.
+        shareDraftTask(draftScope, created.chatId);
         // A plugin-only chat has no Agent message yet, so it is absent from the
         // canonical session snapshot. Keep an optimistic task row for it; without
         // one the next sidebar refresh reopens the blank draft and hides the card.
@@ -1272,9 +1431,9 @@ export function HomePage(props: { hiddenSurface?: boolean } = {}) {
       if (pluginConversationCreationRef.current === flight) pluginConversationCreationRef.current = null;
     });
     return flight;
-  }, [chatScopeKey, collabClient, composerLocalProjectId, connection, dispatch, ensureChatSubscription,
+  }, [chatScopeKey, connection, dispatch, ensureChatSubscription,
     resolvedConversationModel.candidateId, resolvedConversationModel.unavailable, state.agent, taskStateCoordinator,
-    threadPanel.promoteScope, draftTarget]);
+    threadPanel.promoteScope, draftTarget, shareDraftTask]);
   const features = useConversationFeatures({
     scopeKey: chatScopeKey, sharedRowWidth: workspaceRowWidth,
     agentMessages: state.agent.messages,
@@ -1294,13 +1453,15 @@ export function HomePage(props: { hiddenSurface?: boolean } = {}) {
       threadPanel.openTab({ id: "recording:main", type: "recording", name: t("recording.page.title") });
     },
     onEnsureConversation: ensurePluginConversation,
-    onSend: (text, files = []) => submitAgentComposerMessage({
+    onSend: (text, files = [], clientRequestId, automatic = false) => submitAgentComposerMessage({
       chatId: state.agent.currentChatId, target: state.agent.currentChatId ? null : draftTarget,
       scopeKey: chatScopeKey,
+      ...(clientRequestId ? { clientRequestId } : {}),
       onChatResolved: (chatId) => threadPanel.promoteScope(chatScopeKey, chatId),
-      connection, ensureChatSubscription, content: text, pendingAttachments: files.map(uploadedMediaToPendingAttachment), language,
+      connection, ensureChatSubscription, content: text, pendingAttachments: files.map(uploadedMediaToPendingAttachment),
+      ...(automatic ? {} : { language }),
       dispatch, track, uploadAgentMedia: (files) => clients!.memmyAgent.uploadAgentMedia(files), clearComposer: () => {},
-      setCreatingChat: setIsCreatingChat, modelPreset: resolvedConversationModel.candidateId ?? undefined,
+      setCreatingChat: setIsCreatingChat, modelPreset: automatic ? undefined : resolvedConversationModel.candidateId ?? undefined,
       chatSelectionEpoch: state.agent.chatSelectionEpoch, getChatSelectionEpoch: () => chatSelectionEpochRef.current,
     }),
   });
@@ -1349,19 +1510,16 @@ export function HomePage(props: { hiddenSurface?: boolean } = {}) {
       || requestId <= handledRecordingRequestRef.current) return;
     handledRecordingRequestRef.current = requestId;
     dispatch(appActions.recordingRequestHandled(requestId));
-    if (!features.recordingAuthenticated) {
-      features.signIn();
-      return;
-    }
     setBlankThreadPanelEnabled(true);
     features.openRecording();
+    if (!features.recordingAuthenticated) return;
     if (state.navigation.recordingRequestAction === "open"
       && (features.recording.session.live?.status === "ready" || features.recording.session.live?.status === "failed")) {
       features.recording.session.open(features.recording.session.live);
     }
     applySidebarRecordingAction(features.recording.session, state.navigation.recordingRequestAction);
   }, [state.navigation.currentPath, state.navigation.recordingRequestId, state.navigation.recordingHandledId,
-    state.navigation.recordingRequestAction, dispatch, features.recordingAuthenticated, features.signIn,
+    state.navigation.recordingRequestAction, dispatch, features.recordingAuthenticated,
     features.openRecording, features.recording.session]);
   const pendingNativeCard = state.agent.currentChatId && state.agent.stopInFlightByChatId[state.agent.currentChatId]
     ? null : pendingAgentQuestion(state.agent.messages, currentActiveTurnId);
@@ -1400,7 +1558,7 @@ export function HomePage(props: { hiddenSurface?: boolean } = {}) {
   const activeConversationTitle = state.agent.currentSessionKey
     ? activeTask?.title.trim() || t("home.title")
     : t("home.title");
-  const activeImTitleDisplay = imChannelTitleDisplay(activeConversationTitle);
+  const activeImTitleDisplay = imChannelTitleDisplay(activeConversationTitle, language);
   const activeConversationTitleDisplay = formatConversationTitleForDisplay(activeImTitleDisplay?.title ?? activeConversationTitle);
   const sessionArtifactClient = useMemo(() => {
     const client = clients?.memmyAgent;
@@ -1427,15 +1585,19 @@ export function HomePage(props: { hiddenSurface?: boolean } = {}) {
     )
   );
   /**
-   * 新手引导：输入框里的那句话由引导写好，用户只点发送。预填读一次就够（nonce 变一次填一次），
-   * 用户自己改过的内容不会被再次覆盖。
+   * Guide: the sentence in the composer is written by the guide and the user only presses send. Pre-filling reads it once (one fill per nonce),
+   * and content the user has already edited is never overwritten again.
    */
   const demoGuide = useSyncExternalStore(subscribeDemoGuide, getDemoGuideState, getDemoGuideState);
+  /** Nonce of the last fill of the guide sentence into the composer: one fill per nonce. */
   const demoPrefillNonceRef = useRef(0);
+  /** Draft scope the sentence was filled into: once the task changes it no longer belongs there and leaving it for a new task would be wrong. */
+  const demoPrefillScopeRef = useRef<string | null>(null);
   useEffect(() => {
     const prefill = demoGuide.prefill;
     if (!prefill || prefill.nonce === demoPrefillNonceRef.current) return;
     demoPrefillNonceRef.current = prefill.nonce;
+    demoPrefillScopeRef.current = chatScopeKey;
     setCurrentComposerDraft(prefill.text);
     window.requestAnimationFrame(() => {
       const element = inputRef.current;
@@ -1443,34 +1605,83 @@ export function HomePage(props: { hiddenSurface?: boolean } = {}) {
       resizeComposerInput(element);
       element.focus();
     });
-  }, [demoGuide.prefill]);
+  }, [demoGuide.prefill, chatScopeKey]);
 
   /**
-   * 演示一结束（完成 / 退出 / 离开 / 心跳超时），第一步预填的那句话不该留在任何草稿里：
-   * 之后的空白会话会把一句没发生过的请求带出来。只清与那句话完全相同的那一版，人自己写的照旧留着。
+   * The sentence pre-filled by step two only holds while the "ask a member to assist" screen is showing: once it is left (skip, back, step three,
+   * demo end), no draft should still carry it, otherwise the next "new task" would surface a request that never happened.
+   *
+   * Only the exact same version is cleared; what the user edited is kept.
    */
-  const demoTaskSentenceRef = useRef("");
-  const demoEndedHandledRef = useRef(false);
+  const demoAskSentenceRef = useRef("");
+  const demoAskPhase = demoGuide.status === "active"
+    && (demoGuide.phase === "ask-compose" || demoGuide.phase === "ask-waiting");
+  /**
+   * The composer of step two is read-only: the sentence is written by the guide and cannot be changed before sending, only send is available.
+   *
+   * Any edit would no longer match the request content or the first sentence of that task, and the person could not tell whether the edited sentence counted.
+   */
+  const demoAskComposerLocked = demoGuide.status === "active" && demoGuide.phase === "ask-compose";
   useEffect(() => {
-    if (demoGuide.status === "active") {
-      demoTaskSentenceRef.current = t("collab.demo.prefill.task", { name: demoGuide.memberName, next: demoGuide.copy.taskNext });
-      demoEndedHandledRef.current = false;
-      return;
-    }
-    if (demoGuide.status !== "ended" || demoEndedHandledRef.current) return;
-    demoEndedHandledRef.current = true;
-    clearDraftIfUntouched(demoTaskSentenceRef.current);
-  }, [demoGuide.status, demoGuide.memberName, dispatch, t]);
+    const sentence = demoGuide.status === "active"
+      ? t("collab.demo.prefill.ask", { name: demoGuide.memberName, ask: demoGuide.copy.askSentence })
+      : "";
+    if (sentence) demoAskSentenceRef.current = sentence;
+    // Still in the input and wait of step two: that sentence is exactly what this step sends, so keep it.
+    if (demoAskPhase) return;
+    clearDraftIfUntouched(demoAskSentenceRef.current || sentence);
+  }, [demoAskPhase, demoGuide.status, demoGuide.memberName, demoGuide.copy, dispatch, t]);
 
-  /** 第一步骤被跳过时要停住的那一轮 Agent：指向下面的 `stopCurrentTurn`，避免 effect 重建时反复变化。 */
+  /**
+   * When the task changes ("new task" clicked, or another session selected), the guide's sentence in the previous composer must be taken back:
+   * the new task is empty and should not carry a request that has not happened. Content the user edited in the meantime is left alone.
+   */
+  useEffect(() => {
+    const scope = demoPrefillScopeRef.current;
+    if (!scope || scope === chatScopeKey) return;
+    demoPrefillScopeRef.current = null;
+    clearDraftIfUntouched(demoAskSentenceRef.current);
+  }, [chatScopeKey]);
+
+  /** The Agent turn to stop when step two is skipped: points at `stopCurrentTurn` below so the effect does not change on every rebuild. */
   const stopTurnForDemoRef = useRef<(() => void) | null>(null);
 
   /**
-   * 一轮回复从「运行中」变回空闲：引导的等待状态据此推进，不靠定时器猜。
-   * 这一轮以错误结束时不能当成成功：卡片要说「这一步没有完成」，并给重试与跳过。
+   * Which task the sentence of step one was sent in: the request and result of step two hang on it (`sourceTask`).
+   *
+   * A new task only has an id once the session exists (`onChatResolved`), so it is cleared before sending and recorded after creation.
+   */
+  const demoTaskChatIdRef = useRef<string | null>(null);
+
+  /**
+   * The sentence is cleared as soon as step two (asking a member to assist) completes rather than waiting for the whole run: the next step works for the member,
+   * and the composer should not keep the previous sentence. Content the user edited is left alone.
+   */
+  const demoAskClearedRef = useRef(false);
+  useEffect(() => {
+    if (demoGuide.status !== "active" || demoGuide.phase !== "ask-done") {
+      demoAskClearedRef.current = false;
+      return;
+    }
+    if (demoAskClearedRef.current) return;
+    demoAskClearedRef.current = true;
+    clearDraftIfUntouched(t("collab.demo.prefill.ask", { name: demoGuide.memberName, ask: demoGuide.copy.askSentence }));
+  }, [demoGuide.status, demoGuide.phase, demoGuide.memberName, dispatch, t]);
+
+  /**
+   * The sentence of step two: it goes into the composer and also serves as the request title and entry (the cloud replaces it with the script).
+   * Read in the current language, it is the same sentence as the pre-fill.
+   */
+  const demoAssistSentence = demoGuide.status === "active"
+    ? t("collab.demo.prefill.ask", { name: demoGuide.memberName, ask: demoGuide.copy.askSentence })
+    : "";
+
+  /**
+   * A reply turn goes from running back to idle: the guide advances its waiting state on that instead of guessing with a timer.
+   * A turn that ends with an error must not count as success: the card says this step was not completed and offers retry and skip.
    */
   const demoWasRunningRef = useRef(false);
-  /** 这一轮开始时已经存在的那条错误：只有它之后新出现的错误才算这一轮失败。 */
+  /** The error that already existed when this turn started: only errors appearing after it count as a failure of this turn. */
   const demoTurnErrorIdRef = useRef<string | null>(null);
   useEffect(() => {
     const notice = state.agent.operationErrorNotice;
@@ -1483,30 +1694,54 @@ export function HomePage(props: { hiddenSurface?: boolean } = {}) {
     demoWasRunningRef.current = false;
     const freshError = Boolean(notice) && notice!.id !== demoTurnErrorIdRef.current;
     if (freshError && demoGuide.status === "active") {
-      dispatchDemoGuide({ type: "fail", reason: t("collab.demo.failed.title") });
+      dispatchDemoGuide({ type: "fail", reason: t("collab.demo.failed.agent") });
       return;
     }
     dispatchDemoGuide({ type: "agent-settled" });
   }, [isCurrentAgentRunning, state.agent.operationErrorNotice, demoGuide.status, t]);
 
   /**
-   * 人点了「上一步」：那一轮 Agent 还在替这句话干活，必须停下。
+   * Fallback close for step two: the result has been delivered back to that task and this Agent turn has been idle for a few seconds.
    *
-   * 退回只把引导挪到另一屏，不会动 Agent：不停的话内容照样会写进对话，人会觉得没听他的。
+   * The normal path relies on `agent-settled` above: delivery is followed by another reply turn in the task, which advances when it ends.
+   * But after delivery there may be no turn left to wait for (when the result is delivered locally the task was empty to begin with):
+   * then a few seconds of idleness close it, and the card never stays at "sent" forever.
+   */
+  useEffect(() => {
+    if (demoGuide.status !== "active" || demoGuide.phase !== "ask-waiting" || !demoGuide.askDelivered) return undefined;
+    // Another turn is still writing: wait for it to end, `agent-settled` advances then and nothing races it here.
+    if (isCurrentAgentRunning) return undefined;
+    const timer = setTimeout(() => dispatchDemoGuide({ type: "assist-settled" }), DEMO_ASK_IDLE_SETTLE_MS);
+    return () => clearTimeout(timer);
+  }, [demoGuide.status, demoGuide.phase, demoGuide.askDelivered, isCurrentAgentRunning]);
+
+  /**
+   * Any step skipped, or "back" pressed: the Agent turn is still working on that sentence and has to stop.
    *
-   * 顺序很要紧：先让界面把这一屏换掉（这一步在上一层已经 dispatch 完了），再停那一轮。
-   * 反过来就会先收到「这一轮结束」，那时候引导还停在原来那一屏上，会被当成「这一步做完了」或者「这一步失败了」。
+   * Skip and back only move the guide to another screen and never touch the Agent: without stopping, the request still goes out and the content still lands in the conversation,
+   * and the person feels ignored (after skipping step one, that session keeps writing the notification behind them).
+   *
+   * Order matters: first let the UI switch this screen (that dispatch already happened in the layer above), then stop the turn.
+   * Reversed, the "turn ended" event arrives while the guide still sits on the old screen and is read as "this step finished" or "this step failed".
    */
   const demoPhaseRef = useRef(demoGuide.phase);
+  const demoSkippedRef = useRef(demoGuide.skipped);
   useEffect(() => {
     const previous = demoPhaseRef.current;
+    const skippedBefore = demoSkippedRef.current;
     demoPhaseRef.current = demoGuide.phase;
+    demoSkippedRef.current = demoGuide.skipped;
     if (demoGuide.status !== "active") return;
-    // 退回上一屏：这一屏可能是「等 Agent 写/等 Agent 发」的那两屏，先停住。
+    // Going back one screen: this screen may be one of the two "waiting for the Agent" screens, so stop it first.
     if (demoGuideWentBack(previous, demoGuide.phase)) {
       stopTurnForDemoRef.current?.();
+      return;
     }
-  }, [demoGuide.phase, demoGuide.status]);
+    // When any step is skipped, the Agent turn may still be writing (the notification of step one, the result reply of step two): stop it first,
+    // and do not let it keep writing into the conversation. The predicate is described at `demoGuideSkipStopsTurn`.
+    if (!demoGuideSkipStopsTurn(previous, skippedBefore, demoGuide.skipped)) return;
+    stopTurnForDemoRef.current?.();
+  }, [demoGuide.phase, demoGuide.status, demoGuide.skipped]);
 
   const currentTaskCompletedUnseen = state.agent.chatWindowFocused && state.agent.chatViewVisible && !state.agent.blankDraftActive
     ? false
@@ -1540,16 +1775,8 @@ export function HomePage(props: { hiddenSurface?: boolean } = {}) {
   const firstEncounterRelayAnchorMessageId = isFirstEncounterFollowUpChat && firstEncounterRelayReadyChatId === firstEncounterRelayChatId
     ? firstTurnTerminalMessageId(state.agent.messages)
     : null;
-  const agentSourceOptions = state.agentSources.items.map((source) => ({
-    sourceId: source.sourceId,
-    displayName: source.displayName,
-    available: source.available,
-    builtin: source.builtin,
-    messageCount: source.messageCount,
-    status: source.status
-  }));
-  const relayAgents = relayAgentOptions(agentSourceOptions);
-  const hasDetectedAgents = hasDetectedRelayAgents(agentSourceOptions);
+  const relayAgents = relayAgentOptions(state.agentSources.items);
+  const hasDetectedAgents = state.agentSources.sourcesStatus !== "pending" && relayAgents.length > 0;
 
   const rememberFirstEncounterRelayChatIfArmed = useCallback((chatId: string) => {
     const storage = typeof window === "undefined" ? undefined : window.sessionStorage;
@@ -1836,6 +2063,7 @@ export function HomePage(props: { hiddenSurface?: boolean } = {}) {
             }
           : await memmyAgent.seedWebuiChat({
               userText: pendingLaunch.prompt,
+              billingTurnId: pendingLaunch.billingTurnId,
               assistantText: pendingLaunch.assistantContent!,
               title: t("onboarding.report.title")
             });
@@ -1898,7 +2126,7 @@ export function HomePage(props: { hiddenSurface?: boolean } = {}) {
       chatSelectionEpoch: state.agent.chatSelectionEpoch,
       getChatSelectionEpoch: () => chatSelectionEpochRef.current,
       scopeKey: agentChatScopeKey(null, state.agent.newChatRequestId),
-      // 系统代用户新建的任务（如「添加 Agent 支持」）不接手草稿的共享选择，始终只在本机。
+      // A task the system creates on the user's behalf (such as "add Agent support") does not take over the draft share choice and stays local.
       onChatResolved: (chatId) => threadPanel.promoteScope(agentChatScopeKey(null, state.agent.newChatRequestId), chatId),
       onNewChatMessageSent: (chatId) => {
         rememberFirstEncounterRelayChatIfArmed(chatId);
@@ -1967,6 +2195,13 @@ export function HomePage(props: { hiddenSurface?: boolean } = {}) {
     }
 
     return connection.onStatusResult((chatId, content) => {
+      const prefetch = statusPrefetchRef.current?.chatId === chatId ? statusPrefetchRef.current : null;
+      if (prefetch) statusPrefetchRef.current = null;
+      const usage = chatId === state.agent.currentChatId ? parseAgentContextUsage(content) : null;
+      if (usage) {
+        const messageCount = prefetch?.messageCount ?? messageCountRef.current;
+        setContextUsageByChat((current) => ({ ...current, [chatId]: { usage, messageCount } }));
+      }
       if (!shouldAcceptAgentStatusResult({
         pendingStatusChatId: pendingStatusChatRef.current,
         subscribedChatId: state.agent.currentChatId,
@@ -1978,6 +2213,31 @@ export function HomePage(props: { hiddenSurface?: boolean } = {}) {
       setStatusPanel({ open: true, loading: false, content, error: null });
     });
   }, [connection, state.agent.currentChatId]);
+
+  // Reads the usage once the slash menu opens, so its context usage entry can show a percentage. It is
+  // read again only after the conversation changes, and not while a reply is streaming.
+  const slashMenuRequested = !slashMenuDismissed && composerCaret === composerSelectionEnd
+    && slashQueryMatch(composerInput, composerCaret) != null;
+  useEffect(() => {
+    const chatId = state.agent.currentChatId;
+    if (!slashMenuRequested || !chatId || !connection || isCurrentAgentRunning) return;
+    if (state.agent.connectionStatus !== "connected" || state.agent.recoveringGeneration !== null) return;
+    const messageCount = state.agent.messages.length;
+    if (contextUsageByChat[chatId]?.messageCount === messageCount) return;
+    const inFlight = statusPrefetchRef.current;
+    if (inFlight?.chatId === chatId && inFlight.messageCount === messageCount) return;
+    statusPrefetchRef.current = { chatId, messageCount };
+    connection.status(chatId);
+  }, [
+    slashMenuRequested,
+    state.agent.currentChatId,
+    state.agent.messages.length,
+    state.agent.connectionStatus,
+    state.agent.recoveringGeneration,
+    connection,
+    isCurrentAgentRunning,
+    contextUsageByChat
+  ]);
 
   useEffect(() => {
     if (!connection) {
@@ -2058,26 +2318,63 @@ export function HomePage(props: { hiddenSurface?: boolean } = {}) {
     argHint: "",
     synthetic: true
   };
-  const lastCompactionSlashCommand: SlashCommandPaletteItem = {
-    command: "/last-compaction",
-    title: t("home.command.lastCompactionTitle"),
-    description: t("home.command.lastCompactionDescription"),
-    icon: "book-open",
+  const projectSlashCommand: SlashCommandPaletteItem = {
+    command: "/project",
+    title: t("home.command.projectTitle"),
+    description: t("home.command.projectDescription"),
+    icon: "workflow",
     argHint: "",
     synthetic: true
   };
-  const slashQuery = slashMenuDismissed ? null : slashQueryFromInput(composerInput);
-  const localizedSlashCommands = localizeSlashCommands(slashCommands, language, t);
-  const slashCommandsWithLocal = [
-    ...features.commandItems,
-    lastCompactionSlashCommand,
-    ...localizedSlashCommands.filter((command) => command.command !== "/last-compaction")
-  ];
+  const toolsSlashCommand: SlashCommandPaletteItem = {
+    command: "/tools",
+    title: t("home.command.toolsTitle"),
+    description: t("home.command.toolsDescription"),
+    icon: "workflow",
+    argHint: "",
+    synthetic: true
+  };
+  const activeSlashQuery = slashMenuDismissed || composerCaret !== composerSelectionEnd
+    ? null : slashQueryMatch(composerInput, composerCaret);
+  const slashQuery = activeSlashQuery?.query ?? null;
+  const currentContextUsage = state.agent.currentChatId ? contextUsageByChat[state.agent.currentChatId]?.usage ?? null : null;
+  const localizedSlashCommands = localizeSlashCommands(slashCommands, language, t)
+    // Context usage belongs to an open conversation; a blank composer has none to show.
+    .filter((command) => command.command !== "/status" || Boolean(state.agent.currentChatId))
+    .map((command) => command.command === "/status" ? contextUsageSlashCommand(command, currentContextUsage, t) : command);
+  const slashCommandsWithLocal = composeSlashCommands(
+    features.commandItems,
+    [...(state.agent.currentChatId ? [] : [projectSlashCommand]), toolsSlashCommand, ...localizedSlashCommands],
+    features.commandSkillIds
+  );
+  // Rebuilt only when a name or icon changes, so sent messages are not redrawn on every keystroke.
+  const commandTokenSignature = commandTokenCatalogSignature(slashCommandsWithLocal);
+  const commandTokenCatalog = useMemo(() => buildCommandTokenCatalog(slashCommandsWithLocal), [commandTokenSignature]);
+  // A sent skill keeps its name after the live command list or plugin changes.
+  const sentMessageTokenCatalog = useMemo(() => buildSentMessageTokenCatalog(slashCommandsWithLocal, t), [commandTokenSignature, language]);
+  // A chosen skill or plugin command reads as its icon and name at the start of the text.
+  const composerLeading = selectedComposerCommand ? null : leadingCommandToken(composerInput, commandTokenCatalog);
+  const composerLeadingToken: ComposerLeadingToken | null = composerLeading
+    ? { prefix: composerLeading.prefix, label: composerLeading.info.title, icon: composerLeading.info.icon }
+    : null;
+  useLayoutEffect(() => {
+    const request = requestedComposerCaretRef.current;
+    const field = inputRef.current;
+    if (!request || request.value !== composerInput || !field) return;
+    requestedComposerCaretRef.current = null;
+    const caret = composerDisplayOffsetFromDraft(composerInput, request.caret, composerLeadingToken, commandTokenCatalog.byCommand);
+    field.focus();
+    field.setSelectionRange(caret, caret);
+  }, [composerInput, composerLeadingToken, commandTokenCatalog]);
+  const composerPlaceholder = assistTarget
+    ? t("home.assist.placeholder", { name: assistTarget.name })
+    : selectedComposerCommand ? t("home.goal.input")
+    : composerLeadingToken ? undefined : t("home.input");
   const visibleSlashCommands = buildVisibleSlashCommands(slashCommandsWithLocal, state.agent.isSending, stopSlashCommand, slashQuery ?? "");
   const modeVisibleSlashCommands = selectedComposerCommand
     ? filterGoalModeSlashCommands(visibleSlashCommands, Boolean(state.agent.currentChatId))
     : visibleSlashCommands;
-  const filteredSlashCommands = slashQuery == null ? [] : filterSlashCommands(modeVisibleSlashCommands, slashQuery, recentSlashCommands);
+  const filteredSlashCommands = slashQuery == null ? [] : filterSlashCommands(modeVisibleSlashCommands, slashQuery, recentSlashCommands, t);
   const slashMenuOpen = filteredSlashCommands.length > 0;
   const displayConnectionStatus = state.agent.recoveryKind === "initial"
     ? "connecting"
@@ -2127,7 +2424,8 @@ export function HomePage(props: { hiddenSurface?: boolean } = {}) {
   const composerSubmitDisabled = composerPrimaryAction === "stop" ? composerStopDisabled : composerSendDisabled;
 
   useEffect(() => {
-    setSelectedCommandIndex(defaultSlashCommandIndex(slashQuery, filteredSlashCommands.length));
+    // A new query or a shorter list drops the highlight instead of guessing an entry.
+    setSelectedCommandIndex(NO_SELECTED_COMMAND);
   }, [slashQuery, filteredSlashCommands.length]);
 
   useEffect(() => {
@@ -2253,12 +2551,36 @@ export function HomePage(props: { hiddenSurface?: boolean } = {}) {
   }
 
   /**
+   * Sending for guide step two: creates an assist request directly, without going through the user's Agent and without composing an executor hint.
+   *
+   * It takes the same path as "try again" on the card (see `collab-demo-ask`); the sentence in the composer is the request content.
+   * On success the sentence is cleared from the composer; on failure it stays so the person can press send again.
+   */
+  async function sendDemoGuideAsk() {
+    if (!collabClient) {
+      dispatchDemoGuide({ type: "fail", reason: t("collab.demo.failed.request") });
+      return;
+    }
+    const sent = await startDemoGuideAsk({
+      client: collabClient,
+      sentence: demoAssistSentence,
+      failureReason: t("collab.demo.failed.request")
+    });
+    if (sent) clearDraftIfUntouched(demoAssistSentence);
+  }
+
+  /**
    * Sends one round of a live Agent conversation.
    */
   async function sendMessage(suggestedPrompt?: string) {
     const fromRecommendation = suggestedPrompt !== undefined;
     const messageInput = suggestedPrompt ?? input;
     if (fromRecommendation && recommendationSendDisabled) return;
+    // Guide step two: this sentence is no longer handed to the Agent, the guide sends an assist request to the demo member directly.
+    if (!fromRecommendation && demoGuide.status === "active" && demoGuide.phase === "ask-compose") {
+      await sendDemoGuideAsk();
+      return;
+    }
     if (!fromRecommendation && runExactLocalSlashCommand(input)) {
       return;
     }
@@ -2270,15 +2592,9 @@ export function HomePage(props: { hiddenSurface?: boolean } = {}) {
       })));
       return;
     }
-    if (
-      resolvedConversationModel.candidate?.source === "platform"
-      && isAccountTokenQuotaExhausted(state.bootstrap)
-    ) {
-      dispatch(agentActions.operationFailed("chat", createAgentOperationError({
-        source: "send",
-        message: "agent.error.quotaExceeded",
-        ...(state.agent.currentChatId ? { chatId: state.agent.currentChatId } : { scopeKey: chatScopeKey })
-      })));
+    if (creditsPreview && resolvedConversationModel.candidate?.source === "platform"
+      && isAccountTokenQuotaExhausted(state.bootstrap)) {
+      requestCreditsExhaustedPrompt();
       return;
     }
     const sendScopeKey = chatScopeKey;
@@ -2289,14 +2605,25 @@ export function HomePage(props: { hiddenSurface?: boolean } = {}) {
     const submittedCommand = fromRecommendation ? null : selectedComposerCommand;
     const submittedMentions = fromRecommendation ? [] : [...pendingMentions];
     // A conversation feature may rewrite what the agent receives; references are added on top of that.
-    const agentPrompt = features.agentPrompt(messageInput);
+    const routedPrompt = features.agentPrompt(messageInput) ?? messageInput;
+    const agentPrompt = buildSkillSlashPrompt(routedPrompt, slashCommandsWithLocal)
+      ?? (routedPrompt === messageInput ? null : routedPrompt);
     const promptedInput = agentPrompt ?? messageInput;
     // The agent needs the file paths; the bubble shows only what the person wrote.
     const contentWithReferences = submittedMentions.length
       ? `${submittedMentions.map((item) => item.reference).join("\n\n")}\n\n${promptedInput}`
       : promptedInput;
+    // Coming in from an avatar on the assist page carries an assist target: "whom to ask, in which project" is appended as an executor hint,
+    // so the Agent can send the request straight away without asking back; the bubble only shows what the person wrote (same as the guide).
+    const assistHint = assistTarget
+      ? t("home.assist.hint", { name: assistTarget.name, project: assistTarget.projectName })
+      : null;
+    const contentWithAssist = assistHint ? `${contentWithReferences}\n\n${assistHint}` : contentWithReferences;
     messageSendLocksRef.current.add(sendScopeKey);
     dispatch(agentActions.messageSendLockUpdated(sendScopeKey, clientRequestId));
+    // A new task only gets its id once the session exists: clear the previous one before sending and let `onChatResolved` fill it.
+    // Step two is not sent here (it creates no task and does not use the Agent), so only step one counts.
+    if (demoGuide.status === "active" && demoGuide.phase === "compose") demoTaskChatIdRef.current = null;
     dispatch(agentActions.modelSelectionRequestStarted(
       sendScopeKey,
       state.agent.currentChatId,
@@ -2304,6 +2631,7 @@ export function HomePage(props: { hiddenSurface?: boolean } = {}) {
       resolvedConversationModel.candidateId
     ));
     const target: WebuiSessionTarget | null = state.agent.currentChatId ? null : draftTarget;
+    let draftShare: ReturnType<typeof shareDraftTask> = null;
     try {
       const submitted = await submitAgentComposerMessage({
         chatId: state.agent.currentChatId,
@@ -2311,10 +2639,10 @@ export function HomePage(props: { hiddenSurface?: boolean } = {}) {
         clientRequestId,
         connection,
         ensureChatSubscription,
-        content: contentWithReferences,
+        content: contentWithAssist,
         // With references, a command or a rewritten prompt the wire text differs from what was typed;
         // show the typed part.
-        displayContent: (agentPrompt || submittedCommand || submittedMentions.length) ? messageInput : undefined,
+        displayContent: (agentPrompt || submittedCommand || submittedMentions.length || assistHint) ? messageInput : undefined,
         language,
         pendingAttachments: submittedAttachments,
         uploadAgentMedia: (attachments) => clients!.memmyAgent.uploadAgentMedia(attachments),
@@ -2344,24 +2672,31 @@ export function HomePage(props: { hiddenSurface?: boolean } = {}) {
         ),
         onChatResolved: (chatId) => {
           threadPanel.promoteScope(sendScopeKey, chatId);
+          // Guide step one: record this task, the request and result of step two hang on it.
+          if (demoGuide.status === "active" && demoGuide.phase === "compose") demoTaskChatIdRef.current = chatId;
           dispatch(agentActions.modelSelectionRequestStarted(
             sendScopeKey,
             chatId,
             clientRequestId,
             resolvedConversationModel.candidateId
           ));
-          // 在已共享的项目里新建任务默认共享给成员，草稿里关掉的不共享：会话一建立就写入本机记录，之后以它为准。
-          // 即使随后的发送失败，也只是共享了一条空任务，不影响别的任务。
-          void handOffDraftShare({
-            collab: collabClient,
-            onlineProjectId: sharedProjectFor(getCollabProjectsSnapshot().projects, composerLocalProjectId)?.id ?? null,
-            draftScopeKey: sendScopeKey,
-            chatId
-          });
+          // A task created in an already shared project is shared with members by default, and one whose draft turned it off is not: the local record is written as soon as the session exists and counts from then on.
+          // Even if the send that follows fails, only an empty task was shared and other tasks are unaffected.
+          draftShare = shareDraftTask(sendScopeKey, chatId);
         },
         onNewChatMessageSent: clients?.memmyAgent
           ? (chatId) => {
             rememberFirstEncounterRelayChatIfArmed(chatId);
+            if (collabClient && draftShare) {
+              const { projectId, sharing } = draftShare;
+              // Acceptance follows the first message write. If sharing was saved before that file existed,
+              // sync this project's own tasks now instead of waiting for the board or the periodic scan.
+              void sharing.then((state) => {
+                if (state?.shared && !state.synced && state.started === 0) {
+                  return collabClient.syncSessions({ tasksOnly: true, projectId });
+                }
+              }).catch(() => undefined);
+            }
             taskStateCoordinator.refreshTaskState({
               expectedChatId: chatId,
               reason: "new-chat",
@@ -2373,8 +2708,8 @@ export function HomePage(props: { hiddenSurface?: boolean } = {}) {
       if (!submitted) {
         dispatch(agentActions.modelSelectionRequestCancelled(clientRequestId));
       } else {
-        // 引导在等这一下：发出去了才进入「Agent 正在读取…」。
-        dispatchDemoGuide({ type: "composer-sent" });
+        // The guide is waiting for this: it enters "the Agent is reading..." only once the send goes out.
+        dispatchDemoGuide({ type: "composer-sent", sourceTask: demoTaskChatIdRef.current ?? state.agent.currentChatId ?? null });
       }
     } catch (error) {
       dispatch(agentActions.modelSelectionRequestCancelled(clientRequestId));
@@ -2527,16 +2862,22 @@ export function HomePage(props: { hiddenSurface?: boolean } = {}) {
   function runExactLocalSlashCommand(command: string): boolean {
     if (!pendingAttachments.length && features.runCommand(command)) { setCurrentComposerDraft(""); return true; }
     const normalized = command.trim().toLowerCase();
+    if (normalized === "/new" || normalized === "/model") {
+      // Typed in full and sent, these do what picking them from the menu does.
+      const entry = slashCommandsWithLocal.find((item) => item.command === normalized);
+      if (entry) {
+        selectSlashCommand(entry);
+        return true;
+      }
+    }
     if (pendingAttachments.length > 0) return false;
     if (normalized === "/last-compaction") {
-      rememberSlashCommand("/last-compaction");
       setCurrentComposerDraft("");
       requestLastCompactionPanel();
       inputRef.current?.focus();
       return true;
     }
     if (normalized === "/history-dag") {
-      rememberSlashCommand("/history-dag");
       setCurrentComposerDraft("");
       requestHistoryDagPanel();
       inputRef.current?.focus();
@@ -2571,7 +2912,7 @@ export function HomePage(props: { hiddenSurface?: boolean } = {}) {
       track
     });
   }
-  // 新手引导在别处（跨组件）判到「这一步被跳过」时要停这一轮：颜色与复位都走上面这一条路，不另写一套。
+  // When the guide decides elsewhere (across components) that this step is skipped, this turn must stop: the color and the reset both go through the path above, with no second copy.
   stopTurnForDemoRef.current = stopCurrentTurn;
 
   async function controlGoal(request: AgentGoalControlRequest): Promise<void> {
@@ -2625,9 +2966,18 @@ export function HomePage(props: { hiddenSurface?: boolean } = {}) {
    * @param scopeKey The session or new-draft scope.
    * @param value The latest input content, or an updater function based on the previous value.
    */
-  function setComposerDraftForScope(scopeKey: string, value: SetStateAction<string>) {
+  function setComposerDraftForScope(scopeKey: string, value: SetStateAction<string>, source: "voice" | "manual" | "replace" = "replace") {
     const currentValue = composerDraftsRef.current[scopeKey] ?? "";
     const nextValue = typeof value === "function" ? value(currentValue) : value;
+    const capture = voiceInputRef.current;
+    if (capture?.scopeKey === scopeKey && source !== "voice") {
+      if (nextValue !== currentValue && (source === "replace" || !nextValue)) {
+        voiceInputRef.current = null;
+        cancelVoiceInput();
+      } else if (source === "manual") {
+        capture.range = trackVoiceTranscriptEdit(currentValue, nextValue, capture.range);
+      }
+    }
     const nextDrafts = updateComposerDraftForScope(composerDraftsRef.current, scopeKey, nextValue);
     if (nextDrafts === composerDraftsRef.current) {
       return;
@@ -2691,23 +3041,19 @@ export function HomePage(props: { hiddenSurface?: boolean } = {}) {
     })));
   }
 
-  function setCurrentComposerMediaError(message: string | null) {
-    setComposerMediaErrorForScope(chatScopeKey, message);
-  }
-
   /**
    * Updates the input box content and resets the slash command selection state.
    *
    * @param value The latest input box content.
    */
-  function updateComposerInput(value: string) {
-    setCurrentComposerDraft(buildComposerCommandDraft(selectedComposerCommand, value));
+  function updateComposerInput(value: string, caret = value.length) {
+    setComposerDraftForScope(chatScopeKey, buildComposerCommandDraft(selectedComposerCommand, value), "manual");
     // Typing again reopens the @ menu after an escape.
     setMentionDismissed(false);
     setMentionIndex(0);
     setSlashMenuDismissed(false);
     if (
-      slashQueryFromInput(value) != null &&
+      slashQueryFromInput(value, caret) != null &&
       clients?.memmyAgent &&
       slashCommandsRef.current.length === 0 &&
       !slashCommandsInFlightRef.current
@@ -2721,7 +3067,7 @@ export function HomePage(props: { hiddenSurface?: boolean } = {}) {
     setSelectedComposerCommandForScope(chatScopeKey, null);
     setCurrentComposerDraft(composerInput);
     setSlashMenuDismissed(true);
-    setSelectedCommandIndex(0);
+    setSelectedCommandIndex(NO_SELECTED_COMMAND);
     inputRef.current?.focus();
   }
 
@@ -2731,15 +3077,15 @@ export function HomePage(props: { hiddenSurface?: boolean } = {}) {
    * @param element The textarea whose height should be adjusted.
    */
   function resizeComposerInput(element: HTMLTextAreaElement) {
+    const scrollTop = element.scrollTop;
     element.style.height = "auto";
     const isSingleLine = isSingleLineComposerInput(element);
     setIsComposerSingleLine(isSingleLine);
     element.style.height = isSingleLine
       ? `${COMPOSER_SINGLE_LINE_HEIGHT_PX}px`
       : `${element.scrollHeight}px`;
-    requestAnimationFrame(() => {
-      element.scrollTop = element.scrollHeight;
-    });
+    // Resizing a draft must not scroll away from an edit in the middle.
+    element.scrollTop = scrollTop;
   }
 
   useLayoutEffect(() => {
@@ -2750,8 +3096,8 @@ export function HomePage(props: { hiddenSurface?: boolean } = {}) {
   }, [input, hasActiveConversation]);
 
   /**
-   * 带着项目进入空白草稿时把光标放进输入框：落地面板就能直接写第一句话。
-   * 只在项目草稿上生效，其他进入 /main 的场景保持原样——焦点仍然只跟着人的操作走。
+   * Entering an empty draft with a project puts the cursor into the composer: the landing panel can be typed into right away.
+   * It applies to project drafts only, and other ways of entering /main stay as they are: focus keeps following the person's actions.
    */
   const draftProjectId = draftTarget.kind === "project" ? draftTarget.projectId : null;
   useEffect(() => {
@@ -2827,7 +3173,7 @@ export function HomePage(props: { hiddenSurface?: boolean } = {}) {
 
   function resetTransientConversationUi() {
     setSlashMenuDismissed(true);
-    setSelectedCommandIndex(0);
+    setSelectedCommandIndex(NO_SELECTED_COMMAND);
     setStatusPanel({ open: false });
     closeLastCompactionPanel();
     setHistoryDagPanel({ open: false });
@@ -2951,7 +3297,46 @@ export function HomePage(props: { hiddenSurface?: boolean } = {}) {
    * @param command The command item the user selected.
    */
   function clearAuxiliarySlashQuery() {
-    setCurrentComposerDraft(buildComposerCommandDraft(selectedComposerCommand, ""));
+    const match = activeSlashQuery;
+    if (!match) return;
+    const before = composerInput.slice(0, match.start);
+    const remainder = composerInput.slice(match.end);
+    const after = (!before || /[ \t]$/u.test(before)) && /^[ \t]/u.test(remainder)
+      ? remainder.slice(1) : remainder;
+    setComposerDraftAtCaret(`${before}${after}`, before.length);
+  }
+
+  function setComposerDraftAtCaret(value: string, caret: number, command = selectedComposerCommand) {
+    requestedComposerCaretRef.current = { value, caret };
+    setCurrentComposerDraft(buildComposerCommandDraft(command, value));
+    setComposerCaret(caret);
+    setComposerSelectionEnd(caret);
+    setSlashMenuDismissed(true);
+  }
+
+  /** Returns to the blank composer for a new conversation, as the sidebar's new task button does. */
+  function startNewConversation() {
+    setCurrentComposerDraft("");
+    setSlashMenuDismissed(true);
+    if (threadPanel.tabState.tabs.some((tab) => tab.id === "recording:main")) {
+      threadPanel.closeTab("recording:main");
+    }
+    const createDraft = shouldCreateNewAgentDraft(state.agent);
+    const draftScopeKey = agentChatScopeKey(null, createDraft ? state.agent.newChatRequestId + 1 : state.agent.newChatRequestId);
+    clearFocusedAgentTarget(
+      typeof window === "undefined" ? undefined : window.sessionStorage,
+      typeof window === "undefined" ? undefined : window.location,
+      typeof window === "undefined" ? undefined : window.history
+    );
+    if (createDraft) {
+      dispatch(agentActions.newChatRequested());
+    } else if (!state.agent.blankDraftActive) {
+      dispatch(agentActions.blankDraftReopened());
+    }
+    if (!(draftScopeKey in state.agent.draftTargetsByScope)) {
+      dispatch(agentActions.draftTargetUpdated(draftScopeKey, { kind: "standalone" }));
+    }
+    inputRef.current?.focus();
   }
 
   function selectSlashCommand(command: SlashCommandPaletteItem) {
@@ -2959,8 +3344,7 @@ export function HomePage(props: { hiddenSurface?: boolean } = {}) {
       if (state.agent.isSending) {
         stopCurrentTurn();
       }
-      setCurrentComposerDraft("");
-      setSlashMenuDismissed(true);
+      clearAuxiliarySlashQuery();
       return;
     }
 
@@ -2972,51 +3356,74 @@ export function HomePage(props: { hiddenSurface?: boolean } = {}) {
       return;
     }
 
-    if (command.command === "/last-compaction") {
-      rememberSlashCommand(command.command);
-      clearAuxiliarySlashQuery();
-      requestLastCompactionPanel();
-      inputRef.current?.focus();
-      return;
-    }
-
-    if (command.command === "/history-dag") {
-      rememberSlashCommand(command.command);
-      clearAuxiliarySlashQuery();
-      requestHistoryDagPanel();
-      inputRef.current?.focus();
-      return;
-    }
-
     if (command.command === COMPOSER_GOAL_COMMAND) {
       rememberSlashCommand(command.command);
       setSelectedComposerCommandForScope(chatScopeKey, COMPOSER_GOAL_COMMAND);
-      setCurrentComposerDraft(`${COMPOSER_GOAL_COMMAND} `);
-      setSlashMenuDismissed(true);
-      inputRef.current?.focus();
+      const match = activeSlashQuery;
+      const value = match
+        ? `${composerInput.slice(0, match.start)}${composerInput.slice(match.end)}`
+        : composerInput;
+      setComposerDraftAtCaret(value, match?.start ?? 0, COMPOSER_GOAL_COMMAND);
       return;
     }
 
     if (command.command === "/new") {
       rememberSlashCommand(command.command);
-      requestNewSessionReset({
-        chatId: state.agent.currentChatId,
-        connection,
-        canSubmitOrdinaryMessage: state.agent.connectionStatus === "connected"
-          && state.agent.recoveringGeneration === null,
-        ensureChatSubscription,
-        clearInput: () => setCurrentComposerDraft(""),
-        clearPendingMedia: clearPendingAttachments,
-        dismissSlashMenu: () => setSlashMenuDismissed(true),
-        focusInput: () => inputRef.current?.focus()
-      });
+      startNewConversation();
+      return;
+    }
+
+    if (command.command === "/model") {
+      rememberSlashCommand(command.command);
+      clearAuxiliarySlashQuery();
+      setModelMenuSignal((value) => value + 1);
+      return;
+    }
+
+    if (command.command === "/project") {
+      rememberSlashCommand(command.command);
+      clearAuxiliarySlashQuery();
+      setProjectPickerOpen(true);
+      return;
+    }
+
+    if (command.command === "/tools") {
+      rememberSlashCommand(command.command);
+      clearAuxiliarySlashQuery();
+      if (typeof window !== "undefined") {
+        window.history.replaceState(window.history.state, "", `${window.location.pathname}${window.location.search}${toolsSectionHash("plugins")}`);
+      }
+      dispatch(appActions.navigate("/tools"));
+      return;
+    }
+
+    if (command.group === "plugin" && !command.skillName && activeSlashQuery?.start) {
+      rememberSlashCommand(command.command);
+      clearAuxiliarySlashQuery();
+      features.runCommand(command.command);
       return;
     }
 
     rememberSlashCommand(command.command);
-    setCurrentComposerDraft(command.argHint ? `${command.command} ` : command.command);
-    setSlashMenuDismissed(true);
-    inputRef.current?.focus();
+    // A skill or plugin command waits for the request it should work on; the space turns it into a token.
+    // A plugin command that hands its text to the Agent also starts the request with the plugin's own sentence.
+    const replacement = command.group === "plugin" && command.skillName
+      ? `${command.command}  ${pluginStarterPrompt(command.skillName, command.title, t)}`
+      : command.argHint || isCommandTokenEntry(command) ? `${command.command} ` : command.command;
+    // The marketplace can leave a bare slash after this same command in an existing draft.
+    // Choosing the suggestion again should complete that draft, not insert a second token.
+    if (command.group === "plugin" && command.skillName && activeSlashQuery?.query === ""
+      && composerLeading?.info.command.toLowerCase() === command.command.toLowerCase()
+      && activeSlashQuery.start >= composerLeading.prefix.length
+      && !composerInput.slice(composerLeading.prefix.length, activeSlashQuery.start).trim()
+      && !composerInput.slice(activeSlashQuery.end).trim()) {
+      setComposerDraftAtCaret(replacement, replacement.length);
+      return;
+    }
+    const edit = activeSlashQuery
+      ? replaceSlashQuery(composerInput, activeSlashQuery, replacement)
+      : { value: replacement, caret: replacement.length };
+    setComposerDraftAtCaret(edit.value, edit.caret);
   }
 
   /**
@@ -3031,8 +3438,11 @@ export function HomePage(props: { hiddenSurface?: boolean } = {}) {
    */
   function startVoiceInput() {
     inputRef.current?.focus();
+    const capture = voiceInputRef.current = { scopeKey: chatScopeKey, lines: [], range: null };
     void asrRecorder.start().catch((error: unknown) => {
-      setCurrentComposerMediaError(toReadableAsrError(error, t));
+      if (voiceInputRef.current !== capture) return;
+      voiceInputRef.current = null;
+      setComposerMediaErrorForScope(capture.scopeKey, toReadableAsrError(error, t));
     });
   }
 
@@ -3040,19 +3450,31 @@ export function HomePage(props: { hiddenSurface?: boolean } = {}) {
    * Ends voice input on the main interface and merges in the transcribed text.
    */
   async function finishVoiceInput() {
+    const capture = voiceInputRef.current;
+    if (!capture || capture.finishing) return;
+    capture.finishing = true;
+    const { scopeKey } = capture;
     try {
       const transcript = await asrRecorder.finishAndTranscribe();
-      setCurrentComposerDraft((current) => mergeVoiceTranscript(current, transcript.text));
+      if (voiceInputRef.current !== capture) return;
+      setComposerDraftForScope(scopeKey, (current) => replaceVoiceTranscript(
+        current,
+        capture.range,
+        transcript.text
+      ).value, "voice");
+      voiceInputRef.current = null;
       setSlashMenuDismissed(false);
-      setSelectedCommandIndex(0);
-      window.requestAnimationFrame(() => {
+      setSelectedCommandIndex(NO_SELECTED_COMMAND);
+      if (scopeKey === chatScopeKey) window.requestAnimationFrame(() => {
         if (inputRef.current) {
           resizeComposerInput(inputRef.current);
           inputRef.current.focus();
         }
       });
     } catch (error: unknown) {
-      setCurrentComposerMediaError(toReadableAsrError(error, t));
+      if (voiceInputRef.current !== capture) return;
+      voiceInputRef.current = null;
+      setComposerMediaErrorForScope(scopeKey, toReadableAsrError(error, t));
     }
   }
 
@@ -3107,6 +3529,11 @@ export function HomePage(props: { hiddenSurface?: boolean } = {}) {
     dispatch(agentActions.composerMentionsUpdated(scopeKey, existing.filter((item) => item.id !== id)));
   }
 
+  /** Drop the assist target: no one is asked this time, it falls back to Memmy itself, and the project stays. */
+  function clearAssistTarget(scopeKey: string) {
+    dispatch(agentActions.assistTargetUpdated(scopeKey, null));
+  }
+
   function handleComposerKeyDown(event: KeyboardEvent<HTMLTextAreaElement>) {
     if (isComposingKeyboardEvent(event) && (event.key === "Enter" || event.key === "Tab")) {
       return;
@@ -3147,24 +3574,14 @@ export function HomePage(props: { hiddenSurface?: boolean } = {}) {
       }
       if (event.key === "ArrowUp") {
         event.preventDefault();
-        setSelectedCommandIndex((index) => (index - 1 + filteredSlashCommands.length) % filteredSlashCommands.length);
+        setSelectedCommandIndex((index) => (index <= 0 ? filteredSlashCommands.length - 1 : index - 1));
         return;
       }
-      if (event.key === "Enter" || event.key === "Tab") {
+      // With nothing highlighted, Enter and Tab keep their usual meaning.
+      if ((event.key === "Enter" || event.key === "Tab") && selectedCommandIndex >= 0) {
         event.preventDefault();
-        const command = filteredSlashCommands[selectedCommandIndex] ?? filteredSlashCommands[0];
-        if (command) {
-          const isExactModelCommand = (command.command === "/model" || command.command === "/model list")
-            && composerInput.trim() === command.command;
-          if (event.key === "Enter" && !event.shiftKey && isExactModelCommand
-            && composerPrimaryAction === "send" && !composerSendDisabled) {
-            rememberSlashCommand(command.command);
-            setSlashMenuDismissed(true);
-            void sendMessage();
-          } else {
-            selectSlashCommand(command);
-          }
-        }
+        const command = filteredSlashCommands[selectedCommandIndex];
+        if (command) selectSlashCommand(command);
         return;
       }
       if (event.key === "Escape") {
@@ -3361,7 +3778,6 @@ export function HomePage(props: { hiddenSurface?: boolean } = {}) {
       }
       return current.filter((item) => item.id !== id);
     });
-    setCurrentComposerMediaError(null);
     inputRef.current?.focus();
   }
 
@@ -3419,6 +3835,7 @@ export function HomePage(props: { hiddenSurface?: boolean } = {}) {
         }
       }}
       ownsOverlays={props.hiddenSurface !== true}
+      sidebarFooterPopover={showHomeCheckin ? <HomeCheckinCard dismissible /> : null}
       topBar={hasConversationShell ? (
         <AgentThreadToolbar
           key={chatScopeKey}
@@ -3498,7 +3915,7 @@ export function HomePage(props: { hiddenSurface?: boolean } = {}) {
             <div className="home-empty-brand-mascot flex justify-center">
               <Memmy pose="think" size={216} className="memmy-bob" />
             </div>
-            {/* 草稿落在某个项目上时，标题带出项目名：悬停显示完整路径，长名字换行不撑破版面 */}
+            {/* When a draft lands on a project the title carries the project name: the full path shows on hover and a long name wraps without breaking the layout */}
             <h1 className="home-empty-title text-2xl font-bold text-text-ink">
               {selectedDraftProject ? (
                 <>
@@ -3535,8 +3952,14 @@ export function HomePage(props: { hiddenSurface?: boolean } = {}) {
                   </div>
                 )}
                 {slashMenuOpen && (
-                  <div className="absolute left-0 bottom-full mb-3 z-40" style={{ width: "min(448px, 100%)" }}>
+                  <div className="absolute left-0 bottom-full mb-3 z-40 w-full">
                     <AgentCommandPalette commands={filteredSlashCommands} heading={t("home.commandPalette.commands")} selectedIndex={selectedCommandIndex} onSelect={selectSlashCommand} />
+                  </div>
+                )}
+                {/* A conversation with no messages yet still uses this composer, and its usage can be opened. */}
+                {statusPanel.open && !slashMenuOpen && (
+                  <div className="absolute left-0 bottom-full mb-3 z-30 w-full" style={{ right: 0 }}>
+                    <AgentStatusPopover state={statusPanel} t={t} onClose={() => setStatusPanel({ open: false })} />
                   </div>
                 )}
                 {lastCompactionPanel.open && !slashMenuOpen && (
@@ -3554,20 +3977,28 @@ export function HomePage(props: { hiddenSurface?: boolean } = {}) {
                 <ComposerHighlightedTextarea
                   textareaRef={inputRef}
                   highlightedCommands={slashCommandsWithLocal.map((command) => command.command)}
+                  inlineTokens={commandTokenCatalog.byCommand}
                   value={composerInput}
-                  placeholder={selectedComposerCommand ? t("home.goal.input") : t("home.input")}
+                  placeholder={composerPlaceholder}
+                  leadingToken={composerLeadingToken}
                   rows={3}
+                  readOnly={demoAskComposerLocked}
                   className="w-full px-5 pt-4 pb-12 text-sm resize-none focus:outline-none rounded-card-lg bg-background-paper placeholder:text-text-ink/40"
                   onChange={(event) => {
                     setComposerCaret(event.target.selectionStart ?? 0);
-                    updateComposerInput(event.target.value);
-                    resizeComposerInput(event.target);
+                    setComposerSelectionEnd(event.target.selectionEnd ?? 0);
+                    updateComposerInput(event.target.value, event.target.selectionStart ?? 0);
+                    if (inputRef.current) resizeComposerInput(inputRef.current);
+                  }}
+                  onSelectionChange={(start, end) => {
+                    setComposerCaret(start);
+                    setComposerSelectionEnd(end);
                   }}
                   onKeyDown={handleComposerKeyDown}
                   onPaste={handleComposerPaste}
                 />
                 <div className="composer-actions absolute bottom-3 right-4 z-50">
-                  {/* 首页草稿：+ 与引用任务的 chip 是一组，云图标不在这行（它跟着底部的项目文件夹）。 */}
+                  {/* Home draft: the + and the task reference chip form one group, and the cloud icon is not on this row (it follows the project folder at the bottom). */}
                   <div className="home-composer-leading">
                     <button
                       type="button"
@@ -3578,6 +4009,16 @@ export function HomePage(props: { hiddenSurface?: boolean } = {}) {
                     >
                       <Plus size={15} strokeWidth={2} />
                     </button>
+                    {assistTarget ? (
+                      <div className="composer-mention-chips">
+                        <ComposerAssistChip
+                          name={assistTarget.name}
+                          hint={t("home.assist.chipHint", { name: assistTarget.name })}
+                          removeLabel={t("home.assist.dropTarget")}
+                          onRemove={() => clearAssistTarget(chatScopeKey)}
+                        />
+                      </div>
+                    ) : null}
                     {selectedComposerCommand || pendingMentions.length ? (
                       <div className="composer-mention-chips">
                         {selectedComposerCommand ? (
@@ -3606,6 +4047,7 @@ export function HomePage(props: { hiddenSurface?: boolean } = {}) {
                     disabled={isCurrentAgentRunning || isCreatingChat || messageSendInFlight}
                     seedConfig={state.modelConfig}
                     onDefaultModelSelected={persistDefaultModel}
+                    openSignal={modelMenuSignal}
                   />
                   <button
                     type="button"
@@ -3681,14 +4123,19 @@ export function HomePage(props: { hiddenSurface?: boolean } = {}) {
               )}
               <AgentQuestionActiveRequestContext.Provider value={pendingNativeCard?.requestId ?? null}>
               <PluginCapabilityLabelsContext.Provider value={features.capabilityLabels}>
+              <CommandTokenCatalogContext.Provider value={sentMessageTokenCatalog}>
               <AgentThreadMessages
                 key={chatScopeKey}
                 onAnswerQuestion={answerQuestion}
                 chatScopeKey={chatScopeKey}
                 historyVersion={currentHistoryVersion}
                 messages={state.agent.messages}
+                subagentTasks={state.agent.currentChatId ? state.agent.subagentTasksByChatId[state.agent.currentChatId] : undefined}
                 afterMessageId={firstEncounterRelayAnchorMessageId}
                 afterMessageContent={firstEncounterRelayContent}
+                inserts={assistFlow.inserts}
+                pendingAssist={assistFlow.pendingAssist}
+                tail={assistFlow.tail}
                 forceMessageActionsForMessageId={firstEncounterRelayAnswerMessageId}
                 retryWaitStatus={state.agent.currentChatId ? state.agent.retryWaitStatusByChatId[state.agent.currentChatId] ?? null : null}
                 isSending={state.agent.isSending}
@@ -3701,6 +4148,7 @@ export function HomePage(props: { hiddenSurface?: boolean } = {}) {
                 onOpenActivityFile={openActivityFileInPanel}
                 memoryRuntimeClient={clients?.memoryRuntime ?? null}
               />
+              </CommandTokenCatalogContext.Provider>
               </PluginCapabilityLabelsContext.Provider>
               </AgentQuestionActiveRequestContext.Provider>
             </div>
@@ -3719,8 +4167,14 @@ export function HomePage(props: { hiddenSurface?: boolean } = {}) {
           <div ref={composerOverlayRef} className="agent-conversation-composer">
             <div className="agent-conversation-content agent-conversation-content--composer agent-conversation-column">
               <div className="agent-composer-flow">
+                <AgentSubagentBar
+                  tasks={state.agent.currentChatId ? state.agent.subagentTasksByChatId[state.agent.currentChatId] ?? [] : []}
+                  activeTurnId={isCurrentAgentRunning ? currentActiveTurnId : null}
+                  disabled={recommendationSendDisabled}
+                  onResume={task => void sendMessage(t("home.subagents.resumePrompt", { id: task.taskId, label: task.label }))}
+                />
                 {mentionOpen && (
-                  <div className="agent-composer-popover absolute left-0 bottom-full mb-3 z-40" style={{ width: "min(448px, 100%)" }}>
+                  <div className="absolute left-0 bottom-full mb-3 z-40" style={{ width: "min(448px, 100%)" }}>
                     <CollabSessionMentionMenu
                       sessions={mentionCandidates}
                       selectedIndex={mentionIndex}
@@ -3730,6 +4184,7 @@ export function HomePage(props: { hiddenSurface?: boolean } = {}) {
                     />
                   </div>
                 )}
+                <CommandTokenCatalogContext.Provider value={sentMessageTokenCatalog}>
                 <AgentQueuedMessageList
                   items={currentQueuedMessages}
                   label={t("home.queue.label")}
@@ -3758,16 +4213,18 @@ export function HomePage(props: { hiddenSurface?: boolean } = {}) {
                     }
                     : undefined}
                 />
+                </CommandTokenCatalogContext.Provider>
                 <div className="conversation-feature-cards agent-confirmation-dock">{features.cards}</div>
                 {features.shortcuts}
+                {/* The palette scrolls itself; a scrolling wrapper here would clip its shadow. */}
                 {slashMenuOpen && (
-                  <div className="agent-composer-popover absolute left-0 bottom-full mb-3 z-40" style={{ width: "min(448px, 100%)" }}>
+                  <div className="absolute left-0 bottom-full mb-3 z-40 w-full">
                     <AgentCommandPalette commands={filteredSlashCommands} heading={t("home.commandPalette.commands")} selectedIndex={selectedCommandIndex} onSelect={selectSlashCommand} />
                   </div>
                 )}
                 {statusPanel.open && !slashMenuOpen && (
                   <div className="agent-composer-popover absolute left-0 bottom-full mb-3 z-30 w-full" style={{ right: 0 }}>
-                    <AgentStatusPanel state={statusPanel} closeLabel={t("common.close")} loadingLabel={t("home.agent.connecting")} onClose={() => setStatusPanel({ open: false })} />
+                    <AgentStatusPopover state={statusPanel} t={t} onClose={() => setStatusPanel({ open: false })} />
                   </div>
                 )}
                 {lastCompactionPanel.open && !statusPanel.open && !slashMenuOpen && (
@@ -3804,10 +4261,14 @@ export function HomePage(props: { hiddenSurface?: boolean } = {}) {
                 ) : null}
                 <AgentOperationErrorSlot message={agentError} />
                 <div className="agent-composer-stack">
+                  {state.agent.currentChatId && state.agent.interruptedByChatId[state.agent.currentChatId] && !isCurrentAgentRunning ? (
+                    <AgentInterruptedTaskBar disabled={recommendationSendDisabled} onResume={() => void sendMessage(t("home.agent.resumeInterruptedPrompt"))} />
+                  ) : null}
                   <div ref={setQuestionDockTarget} className="agent-question-dock">
                     {pendingNativeCard ? <AgentQuestionCard key={pendingNativeCard.requestId} card={pendingNativeCard}
                       onSubmit={(response) => answerQuestion(pendingNativeCard, response)} /> : null}
                   </div>
+                  <CollabAssistTaskDock view={assistTask.view} collab={collabClient} onChanged={() => void assistTask.refresh()} />
                   {state.agent.currentChatId && currentGoal ? (
                     <AgentGoalBar
                       chatId={state.agent.currentChatId}
@@ -3817,6 +4278,8 @@ export function HomePage(props: { hiddenSurface?: boolean } = {}) {
                       onControl={(request) => void controlGoal(request)}
                     />
                   ) : null}
+                  {/* The member assist chip sits above the composer: a request follows the task it runs in. */}
+                  <CollabAssistTaskChip view={assistTask.view} collab={collabClient} onChanged={() => void assistTask.refresh()} />
                   <div
                     className="relative agent-composer-shell agent-composer-shell--expanded rounded-card-lg"
                     data-demo-guide="composer"
@@ -3833,14 +4296,22 @@ export function HomePage(props: { hiddenSurface?: boolean } = {}) {
                     <ComposerHighlightedTextarea
                       textareaRef={inputRef}
                       highlightedCommands={slashCommandsWithLocal.map((command) => command.command)}
+                      inlineTokens={commandTokenCatalog.byCommand}
                       value={composerInput}
-                      placeholder={selectedComposerCommand ? t("home.goal.input") : t("home.input")}
+                      placeholder={composerPlaceholder}
                       rows={isComposerSingleLine ? 1 : 3}
+                      leadingToken={composerLeadingToken}
+                      readOnly={demoAskComposerLocked}
                       className={`${isComposerSingleLine ? "agent-composer-input--single " : ""}agent-composer-input--conversation block w-full pl-4 py-3 text-sm rounded-card-lg bg-background-paper`}
                       onChange={(event) => {
                         setComposerCaret(event.target.selectionStart ?? 0);
-                        updateComposerInput(event.target.value);
-                        resizeComposerInput(event.target);
+                        setComposerSelectionEnd(event.target.selectionEnd ?? 0);
+                        updateComposerInput(event.target.value, event.target.selectionStart ?? 0);
+                        if (inputRef.current) resizeComposerInput(inputRef.current);
+                      }}
+                      onSelectionChange={(start, end) => {
+                        setComposerCaret(start);
+                        setComposerSelectionEnd(end);
                       }}
                       onKeyDown={handleComposerKeyDown}
                       onPaste={handleComposerPaste}
@@ -3856,8 +4327,18 @@ export function HomePage(props: { hiddenSurface?: boolean } = {}) {
                         >
                           <Plus size={15} strokeWidth={2} />
                         </button>
-                        {/* 引用任务的 chip 排在共享开关（云图标）右侧，和首页输入框保持一致。 */}
+                        {/* The task reference chip sits to the right of the share toggle (cloud icon), consistent with the home composer. */}
                         {shareToggle}
+                        {assistTarget ? (
+                          <div className="composer-mention-chips">
+                            <ComposerAssistChip
+                              name={assistTarget.name}
+                              hint={t("home.assist.chipHint", { name: assistTarget.name })}
+                              removeLabel={t("home.assist.dropTarget")}
+                              onRemove={() => clearAssistTarget(chatScopeKey)}
+                            />
+                          </div>
+                        ) : null}
                         {pendingMentions.length ? (
                           <div className="composer-mention-chips">
                             {pendingMentions.map((item) => (
@@ -3887,6 +4368,7 @@ export function HomePage(props: { hiddenSurface?: boolean } = {}) {
                           disabled={isCurrentAgentRunning || isCreatingChat || messageSendInFlight}
                           seedConfig={state.modelConfig}
                           onDefaultModelSelected={persistDefaultModel}
+                          openSignal={modelMenuSignal}
                         />
                         <button
                           type="button"
@@ -3920,6 +4402,100 @@ export function HomePage(props: { hiddenSurface?: boolean } = {}) {
       </div>
     </AppFrame>
   );
+}
+
+export interface VoiceTranscriptRange {
+  start: number;
+  text: string;
+  corrections?: Array<{ base: string; changes: VoiceTextChange[] }>;
+}
+
+/** Keeps manual corrections in the voice range while later recognition continues. */
+export function trackVoiceTranscriptEdit(before: string, after: string, range: VoiceTranscriptRange | null): VoiceTranscriptRange | null {
+  if (!range || before === after) return range;
+  let start = 0;
+  while (start < before.length && start < after.length && before[start] === after[start]) start++;
+  let oldEnd = before.length;
+  let newEnd = after.length;
+  while (oldEnd > start && newEnd > start && before[oldEnd - 1] === after[newEnd - 1]) { oldEnd--; newEnd--; }
+  if (oldEnd <= range.start) return { ...range, start: range.start + after.length - before.length };
+  if (start >= range.start + range.text.length) return range;
+  const newStart = Math.min(range.start, start);
+  const rangeEnd = Math.max(range.start + range.text.length + after.length - before.length, newEnd);
+  const text = after.slice(newStart, rangeEnd);
+  return { start: newStart, text, corrections: [...(range.corrections ?? []),
+    { base: range.text, changes: voiceTextChanges(range.text, text) }] };
+}
+
+/** Replaces only the exact provisional range previously inserted by voice input. */
+export function replaceVoiceTranscript(
+  current: string,
+  previous: VoiceTranscriptRange | null,
+  next: string
+): { value: string; range: VoiceTranscriptRange | null } {
+  const nextText = next.trim();
+  if (!nextText && !previous) return { value: current, range: previous };
+  if (previous && current.slice(previous.start, previous.start + previous.text.length) === previous.text) {
+    const text = previous.corrections?.reduce((recognized, correction) =>
+      mergeVoiceCorrection(correction.base, correction.changes, recognized), nextText) ?? nextText;
+    return {
+      value: `${current.slice(0, previous.start)}${text}${current.slice(previous.start + previous.text.length)}`,
+      range: { ...previous, text }
+    };
+  }
+  const value = mergeVoiceTranscript(current, nextText);
+  return { value, range: { start: value.length - nextText.length, text: nextText } };
+}
+
+interface VoiceTextChange { start: number; end: number; text: string }
+
+function mergeVoiceCorrection(base: string, corrections: VoiceTextChange[], recognized: string): string {
+  const updates = voiceTextChanges(base, recognized).filter(update => !corrections.some(edit =>
+    update.start < edit.end && update.end > edit.start
+    || update.start === edit.start && (update.start === update.end || edit.start === edit.end)));
+  return [...corrections, ...updates].sort((a, b) => b.start - a.start || b.end - a.end)
+    .reduce((text, edit) => text.slice(0, edit.start) + edit.text + text.slice(edit.end), base);
+}
+
+/** Character changes, with common edges removed before alignment to keep live updates small. */
+function voiceTextChanges(before: string, after: string, offset = 0): VoiceTextChange[] {
+  let start = 0;
+  while (start < before.length && start < after.length && before[start] === after[start]) start++;
+  let end = before.length; let nextEnd = after.length;
+  while (end > start && nextEnd > start && before[end - 1] === after[nextEnd - 1]) { end--; nextEnd--; }
+  if (start === end && start === nextEnd) return [];
+  const a = before.slice(start, end); const b = after.slice(start, nextEnd);
+  const at = offset + start;
+  if (!a || !b || a.length === 1) {
+    const found = a ? b.indexOf(a) : -1;
+    if (found >= 0) return [
+      ...(found ? [{ start: at, end: at, text: b.slice(0, found) }] : []),
+      ...(found + 1 < b.length ? [{ start: at + 1, end: at + 1, text: b.slice(found + 1) }] : [])
+    ];
+    return [{ start: at, end: at + a.length, text: b }];
+  }
+  // Split the alignment using two linear-space LCS rows rather than a quadratic matrix.
+  const row = (left: string, right: string): Uint32Array => {
+    const result = new Uint32Array(right.length + 1);
+    for (let i = 0; i < left.length; i++) {
+      let diagonal = 0;
+      for (let j = 0; j < right.length; j++) {
+        const above = result[j + 1]!;
+        result[j + 1] = left[i] === right[j] ? diagonal + 1 : Math.max(above, result[j]!);
+        diagonal = above;
+      }
+    }
+    return result;
+  };
+  const middle = Math.floor(a.length / 2);
+  const left = row(a.slice(0, middle), b);
+  const right = row(a.slice(middle).split('').reverse().join(''), b.split('').reverse().join(''));
+  let split = 0;
+  for (let j = 1; j <= b.length; j++) {
+    if (left[j]! + right[b.length - j]! > left[split]! + right[b.length - split]!) split = j;
+  }
+  return [...voiceTextChanges(a.slice(0, middle), b.slice(0, split), at),
+    ...voiceTextChanges(a.slice(middle), b.slice(split), at + middle)];
 }
 
 export function ChatModelSelector(props: {
@@ -4298,6 +4874,8 @@ const AGENT_OPERATION_ERROR_MESSAGE_KEYS: Record<string, MessageKey> = {
   project_directory_not_empty: "home.error.projectNotEmpty",
   project_limit_reached: "home.error.projectLimit",
   project_registry_corrupt: "home.error.projectRegistry",
+  project_shared: "home.error.projectShared",
+  project_shared_elsewhere: "home.error.projectSharedElsewhereGeneric",
   message_request_conflict: "home.error.messageConflict",
   model_selection_unavailable: "home.modelSelector.unavailable",
   result_unknown: "home.error.resultUnknown",

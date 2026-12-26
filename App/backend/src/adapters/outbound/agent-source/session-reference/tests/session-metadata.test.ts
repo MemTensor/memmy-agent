@@ -1,12 +1,15 @@
 /**
- * 元数据列表路径：读会话文件的方式换了，读出来的字段必须和完整扫描一样。
+ * The metadata listing path: the way session files are read has changed, but the fields it produces must match the
+ * full scan.
  *
- * 这些用例锁住两件事：跳过解析的行不能影响最后活动时间，以及人问的第一句/最后一句要取对。
+ * These cases pin down two things: lines skipped by the parser must not affect the last activity time, and the
+ * first and last question a person asked must be picked correctly.
  */
-import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import { appendFileSync, mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { afterEach, describe, expect, it } from "vitest";
+import { createFileFactsCache } from "../session-metadata/file-facts-cache.js";
 import { summarizeJsonlFile } from "../session-metadata/jsonl-facts.js";
 import type { JsonlMetadataSource } from "../session-metadata/jsonl-facts.js";
 
@@ -38,7 +41,8 @@ function claudeSource(): JsonlMetadataSource {
         sink.message(conversationId, createdAt);
       }
     },
-    // 附件、记账行、工具结果都不解析：完整扫描也不为它们产生消息。
+    // Attachments, bookkeeping rows and tool results are not parsed: the full scan produces no messages for them
+    // either.
     wantsParse: (line) => line.includes('"type":"user"') || line.includes('"type":"assistant"')
   };
 }
@@ -49,7 +53,8 @@ describe("session metadata listing", () => {
       row("2026-10-29T11:00:00.000Z", { type: "user", origin: { kind: "human" }, message: { role: "user", content: [{ type: "text", text: "第一问" }] } }),
       row("2026-10-29T11:00:05.000Z", { type: "assistant", message: { role: "assistant", content: [{ type: "text", text: "答" }] } }),
       row("2026-10-29T11:05:00.000Z", { type: "assistant", message: { role: "assistant", content: [{ type: "text", text: "最后一条助手正文" }] } }),
-      // 记账行与附件带着时间，但它们不产生消息，最后活动时间不该被它们推后。
+      // Bookkeeping rows and attachments carry timestamps, but they produce no messages, so they must not push the
+      // last activity time later.
       row("2026-10-29T11:09:59.000Z", { type: "attachment", attachment: { type: "hook_success" } }),
       row("2026-10-29T11:10:00.000Z", { type: "last-prompt", lastPrompt: "不该算作提问" })
     ]);
@@ -82,8 +87,77 @@ describe("session metadata listing", () => {
 
     const facts = await summarizeJsonlFile(path, claudeSource(), { hasTitle: false });
 
-    // 没有解析的行不推进时间，与完整扫描一致。
+    // Lines that are not parsed do not advance the time, consistent with the full scan.
     expect(facts.conversations.get("s")?.updatedAt).toBe("2026-10-29T11:00:00.000Z");
+  });
+});
+
+describe("incremental listing", () => {
+  it("answers an unchanged file from the cache without reading it again", async () => {
+    const cache = createFileFactsCache();
+    const path = writeSession([
+      row("2026-10-29T11:00:00.000Z", { type: "user", origin: { kind: "human" }, message: { role: "user", content: [{ type: "text", text: "第一问" }] } })
+    ]);
+
+    const first = await summarizeJsonlFile(path, claudeSource(), { hasTitle: false }, cache);
+    const second = await summarizeJsonlFile(path, claudeSource(), { hasTitle: false }, cache);
+
+    // The same object means nothing was reread at all, not that an identical result was recomputed.
+    expect(second).toBe(first);
+  });
+
+  it("reads only what was appended and keeps the questions in order", async () => {
+    const cache = createFileFactsCache();
+    const path = writeSession([
+      row("2026-10-29T11:00:00.000Z", { type: "user", origin: { kind: "human" }, message: { role: "user", content: [{ type: "text", text: "第一问" }] } }),
+      row("2026-10-29T11:00:05.000Z", { type: "assistant", message: { role: "assistant", content: [{ type: "text", text: "答" }] } })
+    ]);
+    await summarizeJsonlFile(path, claudeSource(), { hasTitle: false }, cache);
+
+    appendFileSync(path, [
+      row("2026-10-29T11:20:00.000Z", { type: "user", origin: { kind: "human" }, message: { role: "user", content: [{ type: "text", text: "第二问" }] } }),
+      row("2026-10-29T11:20:05.000Z", { type: "assistant", message: { role: "assistant", content: [{ type: "text", text: "再答" }] } })
+    ].join("\n") + "\n");
+
+    const facts = await summarizeJsonlFile(path, claudeSource(), { hasTitle: false }, cache);
+    const conversation = facts.conversations.get("s");
+
+    expect(conversation?.questions.map((question) => question.question)).toEqual(["第一问", "第二问"]);
+    expect(conversation?.updatedAt).toBe("2026-10-29T11:20:05.000Z");
+  });
+
+  it("rereads the whole file when it was rewritten instead of appended to", async () => {
+    const cache = createFileFactsCache();
+    const path = writeSession([
+      row("2026-10-29T11:00:00.000Z", { type: "user", origin: { kind: "human" }, message: { role: "user", content: [{ type: "text", text: "第一问" }] } })
+    ]);
+    await summarizeJsonlFile(path, claudeSource(), { hasTitle: false }, cache);
+
+    // Longer, but with the content replaced: the old conclusion cannot be appended to, and the whole file has to be
+    // reread.
+    writeFileSync(path, [
+      row("2026-10-29T12:00:00.000Z", { type: "user", origin: { kind: "human" }, message: { role: "user", content: [{ type: "text", text: "重写后的一问，比原来长" }] } }),
+      row("2026-10-29T12:00:05.000Z", { type: "assistant", message: { role: "assistant", content: [{ type: "text", text: "答" }] } })
+    ].join("\n") + "\n");
+
+    const facts = await summarizeJsonlFile(path, claudeSource(), { hasTitle: false }, cache);
+
+    expect(facts.conversations.get("s")?.questions.map((question) => question.question)).toEqual(["重写后的一问，比原来长"]);
+  });
+
+  it("rereads the whole file when it got shorter", async () => {
+    const cache = createFileFactsCache();
+    const path = writeSession([
+      row("2026-10-29T11:00:00.000Z", { type: "user", origin: { kind: "human" }, message: { role: "user", content: [{ type: "text", text: "第一问" }] } }),
+      row("2026-10-29T11:05:00.000Z", { type: "user", origin: { kind: "human" }, message: { role: "user", content: [{ type: "text", text: "第二问" }] } })
+    ]);
+    await summarizeJsonlFile(path, claudeSource(), { hasTitle: false }, cache);
+
+    writeFileSync(path, `${row("2026-10-29T11:00:00.000Z", { type: "user", origin: { kind: "human" }, message: { role: "user", content: [{ type: "text", text: "只剩这一问" }] } })}\n`);
+
+    const facts = await summarizeJsonlFile(path, claudeSource(), { hasTitle: false }, cache);
+
+    expect(facts.conversations.get("s")?.questions.map((question) => question.question)).toEqual(["只剩这一问"]);
   });
 });
 

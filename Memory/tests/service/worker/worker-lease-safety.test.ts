@@ -2,6 +2,7 @@ import { mkdtempSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { afterEach, describe, expect, it, vi } from "vitest";
+import { ModelExecutionInterruptedError } from "../../../src/model/execution-continuity.js";
 import { ModelHttpError } from "../../../src/model/http.js";
 import { MemoryDb } from "../../../src/storage/db.js";
 import { Repositories, type EvolutionJobRecord } from "../../../src/storage/repositories.js";
@@ -117,9 +118,16 @@ describe("worker lease ownership and recovery", () => {
     expect(h.repos.runtime.isJobLeaseHeld(a!, at)).toBe(false);
     expect(h.repos.runtime.completeJob(a!.id, at, a)).toBeUndefined();
     expect(h.repos.runtime.failJob(a!.id, "late failure", at, false, a)).toBeUndefined();
+    expect(h.repos.runtime.deferProcessingJob(a!.id, at, at, a)).toBeUndefined();
+    expect(h.repos.runtime.rescheduleFailedJob(a!.id, { runAfter: at, at, error: "late", refundAttempt: true }, a)).toBeUndefined();
+    expect(h.runner.failLeasedWorkerJob(a!, new ModelExecutionInterruptedError(61_000))).toMatchObject({ failed: 0 });
     h.repos.runtime.renewJobLease(a!, 60, at);
     expect(h.repos.runtime.isJobLeaseHeld(a!, at)).toBe(false);
-    expect(h.repos.runtime.getJob(a!.id)).toMatchObject({ status: "leased", failureCount: 0 });
+    expect(h.repos.runtime.getJob(a!.id)).toEqual(a);
+    const [takeover] = h.repos.runtime.leaseQueuedJobs(1);
+    expect(takeover).toMatchObject({ attempts: 1, failureCount: 0, leaseRecoveryCount: 1 });
+    expect(h.runner.failLeasedWorkerJob(a!, new ModelExecutionInterruptedError(61_000))).toMatchObject({ failed: 0 });
+    expect(h.repos.runtime.getJob(a!.id)).toEqual(takeover);
   });
 
   it("does not let legacy id-only completion or failure bypass a current lease", () => {
@@ -128,6 +136,19 @@ describe("worker lease ownership and recovery", () => {
     expect(h.repos.runtime.completeJob(claim!.id)).toBeUndefined();
     expect(h.repos.runtime.failJob(claim!.id, "without lease credentials")).toBeUndefined();
     expect(h.repos.runtime.getJob(claim!.id)).toMatchObject({ status: "leased", leaseToken: claim!.leaseToken });
+  });
+
+  it("keeps an interrupted account call available for manual reconciliation without spending an attempt", () => {
+    const h = harness();
+    h.job("paid-interruption", "observation_extract");
+    const [job] = h.repos.runtime.leaseQueuedJobs(1);
+    const error = new ModelHttpError("account charge is uncertain", "test", 502, "CREDIT_CALL_UNCERTAIN", "manual check");
+    error.cause = new ModelExecutionInterruptedError(60_000);
+    expect(h.runner.failLeasedWorkerJob(job!, error)).toMatchObject({ failed: 1 });
+    expect(h.repos.runtime.getJob(job!.id)).toMatchObject({
+      status: "dead_letter", attempts: 0, failureCount: 0, lastError: "manual check"
+    });
+    expect(h.repos.runtime.leaseQueuedJobs(1)).toEqual([]);
   });
 
   it("renews active work while capacity-blocked tasks remain queued without lease tokens", async () => {
@@ -304,14 +325,28 @@ describe("worker business failure policy", () => {
       .toEqual({ code, retryAction });
   });
 
+  it.each([
+    ["积分不足，补足后自动继续", "PAUSED_CREDIT", "retry"],
+    ["积分暂被其他调用占用，请稍后重试", "CREDIT_BALANCE_RESERVED", "retry"],
+    ["平台调用结果待核实，积分不足", "CREDIT_CALL_UNCERTAIN", "none"],
+    ["CREDIT_CALL_UNCERTAIN", "CREDIT_CALL_UNCERTAIN", "none"],
+    ["invalid work memory job payload", "invalid_model_request", "none"]
+  ])("recognizes legacy account signals before a generic 40000 envelope (%s)", (detail, code, retryAction) => {
+    expect(classifyProcessingError(new ModelHttpError("request failed", "test", 400, "40000", detail,
+      undefined, undefined, "invalid_model_request"))).toEqual({ code, retryAction });
+  });
+
   it("keeps an explicit missing-model configuration error waiting for configuration", () => {
     expect(classifyProcessingError(new Error("model is not configured: missing API key")))
       .toEqual({ code: "model_configuration", retryAction: "open_settings" });
   });
 
-  it("preserves the explicit 40309 business error before retryable HTTP status classification", () => {
+  it("preserves the explicit quota business error before retryable HTTP status classification", () => {
+    expect(classifyProcessingError(new ModelHttpError("provider request failed", "test", 429, "40308",
+      "API key quota exhausted", undefined, "insufficient_quota", "quota_exhausted")))
+      .toEqual({ code: "quota_exhausted", retryAction: "open_settings" });
     expect(classifyProcessingError(new ModelHttpError("provider request failed", "test", 429, "40309", "API key quota exhausted")))
-      .toEqual({ code: "40309", retryAction: "open_settings" });
+      .toEqual({ code: "quota_exhausted", retryAction: "open_settings" });
   });
 
   it("does not apply a transient HTTP failure after the execution loses its lease", async () => {

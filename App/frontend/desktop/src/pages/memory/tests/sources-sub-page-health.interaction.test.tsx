@@ -6,6 +6,7 @@ import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import type { AppClients } from "../../../api/client-types.js";
 import { AppProviders, useApiClients } from "../../../app/providers.js";
 import { AgentSourceScanReconciler } from "../../../app/agent-source-scan-reconciler.js";
+import { useAgentSourceListSync } from "../../../app/use-agent-source-sync.js";
 import { useAppState } from "../../../state/app-state.js";
 import { appActions } from "../../../state/app-actions.js";
 import { SourcesSubPage } from "../sources-sub-page.js";
@@ -63,6 +64,27 @@ describe("SourcesSubPage memory service recovery", () => {
     if (!button) throw new Error("Memory restart action was not rendered");
     return button;
   }
+
+  it("keeps a pending managed restart neutral and refreshes sources when Memory authenticates", async () => {
+    const initial = { status: "waiting", phase: "preparing", startedAt: Date.now(), confirmed: true } as const;
+    let notify!: (state: import("@memmy/desktop-interface").DesktopMemoryStartupState) => void;
+    Object.assign(window.memmy!, {
+      watchMemoryStartup: async () => initial,
+      onMemoryStartup: (cb: typeof notify) => { notify = cb; return () => {}; }
+    });
+    let resolveRestart!: () => void;
+    restart.mockImplementation(() => new Promise<void>(resolve => { resolveRestart = resolve; }));
+    const clients = createClients(async () => healthy);
+    await render(clients);
+    await act(async () => restartButton().click());
+    await advance(150_000);
+    expect(container.textContent).toContain("正在准备记忆库");
+    expect(container.textContent).not.toContain("重启失败");
+    expect(restart).toHaveBeenCalledOnce();
+    await act(async () => { notify({ status: "ready" }); resolveRestart(); });
+    expect(clients.agentSources.listSources).toHaveBeenCalled();
+    expect(container.textContent).not.toContain("正在准备记忆库");
+  });
 
   it.each(["idle", "completed"] as const)("uses the new version on the first scan after restarting from %s", async (lifecycle) => {
     const clients = createClients(async () => healthy);
@@ -574,8 +596,11 @@ describe("SourcesSubPage memory service recovery", () => {
 });
 
 function ClientsHarness(props: { clients: AppClients; showPage?: boolean }) {
-  const { setClients } = useApiClients();
+  const { clients, setClients } = useApiClients();
   stateApi = useAppState();
+  // These cases script scan snapshots for the restart/clear reconciler.
+  // Mount the independent list owner without consuming an extra status snapshot.
+  useAgentSourceListSync(stateApi.state.agentSources.sourcesStatus === "idle" ? null : clients?.agentSources ?? null);
   useEffect(() => { setClients(props.clients); }, [props.clients, setClients]);
   return <><AgentSourceScanReconciler />{props.showPage === false ? null : <SourcesSubPage />}</>;
 }

@@ -1,3 +1,4 @@
+import type { SessionRecord } from "../../storage/repositories.js";
 import { panelSourceForStatsRow } from "../../utils/panel-source.js";
 import type { MemoryListItem, MemoryProcessingRecord, MemoryRow, MemoryStatsRow } from "../../types.js";
 import { isRecord } from "../../utils/json.js";
@@ -10,12 +11,17 @@ import {
 import { panelDateKey, panelRoundDecimal } from "./model-costs.js";
 import { observedActivitySummary } from "./display-fields.js";
 import { externalEvidenceSourceMatchesMemory } from "../external-evidence-source.js";
+import { processingWithRetryAction } from "../import/processing-retry-policy.js";
+
+export type MemorySourceSession = Pick<SessionRecord, "id" | "userId" | "source">;
 
 export function panelListItemFromMemory(
   item: MemoryListItem,
   memory: MemoryRow,
-  processing?: MemoryProcessingRecord
+  processing?: MemoryProcessingRecord,
+  sourceSession?: MemorySourceSession
 ): MemoryListItem {
+  const processingView = processing ? processingWithRetryAction(memory, processing) : undefined;
   const spanGoal = panelSpanGoalForMemory(memory);
   const observationSummary = observedActivitySummary(memory);
   const observation = isRecord(memory.properties.internal_info.observation_memory)
@@ -23,16 +29,16 @@ export function panelListItemFromMemory(
   return {
     ...item,
     ...(observationSummary ? { summary: observationSummary } : {}),
-    processing,
+    processing: processingView,
     metadata: {
       ...(item.metadata ?? {}),
-      source: panelSourceForMemory(memory),
+      source: panelSourceForMemory(memory, sourceSession),
       ...(memory.properties.internal_info.memory_kind === "observed_activity" && observation.schema_version === 1
         ? { observationStatus: observation.status, observationSkipReason: observation.skip_reason }
         : {}),
       ...(spanGoal ? { spanGoal } : {})
     },
-    tags: panelTagsForMemory(memory, processing)
+    tags: panelTagsForMemory(memory, processingView)
   };
 }
 
@@ -46,7 +52,7 @@ function panelSpanGoalForMemory(memory: MemoryRow): string | undefined {
 export function panelSourceDistribution(memories: MemoryStatsRow[]): Array<{ source: string; count: number; percentage: number }> {
   const counts = new Map<string, number>();
   for (const memory of memories) {
-    const rawSource = panelSourceForStatsRow(memory);
+    const rawSource = memory.displayedSource ?? panelSourceForStatsRow(memory);
     // Aggregate History with Memmy here; individual records retain their source metadata.
     const source = rawSource === "computer_history" ? "memmy" : rawSource;
     counts.set(source, (counts.get(source) ?? 0) + 1);
@@ -88,7 +94,7 @@ export function panelTagsForMemory(memory: MemoryRow, processing?: MemoryProcess
   return label ? uniq([...tags, label]) : tags;
 }
 
-export function panelSourceForMemory(memory: MemoryRow): string {
+export function panelSourceForMemory(memory: MemoryRow, sourceSession?: MemorySourceSession): string {
   const internalInfo: Record<string, unknown> = isRecord(memory.properties.internal_info)
     ? memory.properties.internal_info
     : {};
@@ -100,6 +106,11 @@ export function panelSourceForMemory(memory: MemoryRow): string {
   if (internalInfo.memory_kind === "observed_activity" && (
     external.source === "computer_history" || typeof provenance.historyId === "string"
   )) return "computer_history";
+  // Legacy Work Memory records only retained a session id. Recover provenance
+  // at read time, without changing stored metadata or trusting another owner.
+  const sessionSource = internalInfo.memory_kind === "work_memory" && sourceSession &&
+    sourceSession.id === memory.sessionId && sourceSession.userId === memory.userId
+    ? sourceSession.source : undefined;
   return panelSourceForStatsRow({
     conversationId: memory.conversationId,
     sessionId: memory.sessionId,
@@ -107,7 +118,7 @@ export function panelSourceForMemory(memory: MemoryRow): string {
     appId: memory.appId,
     infoSource: memory.info.source,
     internalSource: internalInfo.source
-  });
+  }, sessionSource);
 }
 
 

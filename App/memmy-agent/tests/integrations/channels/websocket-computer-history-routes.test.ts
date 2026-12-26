@@ -3,10 +3,10 @@ import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import { MessageBus } from "../../../src/core/runtime-messages/index.js";
-import { WebSocketChannel } from "../../../src/integrations/channels/websocket.js";
+import { WebSocketChannel } from "../../../src/integrations/channels/providers/websocket/channel.js";
 import { ComputerHistoryDemoService, type ComputerHistorySnapshot } from "../../../src/tools/computer-history/mac/computer-history-api.js";
 
-const history = vi.hoisted(() => ({ snapshot: vi.fn(), observationStatus: vi.fn(), setLlmRuntime: vi.fn(), clearHistories: vi.fn(), pinSegment: vi.fn(), checkPermissions: vi.fn(), openPermission: vi.fn(), setWeChatChatAccess: vi.fn(), connectWeChat: vi.fn(), prepareWeChatReader: vi.fn(), startObservationWithPermissions: vi.fn(), restoreObservationOnLaunch: vi.fn(), applicationIcon: vi.fn(), listApplications: vi.fn(), getObservationSettings: vi.fn(), updateObservationSettings: vi.fn(), deleteHistory: vi.fn(), importMarkdown: vi.fn(), pauseObservation: vi.fn(), stopObservation: vi.fn(), createWorkflow: vi.fn() }));
+const history = vi.hoisted(() => ({ snapshot: vi.fn(), timelineSnapshot: vi.fn((prepared) => prepared), startHistoryMaintenance: vi.fn(), observationStatus: vi.fn(), setSummaryModelSource: vi.fn(), clearHistories: vi.fn(), pinSegment: vi.fn(), checkPermissions: vi.fn(), openPermission: vi.fn(), setWeChatChatAccess: vi.fn(), connectWeChat: vi.fn(), prepareWeChatReader: vi.fn(), startObservationWithPermissions: vi.fn(), restoreObservationOnLaunch: vi.fn(), applicationIcon: vi.fn(), listApplications: vi.fn(), getObservationSettings: vi.fn(), updateObservationSettings: vi.fn(), deleteHistory: vi.fn(), importMarkdown: vi.fn(), pauseObservation: vi.fn(), stopObservation: vi.fn(), createWorkflow: vi.fn() }));
 
 // Keep routing, authentication and clientSnapshot real without constructing a
 // service that can read or remove the user's Computer History files.
@@ -296,6 +296,44 @@ describe("Computer History permissions HTTP boundary", () => {
 
 
 describe("Computer History summary assignment", () => {
+  it.each(["darwin", "win32"] as const)("disables capture, summary refresh and polling on %s", async (platform) => {
+    vi.spyOn(process, "platform", "get").mockReturnValue(platform);
+    vi.spyOn(os, "release").mockReturnValue("10.0.22631");
+    vi.stubEnv("MEMMY_COMPUTER_HISTORY", "0");
+    vi.useFakeTimers();
+    const instance = channel();
+    instance.modelSelectionResolver = vi.fn();
+    (instance as any).startComputerHistoryModelSync();
+    expect(instance.refreshComputerHistorySummaryModel()).toBe(false);
+    await instance.dispatchHttp({}, request({ path: "/api/computer-history/model", body: "{}" }));
+    await vi.advanceTimersByTimeAsync(90_000);
+    expect(history.restoreObservationOnLaunch).not.toHaveBeenCalled();
+    expect(instance.modelSelectionResolver).not.toHaveBeenCalled();
+    expect(history.setSummaryModelSource).toHaveBeenCalledExactlyOnceWith(null);
+    expect((instance as any).computerHistoryModelTimer).toBeNull();
+    await instance.stop();
+  });
+
+  it("clears the configured summary source and polling timer when disabled", async () => {
+    vi.useFakeTimers();
+    const instance = channel();
+    instance.modelSelectionResolver = vi.fn(() => ({ presetId: "summary", source: "byok",
+      capability: "memory_summary", provider: "openai", ownerAccountId: null,
+      providerConfig: { apiBase: "https://summary.example/v1" },
+      snapshot: { provider: {}, model: "summary", signature: ["stable"] } }) as any);
+    (instance as any).startComputerHistoryModelSync();
+    vi.stubEnv("MEMMY_COMPUTER_HISTORY", "0");
+    await vi.advanceTimersByTimeAsync(30_000);
+    expect(history.setSummaryModelSource).toHaveBeenLastCalledWith(null);
+    expect((instance as any).computerHistoryModelTimer).toBeNull();
+    await vi.advanceTimersByTimeAsync(60_000);
+    expect(instance.modelSelectionResolver).toHaveBeenCalledOnce();
+    vi.stubEnv("MEMMY_COMPUTER_HISTORY", "1");
+    expect(instance.refreshComputerHistorySummaryModel()).toBe(true);
+    expect(history.setSummaryModelSource).toHaveBeenCalledTimes(3);
+    await instance.stop();
+  });
+
   it("resolves the configured BYOK summary and ignores legacy Agent selections", async () => {
     const instance = channel();
     const provider = { chatWithRetry: vi.fn() };
@@ -309,24 +347,20 @@ describe("Computer History summary assignment", () => {
     const input = request({ path: "/api/computer-history/model", body: JSON.stringify({ model_preset: "custom-model" }) });
     expect((await instance.dispatchHttp({}, input))?.status).toBe(200);
     expect(instance.modelSelectionResolver).toHaveBeenCalledWith({ capability: "memory_summary" });
-    expect(history.setLlmRuntime).toHaveBeenCalledOnce();
-    expect(history.setLlmRuntime.mock.calls[0][1]).toBe("byok");
-    const runtime = history.setLlmRuntime.mock.calls[0][0]();
-    expect(runtime.model).toBe("summary-model");
-    // BYOK summaries are wrapped so usage and the Memory budget are enforced.
-    expect(runtime.provider).not.toBe(provider);
-    expect(runtime.provider.getDefaultModel()).toBe("summary-model");
+    expect(history.setSummaryModelSource).toHaveBeenCalledOnce();
+    expect(history.setSummaryModelSource).toHaveBeenCalledWith("byok");
+    expect(provider.chatWithRetry).not.toHaveBeenCalled();
     await instance.dispatchHttp({}, request({ path: "/api/computer-history/model", body: JSON.stringify({ model_preset: "another-task" }) }));
-    expect(history.setLlmRuntime).toHaveBeenCalledOnce();
+    expect(history.setSummaryModelSource).toHaveBeenCalledOnce();
     revision = "key-2";
     await instance.dispatchHttp({}, input);
-    expect(history.setLlmRuntime).toHaveBeenCalledTimes(2);
+    expect(history.setSummaryModelSource).toHaveBeenCalledOnce();
   });
 
   it.each(["", 42, {}])("rejects a malformed legacy preset %j", async (model_preset) => {
     const result = await channel().dispatchHttp({}, request({ path: "/api/computer-history/model", body: JSON.stringify({ model_preset }) }));
     expect(result?.status).toBe(422);
-    expect(history.setLlmRuntime).not.toHaveBeenCalled();
+    expect(history.setSummaryModelSource).not.toHaveBeenCalled();
   });
 
   it("requires authentication and refuses unavailable selections", async () => {
@@ -336,7 +370,7 @@ describe("Computer History summary assignment", () => {
     expect((await instance.dispatchHttp({}, { ...input, headers: {} }))?.status).toBe(401);
     expect(instance.modelSelectionResolver).not.toHaveBeenCalled();
     expect((await instance.dispatchHttp({}, input))?.status).toBe(422);
-    expect(history.setLlmRuntime).toHaveBeenCalledWith(null, null, expect.stringContaining("Memory summary model"));
+    expect(history.setSummaryModelSource).toHaveBeenCalledWith(null);
   });
 
   it.each([{}, { model_preset: null }])("accepts refresh-only and legacy default bodies %j", async (body) => {
@@ -363,10 +397,10 @@ describe("Computer History summary assignment", () => {
     expect(instance.refreshComputerHistorySummaryModel()).toBe(true);
     expect(instance.refreshComputerHistorySummaryModel()).toBe(false);
     expect(instance.refreshComputerHistorySummaryModel()).toBe(false);
-    expect(history.setLlmRuntime).toHaveBeenCalledTimes(2);
-    expect(history.setLlmRuntime.mock.calls[1]).toEqual([null, null, expect.stringContaining("Memory summary model")]);
+    expect(history.setSummaryModelSource).toHaveBeenCalledTimes(2);
+    expect(history.setSummaryModelSource.mock.calls[1]).toEqual([null]);
     expect(instance.refreshComputerHistorySummaryModel()).toBe(true);
-    expect(history.setLlmRuntime).toHaveBeenCalledTimes(3);
+    expect(history.setSummaryModelSource).toHaveBeenCalledTimes(3);
   });
 
   it("routes Windows 11 summaries through the same configured summary capability", () => {
@@ -380,7 +414,8 @@ describe("Computer History summary assignment", () => {
       snapshot: { provider, model: "win-summary", signature: ["win-summary"] } }) as any);
     expect(instance.refreshComputerHistorySummaryModel()).toBe(true);
     expect(instance.modelSelectionResolver).toHaveBeenCalledWith({ capability: "memory_summary" });
-    expect(history.setLlmRuntime.mock.calls[0][0]().model).toBe("win-summary");
+    expect(history.setSummaryModelSource).toHaveBeenCalledWith("byok");
+    expect(provider.chatWithRetry).not.toHaveBeenCalled();
   });
 
   it("polls the summary configuration in the background and stops its timer", async () => {
@@ -390,7 +425,7 @@ describe("Computer History summary assignment", () => {
     (instance as any).startComputerHistoryModelSync();
     await vi.advanceTimersByTimeAsync(30_000);
     expect(instance.modelSelectionResolver).toHaveBeenCalledTimes(2);
-    expect(history.setLlmRuntime).toHaveBeenCalledOnce();
+    expect(history.setSummaryModelSource).toHaveBeenCalledOnce();
     await instance.stop();
     await vi.advanceTimersByTimeAsync(60_000);
     expect(instance.modelSelectionResolver).toHaveBeenCalledTimes(2);

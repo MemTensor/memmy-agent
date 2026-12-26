@@ -150,6 +150,30 @@ describe("PluginCapabilityHost", () => {
     expect(respond).toHaveBeenCalledWith("review-sources", { files: expect.any(Array) });
   });
 
+  it("uses the current desktop language for local source copy and legacy DOC errors", async () => {
+    const request = { interactionId: "review-source-language", type: "file-input" as const, payload: {
+      cardType: "source-import", accept: [".pdf", ".doc"], multiple: true,
+      fileRules: [{ extensions: [".doc"], disposition: "blocked", code: "legacy_doc_requires_conversion", message: "中文旧版文件错误" }]
+    } };
+    const render = (language: "en-US" | "zh-CN") => root.render(<PluginUiProvider><I18nProvider language={language}><FileInputCard
+      pluginId="literature-review" request={request} title="中文标题" description="中文说明"
+      disabled={false} status="idle" onStatus={vi.fn()} onRespond={vi.fn(async () => undefined)} />
+    </I18nProvider></PluginUiProvider>);
+    await act(async () => render("en-US"));
+    expect(container.textContent).toContain("Add local papers");
+    const picker = container.querySelector<HTMLInputElement>('input[type="file"]:not([webkitdirectory])')!;
+    await act(async () => {
+      Object.defineProperty(picker, "files", { configurable: true, value: [new File(["doc"], "legacy.doc")] });
+      picker.dispatchEvent(new Event("change", { bubbles: true }));
+    });
+    expect(container.textContent).toContain("Save as .docx");
+    expect(container.textContent).not.toMatch(/\p{Script=Han}/u);
+    await act(async () => render("zh-CN"));
+    expect(container.textContent).toContain("添加本地文献");
+    expect(container.textContent).toContain("请另存为 .docx");
+    expect(container.textContent).toContain("legacy.doc");
+  });
+
   it("keeps review full-text upload instructions concise", async () => {
     const request = { interactionId: "review-fulltext", type: "file-input" as const, payload: {
       cardType: "source-import", targetPaperId: "paper-1", accept: [".pdf"]
@@ -1276,6 +1300,7 @@ describe("PluginCapabilityHost", () => {
           interactionId: "source-import-interaction",
           type: "file-input",
           payload: {
+            cardType: "source-import",
             title: "添加本地参考文献",
             accept: [".pdf", ".docx", ".txt", ".md", ".doc"],
             multiple: true,
@@ -1303,7 +1328,7 @@ describe("PluginCapabilityHost", () => {
       const iframe = container.querySelector("iframe")!;
       expect(iframe).not.toBeNull();
       expect(iframe.getAttribute("sandbox")).toBe("allow-scripts");
-      expect(iframe.getAttribute("srcdoc")).toContain("CARD_NAMES");
+      expect(iframe.getAttribute("srcdoc")).toContain("function renderKeywords()");
       expect(iframe.getAttribute("srcdoc")).toContain("Content-Security-Policy");
       await act(async () => window.dispatchEvent(new MessageEvent("message", {
         source: iframe.contentWindow,

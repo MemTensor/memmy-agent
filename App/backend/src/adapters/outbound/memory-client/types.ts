@@ -8,6 +8,9 @@ import type { PanelTaskSummariesOutput, PanelTaskDetailOutput, PanelTaskFieldInp
 import type {
   AddMemoryInput,
   AddMemoryOutput,
+  AgentSkillReconcileInput,
+  AgentSkillReconcileOutput,
+  SkillArchiveStateOutput,
   CloseSessionInput,
   CloseSessionOutput,
   DeleteMemoryInput,
@@ -47,6 +50,8 @@ import type {
 
 /** Contract for memory client. */
 export interface MemoryRequestContext {
+  /** Gateway-local monotonic deadline. Only remaining milliseconds cross HTTP. */
+  retrievalDeadlineAt?: number;
   signal?: AbortSignal;
   timeZone?: string;
   userId?: string;
@@ -68,9 +73,10 @@ export interface UpdateObservedSkillOutput extends ApproveObservedSkillOutput {
 }
 
 export interface AgentSourceScanClient {
-  list(): Promise<import("@memmy/local-api-contracts").MemoryAgentSourceList>;
+  connectionState(sourceId: string): Promise<{ connectionState: "connected" | "disconnected" | null; connectionEvent?: { id: string; revision?: number; state: "connected" | "disconnected"; kind?: "skill" | "plugin" } }>;
+  list(signal?: AbortSignal): Promise<import("@memmy/local-api-contracts").MemoryAgentSourceList>;
   start(input: import("@memmy/local-api-contracts").AgentSourceScanInput): Promise<import("@memmy/local-api-contracts").AgentSourceScanJobResponse>;
-  status(): Promise<import("@memmy/local-api-contracts").MemoryAgentSourceScanState>;
+  status(signal?: AbortSignal): Promise<import("@memmy/local-api-contracts").MemoryAgentSourceScanState>;
   results(jobId: string, cursor?: string, limit?: number): Promise<import("@memmy/local-api-contracts").ScanResultPage>;
   pause(input?: import("@memmy/local-api-contracts").ScanControlInput): Promise<import("@memmy/local-api-contracts").MemoryScanControlResponse>;
   cancel(input?: import("@memmy/local-api-contracts").ScanControlInput): Promise<import("@memmy/local-api-contracts").MemoryScanControlResponse>;
@@ -91,10 +97,15 @@ export interface MemoryClient {
   completeTurn(input: CompleteTurnInput & { turnId: string }, context?: MemoryRequestContext): Promise<CompleteTurnOutput>;
 
   completeSourceTurn(input: SourceTurnCompleteInput, context?: MemoryRequestContext): Promise<SourceTurnCompleteOutput>;
+  /** Freeze what an import added to these scanned Sessions into L3 batches. */
+  freezeScanSessions(source: string, sessionIds: string[], context?: MemoryRequestContext): Promise<{ batches: number }>;
 
   search(input: SearchInput, context?: MemoryRequestContext): Promise<SearchOutput>;
   embeddingInference?(input: EmbeddingInferenceInput, options?: { signal?: AbortSignal }): Promise<EmbeddingInferenceOutput>;
   addMemory(input: AddMemoryInput, context?: MemoryRequestContext): Promise<AddMemoryOutput>;
+  reconcileAgentSkills(input: AgentSkillReconcileInput, context?: MemoryRequestContext): Promise<AgentSkillReconcileOutput>;
+  archiveSkill(skillId: string, context?: MemoryRequestContext): Promise<SkillArchiveStateOutput>;
+  reactivateSkill(skillId: string, context?: MemoryRequestContext): Promise<SkillArchiveStateOutput>;
   getMemory(input: { memoryId: string }, context?: MemoryRequestContext): Promise<GetMemoryOutput>;
   deleteMemory(input: DeleteMemoryInput & { memoryId: string }, context?: MemoryRequestContext): Promise<DeleteMemoryOutput>;
   approveObservedSkill(memoryId: string, context?: MemoryRequestContext): Promise<ApproveObservedSkillOutput>;

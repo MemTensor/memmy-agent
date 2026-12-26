@@ -1,13 +1,22 @@
-import { BarChart3, BookOpen, FileCheck2, FileText, FolderOpen, ListChecks, ListTree, Presentation, Quote, Scale, Sparkles } from "lucide-react";
+import type { LucideIcon } from "lucide-react";
+import { BarChart3, BookOpen, Disc, FileCheck2, FileText, FolderOpen, ListChecks, ListTree, MousePointerClick, Presentation, Quote, Scale, Sparkles } from "lucide-react";
 import { useTranslation } from "../i18n/use-translation.js";
+import type { MessageKey } from "../i18n/messages.js";
 import "./plugin-detail-preview.css";
 
 export interface PluginDetailPreviewProps {
   category: "legal" | "research" | "office" | "other";
   name: string;
+  /** Optional plugin id; plugins with dedicated example copy use it instead of the category defaults. */
+  pluginId?: string;
 }
 
-const previewExamples = {
+interface PreviewConfig {
+  icon: LucideIcon;
+  prompts: { icon: LucideIcon; key: MessageKey }[];
+}
+
+const previewExamples: Record<"research" | "office" | "legal" | "other", PreviewConfig> = {
   research: {
     icon: BookOpen,
     prompts: [
@@ -40,12 +49,24 @@ const previewExamples = {
       { icon: Sparkles, key: "plugins.examples.prepareAnEditableFirstDraftFromMyInstructions" }
     ]
   }
-} as const;
+};
+
+/** Per-plugin example copy so official plugins introduce themselves instead of the category defaults. */
+const pluginExamples: Record<string, PreviewConfig> = {
+  "teach-mode": {
+    icon: Disc,
+    prompts: [
+      { icon: Disc, key: "plugins.examples.teachModeRecordMyWorkflowAndTurnItIntoAReusableSkill" },
+      { icon: MousePointerClick, key: "plugins.examples.teachModeWatchMeDoThisTaskAndCreateASkillFromIt" },
+      { icon: Sparkles, key: "plugins.examples.teachModeRecordWhatImDoingAndMakeASkillCalled" }
+    ]
+  }
+};
 
 /** A static introduction visual. Examples do not submit prompts or start tasks. */
 export function PluginDetailPreview(props: PluginDetailPreviewProps) {
   const { t } = useTranslation();
-  const config = previewExamples[props.category];
+  const config = (props.pluginId ? pluginExamples[props.pluginId] : undefined) ?? previewExamples[props.category];
   const AmbientIcon = config.icon;
 
   return (

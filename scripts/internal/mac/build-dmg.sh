@@ -23,14 +23,16 @@ resolve_target_cpu() {
 
   for arg in "$@"; do
     case "$arg" in
-      --arm64|arm64)
-        target_cpu="arm64"
+      --arm64|arm64|--x64|x64)
+        if [ -n "$target_cpu" ] && [ "$target_cpu" != "${arg#--}" ]; then
+          echo "Specify a single macOS package architecture." >&2
+          exit 1
+        fi
+        target_cpu="${arg#--}"
         ;;
-      --x64|x64)
-        target_cpu="x64"
-        ;;
-      --universal|universal)
-        echo "Universal macOS packaging is not supported by this script yet; build --arm64 and --x64 separately." >&2
+      # electron-builder also accepts boolean flags and target:arch selectors.
+      --x64=*|*:x64|--universal|universal|--universal=*|*:universal|--no-arm64|--arm64=*|--arch|--arch=*)
+        echo "Use a single explicit architecture flag for macOS packaging." >&2
         exit 1
         ;;
     esac
@@ -1026,7 +1028,7 @@ if [ -d "$ROOT_DIR/Memory/AgentSourceCore/dist/src" ]; then
 fi
 cp -R "$MEMORY_DIR/dist/src" "$RUNTIME_DIR/memory/dist/src"
 cp -R "$MEMORY_DIR/dist/viewer" "$RUNTIME_DIR/memory/dist/viewer"
-cp -R "$MEMORY_DIR/adapters" "$RUNTIME_DIR/memory/adapters"
+cp -R "$MEMORY_DIR/dist/adapters" "$RUNTIME_DIR/memory/adapters"
 cp -R "$AGENT_DIR/dist" "$RUNTIME_DIR/memmy-agent/dist"
 node "$ROOT_DIR/scripts/internal/shared/check-office-slim-assets.mjs" "$RUNTIME_DIR/memmy-agent"
 package_step_start "Build Computer History native helpers"

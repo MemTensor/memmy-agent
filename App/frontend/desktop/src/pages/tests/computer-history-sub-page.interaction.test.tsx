@@ -664,6 +664,39 @@ describe("ComputerHistorySubPage", () => {
     expect(onOpenMemory).toHaveBeenCalledExactlyOnceWith("memory-observation-1");
   });
 
+  it("keeps the processing hint until skipped, then shows the available description", async () => {
+    vi.useFakeTimers();
+    const base = { ...snapshot().histories[0]!, description: "Saved activity details." };
+    const getComputerHistory = vi.fn().mockResolvedValueOnce(snapshot({ histories: [{ ...base, summaryStatus: "pending" }] }))
+      .mockResolvedValue(snapshot({ histories: [{ ...base, summaryStatus: "skipped" }] }));
+    await renderWith(snapshot(), { getComputerHistory });
+    expect(container.querySelector(".ch-entry__summary")?.textContent).toBe(base.description);
+    expect(container.querySelector(".ch-entry__summary[role=status]")?.textContent).toContain("原始活动已保存，摘要正在整理或更新");
+    await act(async () => vi.advanceTimersByTimeAsync(5000));
+    expect(container.querySelector(".ch-entry__summary")?.textContent).toBe(base.description);
+    expect(container.querySelector(".ch-entry__summary[role=status]")).toBeNull();
+  });
+
+  it("renders each L1 verbatim and folds the segment when its closed rollup first appears", async () => {
+    vi.useFakeTimers();
+    const base = snapshot().histories[0]!;
+    const segment = { ...base, title: "分段原题", description: "分段的 L1 正文。", memoryId: "segment-l1" };
+    const rollup = { ...base, id: "window", sourceType: "rollup" as const, summaryWindow: "6h" as const,
+      coveredHistoryIds: [segment.id], title: "Six-hour review", description: "A distinct consolidated decision.", memoryId: "window-l1" };
+    const getComputerHistory = vi.fn().mockResolvedValueOnce(snapshot({ histories: [segment] }))
+      .mockResolvedValue(snapshot({ histories: [rollup, segment] }));
+    const onOpenMemory = vi.fn();
+    await renderWith(snapshot(), { getComputerHistory }, { onOpenMemory });
+    for (const row of [segment, rollup]) {
+      expect(container.querySelector(".ch-entry h3")?.textContent).toBe(row.title);
+      expect(container.querySelector(".ch-entry__summary")?.textContent).toBe(row.description);
+      expect(container.querySelectorAll(".ch-entry h3")).toHaveLength(1);
+      act(() => container.querySelector<HTMLButtonElement>(`[aria-label="在记忆中查看${row.title}"]`)!.click());
+      expect(onOpenMemory).toHaveBeenLastCalledWith(row.memoryId);
+      await act(async () => vi.advanceTimersByTimeAsync(5000));
+    }
+  });
+
   it("lets a user exclude an installed application from History", async () => {
     const saved = { observation: {
       defaultApplicationBehavior: "observe" as const, defaultURLBehavior: "observe" as const,
@@ -767,10 +800,31 @@ describe("ComputerHistorySubPage", () => {
     expect(client.startComputerHistoryObservation).toHaveBeenCalledOnce();
   });
 
-  it("restores setup after app restart and automatically turns recording on after fresh permission checks", async () => {
+  it.each(["stop", "poll"])("does not reopen permission setup on %s when only Input Monitoring is missing", async (action) => {
+    vi.useFakeTimers();
+    const permissions = { supported: true, accessibility: true, inputMonitoring: false };
+    const stopped = snapshot({ observation: { ...snapshot().observation, state: "stopped", permissions } });
+    const running = snapshot({ observation: { ...snapshot().observation, state: "running", permissions } });
+    const client = await renderWith(running, {
+      stopComputerHistoryObservation: vi.fn().mockResolvedValue(stopped),
+      checkComputerHistoryPermissions: vi.fn().mockResolvedValue(permissions),
+    });
+    if (action === "stop") {
+      await act(async () => container.querySelector<HTMLButtonElement>('[role="switch"]')!.click());
+      expect(client.stopComputerHistoryObservation).toHaveBeenCalledOnce();
+    } else {
+      vi.mocked(client.getComputerHistory).mockResolvedValue(stopped);
+      await act(async () => vi.advanceTimersByTimeAsync(5000));
+    }
+    expect(container.querySelector('[role="switch"]')?.getAttribute("aria-checked")).toBe("false");
+    expect(document.querySelector(".ch__permission-dialog")).toBeNull();
+    expect(readHistoryPermissionSetup()).toBeNull();
+  });
+
+  it.each([true, false])("restores setup after app restart with Input Monitoring=%s", async (inputMonitoring) => {
     saveHistoryPermissionSetup("start", "old-process");
     window.memmy = { getComputerHistoryPermissionSessionId: vi.fn().mockResolvedValue("new-process") } as unknown as NonNullable<Window["memmy"]>;
-    const ready = { supported: true, accessibility: true, inputMonitoring: true };
+    const ready = { supported: true, accessibility: true, inputMonitoring };
     const client = await renderWith(snapshot(), {
       checkComputerHistoryPermissions: vi.fn().mockResolvedValue(ready),
       openComputerHistoryPermission: vi.fn(),
@@ -842,6 +896,20 @@ describe("ComputerHistorySubPage", () => {
     expect(container.textContent).toContain("My recording");
     expect(client.stopComputerHistoryObservation).not.toHaveBeenCalled();
     expect(client.clearComputerHistories).not.toHaveBeenCalled();
+  });
+
+  it.each([
+    ["account", "history_summary_budget_unavailable"], ["account", "history_summary_budget_paused"],
+    [null, "history_summary_budget_unavailable"], [undefined, "history_summary_budget_paused"],
+  ] as const)("hides custom-key budget notices for source %s and error %s", async (modelSource, narrationError) => {
+    const client = await renderWith(snapshot({ observation: { ...snapshot().observation, state: "running", modelSource, narrationError } }));
+    expect(container.querySelector(".ch__recording-status")?.textContent).toBe("采集中");
+    expect(container.querySelector(".ch__notices")).toBeNull();
+    await act(async () => root.render(page(client, true)));
+    expect(container.querySelector(".ch__recording-status")?.textContent).toBe("Token 已用完");
+    expect(container.querySelector(".ch__notices")).toBeNull();
+    expect(container.textContent).not.toContain("自定义 API Key");
+    expect(container.textContent).toContain("My recording");
   });
 
   it.each(["429 Too many requests", "Network unavailable", "Invalid API key"])("does not show quota exhaustion for %s", async (narrationError) => {
@@ -1425,6 +1493,75 @@ describe("ComputerHistorySubPage", () => {
     expect(client.resumeComputerHistoryObservation).not.toHaveBeenCalled();
     expect(client.startComputerHistoryObservation).not.toHaveBeenCalled();
     expect(client.stopComputerHistoryObservation).not.toHaveBeenCalled();
+  });
+
+  it.each(["paused"] as const)("shows saved child preferences as inactive when History is %s and restores them on resume", async (state) => {
+    vi.useFakeTimers();
+    Object.defineProperty(window, "memmy", { configurable: true, value: { platform: "darwin" } });
+    window.localStorage.setItem("memmy.computerHistory.trayIndicatorEnabled", "true");
+    const initial = snapshot({ observation: { ...snapshot().observation, state },
+      wechat: { enabled: true, connection: "connected", phase: null, error: null } });
+    const client = await renderWith(initial);
+    const child = (label: string) => container.querySelector<HTMLButtonElement>(`[aria-labelledby="${label}"]`)!;
+    for (const label of ["computer-history-tray-label", "computer-history-wechat-label"]) {
+      expect(child(label).getAttribute("aria-checked")).toBe("true");
+      expect(child(label).className).not.toContain("bg-action-sky");
+      expect(child(label).getAttribute("aria-describedby")).toContain("computer-history-capture-state");
+    }
+    expect(container.textContent).toContain("History 已暂停");
+    const options = container.querySelector<HTMLFieldSetElement>(".ch__dependent-settings")!;
+    expect(options.disabled).toBe(false);
+    expect(options.hasAttribute("inert")).toBe(false);
+    expect(options.querySelector("#computer-history-tray-label")).not.toBeNull();
+    expect(options.querySelector("#computer-history-wechat-label")).not.toBeNull();
+    expect(options.querySelector(".ch__browser-enhancement-heading")).not.toBeNull();
+    expect(options.querySelector(".ch__sources")).not.toBeNull();
+    vi.mocked(client.getComputerHistory).mockResolvedValue({ ...initial, observation: { ...initial.observation, state: "running" } });
+    await act(async () => { await vi.advanceTimersByTimeAsync(5000); });
+    expect(container.querySelector("#computer-history-capture-state")).toBeNull();
+    expect(options.disabled).toBe(false);
+    expect(options.hasAttribute("inert")).toBe(false);
+    for (const label of ["computer-history-tray-label", "computer-history-wechat-label"]) {
+      expect(child(label).getAttribute("aria-checked")).toBe("true");
+      expect(child(label).className).toContain("bg-action-sky");
+    }
+    expect(client.setComputerHistoryWeChatAccess).not.toHaveBeenCalled();
+    expect(window.localStorage.getItem("memmy.computerHistory.trayIndicatorEnabled")).toBe("true");
+  });
+
+  it("persists child switches off after stopping and keeps them off when History restarts", async () => {
+    vi.useFakeTimers();
+    Object.defineProperty(window, "memmy", { configurable: true, value: { platform: "darwin" } });
+    window.localStorage.setItem("memmy.computerHistory.trayIndicatorEnabled", "true");
+    const initial = snapshot({ observation: { ...snapshot().observation, state: "running" },
+      wechat: { enabled: true, connection: "connected", phase: null, error: null } });
+    const stopped = snapshot({ wechat: { enabled: false, connection: "disabled", phase: null, error: null } });
+    const client = await renderWith(initial, { stopComputerHistoryObservation: vi.fn().mockResolvedValue(stopped) });
+    await act(async () => container.querySelector<HTMLButtonElement>('[role="switch"]')!.click());
+    const options = container.querySelector<HTMLFieldSetElement>(".ch__dependent-settings")!;
+    expect(options.disabled).toBe(true);
+    expect(options.hasAttribute("inert")).toBe(true);
+    expect(container.textContent).toContain("电脑历史记录关闭时不可用");
+    for (const label of ["computer-history-tray-label", "computer-history-wechat-label"]) {
+      expect(container.querySelector(`[aria-labelledby="${label}"]`)!.getAttribute("aria-checked")).toBe("false");
+    }
+    expect(window.localStorage.getItem("memmy.computerHistory.trayIndicatorEnabled")).toBe("false");
+    vi.mocked(client.getComputerHistory).mockResolvedValue({ ...stopped, observation: { ...stopped.observation, state: "running" } });
+    await act(async () => { await vi.advanceTimersByTimeAsync(5000); });
+    expect(options.disabled).toBe(false);
+    for (const label of ["computer-history-tray-label", "computer-history-wechat-label"]) {
+      expect(container.querySelector(`[aria-labelledby="${label}"]`)!.getAttribute("aria-checked")).toBe("false");
+    }
+  });
+
+  it("shows deferred cleanup separately while preserving quota exhaustion", async () => {
+    await renderWith(snapshot({ observation: { ...snapshot().observation,
+      retentionDeferred: true, narrationError: "Insufficient balance",
+      narrationErrorCategory: "quota_exhausted" } }));
+    expect(container.textContent).toContain("尚未完成安全归档");
+    expect(container.textContent).toContain("Token 已用完");
+    expect(container.textContent).not.toContain("摘要生成失败");
+    expect(container.textContent).not.toContain("retention_deferred");
   });
 
   it("shows asynchronous recording and narration failures until the backend recovers", async () => {

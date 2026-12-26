@@ -1,7 +1,7 @@
-import { describe, expect, it, vi } from "vitest";
+import { afterEach, describe, expect, it, vi } from "vitest";
 import { OutboundMessage } from "../../../src/core/runtime-messages/index.js";
 import { MessageBus } from "../../../src/core/runtime-messages/queue.js";
-import { FeishuChannel, FeishuConfig, FeishuStreamBuffer } from "../../../src/integrations/channels/feishu.js";
+import { FeishuChannel, FeishuConfig, FeishuStreamBuffer } from "../../../src/integrations/channels/providers/feishu/channel.js";
 
 function currentSeconds(): number {
   return Date.now() / 1000;
@@ -165,375 +165,9 @@ describe("Stream Update Text", () => {
   });
 });
 
-describe("Send Delta", () => {
-  it("first delta creates card and sends", async () => {
-    const channel = makeChannel();
-    channel.client.cardkit.v1.card.create.mockReturnValue(createCardResponse("card_new"));
-    channel.client.im.v1.message.create.mockReturnValue(sendResponse("om_new"));
 
-    await channel.sendDelta("oc_chat1", "Hello ");
 
-    expect(channel.streamBuffers.oc_chat1.text).toBe("Hello ");
-    expect(channel.streamBuffers.oc_chat1.cardId).toBe("card_new");
-    expect(channel.streamBuffers.oc_chat1.sequence).toBe(1);
-    expect(channel.client.cardkit.v1.card.create).toHaveBeenCalledOnce();
-    expect(channel.client.im.v1.message.create).toHaveBeenCalledOnce();
-    expect(channel.client.cardkit.v1.card_element.content).toHaveBeenCalledOnce();
-  });
 
-  it("group delta uses create when reply disabled", async () => {
-    const channel = makeChannel(true, false);
-    await channel.sendDelta("oc_chat1", "Hello ", {
-      message_id: "om_001",
-      chat_type: "group",
-    });
-
-    expect(channel.client.im.v1.message.create).toHaveBeenCalledOnce();
-    expect(channel.client.im.v1.message.reply).not.toHaveBeenCalled();
-  });
-
-  it("group delta keeps existing topic when reply disabled", async () => {
-    const channel = makeChannel(true, false);
-    await channel.sendDelta("oc_chat1", "Hello ", {
-      message_id: "om_001",
-      chat_type: "group",
-      thread_id: "ot_001",
-    });
-
-    expect(channel.client.im.v1.message.reply).toHaveBeenCalledOnce();
-    expect(channel.client.im.v1.message.create).not.toHaveBeenCalled();
-    const request = channel.client.im.v1.message.reply.mock.calls[0][0];
-    expect(request.request_body.reply_in_thread).not.toBe(true);
-  });
-
-  it("group delta replies in thread when reply enabled", async () => {
-    const channel = makeChannel(true, true);
-    await channel.sendDelta("oc_chat1", "Hello ", {
-      message_id: "om_001",
-      chat_type: "group",
-    });
-
-    expect(channel.client.im.v1.message.reply).toHaveBeenCalledOnce();
-    expect(channel.client.im.v1.message.create).not.toHaveBeenCalled();
-    const request = channel.client.im.v1.message.reply.mock.calls[0][0];
-    expect(request.request_body.reply_in_thread).toBe(true);
-  });
-
-  it("second delta within interval skips update", async () => {
-    const channel = makeChannel();
-    const buf = streamBuf({ text: "Hello ", cardId: "card_1", sequence: 1, lastEdit: currentSeconds() });
-    channel.streamBuffers.oc_chat1 = buf;
-
-    await channel.sendDelta("oc_chat1", "world");
-
-    expect(buf.text).toBe("Hello world");
-    expect(channel.client.cardkit.v1.card_element.content).not.toHaveBeenCalled();
-  });
-
-  it("delta after interval updates text", async () => {
-    const channel = makeChannel();
-    const buf = streamBuf({ text: "Hello ", cardId: "card_1", sequence: 1, lastEdit: currentSeconds() - 1 });
-    channel.streamBuffers.oc_chat1 = buf;
-
-    await channel.sendDelta("oc_chat1", "world");
-
-    expect(buf.text).toBe("Hello world");
-    expect(buf.sequence).toBe(2);
-    expect(channel.client.cardkit.v1.card_element.content).toHaveBeenCalledOnce();
-  });
-
-  it("stream end sends final update", async () => {
-    const channel = makeChannel();
-    channel.streamBuffers.oc_chat1 = streamBuf({ text: "Final content", cardId: "card_1", sequence: 3 });
-
-    await channel.sendDelta("oc_chat1", "", { streamEnd: true });
-
-    expect(channel.streamBuffers.oc_chat1).toBeUndefined();
-    expect(channel.client.cardkit.v1.card_element.content).toHaveBeenCalledOnce();
-    expect(channel.client.cardkit.v1.card.settings).toHaveBeenCalledOnce();
-    const settingsCall = channel.client.cardkit.v1.card.settings.mock.calls[0][0];
-    expect(settingsCall.data.sequence).toBe(5);
-  });
-
-  it("stream end fallback when no card id", async () => {
-    const channel = makeChannel();
-    channel.streamBuffers.oc_chat1 = streamBuf({ text: "Fallback content", cardId: null, sequence: 0 });
-
-    await channel.sendDelta("oc_chat1", "", { streamEnd: true });
-
-    expect(channel.streamBuffers.oc_chat1).toBeUndefined();
-    expect(channel.client.cardkit.v1.card_element.content).not.toHaveBeenCalled();
-    expect(channel.client.im.v1.message.create).toHaveBeenCalledOnce();
-  });
-
-  it("stream end fallback group uses create when reply disabled", async () => {
-    const channel = makeChannel(true, false);
-    channel.streamBuffers.om_001 = streamBuf({ text: "Fallback content", cardId: null });
-
-    await channel.sendDelta("oc_chat1", "", {
-      streamEnd: true,
-      message_id: "om_001",
-      chat_type: "group",
-    });
-
-    expect(channel.client.im.v1.message.create).toHaveBeenCalledOnce();
-    expect(channel.client.im.v1.message.reply).not.toHaveBeenCalled();
-  });
-
-  it("stream end fallback keeps existing topic when reply disabled", async () => {
-    const channel = makeChannel(true, false);
-    channel.streamBuffers.om_001 = streamBuf({ text: "Fallback content", cardId: null });
-
-    await channel.sendDelta("oc_chat1", "", {
-      streamEnd: true,
-      message_id: "om_001",
-      chat_type: "group",
-      thread_id: "ot_001",
-    });
-
-    expect(channel.client.im.v1.message.reply).toHaveBeenCalledOnce();
-    expect(channel.client.im.v1.message.create).not.toHaveBeenCalled();
-    const request = channel.client.im.v1.message.reply.mock.calls[0][0];
-    expect(request.request_body.reply_in_thread).not.toBe(true);
-  });
-
-  it("stream end fallback group replies when reply enabled", async () => {
-    const channel = makeChannel(true, true);
-    channel.streamBuffers.om_001 = streamBuf({ text: "Fallback content", cardId: null });
-
-    await channel.sendDelta("oc_chat1", "", {
-      streamEnd: true,
-      message_id: "om_001",
-      chat_type: "group",
-    });
-
-    expect(channel.client.im.v1.message.reply).toHaveBeenCalledOnce();
-    expect(channel.client.im.v1.message.create).not.toHaveBeenCalled();
-    const request = channel.client.im.v1.message.reply.mock.calls[0][0];
-    expect(request.request_body.reply_in_thread).toBe(true);
-  });
-
-  it("stream end fallback when final update fails", async () => {
-    const channel = makeChannel();
-    channel.streamBuffers.oc_chat1 = streamBuf({ text: "Lost content", cardId: "card_1", sequence: 3 });
-    channel.client.cardkit.v1.card_element.content.mockReturnValue(response(false));
-
-    await channel.sendDelta("oc_chat1", "", { streamEnd: true });
-
-    expect(channel.streamBuffers.oc_chat1).toBeUndefined();
-    expect(channel.client.cardkit.v1.card.settings).not.toHaveBeenCalled();
-    expect(channel.client.im.v1.message.create).toHaveBeenCalledOnce();
-  });
-
-  it("stream end without buf is noop", async () => {
-    const channel = makeChannel();
-    await channel.sendDelta("oc_chat1", "", { streamEnd: true });
-    expect(channel.client.cardkit.v1.card_element.content).not.toHaveBeenCalled();
-  });
-
-  it("empty delta skips send", async () => {
-    const channel = makeChannel();
-    await channel.sendDelta("oc_chat1", "   ");
-
-    expect(channel.streamBuffers.oc_chat1).toBeDefined();
-    expect(channel.client.cardkit.v1.card.create).not.toHaveBeenCalled();
-  });
-
-  it("no client returns early", async () => {
-    const channel = makeChannel();
-    channel.client = null;
-    await channel.sendDelta("oc_chat1", "text");
-    expect(channel.streamBuffers.oc_chat1).toBeUndefined();
-  });
-
-  it("sequence increments correctly", async () => {
-    const channel = makeChannel();
-    const buf = streamBuf({ text: "a", cardId: "card_1", sequence: 5, lastEdit: currentSeconds() - 1 });
-    channel.streamBuffers.oc_chat1 = buf;
-
-    await channel.sendDelta("oc_chat1", "b");
-    expect(buf.sequence).toBe(6);
-
-    buf.lastEdit = buf.lastEdit = currentSeconds() - 1;
-    await channel.sendDelta("oc_chat1", "c");
-    expect(buf.sequence).toBe(7);
-  });
-});
-
-describe("Tool Hint Inline Streaming", () => {
-  it("tool hint inlined when stream active", async () => {
-    const channel = makeChannel();
-    channel.streamBuffers.oc_chat1 = streamBuf({ text: "Partial answer", cardId: "card_1", sequence: 2 });
-
-    await channel.send(
-      new OutboundMessage({
-        channel: "feishu",
-        chatId: "oc_chat1",
-        content: 'web_fetch("https://example.com")',
-        metadata: { toolHint: true },
-      }),
-    );
-
-    const buf = channel.streamBuffers.oc_chat1;
-    expect(buf.text).toContain('🔧 web_fetch("https://example.com")');
-    expect(buf.sequence).toBe(3);
-    expect(channel.client.cardkit.v1.card_element.content).toHaveBeenCalledOnce();
-    expect(channel.client.im.v1.message.create).not.toHaveBeenCalled();
-  });
-
-  it("tool hint preserved on next delta", async () => {
-    const channel = makeChannel();
-    channel.streamBuffers.oc_chat1 = streamBuf({
-      text: 'Partial answer\n\n🔧 web_fetch("url")\n\n',
-      cardId: "card_1",
-      sequence: 3,
-    });
-
-    await channel.sendDelta("oc_chat1", " continued");
-
-    const buf = channel.streamBuffers.oc_chat1;
-    expect(buf.text).toContain("Partial answer");
-    expect(buf.text).toContain("🔧 web_fetch");
-    expect(buf.text.endsWith(" continued")).toBe(true);
-  });
-
-  it("tool hint fallback when no stream", async () => {
-    const channel = makeChannel();
-
-    await channel.send(
-      new OutboundMessage({
-        channel: "feishu",
-        chatId: "oc_chat1",
-        content: 'read_file("path")',
-        metadata: { toolHint: true },
-      }),
-    );
-
-    expect(channel.streamBuffers.oc_chat1).toBeUndefined();
-    expect(channel.client.im.v1.message.create).toHaveBeenCalledOnce();
-  });
-
-  it("tool hint group uses create when reply disabled", async () => {
-    const channel = makeChannel(true, false);
-
-    await channel.send(
-      new OutboundMessage({
-        channel: "feishu",
-        chatId: "oc_chat1",
-        content: 'read_file("path")',
-        metadata: { toolHint: true, message_id: "om_001", chat_type: "group" },
-      }),
-    );
-
-    expect(channel.client.im.v1.message.create).toHaveBeenCalledOnce();
-    expect(channel.client.im.v1.message.reply).not.toHaveBeenCalled();
-  });
-
-  it("tool hint keeps existing topic when reply disabled", async () => {
-    const channel = makeChannel(true, false);
-
-    await channel.send(
-      new OutboundMessage({
-        channel: "feishu",
-        chatId: "oc_chat1",
-        content: 'read_file("path")',
-        metadata: {
-          toolHint: true,
-          message_id: "om_001",
-          chat_type: "group",
-          thread_id: "ot_001",
-        },
-      }),
-    );
-
-    expect(channel.client.im.v1.message.reply).toHaveBeenCalledOnce();
-    expect(channel.client.im.v1.message.create).not.toHaveBeenCalled();
-    const request = channel.client.im.v1.message.reply.mock.calls[0][0];
-    expect(request.request_body.reply_in_thread).not.toBe(true);
-  });
-
-  it("tool hint group replies when reply enabled", async () => {
-    const channel = makeChannel(true, true);
-
-    await channel.send(
-      new OutboundMessage({
-        channel: "feishu",
-        chatId: "oc_chat1",
-        content: 'read_file("path")',
-        metadata: { toolHint: true, message_id: "om_001", chat_type: "group" },
-      }),
-    );
-
-    expect(channel.client.im.v1.message.reply).toHaveBeenCalledOnce();
-    expect(channel.client.im.v1.message.create).not.toHaveBeenCalled();
-    const request = channel.client.im.v1.message.reply.mock.calls[0][0];
-    expect(request.request_body.reply_in_thread).toBe(true);
-  });
-
-  it("consecutive tool hints append", async () => {
-    const channel = makeChannel();
-    channel.streamBuffers.oc_chat1 = streamBuf({ text: "Partial answer", cardId: "card_1", sequence: 2 });
-
-    await channel.send(
-      new OutboundMessage({
-        channel: "feishu",
-        chatId: "oc_chat1",
-        content: "$ cd /project",
-        metadata: { toolHint: true },
-      }),
-    );
-    await channel.send(
-      new OutboundMessage({
-        channel: "feishu",
-        chatId: "oc_chat1",
-        content: "$ git status",
-        metadata: { toolHint: true },
-      }),
-    );
-
-    const buf = channel.streamBuffers.oc_chat1;
-    expect(buf.text).toContain("$ cd /project");
-    expect(buf.text).toContain("$ git status");
-    expect(buf.text.startsWith("Partial answer")).toBe(true);
-    expect(buf.text).toContain("🔧 $ cd /project");
-    expect(buf.text).toContain("🔧 $ git status");
-  });
-
-  it("tool hint preserved on final stream end", async () => {
-    const channel = makeChannel();
-    channel.streamBuffers.oc_chat1 = streamBuf({
-      text: 'Final content\n\n🔧 web_fetch("url")\n\n',
-      cardId: "card_1",
-      sequence: 3,
-    });
-
-    await channel.sendDelta("oc_chat1", "", { streamEnd: true });
-
-    expect(channel.streamBuffers.oc_chat1).toBeUndefined();
-    const updateCall = channel.client.cardkit.v1.card_element.content.mock.calls[0][0];
-    expect(updateCall.data.content).toContain("🔧");
-  });
-
-  it("empty tool hint is noop", async () => {
-    const channel = makeChannel();
-    channel.streamBuffers.oc_chat1 = streamBuf({ text: "Partial answer", cardId: "card_1", sequence: 2 });
-
-    for (const content of ["", "   ", "\t\n"]) {
-      await channel.send(
-        new OutboundMessage({
-          channel: "feishu",
-          chatId: "oc_chat1",
-          content,
-          metadata: { toolHint: true },
-        }),
-      );
-    }
-
-    expect(channel.streamBuffers.oc_chat1.text).toBe("Partial answer");
-    expect(channel.streamBuffers.oc_chat1.sequence).toBe(2);
-    expect(channel.client.cardkit.v1.card_element.content).not.toHaveBeenCalled();
-  });
-});
 
 describe("Send Message Returns Id", () => {
   it("returns message id on success", () => {
@@ -546,5 +180,72 @@ describe("Send Message Returns Id", () => {
     const channel = makeChannel();
     channel.client.im.v1.message.create.mockReturnValue(response(false));
     expect(channel.sendMessageSync("chat_id", "oc_chat1", "text", '{"text":"hi"}')).toBeNull();
+  });
+});
+
+const deliveryChannels: FeishuChannel[] = [];
+afterEach(async () => { for (const channel of deliveryChannels.splice(0)) await channel.stop(); vi.useRealTimers(); });
+function deliveryChannel() {
+  const channel = makeChannel(); channel.running = true; deliveryChannels.push(channel);
+  const api = channel.client.im.v1.message;
+  api.reply.mockImplementation(async () => sendResponse("reply-id"));
+  api.patch = vi.fn(async () => response());
+  return { channel, api };
+}
+describe("Feishu stream delivery", () => {
+  it("edits the same message using cumulative text and flushes the final snapshot", async () => {
+    const { channel, api } = deliveryChannel();
+    await channel.sendDelta("oc_chat", "hello", { streamId: "turn" });
+    await channel.sendDelta("oc_chat", " world", { streamId: "turn", streamEnd: true });
+    expect(api.create).toHaveBeenCalledOnce(); expect(api.patch).toHaveBeenCalledOnce();
+    expect(api.patch.mock.calls[0][0].path.message_id).toBe("om_stream_001");
+    expect(api.patch.mock.calls[0][0].data.content).toContain("hello world");
+  });
+  it("coalesces intermediate snapshots at the upstream 700ms interval", async () => {
+    vi.useFakeTimers(); const { channel, api } = deliveryChannel();
+    await channel.sendDelta("oc_chat", "one", { streamId: "turn" });
+    await channel.sendDelta("oc_chat", " two", { streamId: "turn" });
+    expect(api.patch).not.toHaveBeenCalled();
+    await vi.advanceTimersByTimeAsync(700);
+    expect(api.patch).toHaveBeenCalledOnce();
+    expect(api.patch.mock.calls[0][0].data.content).toContain("one two");
+  });
+  it("keeps separate turns and incoming topic replies isolated", async () => {
+    const { channel, api } = deliveryChannel();
+    await channel.sendDelta("oc_chat", "one", { streamId: "first", message_id: "incoming-1", thread_id: "topic" });
+    await channel.sendDelta("oc_chat", "two", { streamId: "second", message_id: "incoming-2", thread_id: "topic" });
+    expect(api.reply.mock.calls.map((call: any[]) => call[0].path.message_id)).toEqual(["incoming-1", "incoming-2"]);
+    expect(api.reply.mock.calls[0][0].data.reply_in_thread).toBe(true);
+  });
+  it("splits an oversized final into upstream 20000-character messages", async () => {
+    const { channel, api } = deliveryChannel();
+    await channel.sendDelta("oc_chat", "x".repeat(20001), { streamId: "turn", streamEnd: true });
+    expect(api.create).toHaveBeenCalledTimes(2);
+  });
+  it("falls back to a final send after a rejected final edit", async () => {
+    const { channel, api } = deliveryChannel();
+    await channel.sendDelta("oc_chat", "first", { streamId: "turn" });
+    api.patch.mockRejectedValue(Error("edit failed"));
+    await channel.sendDelta("oc_chat", " final", { streamId: "turn", streamEnd: true });
+    expect(api.patch).toHaveBeenCalledOnce(); expect(api.create).toHaveBeenCalledTimes(2);
+  });
+  it("propagates an uncertain initial create without a second send", async () => {
+    const { channel, api } = deliveryChannel(); api.create.mockRejectedValue(Error("network timeout"));
+    await expect(channel.sendDelta("oc_chat", "first", { streamId: "turn" })).rejects.toThrow("network timeout");
+    expect(api.create).toHaveBeenCalledOnce();
+  });
+  it("does not send an empty stream end or empty delta", async () => {
+    const { channel, api } = deliveryChannel();
+    await channel.sendDelta("oc_chat", "", { streamId: "turn" });
+    await channel.sendDelta("oc_chat", "", { streamId: "turn", streamEnd: true });
+    expect(api.create).not.toHaveBeenCalled(); expect(api.patch).not.toHaveBeenCalled();
+  });
+  it("cancels scheduled updates when the channel stops", async () => {
+    vi.useFakeTimers(); const { channel, api } = deliveryChannel();
+    await channel.sendDelta("oc_chat", "one", { streamId: "turn" });
+    await channel.sendDelta("oc_chat", " two", { streamId: "turn" });
+    await channel.stop(); await vi.advanceTimersByTimeAsync(700);
+    expect(api.patch).not.toHaveBeenCalled();
+    await expect(channel.sendDelta("oc_chat", "late", { streamId: "turn" })).rejects.toThrow("not connected");
   });
 });

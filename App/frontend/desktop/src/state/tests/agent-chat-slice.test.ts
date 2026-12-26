@@ -5135,6 +5135,36 @@ describe("agent chat slice", () => {
     expect(state.blankDraftActive).toBe(false);
   });
 
+  it("marks the local project list as read only once a snapshot carried it", () => {
+    // Self-healing uses this list to decide whether a local project still exists: an empty list must not be read as a
+    // conclusion before it has ever been read, otherwise every cloud project would be recreated.
+    let state = agentReducer(initialAgentState, {
+      type: "agent/taskStateLoading",
+      request: {
+        requestId: "registry-1",
+        sidebarStateVersionAtStart: 0,
+        runStatusVersionAtStartByChatId: {},
+        recoveryGeneration: null
+      }
+    });
+    expect(state.projectRegistryLoaded).toBe(false);
+
+    state = agentReducer(state, {
+      type: "agent/taskStateSettled",
+      requestId: "registry-1",
+      recoveryGeneration: null,
+      snapshot: { sessions: [], projects: [], projectRegistryState: "ready", sidebarState: state.sidebarState }
+    });
+    expect(state.projectRegistryLoaded).toBe(true);
+
+    // A corrupt registry always yields an empty list, and that must not be taken to mean no project exists.
+    const corrupt = agentReducer(initialAgentState, {
+      type: "agent/sessionSnapshotApplied",
+      snapshot: { sessions: [], projects: [], projectRegistryState: "corrupt", sidebarState: initialAgentState.sidebarState }
+    });
+    expect(corrupt.projectRegistryLoaded).toBe(false);
+  });
+
   it("keeps a plugin-only conversation selected across an empty canonical snapshot", () => {
     let state = agentReducer(initialAgentState, { type: "agent/newChatRequested" });
     state = agentReducer(state, {
@@ -5844,6 +5874,32 @@ describe("agent chat slice", () => {
     expect(state.thinkingStateByScope["chat-1"]).toEqual({ enabled: true, level: "high" });
     expect(state.thinkingStateByScope[NEW_TASK_MODEL_SCOPE_KEY]).toEqual({ enabled: true });
     expect(state.thinkingStateByScope["chat-2"]).toBeUndefined();
+  });
+
+  it("carries the assist target per scope and drops it with the rest of the composer state", () => {
+    const target = { userId: "8", name: "陈可", projectName: "前端设计" };
+    let state = agentReducer(initialAgentState, {
+      type: "agent/assistTargetUpdated",
+      scopeKey: "draft-1",
+      target
+    });
+    expect(state.assistTargetByScope["draft-1"]).toEqual(target);
+
+    // Switching person changes only this scope; other scopes are unaffected.
+    state = agentReducer(state, {
+      type: "agent/assistTargetUpdated",
+      scopeKey: "draft-1",
+      target: { ...target, userId: "9", name: "小饭团" }
+    });
+    expect(state.assistTargetByScope["draft-1"]).toEqual({ userId: "9", name: "小饭团", projectName: "前端设计" });
+
+    // Removing the target deletes the entry so no empty value is left in state.
+    state = agentReducer(state, { type: "agent/assistTargetUpdated", scopeKey: "draft-1", target: null });
+    expect("draft-1" in state.assistTargetByScope).toBe(false);
+
+    state = agentReducer(state, { type: "agent/assistTargetUpdated", scopeKey: "draft-1", target });
+    state = agentReducer(state, { type: "agent/composerScopeCleared", scopeKey: "draft-1" });
+    expect("draft-1" in state.assistTargetByScope).toBe(false);
   });
 });
 

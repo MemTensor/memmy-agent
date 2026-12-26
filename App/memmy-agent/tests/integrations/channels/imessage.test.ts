@@ -1,5 +1,5 @@
 import { describe, expect, it, vi } from "vitest";
-import { IMessageChannel } from "../../../src/integrations/channels/imessage.js";
+import { IMessageChannel } from "../../../src/integrations/channels/providers/imessage/channel.js";
 import { OutboundMessage } from "../../../src/core/runtime-messages/index.js";
 import { discoverChannelNames, getChannel } from "../../../src/integrations/channels/registry.js";
 

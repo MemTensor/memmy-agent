@@ -12,7 +12,7 @@
     <a href="https://memmy.bot/docs/"><img src="https://img.shields.io/badge/Docs-Get--Start-006400?labelColor=gray&style=for-the-badge&logo=googledocs&logoColor=white" alt="Docs"></a>
     <a href="https://github.com/MemTensor/memmy-agent/releases"><img src="https://img.shields.io/badge/Download-ED8D45?labelColor=gray&style=for-the-badge&logo=applenews&logoColor=white" alt="applenews"></a>
     <a href="https://discord.gg/zfhKKn52wP"><img src="https://img.shields.io/badge/dynamic/json?url=https%3A%2F%2Fdiscord.com%2Fapi%2Fv10%2Finvites%2FzfhKKn52wP%3Fwith_counts%3Dtrue&query=%24.approximate_presence_count&suffix=%20online&label=Discord&color=404EED&labelColor=gray&style=for-the-badge&logo=discord&logoColor=white" alt="Discord"></a>
-    <a href="https://x.com/Memmy_ai"><img src="https://img.shields.io/badge/Follow-Memmy-000000?labelColor=gray&style=for-the-badge&logo=x&logoColor=white" alt="X"></a>
+    <a href="https://x.com/MemTensor"><img src="https://img.shields.io/badge/Follow-Memmy-000000?labelColor=gray&style=for-the-badge&logo=x&logoColor=white" alt="X"></a>
 </p>
 <p align="center">
     <a href="https://www.producthunt.com/products/memmy?embed=true&utm_source=badge-top-post-badge&utm_medium=badge&utm_campaign=badge-memmy-agent" target="_blank" rel="noopener noreferrer"><img alt="Memmy Agent - Let every AI remember the same you. | Product Hunt" width="250" height="54" src="https://api.producthunt.com/widgets/embed-image/v1/top-post-badge.svg?post_id=1203499&theme=light&period=daily&t=1786083567983"></a>
@@ -31,6 +31,12 @@
 **English** • [简体中文](README.zh-CN.md)
 
 </div>
+
+[Latest stable release](https://github.com/MemTensor/memmy-agent/releases/latest) · [Changelog](changelog.md)
+
+On the v1.2.801 branch, literature review cards follow the desktop language when used with plugin **0.5.66**.
+
+> **SideDive for Mac (experimental)** · Control your Mac by voice or text. [Watch demos and download](https://memmy.bot/sidedive/?utm_source=github&utm_medium=referral&utm_campaign=sidedive&utm_content=main_en) · [Experimental branch](https://github.com/MemTensor/memmy-agent/blob/sidedive-experimental/README.md)
 
 <a id="what"></a>
 
@@ -78,10 +84,8 @@ For complete installation and configuration instructions, see the [Getting Start
 Download Memmy from the [official website](https://memmy.bot/) or [GitHub Releases](https://github.com/MemTensor/memmy-agent/releases).
 
 > [!TIP]
-> Sign up for Memmy to receive free tokens and try the complete Memory + Agent Runtime.<br>
-> **Trial credits:**<br>
-> Registration grants Agent task trial tokens; the current balance and usage are shown in the app.<br>
-> When the trial credits run out, switch to BYOK mode and use your own model API.
+> Sign up for Memmy to receive 1,000 free credits every month and try the complete Memory + Agent Runtime.<br>
+> When your credits run out, apply for an upgrade or switch to BYOK mode and use your own model API.
 
 #### 2. Use the `memmy` CLI / TUI
 

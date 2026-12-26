@@ -90,6 +90,34 @@ describe("skill creator quick validator", () => {
     expect(result.stdout).toContain("cannot both be true");
   });
 
+  it("accepts composer menu metadata and rejects malformed values", () => {
+    const root = tempRoot();
+    const valid = writeSkill(root, "weekly-report", [
+      "name: weekly-report",
+      "description: Turn this week's work into a report.",
+      `metadata: ${JSON.stringify({ memmy: { displayName: "整理周报", shortDescription: "把本周工作整理成周报。", userInvocable: true } })}`,
+    ]);
+    expect(runValidator(valid).status).toBe(0);
+
+    const badFlag = writeSkill(root, "bad-flag", [
+      "name: bad-flag",
+      "description: Reject a string flag.",
+      `metadata: ${JSON.stringify({ memmy: { userInvocable: "no" } })}`,
+    ]);
+    const badFlagResult = runValidator(badFlag);
+    expect(badFlagResult.status).not.toBe(0);
+    expect(badFlagResult.stdout).toContain("userInvocable must be a boolean");
+
+    const blankName = writeSkill(root, "blank-name", [
+      "name: blank-name",
+      "description: Reject a blank display name.",
+      `metadata: ${JSON.stringify({ memmy: { displayName: " " } })}`,
+    ]);
+    const blankNameResult = runValidator(blankName);
+    expect(blankNameResult.status).not.toBe(0);
+    expect(blankNameResult.stdout).toContain("displayName must be a non-empty string");
+  });
+
   it("rejects placeholder skill descriptions", () => {
     const root = tempRoot();
     const placeholder = writeSkill(root, "placeholder-skill", [

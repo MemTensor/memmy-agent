@@ -28,6 +28,7 @@ it("runs relocated Memory entries without staging, retaining resources and exact
   await put("package/dist/src/server/message #1.txt", "asset");
   await put("package/dist/src/server/storage-startup-worker.js", `console.log('startup-worker');`);
   await put("package/dist/src/service/embedding/embedding-maintenance-reader-worker.js", `console.log('maintenance-reader-worker');`);
+  await put("package/dist/src/service/worker/startup-maintenance-worker.js", "console.log('startup-maintenance-worker');");
   await put("package/dist/src/cli/index.js", `import value from 'demo'; console.log(value);`);
   await put("package/node_modules/demo/package.json", JSON.stringify({ name: "demo", main: "index.cjs" }));
   await put("package/node_modules/demo/index.cjs", `module.exports = require('glob');`);
@@ -51,6 +52,7 @@ it("runs relocated Memory entries without staging, retaining resources and exact
   expect(JSON.parse(run("server/index.js"))).toEqual(["nested-version", "external-dependency", "asset"]);
   expect(run("server/storage-startup-worker.js")).toBe("startup-worker");
   expect(run("service/embedding/embedding-maintenance-reader-worker.js")).toBe("maintenance-reader-worker");
+  expect(run("service/worker/startup-maintenance-worker.js")).toBe("startup-maintenance-worker");
   expect(run("cli/index.js")).toBe("nested-version");
   await expect(readFile(path.join(relocated, "package/node_modules/better-sqlite3/build/Release/better_sqlite3.node"), "utf8")).resolves.toBe("native-fixture");
   for (const file of ["src/server.ts", "node_modules/unused/index.js", "node_modules/demo/index.cjs", "dist/src/server/index.js.map"]) {
@@ -65,6 +67,7 @@ it("packages the Agent serve entry and its dynamic tools without the standalone 
   await put(`${pkg}/dist/runtime-main.js`, await readFile(new URL("../App/memmy-agent/src/runtime-main.ts", import.meta.url), "utf8"));
   await put(`${pkg}/dist/main.js`, `throw new Error('standalone CLI must not run');`);
   await put(`${pkg}/dist/load-env.js`, "export {};");
+  await put(`${pkg}/dist/tools/plugin-host/record-demonstration.js`, "console.log('teaching writer');");
   await put(`${pkg}/dist/config/loader.js`, "export class ConfigError extends Error {}");
   await put(`${pkg}/dist/version.js`, `export const VERSION = '1.2.1';`);
   await put(`${pkg}/dist/entrypoints/cli/startup-migrations.js`, `export async function prepareStartupMigrations() { globalThis.migrationsReady = true; }`);
@@ -81,6 +84,7 @@ it("packages the Agent serve entry and its dynamic tools without the standalone 
   await rm(source, { recursive: true });
   const output = execFileSync(process.execPath, [path.join(destination, pkg, "dist/main.js"), "serve", "--config", "config.json", "-t", "30"], { encoding: "utf8" });
   expect(JSON.parse(output)).toEqual({ config: "config.json", timeout: "30" });
+  expect(execFileSync(process.execPath, [path.join(destination, pkg, "dist/tools/plugin-host/record-demonstration.js")], { encoding: "utf8" }).trim()).toBe("teaching writer");
   expect(execFileSync(process.execPath, [path.join(destination, pkg, "dist/main.js"), "internal", "browser-prepare"], { encoding: "utf8" }).trim()).toBe("browser-prepare");
   expect(execFileSync(process.execPath, [path.join(destination, pkg, "dist/main.js"), "--version"], { encoding: "utf8" }).trim()).toBe("1.2.1");
   await expect(readFile(path.join(destination, pkg, "node_modules/@playwright/mcp/index.js"), "utf8")).resolves.toContain("@playwright/mcp");

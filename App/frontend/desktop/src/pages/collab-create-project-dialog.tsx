@@ -6,8 +6,11 @@ import {
   getCollabProjectsSnapshot,
   subscribeCollabProjects
 } from "../app/collab-projects-store.js";
-import { readDemoGuideDone } from "../app/collab-demo-guide-store.js";
-import { isDesktopPromptPreview } from "../app/desktop-prompt-preview.js";
+import {
+  getDemoGuideState,
+  readDemoGuideDone,
+  subscribeDemoGuide
+} from "../app/collab-demo-guide-store.js";
 import { prepareProjectDirectory } from "../api/projects-client.js";
 import { useOptionalAgentRuntimeBridge } from "../app/agent-runtime-bridge.js";
 import { useOptionalApiClients } from "../app/providers.js";
@@ -20,19 +23,30 @@ import styles from "./collab-page.module.css";
 
 const MAX_PROJECT_NAME_CHARS = 20;
 
+/**
+ * The project name the guide prefills. The text comes from i18n, but an empty value must be impossible:
+ * the name field is locked during the guide, and while it is empty "create project" stays gray forever and the field
+ * cannot even be clicked.
+ */
+const DEMO_PROJECT_NAME_FALLBACK = "项目协作体验";
+
 /** One dialog for the whole app, so creating a project never needs to change the page behind it. */
 export function CollabCreateProjectDialog(props: {
   open: boolean;
   /**
-   * 协作项目只在账号模式可用。API Key 模式传 false：弹窗里不出现「与成员共享」，
-   * 也就不出现「加入项目」——两者都需要云端账号。
+   * Collaboration projects exist only in account mode. API Key mode passes false, so the dialog shows no
+   * "share with members", and therefore no "join project" either — both need a cloud account.
    */
   shareAvailable?: boolean;
-  /** 打开时「与成员共享」是否已经开启：新功能介绍的最后一页会要求默认共享。 */
+  /**
+   * Whether "share with members" is already on when opened: the last page of the new-feature intro asks for sharing
+   * by default.
+   */
   defaultShare?: boolean;
   /**
-   * 新手引导的体验入口：名称预填好、协作开关已打开，用户只需点「创建项目」。
-   * 弹窗不加新控件，也不写额外说明；蒙版由引导画在上面，所以要交出自己的暗底。
+   * The guide's demo entry point: the name is prefilled and sharing is on, so the user only clicks "create project".
+   * The dialog adds no controls and no extra copy; the guide draws its scrim on top, so the dialog gives up its
+   * backdrop.
    */
   demo?: boolean;
   onClose: () => void;
@@ -48,8 +62,10 @@ export function CollabCreateProjectDialog(props: {
   /** The local project exists but sharing did not start; it opens without sharing. */
   onShareFailed: (reason: string) => void;
   /**
-   * 共享没开起来是因为本人可创建的协作项目数已达上限（传入上限值）。
-   * 与「服务不可用」分开：项目照建在本机，要说明的是额度，不是稍后重试。
+   * Sharing could not start because she has reached the number of collaboration projects she may create (the limit
+   * value is passed in).
+   * Kept apart from "service unavailable": the project is still created locally, and the message is about quota, not
+   * about retrying later.
    */
   onShareLimitReached?: (limit: number) => void;
   /** Switches the same dialog to joining a shared project; both entries live in one place now. */
@@ -90,54 +106,99 @@ export function CreateProjectModal(props: {
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState<string | null>(null);
   const inputRef = useRef<HTMLInputElement | null>(null);
-  /** API Key 模式没有云端账号可共享：整个共享入口（含加入项目）都不出现。 */
+  /** API Key mode has no cloud account to share with: the whole sharing entry, joining a project included, is hidden. */
   const shareAvailable = props.shareAvailable !== false;
   const trimmed = name.trim();
   const nameLength = Array.from(trimmed).length;
   const valid = nameLength > 0 && nameLength <= MAX_PROJECT_NAME_CHARS;
   /**
-   * 本人名下的协作项目有几个、最多能有几个：达到上限时先说清这次只建在本机。
-   * 上限由云端随列表给出，所以数字不在前端写死。
+   * How many collaboration projects she owns and how many she may have: at the limit, say up front that this one is
+   * local only.
+   * The limit comes with the list from the cloud, so the number is not hard-coded in the frontend.
    */
   const projectsStore = useSyncExternalStore(subscribeCollabProjects, getCollabProjectsSnapshot, getCollabProjectsSnapshot);
   const ownedCount = (projectsStore.projects ?? []).filter((project) => project.role === "owner").length;
   const ownedLimit = projectsStore.maxOwnedProjects;
-  /** 额度用完只在准备共享时才值得提：不开共享的话，这一行与自己无关。 */
+  /** Running out of quota only matters when sharing is intended: without sharing this row does not concern her. */
   const overQuota = share && ownedLimit !== null && ownedCount >= ownedLimit;
   /**
-   * 新手引导的演示只在这一个时机出现：本人第一次创建共享项目，也就是还没有自己拥有的在线项目。
-   * 加入过别人的项目不影响：加入他人项目本身不演示，之后第一次自己创建时仍然演示。
-   * 带了这个标记也不代表一定演示：云端会再判断开关、名单与是否已经体验过，返回 `demo.active` 才真的开始。
-   * 从大卡「新建项目」进来的人不看这一条：那条路已经明确要体验，云端按名单与是否体验过决定。
-   * 本机退出过引导就不再请求演示：在建项目之前退出时云端还没有项目可记，只能靠本机这个标记。
+   * The guide demo appears only at this one moment: her first shared project, meaning she owns no online project yet.
+   * Having joined someone else's project does not count: joining others is not demoed, and the first one she creates
+   * still is.
+   * Carrying this flag does not guarantee a demo: the cloud re-checks the switch, the list and whether it already
+   * happened, and only `demo.active` starts it.
+   * People arriving from the intro card's "new project" skip this line: that path already asks for the demo, and the
+   * cloud decides by list and prior experience.
+   * Once the guide was left on this machine no demo is requested: leaving before creating a project leaves the cloud
+   * with nothing to record, so this local flag is the only signal.
    */
   const demoRequested = !readDemoGuideDone();
-  const firstSharedProject = share && shareAvailable && ownedCount === 0;
 
   /**
-   * 打开那一刻的默认勾选：用 ref 带上，effect 只在打开时读一次，弹窗开着时这个值变化不会重置人的选择。
+   * The default check state at the moment of opening: carried in a ref so the effect reads it once, and a change
+   * while the dialog is open does not reset the user's choice.
    *
-   * 六屏引导还要云端这次真的能演示：项目列表里的 `demoEligible` 就是云端 `eligible()` 的结果，
-   * 与本机「退出过引导」是两套记录。只看本机标记时，云端已经记过这个人体验过（或开关关掉）的机器
-   * 仍会走完六屏，点「创建项目」后云端不启动演示，引导就在进看板的那一刻无声消失。
-   * 旧云端没有这个字段：按不能演示处理，与项目列表的同一套口径一致。
+   * Whether the six-screen guide is attached is decided when opening, in the store (`requestCreateProject` checks the
+   * cloud list); this only follows it.
+   * The dialog no longer recomputes it from `demoEligible`: the list arrives asynchronously, and a recompute adds
+   * another timing gap — the dialog appears first, and the name and scrim land a moment later, after the person has
+   * already cleared the prefilled name.
    */
-  const demoEligible = projectsStore.demoEligible === true;
-  const demo = props.demo === true && shareAvailable && demoRequested
-    && (demoEligible || isDesktopPromptPreview("collabLaunch"));
+  const demo = props.demo === true && shareAvailable && demoRequested;
   const defaultShareOnOpen = demo || props.defaultShare === true;
   const shareOnOpenRef = useRef(defaultShareOnOpen && shareAvailable);
   shareOnOpenRef.current = defaultShareOnOpen && shareAvailable;
 
   useEffect(() => {
     if (props.open) {
-      // 体验入口的名字替人填好，用户也可以改；普通新建仍然留空等人输入。
-      setName(demo ? t("collab.demo.projectName") : "");
+      // The demo entry prefills the name and locks it for the guide; an ordinary create stays empty and waits for
+      // input.
+      const demoName = t("collab.demo.projectName").trim() || DEMO_PROJECT_NAME_FALLBACK;
+      setName(demo ? demoName : "");
       setDirectory(null);
       setShare(shareOnOpenRef.current);
       setError(null);
     }
   }, [props.open]);
+
+  /**
+   * While the guide runs on this dialog, the name, folder and sharing switch take no clicks at all.
+   *
+   * "At all" includes the last screen: the guide prefills the name, and the person neither needs nor should change
+   * it. An
+   * empty name therefore cannot happen — if it were empty, `valid` would be false, "create project" would stay gray
+   * and the name would not accept clicks, closing both paths. It is released only when the guide ends (exit, skip, or
+   * the cloud deciding), and the dialog returns to an ordinary create.
+   */
+  const guideState = useSyncExternalStore(subscribeDemoGuide, getDemoGuideState, getDemoGuideState);
+  /**
+   * Whether the guide actually ran on this dialog: reset when the dialog opens and set once active was observed.
+   *
+   * This separates "the guide has not started" (first frame, which must be blocked) from "the guide has ended"
+   * (exit, skip, cloud decision, which must be released). The guide store calls both the initial and the ended state
+   * `ended`, so status alone cannot tell them apart.
+   */
+  const [guideStarted, setGuideStarted] = useState(false);
+  useEffect(() => {
+    if (!props.open) return;
+    setGuideStarted(false);
+  }, [props.open]);
+  useEffect(() => {
+    if (guideState.status === "active") setGuideStarted(true);
+  }, [guideState.status]);
+  const guideOnDialog = demo && (guideState.status === "active" || !guideStarted);
+  const holdStyle = guideOnDialog ? { pointerEvents: "none" as const } : undefined;
+  /**
+   * "Create project" is released only on the last screen: that screen has no "next" step, and the person clicks the
+   * real button to create.
+   *
+   * Every other screen, including the instant when the guide just started and the scrim is not drawn yet, keeps it
+   * gray: the name is prefilled and the button looks enabled, and a click there would create a project with none of
+   * the six screens walked, while the cloud already started a demo from `demo:true`.
+   */
+  const holdSubmit = guideOnDialog
+    && !(guideState.status === "active" && guideState.phase === "create-project");
+  const firstSharedProject = share && shareAvailable && ownedCount === 0;
 
   async function chooseDirectory() {
     // Any existing folder is fine here: the project's tasks run in it, it does not have to be empty.
@@ -178,7 +239,7 @@ export function CreateProjectModal(props: {
 
     if (!share) {
       setBusy(false);
-      // 只建在本机：直接进入这个项目的新会话，看板留给共享过的那条路径。
+      // Local only: enter the new session of this project directly, leaving the board to the shared path.
       props.onCreated(localProjectId, { shareRequested: false });
       return;
     }
@@ -187,24 +248,30 @@ export function CreateProjectModal(props: {
     try {
       // The cloud record points at the folder the project already runs in, so both keep the same directory.
       const created = await props.collab.createProject(trimmed, workingDirectory, {
-        // 大卡入口已经明确要体验一次：这时不再要求「名下没有在线项目」，交云端按名单判断。
-        // 本机已经退出过引导就不再请求演示：云端不会开始，项目照常建为普通协作项目。
+        // The intro card entry already asks for a demo: no longer require "no online project owned", and let the
+        // cloud decide by list.
+        // Once the guide was left on this machine no demo is requested: the cloud will not start one, and the project
+        // is created as an ordinary collaboration project.
         demo: demoRequested && (firstSharedProject || demo),
-        // 新建的这条本机项目随请求一起给出：云端记下它，重试时拿回的是同一个项目，不会多出一个同名项目。
+        // The new local project is passed along with the request: the cloud records it, and a retry returns the same
+        // project instead of a second one with the same name.
         localProjectId: createdLocalProjectId
       });
       props.onShared(created.project);
       try {
         await props.collab.bindLocalProject(created.project.id, createdLocalProjectId);
       } catch (cause) {
-        // 绑定已经在建项那一步写好了，这里失败不妨碍任何事；报给上层只是为了把原因记下来。
+        // The binding was already written when the project was created, so a failure here blocks nothing; reporting
+        // it to the parent only records the reason.
         props.onBindFailed(messageOf(cause));
       }
-      // 绑定在服务端已完成，界面直接认这个项目，不必等下次启动的绑定重试才发现它。
+      // The binding is done on the server, so the UI trusts this project without waiting for the next startup's
+      // binding retry to discover it.
       props.onBound(created.project.id, createdLocalProjectId);
     } catch (cause) {
       // The project exists locally; only sharing did not start, and the board can retry it.
-      // 数量上限不是服务故障：同样把项目留在本机，但提示要说清是额度用完，不是稍后重试。
+      // The count limit is not a service failure: the project still stays local, but the message must say the quota
+      // ran out rather than "try again later".
       if (isQuotaExceeded(cause) && ownedLimit !== null) {
         props.onShareLimitReached?.(ownedLimit);
       } else {
@@ -213,7 +280,8 @@ export function CreateProjectModal(props: {
     } finally {
       setBusy(false);
     }
-    // 共享成功、共享失败与达到上限都回看板：顶部提示挂在看板上。
+    // Sharing succeeded, sharing failed and the limit reached all return to the board: the top notice lives on the
+    // board.
     props.onCreated(createdLocalProjectId, { shareRequested: true });
   }
 
@@ -224,13 +292,15 @@ export function CreateProjectModal(props: {
       onClose={props.onClose}
       closeLabel={t("common.close")}
       closeContent={<X size={16} aria-hidden="true" />}
-      // 演示里不把光标塞进名称框：要点的是「创建项目」，蒙版也只亮它。
+      // During the demo the cursor is not put into the name field: the target is "create project", and the scrim
+      // lights only that.
       initialFocusRef={demo ? undefined : inputRef}
       className={`${styles.createModal} ${styles.simpleCreateModal}`}
       backdropClassName={demo ? `${styles.backdrop} ${styles.backdropYield}` : styles.backdrop}
       bodyClassName={styles.simpleCreateBody}
       footerClassName={styles.simpleCreateFooter}
-      // 引导第一步亮的是整个弹窗：锚点挂在 Modal 根元素上，它与弹窗自身的尺寸、间距无关。
+      // The first guide step lights the whole dialog: the anchor sits on the Modal root element, independent of the
+      // dialog's own size and padding.
       demoGuideAnchor={demo ? "create-dialog" : undefined}
       footer={(
         <>
@@ -251,7 +321,7 @@ export function CreateProjectModal(props: {
             <Button
               variant="primary"
               className={styles.simpleCreateFooterButton}
-              disabled={!valid || busy}
+              disabled={!valid || busy || holdSubmit}
               data-demo-guide={demo ? "create-project-submit" : undefined}
               onClick={() => void submit()}
             >
@@ -262,7 +332,7 @@ export function CreateProjectModal(props: {
       )}
     >
       {/* 名称占满一行：图标与竖线在框内左侧，其余都交给输入本身，不放常驻说明 */}
-      <div className={styles.simpleNameField} data-demo-guide={demo ? "create-name" : undefined}>
+      <div className={styles.simpleNameField} style={holdStyle} data-demo-guide={demo ? "create-name" : undefined}>
         <span className={styles.simpleNameIcon} aria-hidden="true"><Folder size={16} /></span>
         <span className={styles.simpleNameDivider} aria-hidden="true" />
         <input
@@ -272,9 +342,24 @@ export function CreateProjectModal(props: {
           maxLength={40}
           aria-label={t("collab.create.name")}
           placeholder={t("collab.create.name")}
-          onChange={(event) => setName(event.target.value)}
+          /**
+           * During the guide the name field also rejects the keyboard: `pointerEvents` only blocks mouse and touch,
+           * while Tab
+           * still focuses the input and backspace or a space would rewrite the prefilled name. Only `readOnly` plus
+           * `tabIndex={-1}` really keeps it out, and unlike `disabled` it does not gray the text, which must stay
+           * readable.
+           */
+          readOnly={guideOnDialog}
+          tabIndex={guideOnDialog ? -1 : undefined}
+          onChange={(event) => {
+            // Second line of defence: readOnly already blocks it, but paths such as committing a composed word bypass
+            // key events, so it is blocked here as well.
+            if (guideOnDialog) return;
+            setName(event.target.value);
+          }}
           onKeyDown={(event) => {
-            // 中文等输入法用回车确认候选词（组词上屏），那不是提交意图：否则半成品拼音会被当成项目名。
+            // Enter on an IME candidate commits a word and is not a submit intent; otherwise leftover pinyin would
+            // become the project name.
             if (event.key !== "Enter" || isComposingKeyboardEvent(event)) return;
             void submit();
           }}
@@ -292,7 +377,7 @@ export function CreateProjectModal(props: {
         <InfoHint label={t("collab.create.folderHelpLabel")} text={t("collab.create.dirHint")} />
       </div>
       {/* 只支持一个目录：选了就把那一行显示出来，没选时给一个大框放「添加」 */}
-      <div className={styles.simpleFolderBox} data-demo-guide={demo ? "create-folder" : undefined}>
+      <div className={styles.simpleFolderBox} style={holdStyle} data-demo-guide={demo ? "create-folder" : undefined}>
         {directory ? (
           <div className={styles.simpleFolderRow}>
             <Folder size={15} aria-hidden="true" className={styles.simpleFolderIcon} />
@@ -330,6 +415,7 @@ export function CreateProjectModal(props: {
           {/* 共享和名称、文件夹一样是一个字段框：不用分隔线另起一段，点整框任意位置都能切换（问号除外） */}
           <div
             className={`${styles.simpleShareField}${share ? ` ${styles.simpleShareFieldOn}` : ""}`}
+            style={holdStyle}
             data-demo-guide={demo ? "create-collab" : undefined}
             onClick={() => setShare((current) => !current)}
           >
@@ -362,7 +448,7 @@ export function CreateProjectModal(props: {
   );
 }
 
-/** 只显示末级目录名，完整路径留到悬停提示里。 */
+/** Show only the last directory name; the full path goes into the hover tooltip. */
 function folderNameOf(path: string): string {
   const parts = path.split(/[\\/]/u).filter(Boolean);
   return parts[parts.length - 1] ?? path;
@@ -373,7 +459,10 @@ function messageOf(cause: unknown): string {
   return raw.startsWith("[") || raw.startsWith("{") ? "" : raw;
 }
 
-/** 本机后端把云端的数量上限错误码单独映射出来，桌面端据此区分「额度用完」与「服务不可用」。 */
+/**
+ * The local backend maps the cloud's count-limit error to its own code, and the desktop uses that to tell "quota ran
+ * out" from "service unavailable".
+ */
 function isQuotaExceeded(cause: unknown): boolean {
   return cause instanceof ApiRequestError && cause.code === "collab_quota_exceeded";
 }

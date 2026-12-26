@@ -40,22 +40,6 @@ describe("OnboardingPage source", () => {
     expect(routerSource).not.toContain("FORCE_FIRST_SCAN_PREVIEW");
   });
 
-  it("授权弹窗按本地状态先推进，再后台保存扫描授权", () => {
-    const source = readFileSync(onboardingPageSourcePath, "utf8");
-    const handlerIndex = source.indexOf("function choosePermission(permission: ScanPermission)");
-    const patchIndex = source.indexOf('const patch = permission === "none"', handlerIndex);
-    const stateIndex = source.indexOf("dispatch(appActions.onboardingUpdated(patch));", handlerIndex);
-    const preferencesIndex = source.indexOf("dispatch(appActions.scanPreferencesUpdated(preferences));", handlerIndex);
-    const saveIndex = source.indexOf(".updateOnboarding(patch)", handlerIndex);
-    const catchIndex = source.indexOf('console.warn("save scan permission failed", error)', handlerIndex);
-
-    expect(handlerIndex).toBeGreaterThanOrEqual(0);
-    expect(patchIndex).toBeGreaterThan(handlerIndex);
-    expect(stateIndex).toBeGreaterThan(patchIndex);
-    expect(preferencesIndex).toBeGreaterThan(stateIndex);
-    expect(saveIndex).toBeGreaterThan(preferencesIndex);
-    expect(catchIndex).toBeGreaterThan(saveIndex);
-  });
 
   it("拒绝授权后进原下一步，允许授权先进入扫描和初见报告", () => {
     const source = readFileSync(onboardingPageSourcePath, "utf8");
@@ -76,7 +60,7 @@ describe("OnboardingPage source", () => {
     expect(source).toContain("const [firstScanAnimationStartedAt, setFirstScanAnimationStartedAt]");
     expect(source).toContain("setFirstScanAnimationStartedAt(Date.now());");
     expect(source).toContain("Math.max(0, FIRST_SCAN_ANIMATION_MIN_MS - elapsedMs)");
-    expect(source).toContain("async function startFirstScanWithAnimation()");
+    expect(source).toContain("function startFirstScanWithAnimation()");
     expect(source).toContain("async function startFirstScanInBackground()");
     expect(source).toContain('if (!firstReportPayload) {');
     expect(source).toContain('setFirstScanStep("preparing_report");');
@@ -324,9 +308,9 @@ describe("OnboardingPage 赠送活动开关", () => {
     const source = readFileSync(appFrameSourcePath, "utf8");
 
     expect(source).toContain("state.bootstrap?.promotions?.improvementGift === true");
-    expect(source).toContain("&& (state.bootstrap?.promotions?.improvementGiftRewardTokens ?? 0) > 0");
+    expect(source).toContain("&& Number(state.bootstrap?.promotions?.improvementGiftRewardCredits ?? 0) > 0");
     expect(source).toContain(
-      "giftTokens={state.bootstrap?.promotions?.improvementGiftRewardTokens ?? 0}"
+      'giftCredits={state.bootstrap?.promotions?.improvementGiftRewardCredits ?? "0.00"}'
     );
   });
 
@@ -335,7 +319,7 @@ describe("OnboardingPage 赠送活动开关", () => {
 
     expect(modalSource).not.toContain("props.showGift ?? true");
     const gateIndex = modalSource.indexOf("props.showGift");
-    const benefitIndex = modalSource.indexOf('"onboarding.improvement.benefitToken"');
+    const benefitIndex = modalSource.indexOf('"onboarding.improvement.benefitCredits"');
     expect(gateIndex).toBeGreaterThanOrEqual(0);
     expect(benefitIndex).toBeGreaterThan(gateIndex);
   });

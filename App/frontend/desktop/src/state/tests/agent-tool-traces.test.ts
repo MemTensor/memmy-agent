@@ -13,10 +13,25 @@ import {
   normalizeToolProgressEvents,
   normalizeFileEdits,
   summarizeToolCall,
+  isSubagentToolEvent,
+  subagentTaskIdForToolEvent,
   toolTraceLinesFromEvents
 } from "../agent-tool-traces.js";
 
 describe("agent tool trace helpers", () => {
+  it("recognizes spawn aliases, prioritizes labels and matches child identity from launch results or resume arguments", () => {
+    for (const name of ["spawn", "spawn_agent", "functions.spawn_agent", "Task"]) {
+      const event = { name, arguments: { label: "zebra-A", task: "Long task description" } };
+      expect(isSubagentToolEvent(event)).toBe(true);
+      expect(formatToolCallTrace(event)).toBe("Launched zebra-A");
+      expect(subagentTaskIdForToolEvent({ ...event, result: "Subagent [zebra-A] started (id: child-a). I'll notify you when it completes." })).toBe("child-a");
+    }
+    expect(isSubagentToolEvent({ name: "list_subagents" })).toBe(false);
+    expect(isSubagentToolEvent({ name: "mcp_plugins_example_spawn" })).toBe(false);
+    expect(subagentTaskIdForToolEvent({ name: "spawn", arguments: '{"resume_task_id":"child-b"}' })).toBe("child-b");
+    expect(subagentTaskIdForToolEvent({ name: "spawn", result: "Error: concurrency limit reached" })).toBeNull();
+  });
+
   it("normalizes structured tool events and dedupes trace lines by call id", () => {
     const events = [
       { phase: "start", call_id: "1", name: "web_search", arguments: { query: "Memmy" } },

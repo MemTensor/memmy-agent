@@ -1,5 +1,7 @@
+import { ToolImageHistory } from "../../providers/model-request-budget.js";
 import { executeManagedTool, emitManagedToolEvent, managedExecutionRequired, ManagedExecutionError } from "./managed-execution.js";
 import { requestTiming } from "../../utils/request-timing.js";
+import { compactMemmyModelRequest, isModelContextOverflow } from "./model-context-recovery.js";
 import { collectPrivateSkillRefs, normalizePrivateSkillRefs, projectPrivateSkillInstructions } from "./private-plugin-skills.js";
 import type { PluginSkillRef } from "@memmy/local-api-contracts";
 import { withMemmyMemoryTurnContext, withMemmyMemoryPrompt, projectMemmyMemoryPrompt, type MemmyMemoryTurnContext } from "../../memmy-memory/protocol.js";
@@ -16,6 +18,7 @@ import {
 import type { ActualModelContext } from "@memmy/local-api-contracts";
 import { CONTEXT_SAFETY_BUFFER_TOKENS } from "../../token-budget.js";
 import { MessageTool } from "./tools/message.js";
+import { ToolDiscovery, TOOL_DEFINITION_TOKEN_BUDGET } from "./tool-discovery.js";
 import { ToolRegistry } from "./tools/registry.js";
 import type { FileMutationOutcome, ToolExecutionContext } from "./tools/base.js";
 import { withToolExecutionRequestContext } from "./tools/context.js";
@@ -154,6 +157,7 @@ export class AgentRunSpec {
   onPrivateSkillRefsChanged?: (refs: PluginSkillRef[]) => void;
   messages: Record<string, any>[];
   initialMessages: Record<string, any>[];
+  toolDiscovery: ToolDiscovery;
   tools?: ToolRegistry | any;
   provider?: LLMProvider;
   model?: string | null;
@@ -163,6 +167,7 @@ export class AgentRunSpec {
   reasoningEffort?: string | null;
   maxToolResultChars: number;
   toolResultCompressionEnabled: boolean;
+  onModelRequestSucceeded?: (messages: Record<string, any>[]) => void;
   memoryContextCallback?: (turnId: string, content: Record<string, any>[]) => void;
   memoryTurnContext: MemmyMemoryTurnContext | null = null;
   toolResultMaxCharsByName: ToolResultMaxCharsByName;
@@ -201,6 +206,7 @@ export class AgentRunSpec {
     messages?: Record<string, any>[];
     initialMessages?: Record<string, any>[];
     provider?: LLMProvider;
+    toolDiscovery?: ToolDiscovery;
     tools?: ToolRegistry | any;
     model?: string | null;
     maxIterations?: number;
@@ -209,6 +215,7 @@ export class AgentRunSpec {
     reasoningEffort?: string | null;
     maxToolResultChars?: number;
     toolResultCompressionEnabled?: boolean;
+    onModelRequestSucceeded?: (messages: Record<string, any>[]) => void;
     memoryContextCallback?: (turnId: string, content: Record<string, any>[]) => void;
     toolResultMaxCharsByName?: ToolResultMaxCharsByName;
     failOnToolError?: boolean;
@@ -245,6 +252,7 @@ export class AgentRunSpec {
     this.messages = this.initialMessages = init.messages ?? init.initialMessages ?? [];
     this.provider = init.provider;
     this.tools = init.tools;
+    this.toolDiscovery = init.toolDiscovery ?? new ToolDiscovery();
     this.model = init.model ?? null;
     this.maxIterations = init.maxIterations ?? 200;
     this.maxTokens = init.maxTokens ?? 4096;
@@ -271,6 +279,7 @@ export class AgentRunSpec {
     this.streamProgressDeltas = init.streamProgressDeltas ?? true;
     this.retryWaitCallback = init.retryWaitCallback ?? null;
     this.checkpointCallback = init.checkpointCallback ?? null;
+    this.onModelRequestSucceeded = init.onModelRequestSucceeded;
     this.injectionCallback = init.injectionCallback ?? null;
     this.llmTimeoutS = init.llmTimeoutS ?? null;
     this.abortSignal = init.abortSignal ?? null;
@@ -334,6 +343,7 @@ export class AgentRunResult {
 
 export class AgentRunner {
   provider?: LLMProvider;
+  private readonly toolImageHistories = new WeakMap<AgentRunSpec, ToolImageHistory>();
   private readonly legacyImageResults = new WeakMap<object, Array<Record<string, any>>>();
 
   constructor(provider?: LLMProvider | null) {
@@ -457,6 +467,7 @@ export class AgentRunner {
         delete providerMessage.client_request_id;
         delete providerMessage.webui_request_digest;
         delete providerMessage.turn_id;
+        delete providerMessage.billing_query_id;
         delete providerMessage.turn_source;
         delete providerMessage.memmy_prompt;
         delete providerMessage.internal_context;
@@ -482,7 +493,10 @@ export class AgentRunner {
 
   private toolDefinitions(spec: AgentRunSpec): Record<string, any>[] {
     const definitions = spec.tools?.getDefinitions?.() ?? [];
-    return spec.outputLocation ? withOutputPaths(definitions) : definitions;
+    const all = spec.outputLocation ? withOutputPaths(definitions) : definitions;
+    const inputBudget = this.inputTokenBudget(spec);
+    return spec.toolDiscovery.definitions(all, inputBudget == null
+      ? TOOL_DEFINITION_TOKEN_BUDGET : Math.max(0, Math.floor(inputBudget / 4)));
   }
 
   private withOutputInstruction(spec: AgentRunSpec, messages: Record<string, any>[]): Record<string, any>[] {
@@ -848,14 +862,42 @@ export class AgentRunner {
     );
   }
 
-  private async callProvider(provider: any, args: any, stream = false): Promise<LLMResponse> {
-    requestTiming("model.call_start");
-    if (stream) {
-      if (typeof provider.chatStreamWithRetry === "function") return provider.chatStreamWithRetry(args);
-      if (typeof provider.chatStream === "function") return provider.chatStream(args);
-    }
-    if (typeof provider.chatWithRetry === "function") return provider.chatWithRetry(args);
-    return provider.chat(args);
+  private async callProvider(spec: AgentRunSpec, context: AgentHookContext, provider: any, args: any, stream = false, isCurrent = () => true): Promise<LLMResponse> {
+    const invoke = (request: Record<string, any>): Promise<LLMResponse> => {
+      requestTiming("model.call_start");
+      if (stream) {
+        if (typeof provider.chatStreamWithRetry === "function") return provider.chatStreamWithRetry(request);
+        if (typeof provider.chatStream === "function") return provider.chatStream(request);
+      }
+      if (typeof provider.chatWithRetry === "function") return provider.chatWithRetry(request);
+      return provider.chat(request);
+    };
+    const send = async (request: Record<string, any>): Promise<LLMResponse> => {
+      const history = this.toolImageHistories.get(spec);
+      const modelImageRequest = history ? { history, complete: undefined as (() => void) | undefined } : undefined;
+      const response = await invoke({ ...request, modelImageRequest });
+      if (["stop", "tool_calls", "function_call"].includes(response.finishReason)
+        && isCurrent() && !spec.abortSignal?.aborted && !spec.boundary?.isAborted()) modelImageRequest?.complete?.();
+      return response;
+    };
+    const sendAndConfirm = async (request: Record<string, any>): Promise<LLMResponse> => {
+      const response = await send(request);
+      if (["stop", "tool_calls", "function_call", "length"].includes(response.finishReason)
+        && !response.errorKind && !response.errorCode && isCurrent()
+        && !spec.abortSignal?.aborted && !spec.boundary?.isAborted()) {
+        spec.onModelRequestSucceeded?.(request.messages);
+      }
+      return response;
+    };
+    const response = await sendAndConfirm(args);
+    if (response.finishReason !== "error" || response.errorStatusCode !== 400
+      || !isModelContextOverflow(`${response.errorCode ?? ""} ${response.content ?? ""}`)
+      || response.toolCalls.length || context.streamedContent || context.streamedReasoning
+      || !isCurrent() || spec.abortSignal?.aborted || spec.boundary?.isAborted()) return response;
+    const compacted = compactMemmyModelRequest(Buffer.from(JSON.stringify({ messages: args.messages })));
+    if (!compacted) return response;
+    // Retry only the rejected request, never the tool loop or persisted history.
+    return sendAndConfirm({ ...args, messages: JSON.parse(Buffer.from(compacted).toString("utf8")).messages });
   }
 
   private async requestModel(
@@ -983,7 +1025,7 @@ export class AgentRunner {
         await hook.emitReasoning(delta);
       };
       try {
-        return finishLiveFileEdits(await withAbort(this.callProvider(provider, args, true), spec.abortSignal));
+        return finishLiveFileEdits(await withAbort(this.callProvider(spec, context, provider, args, true), spec.abortSignal));
       } catch (error) {
         if (isAbortError(error)) {
           await abortLiveFileEdits();
@@ -1020,7 +1062,7 @@ export class AgentRunner {
       };
       let response: LLMResponse;
       try {
-        response = await finishLiveFileEdits(await withAbort(this.callProvider(provider, args, true), spec.abortSignal));
+        response = await finishLiveFileEdits(await withAbort(this.callProvider(spec, context, provider, args, true), spec.abortSignal));
       } catch (error) {
         if (isAbortError(error)) {
           await abortLiveFileEdits();
@@ -1032,9 +1074,10 @@ export class AgentRunner {
       return response;
     }
 
+    let requestActive = true;
     try {
       if (spec.abortSignal) args.signal = spec.abortSignal;
-      const promise = this.callProvider(provider, args, false);
+      const promise = this.callProvider(spec, context, provider, args, false, () => requestActive);
       const timed = timeoutS == null ? promise : withTimeout(promise, timeoutS);
       return await withAbort(timed, spec.abortSignal);
     } catch (error) {
@@ -1047,6 +1090,8 @@ export class AgentRunner {
         });
       }
       throw error;
+    } finally {
+      requestActive = false;
     }
   }
 
@@ -1096,7 +1141,7 @@ export class AgentRunner {
     });
   }
 
-  private normalizeToolResult(spec: AgentRunSpec, callId: string, name: string, result: any): any {
+  private normalizeToolResult(spec: AgentRunSpec, callId: string, name: string, result: any, trackImages = false): any {
     const wasEmpty =
       result == null ||
       (typeof result === "string" && (!result.trim() || /^\(.+ completed with no output\)$/.test(result.trim()))) ||
@@ -1111,6 +1156,7 @@ export class AgentRunner {
         content = converted;
       }
     }
+    if (trackImages) content = this.toolImageHistories.get(spec)?.prepare(callId, content) ?? content;
     if (!spec.toolResultCompressionEnabled) return content;
     const maxChars = resolveToolResultMaxChars(name, spec.maxToolResultChars, spec.toolResultMaxCharsByName);
     try {
@@ -1170,6 +1216,14 @@ export class AgentRunner {
       const event = { name: call.name, status: "error", detail: "task cancelled" };
       return { call, result: "Error: task cancelled", event, error: spec.failOnToolError ? createAbortError() : null };
     }
+    if (call.name === "tool_search") {
+      // Discovery reads the allowed catalog; business calls still go through Host authorization.
+      this.toolDefinitions(spec);
+      const result = spec.toolDiscovery.search(call.arguments);
+      const failed = result.startsWith("Error:");
+      return { call, result, event: { name: call.name, status: failed ? "error" : "ok" },
+        error: failed && spec.failOnToolError ? new Error(result) : null };
+    }
     if (managedExecutionRequired()) {
       try {
         const authorized = await executeManagedTool(call.name, call.arguments, spec.abortSignal, call.id);
@@ -1226,7 +1280,7 @@ export class AgentRunner {
       const event = { name: call.name, status: "error", detail: eventDetail("", prepError, 120) };
       const handled = this.classifyViolation(prepError, prepError + hint, event, call, workspaceViolationCounts);
       if (handled) return { call, ...handled };
-      return { call, result: prepError + hint, event, error: spec.failOnToolError ? new Error(prepError) : null };
+      return { call, result: prepError + "\nUse tool_search to inspect the current tool definition before retrying." + hint, event, error: spec.failOnToolError ? new Error(prepError) : null };
     }
 
     const progressCallback = spec.progressCallback && onProgressAcceptsFileEditEvents(spec.progressCallback)
@@ -1315,8 +1369,17 @@ export class AgentRunner {
         raw = raw + hint;
       } else {
         spec.outputLocation?.record(outputFiles);
+        // The call that issued an assist request carries a marker line: once it has served its purpose (the model
+        // should not see it), it becomes a structured field on the tool event.
+        const assist = extractAssistRequestMarker(raw);
+        if (assist) raw = assist.text.trimEnd();
         const detail = toolEventDetail(raw);
-        event = { name: call.name, status: "ok", detail };
+        event = {
+          name: call.name,
+          status: "ok",
+          detail,
+          ...(assist ? { assist_request_id: assist.requestId } : {}),
+        };
       }
       if (spec.abortSignal?.aborted) throw createAbortError();
       if (progressCallback && fileEditTrackers.length) {
@@ -1329,7 +1392,7 @@ export class AgentRunner {
           )),
         );
       }
-      const result = preparedText?.content === raw ? raw : this.normalizeToolResult(spec, call.id, call.name, raw);
+      const result = preparedText?.content === raw ? raw : this.normalizeToolResult(spec, call.id, call.name, raw, true);
       if (preparedText?.displayText !== undefined) event.display_text = preparedText.displayText;
       if (outputFile) event.output_file = outputFile;
       const messageTool = spec.tools?.get?.("message");
@@ -1576,6 +1639,7 @@ export class AgentRunner {
       estimatePromptTokens: (messages) => this.estimateMessagesBeforeSnip(spec, messages, options),
     });
     if (!update) return projection;
+    spec.toolDiscovery.reset();
     return {
       messages: update.messages.map((message) => ({ ...message })),
       transcriptLength: transcriptMessages.length,
@@ -1603,106 +1667,8 @@ export class AgentRunner {
     );
     const estimate = Array.isArray(estimateResult) ? estimateResult[0] : estimateResult;
     if (estimate <= budget) return messages;
-    const system = messages.filter((msg) => msg.role === "system");
-    const rest = messages.filter((msg) => msg.role !== "system");
-    if (!rest.length) return messages;
-    const count = (candidate: Record<string, any>[]): number => {
-      const result = estimatePromptTokensChain(
-        spec.provider ?? this.provider,
-        spec.model ?? null,
-        withMemmyMemoryTurnContext(candidate, spec.memoryTurnContext),
-        options.toolsForRequest ?? [],
-      );
-      return Array.isArray(result) ? result[0] : result;
-    };
-    const fits = (candidate: Record<string, any>[]): boolean => {
-      const tokens = count(candidate);
-      return Number.isFinite(tokens) && tokens <= budget;
-    };
-    const isCurrentRequest = (message: Record<string, any>): boolean => Boolean(spec.memoryTurnContext
-      && message.role === "user"
-      && message.memmy_prompt?.turnId === spec.memoryTurnContext.turnId
-      && ["user_request", "user_followup"].includes(message.memmy_prompt.kind));
-    const currentRequestIndex = rest.findIndex(isCurrentRequest);
-    const latestUserIndex = rest.findLastIndex((message) => message.role === "user"
-      && message.internal_context !== "runtime_notification"
-      && message.internal_context !== "memmy_internal_prompt"
-      && (!message.memmy_prompt || ["user_request", "user_followup"].includes(message.memmy_prompt.kind)));
-    // A steer supplements the current request. Keep its original constraints
-    // even when large intervening tool outputs prevent replaying the full turn.
-    const anchorIndex = currentRequestIndex >= 0 ? currentRequestIndex : latestUserIndex;
-    const anchor = anchorIndex >= 0 ? [rest[anchorIndex]] : [];
-    const currentTurn = rest.slice(anchorIndex + 1);
-    // An assistant tool-call message and all of its results form one exchange.
-    // Cutting between them can lose the latest observation or invent a backfill.
-    const exchanges: Record<string, any>[][] = [];
-    for (let index = 0; index < currentTurn.length; index += 1) {
-      const exchange = [currentTurn[index]];
-      if (currentTurn[index].role === "assistant" && currentTurn[index].tool_calls?.length) {
-        while (currentTurn[index + 1]?.role === "tool") exchange.push(currentTurn[++index]);
-      }
-      exchanges.push(exchange);
-    }
-    const retained = new Set<number>();
-    if (exchanges.length) retained.add(exchanges.length - 1);
-    exchanges.forEach((exchange, index) => {
-      if (exchange.some(isCurrentRequest)) retained.add(index);
-    });
-    const latestImage = exchanges.findLastIndex((exchange) => exchange.some((message) => (
-      Array.isArray(message.content) && message.content.some((block: any) => block?.type === "image_url")
-    )));
-    if (latestImage >= 0) retained.add(latestImage);
-    const contextNote = "Earlier completed conversation exchanges were omitted to fit the model input budget.";
-    const retainedSystem = system.map((message) => ({ ...message }));
-    if (retainedSystem.length) {
-      const lastSystem = retainedSystem.at(-1)!;
-      lastSystem.content = AgentRunner.mergeMessageContent(lastSystem.content, contextNote);
-    } else {
-      retainedSystem.push({ role: "system", content: contextNote });
-    }
-    let olderHistory: Record<string, any>[] = [];
-    const build = (): Record<string, any>[] => [
-      ...retainedSystem,
-      ...olderHistory,
-      ...anchor,
-      ...exchanges.flatMap((exchange, index) => retained.has(index) ? exchange : []),
-    ];
-    // Preserve all current user requests, final exchange and newest screenshot even if
-    // they cannot fit. The final request guard then returns a local error.
-    const ensureLegalStart = (candidate: Record<string, any>[]): Record<string, any>[] => {
-      const firstNonSystem = candidate.findIndex((message) => message.role !== "system");
-      const firstUser = candidate.findIndex((message) => message.role === "user");
-      if (firstNonSystem >= 0 && firstUser > firstNonSystem) {
-        return [...candidate.slice(0, firstNonSystem), ...candidate.slice(firstUser)];
-      }
-      return candidate;
-    };
-    const mandatory = build();
-    if (!fits(mandatory)) return ensureLegalStart(mandatory).map((message) => ({ ...message }));
-    for (let index = exchanges.length - 1; index >= 0; index -= 1) {
-      if (retained.has(index)) continue;
-      retained.add(index);
-      if (!fits(build())) retained.delete(index);
-    }
-    // Recover older context only at whole user-turn boundaries, after keeping
-    // as much of the current turn as fits.
-    if (anchorIndex > 0) {
-      const previous = rest.slice(0, anchorIndex);
-      let end = previous.length;
-      while (end > 0) {
-        let start = end - 1;
-        while (start > 0 && previous[start].role !== "user") start -= 1;
-        if (previous[start].role !== "user") break;
-        const before = olderHistory;
-        olderHistory = [...previous.slice(start, end), ...olderHistory];
-        if (!fits(build())) {
-          olderHistory = before;
-          break;
-        }
-        end = start;
-      }
-    }
-    return ensureLegalStart(build()).map((message) => ({ ...message }));
+    const compacted = compactMemmyModelRequest(Buffer.from(JSON.stringify({ messages })));
+    return compacted ? JSON.parse(Buffer.from(compacted).toString("utf8")).messages : messages;
   }
 
   private prepareMessagesForModel(
@@ -1747,6 +1713,7 @@ export class AgentRunner {
   }
 
   async run(spec: AgentRunSpec): Promise<AgentRunResult> {
+    this.toolImageHistories.set(spec, new ToolImageHistory());
     spec.turnId ??= crypto.randomUUID();
     spec.memoryTurnContext = null;
     spec.provider ??= this.provider;
@@ -1793,7 +1760,7 @@ export class AgentRunner {
         error = finalContent;
         break;
       }
-      const toolsForRequest = this.toolDefinitions(spec);
+      let toolsForRequest = this.toolDefinitions(spec);
       if (iteration > 0) {
         modelContextProjection = await this.updateProjectionBeforeFollowup(
           spec,
@@ -1813,6 +1780,7 @@ export class AgentRunner {
           break;
         }
       }
+      toolsForRequest = this.toolDefinitions(spec);
       const context = new AgentHookContext({ spec, messages, iteration, usage });
       const beforeIterationInjections = await hook.beforeIteration(context) ?? [];
       const requestOnlyInjections = [...pendingHookInjections, ...beforeIterationInjections];
@@ -1838,7 +1806,7 @@ export class AgentRunner {
         context,
         imageTextState,
         // A reply claiming delivery must not reach the user before it is verified.
-        { forceNonStreaming: requiresBufferedLlmContent || Boolean(spec.outputLocation?.hasFiles) },
+        { toolsOverride: toolsForRequest, forceNonStreaming: requiresBufferedLlmContent || Boolean(spec.outputLocation?.hasFiles) },
       );
       const iterationUsage = this.usageDict(response.usage);
       this.accumulateUsage(usage, iterationUsage);
@@ -2070,6 +2038,7 @@ export class AgentRunner {
         finalContent = clean || spec.errorMessage || DEFAULT_ERROR_MESSAGE;
         stopReason = "error";
         error = finalContent;
+        if (response.partialContent) AgentRunner.appendFinalMessage(messages, response.partialContent);
         AgentRunner.appendModelErrorPlaceholder(messages);
         context.finalContent = finalContent;
         context.error = error;
@@ -2419,6 +2388,24 @@ function toolEventDetail(result: any): string {
   detail = detail.replace(/\n/g, " ").trim();
   if (!detail) return "(empty)";
   return detail.length > 120 ? `${detail.slice(0, 120)}...` : detail;
+}
+
+/**
+ * A successful `memmy-project assist ask` ends its output with a machine-readable marker line, the same protocol
+ * value as ASSIST_REQUEST_MARKER in `App/backend/src/cli/memmy-project.ts`.
+ *
+ * The marker is matched instead of guessing at the command text: operations such as `grep assist ask` or
+ * `assist ask --help` would be misread, while this marker can only be written when the request is really sent and
+ * succeeds. The marker line is stripped from the output so it takes up no model context; the result is put on the
+ * tool event of this call (`assist_request_id`), and the UI uses it to know that the body of this turn belongs to
+ * the work process.
+ */
+const ASSIST_REQUEST_MARKER_PATTERN = /^[ \t]*memmy-assist-request[ \t]+(\S+)[ \t]*$/mu;
+
+function extractAssistRequestMarker(text: string): { requestId: string; text: string } | null {
+  const match = ASSIST_REQUEST_MARKER_PATTERN.exec(text);
+  if (!match) return null;
+  return { requestId: match[1]!, text: text.replace(ASSIST_REQUEST_MARKER_PATTERN, "") };
 }
 
 function eventDetail(prefix: string, text: string, limit: number): string {

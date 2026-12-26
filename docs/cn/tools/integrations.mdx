@@ -4,20 +4,20 @@ description: 连接文档、日历等服务，让 Memmy 在任务中使用已授
 icon: Puzzle
 ---
 
-在工作台左侧打开「连接与工具」，选择顶部的「应用工具」。这里可以连接文档、日历和协作服务；能使用哪些内容，取决于你授权的账号和访问范围。
+在左侧打开「连接与工具」，选择顶部的「应用工具」。这里可以连接文档、日历和协作服务，并在任务中使用已授权的内容。
 
-import entryScreen from "../../assets/tools-entry-full.jpg";
-import searchScreen from "../../assets/tools-search-full.jpg";
-import permissionsScreen from "../../assets/tools-permissions-full.jpg";
-import waitingScreen from "../../assets/tools-waiting-full.jpg";
-import manageScreen from "../../assets/tools-manage-full.jpg";
+import entryScreen from "../../assets/tools-entry-v127-full.png";
+import searchScreen from "../../assets/tools-search-v127-full.png";
+import permissionsScreen from "../../assets/tools-permissions-v127-full.png";
+import waitingScreen from "../../assets/tools-waiting-v127-full.png";
+import manageScreen from "../../assets/tools-manage-v127-full.png";
 
 <details>
 <summary>应用工具、聊天渠道和插件有什么区别？</summary>
 
 - **应用工具**：让 Memmy 在任务中使用外部服务，例如读取已连接 Notion 中的页面。
 - **聊天渠道**：从飞书、微信等消息应用向 Memmy 发送任务。
-- **插件**：顶部标签是「任务插件」。由 Memmy 提供和维护，把一项完整能力加入当前任务。目录里有哪些、各自做什么，以卡片为准。
+- **插件**：顶部标签是「插件」。安装后可在任务中使用对应能力。
 
 这些入口都在「连接与工具」顶部，按本次要做的事选择。
 
@@ -33,14 +33,16 @@ import manageScreen from "../../assets/tools-manage-full.jpg";
 4. 回到 Memmy，看到「已连接」后关闭窗口。列表中的「+」会变成用于管理连接的「…」。
 
 <ProductScreenSteps steps={[
-  { label: "进入连接与工具", src: entryScreen, alt: "Memmy 完整窗口：连接与工具中的应用工具目录", caption: "在工作台左侧打开「连接与工具」，并停留在顶部的「应用工具」。图中目录为示例。" },
-  { label: "搜索应用工具", src: searchScreen, alt: "Memmy 完整窗口：应用工具中搜索 Notion，右侧显示加号连接入口", caption: "先选择顶部「应用工具」，再搜索名称。截图使用示例账号。" },
+  { label: "进入连接与工具", src: entryScreen, alt: "Memmy 完整窗口：连接与工具中的应用工具目录", caption: "在左侧打开「连接与工具」，并停留在顶部的「应用工具」。" },
+  { label: "搜索应用工具", src: searchScreen, alt: "Memmy 完整窗口：应用工具中搜索 Notion，右侧显示加号连接入口", caption: "先选择顶部「应用工具」，再搜索名称。" },
   { label: "查看连接说明", src: permissionsScreen, alt: "Memmy 完整窗口：Notion 的连接说明与连接按钮", caption: "点击连接后，在浏览器授权页核对具体账号和访问范围。" }
 ]} />
 
+<ProductScreenshot src={manageScreen} alt="Memmy 完整窗口：Notion 连接完成后显示已连接状态" caption="完成浏览器授权后，返回 Memmy 核对「已连接」。" />
+
 ## 在任务中使用
 
-回到工作台新建任务，告诉 Memmy 想查看哪个已连接的服务、希望先了解什么。例如：
+返回对话与任务，新建任务，告诉 Memmy 想查看哪个已连接的服务、希望先了解什么。例如：
 
 <PromptExample composer={true} prompt="看看我已连接的 Notion 工作区里有什么内容。列出你能访问的主要页面，并简单说说各页是做什么的。只读取，不创建或修改页面。" />
 
@@ -50,13 +52,6 @@ import manageScreen from "../../assets/tools-manage-full.jpg";
 
 在「应用工具」中点击「已连接」，再点对应服务右侧的「…」。弹窗会显示连接状态；不再需要时点击「断开连接」。之后卡片恢复为「+」，该服务不再出现在「已连接」列表中。
 
-<details>
-<summary>查看管理窗口</summary>
-
-<ProductScreenshot src={manageScreen} alt="Memmy 完整窗口：管理 Notion 的已连接状态、断开连接与关闭按钮" caption="「断开连接」会停止 Memmy 使用这项连接。截图为隔离示例，不含真实账户数据。" />
-
-</details>
-
 ## 连接遇到问题
 
 <details>
@@ -64,7 +59,7 @@ import manageScreen from "../../assets/tools-manage-full.jpg";
 
 在 Memmy 的等待窗口中点击「重新打开浏览器」，完成授权页中的登录与确认，再返回 Memmy。列表状态尚未更新时，可点击右上角的刷新图标。
 
-<ProductScreenshot src={waitingScreen} alt="Memmy 完整窗口：等待 Notion 授权完成，提供重新打开浏览器按钮" caption="授权需要在浏览器中完成。等待状态本身不代表连接成功。" />
+<ProductScreenshot src={waitingScreen} alt="Memmy 完整窗口：等待 Notion 授权完成，提供重新打开浏览器按钮" caption="点击「重新打开浏览器」，继续完成授权。" />
 
 如果提示连接超时或服务暂不可用，关闭提示，稍后从服务卡片重新连接。
 

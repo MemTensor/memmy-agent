@@ -2,6 +2,8 @@ import {
   MemoryDb,
   MemoryService
 } from "../../src/index.js";
+import { syncRecallIndex } from "../../src/storage/recall-index.js";
+import { repairFts } from "../../src/storage/fts-maintenance.js";
 import { Repositories } from "../../src/storage/repositories.js";
 
 export function upsertMemoryVectorForTest(
@@ -18,6 +20,9 @@ export function upsertMemoryVectorForTest(
     embeddingModel: "capturing-test-embedding",
     embeddingProvider: "local"
   }, now);
+  // These fixtures bypass the repository's closing memory write.
+  syncRecallIndex(db.db, memoryId);
+  repairFts(db.db, "memories", memoryId);
 }
 
 export function makeTraceEligibleForL2(db: MemoryDb, memoryId: string): void {
@@ -167,6 +172,7 @@ export function setPolicyLifecycleStatusForTest(
      SET status = ?, info_json = ?, properties_json = ?, updated_at = ?
      WHERE id = ?`
   ).run(memoryStatus, JSON.stringify(info), JSON.stringify(properties), new Date().toISOString(), policyId);
+  repairFts(db.db, "memories", policyId);
 }
 
 export function insertActiveSkillMemoryForTest(db: MemoryDb, input: {
@@ -491,6 +497,7 @@ export function setPolicySignatureAndVectorForTest(
          updated_at = ?
      WHERE id = ?`
   ).run(JSON.stringify(info), JSON.stringify(properties), new Date().toISOString(), policyId);
+  repairFts(db.db, "memories", policyId);
   if (vec) {
     upsertMemoryVectorForTest(db, policyId, "vec", vec);
   } else {
@@ -542,6 +549,7 @@ export function setPolicyStatsForTest(db: MemoryDb, policyId: string, input: {
          updated_at = ?
      WHERE id = ?`
   ).run(input.memoryStatus, JSON.stringify(info), JSON.stringify(properties), new Date().toISOString(), policyId);
+  repairFts(db.db, "memories", policyId);
 }
 
 export function insertTracePolicyLinkForTest(db: MemoryDb, input: {

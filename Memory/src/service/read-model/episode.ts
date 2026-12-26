@@ -8,8 +8,10 @@
  *
  * Intended destination: Memory/src/service/read-model/episode.ts
  */
+import { importedSkillSourceDir, isImportedSkill } from "../../storage/imported-skill.js";
 import { episodeTitleDisplayState } from "../episode-title/episode-title-service.js";
 import { DEVICE_MEMORY_OWNER } from "../namespace/memory-owner.js";
+import { provenanceRawTurnId, readMemoryProvenance, readMemorySourceTurn, readTurnProvenance } from "./memory-provenance.js";
 import type {
   DecisionRepairRecord,
   EpisodeRecord,
@@ -84,6 +86,8 @@ export interface TimelineRequest extends RequestEnvelope {
 
 /** The storage-facing portion of the read model's dependency contract. */
 export interface EpisodeReadModelRepositories {
+  projectMemoryForRead?(memory: MemoryRow): MemoryRow;
+  isImportedSkillEligibleForEmbedding?(memory: MemoryRow): boolean;
   memories: {
     visibleEvidenceIds(ids: readonly string[],local?:boolean): Set<string>;
     effectiveEpisodeL1Ids(episodes: Array<{id: string; userId?: string; sessionId?:string; l1MemoryIds: string[]}>,local?:boolean): Map<string, Set<string>>;
@@ -96,6 +100,7 @@ export interface EpisodeReadModelRepositories {
     get(memoryId: string): MemoryProcessingRecord | undefined;
   };
   runtime: {
+    getSession(id: string): SessionRecord | undefined;
     listUnassignedRawTurnsBySession(sessionId: string): RawTurnRecord[];
     l1MemoryIdsForRawTurn(rawTurnId: string): string[];
     getEpisode(id: string): EpisodeRecord | undefined;
@@ -157,7 +162,7 @@ export interface EpisodeReadModelDependencies {
   rawTurnIdFromMemory(memory: MemoryRow): string | undefined;
   episodeIdFromMemory(memory: MemoryRow): string | undefined;
   traceSortKey(memory: MemoryRow): number;
-  detailFromMemory(memory: MemoryRow, processing?: MemoryProcessingRecord): MemoryDetailItem;
+  detailFromMemory(memory: MemoryRow, processing?: MemoryProcessingRecord, sourceSession?: SessionRecord): MemoryDetailItem;
   memoryDetailWithLayerPayload(detail: MemoryDetailItem, memory: MemoryRow): MemoryDetailItem & Record<string, unknown>;
   memoryEtag(memory: MemoryRow): string;
   stableHash(value: unknown): string;
@@ -181,6 +186,16 @@ export class EpisodeReadModel {
 
   private episodeVisible(episode: EpisodeRecord): boolean {
     return this.deps.readAccess?.episode(episode) ?? true;
+  }
+
+  private readableEpisodeRef(id: string): EpisodeRecord | undefined {
+    try {
+      const episode = this.deps.repos.runtime.getEpisode(id);
+      return episode && this.episodeVisible(episode) ? episode : undefined;
+    } catch {
+      // Nonlocal episode access also depends on the source raw turn.
+      return undefined;
+    }
   }
 
   private referencesVisible(record: { episodeId?: string; rawTurnId?: string; l1MemoryId?: string }): boolean {
@@ -313,13 +328,34 @@ export class EpisodeReadModel {
       throw this.deps.invalidArgument("raw turn ids are internal; use the containing trace_ or episode_ id");
     }
 
-    const memory = this.deps.repos.memories.getForDisplay(id);
-    if (!memory) throw this.deps.notFound(`memory not found: ${id}`);
+    const rawMemory = this.deps.repos.memories.getForDisplay(id);
+    if (
+      !rawMemory
+      || (isImportedSkill(rawMemory) && rawMemory.properties.internal_info.source_kind === "plugin")
+    ) {
+      throw this.deps.notFound(`memory not found: ${id}`);
+    }
+    const memory = this.deps.repos.projectMemoryForRead
+      ? this.deps.repos.projectMemoryForRead(rawMemory)
+      : rawMemory;
     if (!this.memoryVisible(memory)) throw this.deps.notFound("Memory is unavailable");
     (panelRead ? this.deps.assertPanelMemoryInScope ?? this.deps.assertMemoryInScope : this.deps.assertMemoryInScope)(memory, request.namespace);
-    const detail = this.deps.detailFromMemory(memory, this.deps.repos.processing.get(memory.id));
-    const refs = this.refsForMemory(memory,panelRead);
+    const sourceSession = memory.properties.internal_info.memory_kind === "work_memory" && memory.sessionId
+      ? this.deps.repos.runtime.getSession(memory.sessionId) : undefined;
+    const detail = this.deps.detailFromMemory(memory, this.deps.repos.processing.get(memory.id), sourceSession);
+    const refs = this.refsForMemory(memory, panelRead, detail);
     const item = this.deps.memoryDetailWithLayerPayload(detail, memory);
+    // An imported skill whose directory holds scripts or references points
+    // there, so an Agent on the same machine can open them. Output only; the
+    // stored body is the SKILL.md as imported.
+    const eligibleForSourceDir = isImportedSkill(memory)
+      && (this.deps.repos.isImportedSkillEligibleForEmbedding
+        ? this.deps.repos.isImportedSkillEligibleForEmbedding(memory)
+        : true);
+    const sourceDir = eligibleForSourceDir ? importedSkillSourceDir(memory) : undefined;
+    if (sourceDir && typeof item.body === "string" && item.body.trim().length > 0) {
+      item.body = `${item.body}\n\nsource dir: ${sourceDir}`;
+    }
     if (this.deps.readAccess) {
       item.sourceMemoryIds = this.visibleMemoryIds(item.sourceMemoryIds);
       for (const [key, fields] of [["policy", ["evidenceMemoryIds"]], ["worldModel", ["sourceMemoryIds"]],
@@ -331,21 +367,11 @@ export class EpisodeReadModel {
         }
       }
       const trace = item.trace as { rawTurnId?: string; episodeId?: string } | undefined;
-      if (trace && !this.referencesVisible(trace)) delete item.trace;
-    }
-    if (memory.properties.internal_info.memory_kind === "span") {
-      const span = memory.properties.internal_info.span as {
-        raw_turn_id: string;
-        tool_call_start: number;
-        tool_call_end: number;
-      };
-      const rawTurn = this.deps.repos.runtime.getRawTurn(span.raw_turn_id);
-      item.metadata.spanDetail = {
-        toolCallStart: span.tool_call_start,
-        toolCallEnd: span.tool_call_end,
-        toolCalls: rawTurn && !rawTurn.deletedAt && !rawTurn.redactedAt && this.rawVisible(rawTurn) && (panelRead || this.deps.localMemory ? !memory.sessionId || rawTurn.sessionId===memory.sessionId : rawTurn.userId===memory.userId)
-          ? rawTurn.toolCalls.slice(span.tool_call_start, span.tool_call_end + 1) : []
-      };
+      try {
+        if (trace && !this.referencesVisible(trace)) delete item.trace;
+      } catch {
+        delete item.trace;
+      }
     }
     return {
       ...item,
@@ -451,19 +477,33 @@ export class EpisodeReadModel {
     });
   }
 
-  refsForMemory(memory: MemoryRow,panelRead=false): Record<string, unknown> {
+  refsForMemory(memory: MemoryRow, panelRead = false, detail?: MemoryDetailItem): Record<string, unknown> {
     const local = panelRead || this.deps.localMemory;
     if (memory.memoryLayer === "L1") {
       if (memory.properties.internal_info.memory_kind === "work_memory") {
         return {};
       }
-      const rawTurnId = this.deps.rawTurnIdFromMemory(memory);
-      const candidate = rawTurnId ? this.deps.repos.runtime.getRawTurn(rawTurnId) : undefined;
-      const rawTurn = candidate && !candidate.deletedAt && !candidate.redactedAt && this.rawVisible(candidate) && (local ? !memory.sessionId || candidate.sessionId===memory.sessionId : candidate.userId===memory.userId) ? candidate : undefined;
+      const isSpan = memory.properties.internal_info.memory_kind === "span";
+      const canRead = (raw: RawTurnRecord) => this.rawVisible(raw);
+      const source = readMemorySourceTurn(this.deps.repos.runtime, memory, canRead, local);
+      if (isSpan && detail) {
+        const span = memory.properties.internal_info.span as { tool_call_start: number; tool_call_end: number };
+        detail.metadata.spanDetail = {
+          toolCallStart: span?.tool_call_start,
+          toolCallEnd: span?.tool_call_end,
+          toolCalls: source?.toolCalls ?? []
+        };
+      }
+      const rawTurn = this.deps.rawTurnIdFromMemory(memory) ? source : undefined;
+      const { sourceWorkspace, toolTargetPaths } = provenanceRawTurnId(memory) || isSpan
+        ? readTurnProvenance(this.deps.repos.runtime, source, local)
+        : readMemoryProvenance(this.deps.repos.runtime, memory, canRead, local);
       const episodeId = rawTurn?.episodeId ?? this.deps.episodeIdFromMemory(memory);
-      const episodeCandidate = episodeId ? this.deps.repos.runtime.getEpisode(episodeId) : undefined;
-      const episode = episodeCandidate && this.episodeVisible(episodeCandidate) && (local || episodeCandidate.userId === memory.userId) ? episodeCandidate : undefined;
+      const episodeCandidate = episodeId ? this.readableEpisodeRef(episodeId) : undefined;
+      const episode = episodeCandidate && (local || episodeCandidate.userId === memory.userId) ? episodeCandidate : undefined;
       return {
+        sourceWorkspace,
+        toolTargetPaths,
         rawTurn: rawTurn ? this.deps.rawTurnSummary(rawTurn) : undefined,
         episode: episode ? episodeRef(episode) : undefined,
         policyLinks: this.effectivePolicyLinks(this.deps.repos.runtime.listTracePolicyLinks({

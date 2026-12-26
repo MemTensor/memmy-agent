@@ -286,3 +286,20 @@ function rowCount(db: MemoryDb["db"], table: string): number {
 function timestamp(offset: number): string {
   return new Date(Date.UTC(2026, 0, 1, 0, 0, offset)).toISOString();
 }
+
+it.each(["delete", "deleteMemory", "dimension change"])("rolls back both halves of a standalone vector %s", operation => {
+  withDatabase(({ db, repos }) => {
+    repos.memories.insert(bareMemory("atomic"));
+    repos.vectors.upsert("atomic", vectorValue([1,0]), timestamp(1));
+    db.exec(`CREATE TRIGGER reject_entry BEFORE DELETE ON memory_vector_entries
+      BEGIN SELECT RAISE(ABORT,'entry write failed'); END`);
+    expect(() => {
+      if (operation === "delete") repos.vectors.delete("atomic","vec");
+      else if (operation === "deleteMemory") repos.vectors.deleteMemory("atomic");
+      else repos.vectors.upsert("atomic",vectorValue([0,1,0]),timestamp(2));
+    }).toThrow("entry write failed");
+    expect(rowCount(db, "memory_vec_2")).toBe(1);
+    expect(vectorEntry(db,"atomic","vec").embedding_dim).toBe(2);
+    expect(repos.vectors.getMany(["atomic"]).get("atomic")?.[0]?.vector).toEqual([1,0]);
+  });
+});

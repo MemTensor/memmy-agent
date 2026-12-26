@@ -39,14 +39,13 @@ export function isBlockedNativeApp(app: NativeAppIdentity): boolean {
     : BLOCKED_WINDOWS_IDS.has(id);
 }
 
-type WindowsAppCandidate = { app: ResolvedNativeApp; selectors: string[] };
 function validWindowsAppName(value: unknown): value is string {
   return typeof value === 'string' && value.trim().length > 0 && value.length <= 256
     && !/[\u0000-\u001f\u007f]/.test(value);
 }
 
 /** Native metadata contains installed app names; window titles are never identity aliases. */
-function windowsAppCandidates(listResult: unknown): WindowsAppCandidate[] | null | undefined {
+function windowsAppCandidates(listResult: unknown): Map<string, ResolvedNativeApp> | null | undefined {
   const metadata = (listResult as { _meta?: { memmyComputerUse?: Record<string, unknown> } })
     ?._meta?.memmyComputerUse;
   if (!metadata || !Object.hasOwn(metadata, 'runningApps')) return undefined;
@@ -54,7 +53,7 @@ function windowsAppCandidates(listResult: unknown): WindowsAppCandidate[] | null
   if (!discovery || typeof discovery !== 'object' || Array.isArray(discovery)) return null;
   const { version, apps } = discovery as Record<string, unknown>;
   if (version !== 1 || !Array.isArray(apps) || apps.length > 1024) return null;
-  const candidates = new Map<string, WindowsAppCandidate>();
+  const candidates = new Map<string, ResolvedNativeApp>();
   const identities = new Map<string, string>();
   for (const raw of apps) {
     if (!raw || typeof raw !== 'object' || Array.isArray(raw)) return null;
@@ -72,16 +71,12 @@ function windowsAppCandidates(listResult: unknown): WindowsAppCandidate[] | null
     // prevent a package ID from hiding a protected terminal process.
     if (isBlockedNativeApp(resolved)
       || isBlockedNativeApp({ platform: 'win32', appId: processName, displayName })) continue;
-    const candidate = { app: resolved, selectors: [app.appId, displayName, processName,
-      `${processName}.exe`, ...aliases].map(value => value.toLocaleLowerCase()) };
-    const previous = candidates.get(resolved.runtimeSelector);
-    if (previous) previous.selectors.push(...candidate.selectors);
-    else candidates.set(resolved.runtimeSelector, candidate);
+    if (!candidates.has(resolved.runtimeSelector)) candidates.set(resolved.runtimeSelector, resolved);
   }
-  return [...candidates.values()];
+  return candidates;
 }
 
-/** Resolve a tool's app argument to the native helper's own stable app identifier. */
+/** Resolve a running Windows process by PID, or a macOS app by its unique identity. */
 export function resolveNativeAppIdentity(listResult: unknown, target: string,
   platform: 'darwin' | 'win32'): ResolvedNativeApp | null {
   const blocks = (listResult as { content?: unknown })?.content;
@@ -92,14 +87,8 @@ export function resolveNativeAppIdentity(listResult: unknown, target: string,
     const candidates = windowsAppCandidates(listResult);
     // Presence of the new native protocol is authoritative. A malformed
     // response must not downgrade to human-readable text or window titles.
-    if (candidates !== undefined) {
-      if (!candidates) return null;
-      const matches = candidates.filter(({ app, selectors }) => app.runtimeSelector === wanted
-        || selectors.includes(wanted));
-      return matches.length === 1 ? matches[0].app : null;
-    }
+    if (candidates !== undefined) return candidates?.get(wanted) ?? null;
   }
-  const wantedProcess = platform === 'win32' ? wanted.replace(/\.exe$/, '') : wanted;
   const matches: ResolvedNativeApp[] = [];
   for (const block of blocks) {
     if (!block || typeof block !== 'object' || typeof block.text !== 'string') continue;
@@ -119,8 +108,8 @@ export function resolveNativeAppIdentity(listResult: unknown, target: string,
           appId: line.slice(divider + 3).replace(/ \[[^\]]*\]$/, '') };
       }
       if (!validIdentity(app) || isBlockedNativeApp(app)) continue;
-      if (app.displayName.toLocaleLowerCase() === wanted || app.appId.toLocaleLowerCase() === wantedProcess
-        || app.runtimeSelector === wanted) matches.push(app);
+      if (platform === 'win32' ? app.runtimeSelector === wanted
+        : app.displayName.toLocaleLowerCase() === wanted || app.appId.toLocaleLowerCase() === wanted) matches.push(app);
     }
   }
   // Localized name aliases come from installed bundle metadata through the

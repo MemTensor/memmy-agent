@@ -1,5 +1,8 @@
 import { PluginToolActivity, isPluginToolFailure, useHasCompletedPluginInteraction, usePluginCapabilityLabel } from "./plugin-tool-activity.js";
+import { assistRequestBubbleText, parseAssistEnvelope } from "./collab-assist-message.js";
 import { AgentTaskPlanBar } from "./agent-task-plan-bar.js";
+import { isAgentCreditsError } from "../app/credits-exhausted-prompt.js";
+import { AgentCreditsLimitNotice } from "./credits-status-notice.js";
 /**
  * Agent chat message rendering.
  *
@@ -7,7 +10,7 @@ import { AgentTaskPlanBar } from "./agent-task-plan-bar.js";
  * component keeps activity grouped and renders the complete trace list returned
  * by live WebSocket events and /webui-thread history.
  */
-import { Fragment, memo, useContext, useEffect, useMemo, useRef, useState, type CSSProperties, type ComponentType, type KeyboardEvent as ReactKeyboardEvent, type MouseEvent, type ReactNode, type SVGProps } from "react";
+import { Fragment, createContext, memo, useContext, useEffect, useMemo, useRef, useState, type CSSProperties, type ComponentType, type KeyboardEvent as ReactKeyboardEvent, type MouseEvent, type ReactNode, type SVGProps } from "react";
 import { createPortal } from "react-dom";
 import {
   AlertCircle,
@@ -44,6 +47,7 @@ import {
   type AttachmentCopyTarget,
   type InAppFilePreviewHandler,
 } from "./agent-message-content.js";
+import { AgentSubagentIcon } from "../components/agent-subagent-icon.js";
 import { Memmy } from "../components/mascot/memmy.js";
 import { Tooltip } from "../components/tooltip.js";
 import { withoutDemoGuideHint } from "../lib/demo-guide-hint.js";
@@ -54,12 +58,14 @@ import { WINDOW_CONTROLS_OVERLAY_SAFE_TOP_STYLE } from "../theme/window-controls
 import type { AgentChatMediaAttachment, AgentChatMessage, AgentCompactionStatus, AgentRetryWaitStatus } from "../state/agent-chat-slice.js";
 import type { RecallEvidenceOutput, RecallHit } from "@memmy/local-api-contracts";
 import type { MemoryRuntimeClient } from "../api/memory-runtime-client.js";
-import type { AgentTaskPlanState } from "../api/memmy-agent-client.js";
+import type { AgentTaskPlanState, AgentSubagentTask } from "../api/memmy-agent-client.js";
 import {
   activityPreviewFileFromEdit,
   activityPreviewFileFromToolEvent,
   formatToolCallTrace,
   summarizeToolCall,
+  isSubagentToolEvent,
+  subagentTaskIdForToolEvent,
   type ActivityPreviewFile,
   type AgentFileEdit,
   type AgentToolProgressEvent,
@@ -67,6 +73,7 @@ import {
   type ToolTraceCategory,
 } from "../state/agent-tool-traces.js";
 import { AgentAttachmentCard, splitAgentAttachmentName } from "./agent-file-attachment-chip.js";
+import { CommandTokenText } from "./command-token.js";
 import { ErrorNoticeDetail } from "./error-notice-detail.js";
 import {
   formatAgentModelError,
@@ -85,10 +92,31 @@ import {
   type AgentQuestionResponse,
 } from "./agent-question-card.js";
 
+const EMPTY_SUBAGENT_TASKS: readonly AgentSubagentTask[] = [];
+const SubagentTasksContext = createContext(EMPTY_SUBAGENT_TASKS);
+
 interface AgentThreadMessagesProps {
+  subagentTasks?: readonly AgentSubagentTask[];
   messages: AgentChatMessage[];
   afterMessageId?: string | null;
   afterMessageContent?: ReactNode;
+  /**
+   * Inserted before the given message: symmetric with afterMessage, and allowed several times. Assist requests sit
+   * before their own result message in the order they happened, so the stream reads "request → execution → result" as
+   * the receiver saw it.
+   */
+  inserts?: readonly { beforeMessageId: string; node: ReactNode; autoOpen?: boolean }[];
+  /** Placed after all messages: a fallback slot that should not normally be used. */
+  tail?: ReactNode;
+  /**
+   * Assist requests still waiting for a reply (request row + the other side's execution process).
+   *
+   * It is pinned to the **last work process** rather than located by a message id: anchors drift as the session
+   * grows, which is exactly what produced the "expands, then collapses to one line" flicker before. Pinned to the
+   * last process the position is stable, and it is what this round is doing anyway, so it disappears only when the
+   * process is collapsed.
+   */
+  pendingAssist?: ReactNode;
   /** Shows standard reply actions on the final text reply when a supplement follows activity. */
   forceMessageActionsForMessageId?: string | null;
   retryWaitStatus?: AgentRetryWaitStatus | null;
@@ -116,6 +144,12 @@ export type AgentDisplayUnit =
       isRunning: boolean;
       isCurrentTurnActivity: boolean;
       stoppedByUser: boolean;
+      /**
+       * Member assist was requested inside this process and no result has come back: the process stays expanded
+       * instead of collapsing to one line when streaming ends. Once the result arrives (or if no assist was
+       * requested) it is false and folds like an ordinary session.
+       */
+      awaitsAssist?: boolean;
     }
   | { type: "retry_wait"; status: AgentRetryWaitStatus }
   | { type: "single"; message: AgentChatMessage };
@@ -158,10 +192,46 @@ type ClipboardItemConstructor = {
 
 export const AgentThreadMessages = memo(function AgentThreadMessages(props: AgentThreadMessagesProps) {
   const activeQuestionId = useContext(AgentQuestionActiveRequestContext);
+  const assistPending = props.pendingAssist != null;
   const units = useMemo(
-    () => buildAgentDisplayUnits(props.messages, { chatScopeKey: props.chatScopeKey, retryWaitStatus: props.retryWaitStatus ?? null }),
-    [props.chatScopeKey, props.messages, props.retryWaitStatus]
+    () => buildAgentDisplayUnits(props.messages, {
+      chatScopeKey: props.chatScopeKey,
+      retryWaitStatus: props.retryWaitStatus ?? null,
+      activeTurnId: props.activeTurnId ?? null
+    }),
+    [props.activeTurnId, props.chatScopeKey, props.messages, props.retryWaitStatus]
   );
+  /** The process holding a pending request: its index (-1 when there is none). */
+  const pendingAssistIndex = useMemo(() => {
+    if (!assistPending) return -1;
+    for (let index = units.length - 1; index >= 0; index -= 1) {
+      if (units[index]?.type === "activity") return index;
+    }
+    return -1;
+  }, [assistPending, units]);
+  /**
+   * The anchor message is no longer in the session (most often context compaction removed it): these insertions
+   * would silently disappear, taking the assist request and its process with them. They move to the end of the
+   * stream: an imprecise position beats losing them.
+   */
+  const orphanInserts = useMemo(() => {
+    const inserts = props.inserts ?? [];
+    if (!inserts.length) return EMPTY_INSERTS;
+    const ids = new Set<string>();
+    for (const unit of units) {
+      if (unit.type === "activity") for (const message of unit.messages) ids.add(message.id);
+      else if (unit.type === "single") ids.add(unit.message.id);
+    }
+    const orphan = inserts.filter((item) => !ids.has(item.beforeMessageId));
+    return orphan.length ? orphan : EMPTY_INSERTS;
+  }, [props.inserts, units]);
+  /** The last work process: pending assist requests hang here. */
+  const lastActivityIndex = useMemo(() => {
+    for (let index = units.length - 1; index >= 0; index -= 1) {
+      if (units[index]?.type === "activity") return index;
+    }
+    return -1;
+  }, [units]);
   const taskPlanAnchor = props.taskPlan?.plan_id ? taskPlanActivityIndex(units, props.taskPlan) : -1;
   const hasCompletedInteractionTool = Boolean(props.pluginInteractionStatus?.agentToolCallId && props.messages.some((message) =>
     (message.toolEvents ?? []).some((event) => (event.phase === "end" || event.phase === "error")
@@ -216,10 +286,13 @@ export const AgentThreadMessages = memo(function AgentThreadMessages(props: Agen
     setManualOpenByActivityKey((current) => {
       let changed = false;
       const next = { ...current };
-      for (const unit of units) {
+      for (const [unitIndex, unit] of units.entries()) {
         if (unit.type !== "activity") {
           continue;
         }
+        // This step is still waiting for the other side: do not collapse it with the end of streaming, or the user
+        // sees a single line.
+        if (unitIndex === pendingAssistIndex || unit.awaitsAssist) continue;
         const isAutoOpenRunning = activityRunningByKey[unit.activityKey] === true;
         const wasRunning = previousRunningByActivityKey.current[unit.activityKey] === true;
         if (!isAutoOpenRunning && (wasRunning || current[unit.activityKey] === undefined)) {
@@ -244,10 +317,10 @@ export const AgentThreadMessages = memo(function AgentThreadMessages(props: Agen
       if (live) nextLive.add(activityKey);
     }
     liveActivityKeysRef.current = nextLive;
-  }, [activityRunningByKey, props.isSending, units]);
+  }, [activityRunningByKey, pendingAssistIndex, props.isSending, units]);
 
   return (
-    <>
+    <SubagentTasksContext.Provider value={props.subagentTasks ?? EMPTY_SUBAGENT_TASKS}>
       {units.map((unit, index) => {
         if (unit.type === "retry_wait") {
           return <RetryWaitStatusLine key={unit.status.id} status={unit.status} />;
@@ -255,9 +328,14 @@ export const AgentThreadMessages = memo(function AgentThreadMessages(props: Agen
         if (unit.type === "activity") {
           const isAutoOpenRunning = activityRunningByKey[unit.activityKey] === true;
           const manualOpen = manualOpenByActivityKey[unit.activityKey];
+          // Pending assist request in this process: it starts expanded and collapses only when the user collapses it.
+          // The only criterion is the messages in the session (this round sent an assist ask and no result has
+          // arrived), not the polled request list.
+          const assistOpen = unit.awaitsAssist === true
+            || (index === pendingAssistIndex && props.pendingAssist != null);
           const open = (processInteraction && index === interactionAnchor)
             || unit.messages.some((message) => Boolean(activeQuestionId && readAgentQuestionCard(message.agentUi)?.requestId === activeQuestionId))
-            || (isAutoOpenRunning ? manualOpen ?? true : manualOpen ?? unit.stoppedByUser);
+            || (assistOpen ? (manualOpen ?? true) : (isAutoOpenRunning ? manualOpen ?? true : manualOpen ?? unit.stoppedByUser));
           return (
             <Fragment key={unit.activityKey}>
               <AgentActivityCluster
@@ -275,6 +353,12 @@ export const AgentThreadMessages = memo(function AgentThreadMessages(props: Agen
                 artifactClient={props.artifactClient}
                 onPreviewFile={props.onPreviewFile}
                 onOpenActivityFile={props.onOpenActivityFile}
+                assistRun={(
+                  <>
+                    {insertsBefore(props.inserts, unit.messages.map((message) => message.id))}
+                    {index === lastActivityIndex ? props.pendingAssist : null}
+                  </>
+                )}
               />
               {unit.messages.some((message) => message.id === props.afterMessageId) ? props.afterMessageContent : null}
             </Fragment>
@@ -283,6 +367,7 @@ export const AgentThreadMessages = memo(function AgentThreadMessages(props: Agen
         const messageKey = unit.message.id || `${unit.message.role}-${index}`;
         return (
           <Fragment key={messageKey}>
+            {insertsBefore(props.inserts, [unit.message.id])}
             {unit.message.proactiveDelivery === "cron" ? <ProactiveMessageDivider message={unit.message} /> : null}
             <SingleMessage
               message={unit.message}
@@ -310,17 +395,38 @@ export const AgentThreadMessages = memo(function AgentThreadMessages(props: Agen
       })}
       {processInteraction && interactionAnchor < 0 ? <ProcessInteractionStatusLine status={processInteraction} /> : null}
       {props.taskPlan?.plan_id && taskPlanAnchor < 0 ? <AgentTaskPlanBar plan={props.taskPlan} runActive={taskPlanToolActive} /> : null}
+      {orphanInserts.map((item, index) => <Fragment key={`orphan-${index}`}>{item.node}</Fragment>)}
+      {lastActivityIndex < 0 ? props.pendingAssist : null}
+      {props.tail}
       {shouldShowThinkingPlaceholder(props.messages, props.isSending) && (
         <ThinkingPlaceholder />
       )}
-    </>
+    </SubagentTasksContext.Provider>
   );
 }, areAgentThreadMessagesPropsEqual);
 
+/** A stable empty array: memo compares with ===, so no extra insertions means no repaint from a new array. */
+const EMPTY_INSERTS: readonly { beforeMessageId: string; node: ReactNode; autoOpen?: boolean }[] = [];
+
+/** What to insert before this round: matched by id, ordered as the caller provides. */
+function insertsBefore(
+  inserts: readonly { beforeMessageId: string; node: ReactNode; autoOpen?: boolean }[] | undefined,
+  ids: readonly string[]
+): ReactNode {
+  if (!inserts?.length) return null;
+  const hit = inserts.filter((item) => ids.includes(item.beforeMessageId));
+  if (!hit.length) return null;
+  return <>{hit.map((item, index) => <Fragment key={index}>{item.node}</Fragment>)}</>;
+}
+
 function areAgentThreadMessagesPropsEqual(previous: AgentThreadMessagesProps, next: AgentThreadMessagesProps): boolean {
   return previous.messages === next.messages
+    && previous.subagentTasks === next.subagentTasks
     && previous.afterMessageId === next.afterMessageId
     && previous.afterMessageContent === next.afterMessageContent
+    && previous.inserts === next.inserts
+    && previous.tail === next.tail
+    && previous.pendingAssist === next.pendingAssist
     && previous.forceMessageActionsForMessageId === next.forceMessageActionsForMessageId
     && previous.artifactClient === next.artifactClient
     && previous.onPreviewFile === next.onPreviewFile
@@ -339,9 +445,63 @@ function areAgentThreadMessagesPropsEqual(previous: AgentThreadMessagesProps, ne
     && previous.onAnswerQuestion === next.onAnswerQuestion;
 }
 
-export function buildAgentDisplayUnits(messages: AgentChatMessage[], options: { chatScopeKey: string; retryWaitStatus?: AgentRetryWaitStatus | null }): AgentDisplayUnit[] {
+export function buildAgentDisplayUnits(messages: AgentChatMessage[], options: {
+  chatScopeKey: string;
+  retryWaitStatus?: AgentRetryWaitStatus | null;
+  /** The round currently running: its body is still growing and must not be collapsed into a process narration. */
+  activeTurnId?: string | null;
+}): AgentDisplayUnit[] {
   const units: AgentDisplayUnit[] = [];
   const lastUserIndex = findLastMessageIndex(messages, "user");
+  /**
+   * Which rounds requested member assist.
+   *
+   * The criterion is `assist_request_id` stamped on the tool event by the runtime: `memmy-project assist ask`
+   * prints a marker on success, the runtime recognizes it, strips it from the output and writes it onto this call's
+   * event. So this is a fact in the data, not a guess from command text — `grep assist ask` and `assist ask --help`
+   * carry no marker, so a discussion round is never mistaken for an assist round.
+   *
+   * Rounds are cut by the runtime's `turnId`; older records without one fall back to user messages (an assist
+   * result is itself a user message, so the effect is the same). Requests sent by running the CLI manually in a
+   * terminal never went through EXEC and carry no marker, so such old sessions fall back to {@link
+   * isAssistTurnNarration}: once the result arrives it counts, and while waiting nothing is guessed.
+   */
+  const turnKeyOf: string[] = [];
+  let currentTurnKey = "start";
+  for (const [index, message] of messages.entries()) {
+    if (message.turnId) currentTurnKey = `turn:${message.turnId}`;
+    else if (message.role === "user") currentTurnKey = `user:${index}`;
+    turnKeyOf[index] = currentTurnKey;
+  }
+  const assistTurnKeys = new Set<string>();
+  const resultTurnKeys = new Set<string>();
+  const seenTurnKeys = new Set<string>();
+  messages.forEach((message, index) => {
+    const turnKey = turnKeyOf[index] ?? "";
+    if (messageIssuedAssistRequest(message)) assistTurnKeys.add(turnKey);
+    if (seenTurnKeys.has(turnKey)) return;
+    seenTurnKeys.add(turnKey);
+    // The round after the result came back: its first sentence is the assist result, and the model wrote the final
+    // answer.
+    if (message.role === "user" && isAssistResultMessage(message)) resultTurnKeys.add(turnKey);
+  });
+  /** The rounds that requested assist and have no result yet: their process stays expanded while waiting. */
+  const awaitingAssistTurnKeys = new Set<string>();
+  for (const turnKey of assistTurnKeys) {
+    const start = turnKeyOf.indexOf(turnKey);
+    const answered = messages.some((message, index) => index > start && isAssistResultMessage(message));
+    if (!answered) awaitingAssistTurnKeys.add(turnKey);
+  }
+  const indexOfMessage = new Map<string, number>();
+  messages.forEach((message, index) => {
+    if (message.id && !indexOfMessage.has(message.id)) indexOfMessage.set(message.id, index);
+  });
+  // Match rounds by id: the narration folded into the process is a rewritten copy, so object identity changes while
+  // the id does not.
+  const awaitsAssist = (activity: readonly AgentChatMessage[]): boolean => activity.some((message) => {
+    const index = indexOfMessage.get(message.id);
+    return index != null && awaitingAssistTurnKeys.has(turnKeyOf[index] ?? "");
+  });
   // A turn's activity (reasoning excerpts + tool-call batches) is ONE single
   // collapsible unit, matching Cursor's "Worked for Xm Ys" / "Thought for Xs"
   // wrapper. Inside that single unit we preserve the exact chronological
@@ -362,6 +522,7 @@ export function buildAgentDisplayUnits(messages: AgentChatMessage[], options: { 
       previous.isRunning = previous.messages.some(isActivityMessageRunningForDisplay);
       previous.isCurrentTurnActivity = previous.isCurrentTurnActivity || isCurrentTurnActivity;
       previous.stoppedByUser = previous.messages.some((item) => item.stoppedByUser);
+      previous.awaitsAssist = awaitsAssist(previous.messages);
       return;
     }
     const segmentId = activity.find((item) => item.activitySegmentId)?.activitySegmentId ?? null;
@@ -379,7 +540,8 @@ export function buildAgentDisplayUnits(messages: AgentChatMessage[], options: { 
       segmentId,
       isRunning: activity.some(isActivityMessageRunningForDisplay),
       isCurrentTurnActivity,
-      stoppedByUser: activity.some((item) => item.stoppedByUser)
+      stoppedByUser: activity.some((item) => item.stoppedByUser),
+      awaitsAssist: awaitsAssist(activity)
     });
   };
   let index = 0;
@@ -399,6 +561,23 @@ export function buildAgentDisplayUnits(messages: AgentChatMessage[], options: { 
       continue;
     }
 
+    /*
+     * The body of the round that reported the assist: it only says "I went to ask someone", while the real answer
+     * waits for the result. Two criteria, both facts:
+     * 1) this round sent `assist ask` (the `assist_request_id` the runtime stamps on the tool event) — true from the
+     * moment the request is sent;
+     * 2) an assist result follows immediately — this covers requests that never went through EXEC (external agents,
+     * old sessions).
+     * When neither matches, the main column renders exactly as before; the runtime's resuming semantics (marking a
+     * mid-turn draft as narration) are unaffected.
+     */
+    if (message && isAssistantBodyMessage(message)
+      && (assistTurnKeys.has(turnKeyOf[index] ?? "") || isAssistTurnNarration(messages, index))) {
+      appendActivityUnit([narrationActivityMessage(message)], index);
+      index += 1;
+      continue;
+    }
+
     if (message) {
       if (shouldSplitAssistantReasoningForDisplay(message)) {
         appendActivityUnit([assistantReasoningActivityMessage(message)], index);
@@ -411,6 +590,59 @@ export function buildAgentDisplayUnits(messages: AgentChatMessage[], options: { 
   }
   insertRetryWaitUnit(units, messages, options.retryWaitStatus ?? null);
   return units;
+}
+
+/**
+ * An assistant message with body text (a real answer, or a narration in this round): excluding process entries,
+ * local follow-up cards and the model error entry (the error is a card, not an answer; content already output before
+ * it still counts as an answer and must not be folded into the process).
+ */
+function isAssistantBodyMessage(message: AgentChatMessage): boolean {
+  return message.role === "assistant"
+    && message.kind !== "trace"
+    && !readAgentQuestionCard(message.agentUi)
+    && !message.modelError
+    // Scheduled task pushes are independent results, not narration inside a round.
+    && !message.proactiveDelivery
+    && message.content.trim().length > 0;
+}
+
+/**
+ * Whether this body text is what the assist-request round said.
+ *
+ * There is only one criterion: an assist result message follows immediately. That is a fact in the session, no
+ * guessing needed.
+ * The limitation this brings (known, not fixed here): while waiting for the reply the result has not arrived, so
+ * the narration stays in the main column; to fold it into the process as well, the requesting side has to record
+ * that fact in the data (for example by marking the round in the runtime), rather than matching the command text
+ * of tool calls — the latter would read `grep assist ask` or `assist ask --help` as "asked someone", folding the
+ * whole round body into the process.
+ */
+function isAssistTurnNarration(
+  messages: readonly AgentChatMessage[],
+  index: number
+): boolean {
+  const next = messages[index + 1];
+  return Boolean(next && isAssistResultMessage(next));
+}
+
+/**
+ * A tool call in this message sent a member assist request: after recognizing the `memmy-project assist ask`
+ * marker the runtime writes `assist_request_id` onto that call's event. Only this field is checked, never the
+ * command text — `grep assist ask` or `assist ask --help` never carry it.
+ */
+function messageIssuedAssistRequest(message: AgentChatMessage): boolean {
+  const events = message.toolEvents;
+  if (!Array.isArray(events)) return false;
+  return events.some((event) => typeof (event as { assist_request_id?: unknown }).assist_request_id === "string");
+}
+
+/**
+ * Turn a body into narration inside the work process: the body stays and thinking starts a new paragraph. The
+ * assist-round narration is flagged as well, so it renders gray.
+ */
+function narrationActivityMessage(message: AgentChatMessage): AgentChatMessage {
+  return { ...message, kind: "narration", assistNarration: true };
 }
 
 function insertRetryWaitUnit(units: AgentDisplayUnit[], messages: AgentChatMessage[], status: AgentRetryWaitStatus | null): void {
@@ -642,10 +874,18 @@ const SingleMessage = memo(function SingleMessage(props: SingleMessageProps) {
 
   if (message.role === "user") {
     if (readAgentQuestionResponse(message.content)) return null;
-    const hasContent = message.content.trim().length > 0;
-    // 新手引导第二步发出去的那句话后面跟着一段给 Agent 的执行提示：发送时必须带着，显示时去掉。
-    // 去掉之后再判断一次有没有内容：只剩提示的那条消息不画气泡。
-    const visibleContent = withoutDemoGuideHint(message.content);
+    // The two member assist messages: the result stays out of the main column (it is already in the process), and the
+    // request becomes an ordinary bubble.
+    const assistEnvelope = parseAssistEnvelope(message.content);
+    if (assistEnvelope?.kind === "result") return null;
+    const assistRequestText = assistEnvelope?.kind === "request" ? assistRequestBubbleText(assistEnvelope, t) : null;
+    const hasContent = (assistRequestText ?? message.content).trim().length > 0;
+    // The second guide step sends a line followed by an execution prompt for the agent: it must be sent with it and
+    // stripped when displayed.
+    // After stripping, check for content again: a message that is only the prompt draws no bubble.
+    // Assist request: the chip above the input box already says whose request it is, so the bubble keeps only
+    // background and what to do.
+    const visibleContent = assistRequestText ?? withoutDemoGuideHint(message.content);
     const hasVisibleContent = visibleContent.trim().length > 0;
     const timestamp = messageTimestamp(message.createdAt);
     const copyAction = <MessageBubbleCopyButton text={visibleContent} align="right" timestamp={timestamp} />;
@@ -661,7 +901,7 @@ const SingleMessage = memo(function SingleMessage(props: SingleMessageProps) {
                 className="agent-chat-bubble agent-chat-bubble--user max-w-full min-w-0 overflow-hidden whitespace-pre-wrap break-words [overflow-wrap:anywhere]"
                 data-agent-search-root=""
               >
-                {visibleContent}
+                <CommandTokenText text={visibleContent} />
               </div>
               {props.recallEvidenceTurnId && props.memoryRuntimeClient ? (
                 <TurnRecallEvidence
@@ -1089,6 +1329,8 @@ function AgentModelErrorNotice(props: {
   const { title, detail } = formatAgentModelError(props.content, t, {
     modelError: props.modelError
   });
+
+  if (isAgentCreditsError(props.content, props.modelError)) return <AgentCreditsLimitNotice />;
 
   return (
     <div className="agent-model-error-notice" role="alert">
@@ -2420,6 +2662,11 @@ function AgentActivityCluster(props: {
   artifactClient?: AgentArtifactClient | null;
   onPreviewFile?: InAppFilePreviewHandler;
   onOpenActivityFile?: (file: ActivityPreviewFile) => void;
+  /**
+   * Who was asked for help inside this process: the request card and the other side's execution process, at the end
+   * of the process body.
+   */
+  assistRun?: ReactNode;
 }) {
   const { t } = useTranslation();
   const segments = useMemo(() => {
@@ -2467,6 +2714,7 @@ function AgentActivityCluster(props: {
                 onOpenActivityFile={props.onOpenActivityFile}
               />
             ))}
+            {props.assistRun}
             {props.pluginInteractionStatus ? <ProcessInteractionStatusLine status={props.pluginInteractionStatus} /> : null}
           </div>
         )}
@@ -2509,7 +2757,7 @@ function ActivitySegmentBlock(props: {
     return <ThoughtSegmentBlock text={segment.text} isLive={props.isLive === true} isOnlySegment={props.isOnlySegment === true} t={props.t} />;
   }
   if (segment.type === "narration") {
-    return <NarrationSegmentBlock text={segment.text} isLive={props.isLive === true} artifactClient={props.artifactClient} onPreviewFile={props.onPreviewFile} />;
+    return <NarrationSegmentBlock text={segment.text} muted={segment.muted === true} isLive={props.isLive === true} artifactClient={props.artifactClient} onPreviewFile={props.onPreviewFile} />;
   }
   return <ToolGroupSegmentBlock segment={segment} t={props.t} isLive={props.isLive === true} onOpenActivityFile={props.onOpenActivityFile} />;
 }
@@ -2585,12 +2833,12 @@ function isLongNarration(text: string): boolean {
  * fold row is nothing but the draft's own first line: no badges, no meta
  * commentary — the content speaks for itself.
  */
-function NarrationSegmentBlock(props: { text: string; isLive: boolean; artifactClient?: AgentArtifactClient | null; onPreviewFile?: InAppFilePreviewHandler }) {
+function NarrationSegmentBlock(props: { text: string; muted?: boolean; isLive: boolean; artifactClient?: AgentArtifactClient | null; onPreviewFile?: InAppFilePreviewHandler }) {
   const { open: followOpen, onToggle } = useFollowAlongOpen(props.isLive);
   const long = isLongNarration(props.text);
   const open = !long || followOpen;
   return (
-    <div className="agent-activity-segment agent-activity-segment--narration">
+    <div className={`agent-activity-segment agent-activity-segment--narration${props.muted ? " agent-activity-segment--narration-muted" : ""}`}>
       {long && !props.isLive && !open ? (
         // Collapsed: the draft's own first line is the whole affordance. Once
         // expanded there is NO residual header row — the prose stands alone
@@ -2843,6 +3091,13 @@ function TraceLine(props: { item: ActivityToolStepItem; t: Translate; onOpenActi
     <PluginToolActivity toolCallId={toolCallId} /></>;
 }
 function BaselineTraceLine(props: { item: ActivityToolStepItem; t: Translate; onOpenActivityFile?: (file: ActivityPreviewFile) => void }) {
+  const tasks = useContext(SubagentTasksContext);
+  const subagent = isSubagentToolEvent(props.item.event);
+  const taskId = subagentTaskIdForToolEvent(props.item.event);
+  const task = taskId ? tasks.find(candidate => candidate.taskId === taskId) : undefined;
+  const active = task?.state === "running";
+  const status = task ? props.t(`home.subagents.${active ? "working" : task.state}`) : undefined;
+  const detail = task?.label ?? props.item.detail;
   const pluginLabel = usePluginCapabilityLabel(props.item.event);
   const question = toolEventName(props.item.event) === "ask_question";
   const actionLabel = question ? props.t("home.question.asked") : pluginLabel;
@@ -2853,24 +3108,25 @@ function BaselineTraceLine(props: { item: ActivityToolStepItem; t: Translate; on
     : null;
   const summary = (
     <>
-      <Icon size={13} aria-hidden="true" className="agent-activity-timeline-item__icon" />
+      {subagent ? <AgentSubagentIcon active={active} /> : <Icon size={13} aria-hidden="true" className="agent-activity-timeline-item__icon" />}
       <div className="agent-activity-timeline-item__body">
         <p className="agent-activity-timeline-item__line">
           {actionLabel ? <span className="agent-activity-timeline-item__verb">{actionLabel}{isPluginToolFailure(props.item.event) ? ` · ${props.t("plugin.ui.task.failed")}` : ""}</span>
             : props.item.verb ? <span className="agent-activity-timeline-item__verb">{isPluginToolFailure(props.item.event) ? props.t("plugin.ui.task.failed") : props.item.verb}</span> : null}
-          {!actionLabel && props.item.detail ? (
+          {!actionLabel && detail ? (
             <ActivityFileControl file={file} className="agent-activity-timeline-item__detail" onOpen={props.onOpenActivityFile}>
-              {props.item.detail}
+              {detail}
             </ActivityFileControl>
           ) : null}
+          {status && !active ? <span className="agent-activity-timeline-item__detail">{status}</span> : null}
         </p>
       </div>
     </>
   );
-  const className = `agent-activity-timeline-item agent-activity-timeline-item--tool agent-activity-timeline-item--${category}`;
+  const className = `agent-activity-timeline-item agent-activity-timeline-item--tool agent-activity-timeline-item--${category}${active ? " agent-subagent-row--busy" : ""}`;
   if (props.item.details.length > 0) {
     return (
-      <details className={`${className} agent-activity-tool-details`}>
+      <details className={`${className} agent-activity-tool-details`} aria-busy={active || undefined} title={status}>
         <summary className="agent-activity-tool-details__summary">
           {summary}
           <ChevronRight size={12} aria-hidden="true" className="agent-activity-tool-details__chevron" />
@@ -2880,7 +3136,7 @@ function BaselineTraceLine(props: { item: ActivityToolStepItem; t: Translate; on
     );
   }
   return (
-    <div className={className}>
+    <div className={className} aria-busy={active || undefined} title={status}>
       {summary}
     </div>
   );
@@ -2976,6 +3232,11 @@ interface ActivityNarrationSegment {
   type: "narration";
   key: string;
   text: string;
+  /**
+   * The narration of the assist round: rendered in the gray of process text, the same level as thinking and tool
+   * rows.
+   */
+  muted?: boolean;
 }
 
 interface ActivityToolGroupSegment {
@@ -3074,6 +3335,9 @@ function buildActivitySegments(messages: AgentChatMessage[], t: Translate): Acti
   const hasQuestion = messages.some((message) => Boolean(readAgentQuestionCard(message.agentUi)));
   messages.forEach((message, messageIndex) => {
     const messageKey = message.id || `message-${messageIndex}`;
+    // The result body is not shown: the user wants the answer the model wrote from it, and this message exists only
+    // as one link in the process.
+    if (isAssistResultMessage(message)) return;
     if (message.reasoning) {
       segments.push({ type: "thought", key: `${messageKey}:thought`, text: message.reasoning });
     }
@@ -3083,7 +3347,12 @@ function buildActivitySegments(messages: AgentChatMessage[], t: Translate): Acti
     }
     if (message.kind === "narration") {
       if (message.content.trim()) {
-        segments.push({ type: "narration", key: `${messageKey}:narration`, text: message.content });
+        segments.push({
+          type: "narration",
+          key: `${messageKey}:narration`,
+          text: message.content,
+          ...(message.assistNarration ? { muted: true } : {})
+        });
       }
       return;
     }
@@ -3095,11 +3364,21 @@ function buildActivitySegments(messages: AgentChatMessage[], t: Translate): Acti
       key: `${messageKey}:file-edit:${edit.call_id}:${edit.path}:${index}`
     }));
     const items = [...toolItems, ...fileEditItems];
-    if (items.length) {
-      appendToolGroupSegment(segments, `${messageKey}:toolgroup`, items, t);
+    // Delegations stay individually visible between ordinary tool groups.
+    for (let start = 0; start < items.length;) {
+      let end = start + 1;
+      if (!isSubagentActivityItem(items[start]!)) {
+        while (end < items.length && !isSubagentActivityItem(items[end]!)) end += 1;
+      }
+      appendToolGroupSegment(segments, `${messageKey}:toolgroup:${start}`, items.slice(start, end), t);
+      start = end;
     }
   });
   return segments;
+}
+
+function isSubagentActivityItem(item: ActivityRenderItem): boolean {
+  return item.type === "toolStep" && isSubagentToolEvent(item.event);
 }
 
 function appendToolGroupSegment(
@@ -3109,14 +3388,17 @@ function appendToolGroupSegment(
   t: Translate
 ): void {
   const previous = segments.at(-1);
-  const mergedItems = previous?.type === "toolGroup" ? [...previous.items, ...items] : items;
+  const group = previous?.type === "toolGroup"
+    && !isSubagentActivityItem(items[0]!)
+    && !isSubagentActivityItem(previous.items[0]!) ? previous : undefined;
+  const mergedItems = group ? [...group.items, ...items] : items;
   const summary = toolGroupLabel(mergedItems, t);
-  if (previous?.type === "toolGroup") {
-    previous.key = `${previous.key}+${key}`;
-    previous.label = summary.text;
-    previous.added = summary.added;
-    previous.deleted = summary.deleted;
-    previous.items = mergedItems;
+  if (group) {
+    group.key = `${group.key}+${key}`;
+    group.label = summary.text;
+    group.added = summary.added;
+    group.deleted = summary.deleted;
+    group.items = mergedItems;
     return;
   }
   segments.push({
@@ -3444,6 +3726,9 @@ function traceLinesForActivity(message: AgentChatMessage): string[] {
 
 function isAgentActivityMessage(message: AgentChatMessage): boolean {
   if (readAgentQuestionCard(message.agentUi)) return true;
+  // The member's assist result: data delivered back by the other side, not something the user said. It goes into the
+  // work process, leaving only the final answer in the main column.
+  if (isAssistResultMessage(message)) return true;
   // The whole loop process — thoughts, tools, and mid-turn drafts (narration)
   // — belongs to ONE per-run "Worked for" cluster, exactly like Cursor: while
   // the turn runs it reads chronologically in place, and when the turn ends
@@ -3453,6 +3738,12 @@ function isAgentActivityMessage(message: AgentChatMessage): boolean {
     return true;
   }
   return message.role === "assistant" && !message.content.trim() && Boolean(message.reasoning || message.reasoningStreaming || message.isStreaming);
+}
+
+/** Whether this message is a member assist result delivered back (`<memmy_assist_result>`). */
+function isAssistResultMessage(message: AgentChatMessage): boolean {
+  if (message.role !== "user" || typeof message.content !== "string") return false;
+  return parseAssistEnvelope(message.content)?.kind === "result";
 }
 
 function shouldSplitAssistantReasoningForDisplay(message: AgentChatMessage): boolean {

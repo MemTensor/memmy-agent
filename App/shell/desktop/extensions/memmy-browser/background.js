@@ -8,7 +8,7 @@ const BRIDGE_PORTS = [47321, 47322, 47323];
 // Memmy updates replace these files in place, but Chrome keeps running the worker script it
 // registered at install, even across browser restarts, until the extension reloads.
 // Must equal "version" in manifest.json.
-const EXTENSION_VERSION = "1.0.12";
+const EXTENSION_VERSION = "1.2.8";
 // Chrome stops an idle MV3 worker about 30 seconds after Memmy goes away, which ends
 // the setTimeout retries. The alarm wakes the worker so it reconnects once Memmy is back.
 const RECONNECT_ALARM = "memmy-reconnect";
@@ -34,7 +34,7 @@ const USER_CANCEL_COOLDOWN_MS = 10_000;
 const USER_CANCELLED_REASON = "你关闭了浏览器顶部的“Memmy 已开始调试此浏览器”提示，Memmy 已停止操作这个网页。需要继续时，在 Memmy 里重新发起请求，或点击浏览器工具栏中的 Memmy 图标选择“重新连接”。";
 const COMMANDS_WITHOUT_DEBUGGER = new Set(["allowOrigin", "tabState", "open", "activate", "playwrightEnd"]);
 // Reported in the handshake so Memmy can tell an outdated installed copy from a slow one.
-const EXTENSION_CAPABILITIES = ["openTab", "playwright", "browserHistory"];
+const EXTENSION_CAPABILITIES = ["openTab", "playwright", "browserHistory", "browserHistoryCheckpoint"];
 const OPEN_TAB_READY_MS = 10_000;
 // Chrome's openerTabId names the tab that was active, not a background tab whose
 // link opened the new tab. A Page.windowOpen is paired with a tab created within
@@ -88,6 +88,7 @@ let reloadCheckTask = null;
 let sessionLive = false;
 const runningCommands = new Set();
 const cancelledCommands = new Set();
+const pendingTabCloses = new Map();
 const protectedCredentialTabs = new Set();
 const protectedCredentialOrigins = new Map();
 const authWindows = new Map();
@@ -342,7 +343,7 @@ function connectPort(port) {
       ws.send(JSON.stringify({ type: "hello", browser: browserName(), extensionVersion: EXTENSION_VERSION, capabilities: EXTENSION_CAPABILITIES }));
     });
     ws.addEventListener("message", event => {
-      if (socket !== ws) return;
+      if (socket !== ws || ws.readyState !== WebSocket.OPEN) return;
       let message;
       try { message = JSON.parse(event.data); } catch { return; }
       if (socketHealth?.socket === ws) {
@@ -376,12 +377,16 @@ function connectPort(port) {
           error => send({ type: "response", id: message.id, ok: false, error: String(error?.message || error) }));
       } else if (message.type === "cancel" && typeof message.id === "string" && runningCommands.has(message.id)) {
         cancelledCommands.add(message.id);
+        pendingTabCloses.get(message.id)?.cancel("CDP operation cancelled");
       }
     });
     ws.addEventListener("error", () => { recordConnectionEvent("failed", port, "socket_error"); fail(new Error("Cannot connect to Memmy")); });
     ws.addEventListener("close", event => {
       clearInterval(socketKeepalive);
       clearInterval(historyFocusRefresh);
+      for (const close of pendingTabCloses.values()) {
+        if (close.connection === ws) close.cancel("External browser disconnected");
+      }
       if (socket === ws) {
         // Optional History cleanup must not prevent execution from reconnecting.
         try { browserHistory?.disconnected(); } catch { browserHistory = null; }
@@ -881,7 +886,9 @@ chrome.alarms?.onAlarm?.addListener(alarm => {
 });
 
 chrome.runtime.onMessage.addListener((message, sender, respond) => {
-  if (message?.action === "status") {
+  // Popup and auth requests use action. Leave typed History messages to their own listener.
+  if (typeof message?.action !== "string") return;
+  if (message.action === "status") {
     checkReconnectAlarmAfterActivity();
     respond({ ok: true, connected: socket?.readyState === WebSocket.OPEN,
       controllableTabCount: [...tabStatuses.values()].filter(tab => tab.status === "ready").length,
@@ -889,14 +896,14 @@ chrome.runtime.onMessage.addListener((message, sender, respond) => {
       tabStatuses: [...tabStatuses.values()] });
     return;
   }
-  if (message?.action === "refresh" && sender.id === chrome.runtime.id) {
+  if (message.action === "refresh" && sender.id === chrome.runtime.id) {
     pausedTabs.clear();
     void ensureReconnectAlarm(true);
     void connect().then(() => discoverOpenTabs()).then(() => respond({ ok: true }),
       () => respond({ ok: false, error: "无法重新连接，请确认 Memmy 已打开。" }));
     return true;
   }
-  if (typeof message?.action === 'string' && message.action.startsWith('auth:')) {
+  if (message.action.startsWith('auth:')) {
     if (sender.id !== chrome.runtime.id || typeof message.authId !== 'string') {
       respond({ ok: false }); return;
     }
@@ -1176,7 +1183,12 @@ async function requestAuth(tabId, raw, commandId) {
 chrome.debugger.onDetach.addListener((source, reason) => {
   if (!Number.isSafeInteger(source.tabId)) return;
   if (claims.has(source.tabId)) markDebuggerDetached(claims.get(source.tabId));
-  if (reason === "canceled_by_user") void pauseByUser(source.tabId).catch(() => undefined);
+  if (reason === "canceled_by_user") {
+    for (const close of pendingTabCloses.values()) {
+      if (close.tabId === source.tabId) close.cancel(USER_CANCELLED_REASON);
+    }
+    void pauseByUser(source.tabId).catch(() => undefined);
+  }
 });
 chrome.tabs.onCreated?.addListener?.(tab => {
   if (!Number.isSafeInteger(tab.id)) return;
@@ -1184,6 +1196,9 @@ chrome.tabs.onCreated?.addListener?.(tab => {
   matchOpenedTabs();
 });
 chrome.tabs.onRemoved.addListener(tabId => {
+  for (const close of pendingTabCloses.values()) {
+    if (close.connection === socket && close.tabId === tabId) close.removed();
+  }
   historyInputEvidence.delete(tabId);
   invalidateHistoryFocus();
   void refreshHistoryFocus();
@@ -1485,6 +1500,7 @@ async function probeCdpTarget(tabId, args, commandId) {
   return approved;
 }
 
+// Accept raw reads and normalized upstream output; safety options must match exactly.
 function normalizeCdpRead(method, params) {
   if (!params || typeof params !== 'object' || Array.isArray(params)
     || JSON.stringify(params).length > 24000) throw new Error('Invalid CDP parameters');
@@ -1494,22 +1510,25 @@ function normalizeCdpRead(method, params) {
     return {};
   }
   if (method === 'DOM.getDocument') {
-    if (keys.some(key => key !== 'depth') || (params.depth !== undefined
+    if (keys.some(key => key !== 'depth' && (key !== 'pierce' || params[key] !== false))
+      || (params.depth !== undefined
       && (!Number.isInteger(params.depth) || params.depth < 0 || params.depth > 3))) {
       throw new Error('CDP DOM depth is unavailable');
     }
     return { depth: params.depth ?? 1, pierce: false };
   }
   if (method === 'Page.captureScreenshot') {
-    if (keys.some(key => key !== 'format') || (params.format !== undefined
+    if (keys.some(key => key !== 'format' && (key !== 'captureBeyondViewport' || params[key] !== false))
+      || (params.format !== undefined
       && params.format !== 'png' && params.format !== 'jpeg')) throw new Error('CDP screenshot parameters are unavailable');
     return { format: params.format ?? 'png', captureBeyondViewport: false };
   }
   if (method === 'Runtime.evaluate') {
-    if (keys.some(key => key !== 'expression') || typeof params.expression !== 'string'
+    const safetyParams = { throwOnSideEffect: true, returnByValue: true, awaitPromise: false, userGesture: false };
+    if (keys.some(key => key !== 'expression'
+      && (!Object.hasOwn(safetyParams, key) || params[key] !== safetyParams[key])) || typeof params.expression !== 'string'
       || !params.expression || params.expression.length > 20000) throw new Error('CDP expression is unavailable');
-    return { expression: params.expression, throwOnSideEffect: true,
-      returnByValue: true, awaitPromise: false, userGesture: false };
+    return { expression: params.expression, ...safetyParams };
   }
   throw new Error('CDP method is unavailable');
 }
@@ -1660,20 +1679,73 @@ function cdpTargetUrls(method, params) {
   return [];
 }
 
-async function cdpRead(tabId, name, args, commandId) {
+// Page.close may acknowledge before or after onRemoved. Neither signal alone
+// proves completion, and normal removal also tears down the debugger and claim.
+async function closeCdpTab(tabId, commandId, connection, params, timeoutMs, prepare, releaseWrite) {
+  let timer;
+  let closeCommand;
+  let commandAcknowledged = false;
+  let tabRemoved = false;
+  let finished = false;
+  try {
+    return await new Promise((resolve, reject) => {
+      const confirm = () => {
+        if (commandAcknowledged && tabRemoved) {
+          resolve({ status: 'closed', tabId, commandAcknowledged, tabRemoved });
+        }
+      };
+      const pending = {
+        tabId, connection,
+        removed() { tabRemoved = true; confirm(); },
+        cancel(reason) { reject(new Error(reason)); },
+      };
+      timer = setTimeout(() => {
+        if (pendingTabCloses.get(commandId) !== pending) {
+          reject(new Error('Page.close timed out before dispatch'));
+          return;
+        }
+        resolve({ status: 'unconfirmed', tabId, commandAcknowledged, tabRemoved, reason: 'timeout' });
+      }, timeoutMs);
+      prepare().then(async () => {
+        if (finished) return;
+        if (cancelledCommands.has(commandId)) throw new Error('CDP operation cancelled');
+        if (socket !== connection || connection?.readyState !== WebSocket.OPEN) {
+          throw new Error('Page.close not sent: external browser disconnected');
+        }
+        pendingTabCloses.set(commandId, pending);
+        closeCommand = command(tabId, 'Page.close', params);
+        await closeCommand;
+        commandAcknowledged = true;
+        confirm();
+      }).catch(reject);
+    });
+  } finally {
+    finished = true;
+    clearTimeout(timer);
+    pendingTabCloses.delete(commandId);
+    // Timeout and cancellation end the wait, but a dispatched debugger command
+    // still owns the tab's write guard until it settles. Never delay the reply.
+    if (closeCommand) void closeCommand.then(releaseWrite, releaseWrite);
+    else releaseWrite();
+  }
+}
+
+async function cdpRead(tabId, name, args, commandId, connection) {
   const approvedOrigin = pageOrigin(String(args.approvedOrigin || ''));
   const check = async () => {
-    if (!claims.has(tabId) || cancelledCommands.has(commandId)) throw new Error('CDP operation cancelled');
-    if (claims.get(tabId).credentialProtected || claims.get(tabId).protectedActivity || claims.get(tabId).playwrightLease) {
+    const current = claims.get(tabId);
+    if (!current || cancelledCommands.has(commandId)) throw new Error('CDP operation cancelled');
+    if (current.credentialProtected || current.protectedActivity || current.playwrightLease) {
       throw new Error('Raw CDP is unavailable during browser credential protection or autofill');
     }
     const tab = await chrome.tabs.get(tabId);
+    if (claims.get(tabId) !== current || cancelledCommands.has(commandId)) throw new Error('CDP operation cancelled');
     const liveOrigin = pageOrigin(tab.url || '');
-    resetCdpOrigin(claims.get(tabId), liveOrigin);
-    if (liveOrigin !== approvedOrigin || !claims.get(tabId).allowedOrigins.has(liveOrigin)) {
+    resetCdpOrigin(current, liveOrigin);
+    if (liveOrigin !== approvedOrigin || !current.allowedOrigins.has(liveOrigin)) {
       throw new Error('CDP site changed');
     }
-    return claims.get(tabId);
+    return current;
   };
   const claim = await check();
   const approvedEpoch = claim.cdpEpoch;
@@ -1698,19 +1770,27 @@ async function cdpRead(tabId, name, args, commandId) {
       if (claim.protectedActivity) throw new Error('Raw CDP is unavailable during browser autofill or upload');
       claim.cdpWriteDepth = (claim.cdpWriteDepth || 0) + 1;
     } else claim.cdpReadDepth = (claim.cdpReadDepth || 0) + 1;
+    const prepare = async () => {
+      const child = await resolveCdpTarget(tabId, claim, target);
+      if (child) assertCdpChildApproval(claim, child, args.approvedTarget);
+      if (await check() !== claim || claim.cdpEpoch !== approvedEpoch) throw new Error('CDP claim changed');
+      if (child && (claim.cdpSessions.get(child.sessionId) !== child.info
+        || child.info.revision !== child.revision || pageOrigin(child.info.url) !== child.origin)) {
+        throw new Error('CDP child target changed');
+      }
+      if (name === 'cdpWrite') {
+        await assertUserIsNotUsingTab(tabId);
+        checkCdpObjects(claim, child?.sessionId, params);
+      }
+      return child;
+    };
+    if (name === 'cdpWrite' && method === 'Page.close' && !target) {
+      return closeCdpTab(tabId, commandId, connection, params, timeoutMs ?? 3000, prepare,
+        () => { claim.cdpWriteDepth--; });
+    }
     const ongoing = (async () => {
-    const child = await resolveCdpTarget(tabId, claim, target);
-    if (child) assertCdpChildApproval(claim, child, args.approvedTarget);
+    const child = await prepare();
     const sessionId = child?.sessionId;
-    if (await check() !== claim || claim.cdpEpoch !== approvedEpoch) throw new Error('CDP claim changed');
-    if (child && (claim.cdpSessions.get(sessionId) !== child.info
-      || child.info.revision !== child.revision || pageOrigin(child.info.url) !== child.origin)) {
-      throw new Error('CDP child target changed');
-    }
-    if (name === 'cdpWrite') {
-      await assertUserIsNotUsingTab(tabId);
-      checkCdpObjects(claim, sessionId, params);
-    }
     const objectScope = claim.inputObservers?.get(sessionId || '')?.objects;
     const result = await command(tabId, method, params, sessionId);
     if (child) {
@@ -1918,29 +1998,82 @@ async function snapshot(tabId) {
   }).filter(node => node.ref || node.name || node.value).slice(0, 3000);
 }
 
-async function targetObject(tabId, ref) {
-  const target = String(ref || "");
-  if (target.length > 500) throw new Error("Element target is too long");
-  const match = /^ax-(\d+)$/.exec(target);
-  let object;
-  if (match) {
-    ({ object } = await command(tabId, "DOM.resolveNode", { backendNodeId: Number(match[1]) }));
-  } else {
-    const expression = `(() => { const matches = document.querySelectorAll(${JSON.stringify(target)}); return matches.length === 1 ? matches[0] : null; })()`;
-    ({ result: object } = await command(tabId, "Runtime.evaluate", { expression }));
+function actionResult(response, message) {
+  if (response.exceptionDetails) {
+    const detail = response.exceptionDetails.exception?.description || response.exceptionDetails.text;
+    throw new Error(message + (detail ? ": " + String(detail).split("\n")[0] : ""));
   }
-  if (!object?.objectId) throw new Error("Element is no longer available; take a new snapshot");
+  return response.result;
+}
+
+async function releaseObject(tabId, objectId) {
+  if (objectId) await command(tabId, "Runtime.releaseObject", { objectId }).catch(() => undefined);
+}
+
+async function targetObject(tabId, ref) {
+  const target = String(ref ?? "").trim();
+  if (!target || target.length > 500) throw new Error("Invalid browser element target");
+  const match = /^(?:ax-(\d+)|\[ax-(\d+)\])$/.exec(target);
+  const backendNodeId = match ? Number(match[1] ?? match[2]) : undefined;
+  if (match && (!Number.isSafeInteger(backendNodeId) || backendNodeId <= 0)) throw new Error("Invalid browser element reference");
+  const nth = /^(.*?)\s*>>\s*nth=(\d+)$/.exec(target);
+  const locator = nth ? nth[1].trim() : target;
+  const index = nth ? Number(nth[2]) : null;
+  if (index !== null && (!Number.isSafeInteger(index) || index > 3000)) throw new Error("Invalid browser element index");
+  const text = locator.startsWith("text=") ? locator.slice(5) : null;
+  const hasText = /^(.*):has-text\(("(?:[^"\\]|\\.)*"|'(?:[^'\\]|\\.)*')\)$/.exec(locator);
+  let filterText = text;
+  if (hasText) {
+    try { filterText = hasText[2].startsWith('"') ? JSON.parse(hasText[2]) : hasText[2].slice(1, -1).replace(/\\'/g, "'"); }
+    catch { throw new Error("Invalid browser text locator"); }
+  }
+  const selector = text !== null ? "*" : hasText ? hasText[1] : locator;
+  const expression = `(() => {
+    const normalize = value => String(value ?? '').replace(/\\s+/g, ' ').trim();
+    const text = ${JSON.stringify(filterText)};
+    let found = [...document.querySelectorAll(${JSON.stringify(selector)})];
+    if (text !== null) {
+      const wanted = normalize(text); if (!wanted) throw Error('Text locator is empty');
+      found = found.filter(el => normalize(el.textContent).includes(wanted));
+      ${text !== null ? "found = found.filter(el => !found.some(child => child !== el && el.contains(child)));" : ""}
+      found = found.filter(el => { const style = el.ownerDocument.defaultView.getComputedStyle(el);
+        return el.getClientRects().length && style.visibility !== 'hidden' && style.display !== 'none'; });
+    }
+    if (${JSON.stringify(index)} !== null) {
+      if (!found[${JSON.stringify(index)}]) throw Error('Element is no longer available');
+      return found[${JSON.stringify(index)}];
+    }
+    if (found.length > 1) throw Error('Browser element target is ambiguous; choose an exact reference or nth index');
+    return found[0] ?? null;
+  })()`;
+  const response = match
+    ? await command(tabId, "DOM.resolveNode", { backendNodeId })
+    : await command(tabId, "Runtime.evaluate", { expression });
+  let object;
+  try { object = match ? response.object : actionResult(response, "Browser element locator failed"); }
+  catch (error) {
+    for (const objectId of new Set([response.result?.objectId, response.exceptionDetails?.exception?.objectId])) {
+      await releaseObject(tabId, objectId);
+    }
+    throw error;
+  }
+  if (!object?.objectId || (object.subtype && object.subtype !== "node")) {
+    await releaseObject(tabId, object?.objectId);
+    throw new Error("Element is no longer available; take a new snapshot");
+  }
   return object.objectId;
 }
 
-async function click(tabId, args) {
+async function click(tabId, args, resolvedObjectId) {
   let x = Number(args.x), y = Number(args.y);
   if (!Number.isFinite(x) || !Number.isFinite(y)) {
-    const objectId = await targetObject(tabId, args.target || args.ref);
-    const { result } = await command(tabId, "Runtime.callFunctionOn", { objectId,
-      functionDeclaration: "function(){ this.scrollIntoView({block:'center'}); const r=this.getBoundingClientRect(); return {x:r.left+r.width/2,y:r.top+r.height/2}; }",
-      returnByValue: true });
-    x = result?.value?.x; y = result?.value?.y;
+    const objectId = resolvedObjectId || await targetObject(tabId, args.target || args.ref);
+    try {
+      const result = actionResult(await command(tabId, "Runtime.callFunctionOn", { objectId,
+        functionDeclaration: "function(){ if(!this.isConnected || typeof this.getBoundingClientRect!=='function') throw Error('Element is no longer available'); if(this.disabled || this.matches(':disabled')) throw Error('Element is disabled'); this.scrollIntoView({block:'center',inline:'center'}); const r=this.getBoundingClientRect(), style=this.ownerDocument.defaultView.getComputedStyle(this); if(!r.width || !r.height || style.visibility==='hidden' || style.display==='none') throw Error('Element is not visible'); const x=r.left+r.width/2,y=r.top+r.height/2; const hit=this.getRootNode().elementFromPoint?.(x,y) ?? this.ownerDocument.elementFromPoint(x,y); if(!hit || (hit!==this && !this.contains(hit))) throw Error('Element is covered; take a new snapshot'); return {x,y}; }",
+        returnByValue: true }), "Browser click target failed");
+      x = result?.value?.x; y = result?.value?.y;
+    } finally { if (!resolvedObjectId) await releaseObject(tabId, objectId); }
   }
   if (!Number.isFinite(x) || !Number.isFinite(y)) throw new Error("Element has no visible click point");
   const button = ["left", "right", "middle"].includes(args.button) ? args.button : "left";
@@ -2166,7 +2299,7 @@ function keyboardEvent(key, modifiers) {
     modifiers, text, unmodifiedText: text };
 }
 
-async function run(tabId, name, args, commandId) {
+async function run(tabId, name, args, commandId, connection = socket) {
   if (name === 'playwrightEnd') return playwrightControl(tabId, name, args, commandId);
   if (!claims.has(tabId)) throw new Error("Tab is not connected");
   if (claims.get(tabId).credentialProtected) {
@@ -2205,7 +2338,7 @@ async function run(tabId, name, args, commandId) {
     }
     case "cdpCall":
     case "cdpEvents":
-    case "cdpWrite": return cdpRead(tabId, name, args, commandId);
+    case "cdpWrite": return cdpRead(tabId, name, args, commandId, connection);
     case 'cdpTarget': return probeCdpTarget(tabId, args, commandId);
     case "upload": return withProtectedActivity(tabId, () => upload(tabId, args, commandId));
     case "snapshot": return { nodes: await snapshot(tabId), tab: await chrome.tabs.get(tabId) };
@@ -2228,33 +2361,56 @@ async function run(tabId, name, args, commandId) {
     case "reload": await command(tabId, "Page.reload"); return { ok: true };
     case "click": return click(tabId, args);
     case "type": {
-      await click(tabId, args);
-      const text = String(args.text || "");
+      const text = String(args.text ?? "");
       if (text.length > 100000) throw new Error("Text is too long");
       const objectId = await targetObject(tabId, args.target || args.ref);
-      await assertUserIsNotUsingTab(tabId);
-      await command(tabId, "Runtime.callFunctionOn", { objectId,
-        functionDeclaration: "function(){ this.focus(); if(typeof this.select==='function'){this.select();return;} if(this.isContentEditable){const r=document.createRange();r.selectNodeContents(this);const s=window.getSelection();s.removeAllRanges();s.addRange(r);return;} throw Error('Element is not editable'); }" });
-      if (args.slowly) {
-        for (const character of text) {
-          await assertUserIsNotUsingTab(tabId);
-          await command(tabId, "Input.insertText", { text: character });
-        }
-      } else {
+      try {
         await assertUserIsNotUsingTab(tabId);
-        await command(tabId, "Input.insertText", { text });
-      }
-      if (args.submit) await run(tabId, "pressKey", { key: "Enter" });
-      return { ok: true };
+        const editable = actionResult(await command(tabId, "Runtime.callFunctionOn", { objectId,
+          functionDeclaration: "function(){ if(!this.isConnected || this.disabled || this.matches(':disabled') || this.readOnly || !this.getClientRects().length) throw Error('Element is not editable'); const style=this.ownerDocument.defaultView.getComputedStyle(this); if(style.visibility==='hidden' || style.display==='none') throw Error('Element is not visible'); if(this.tagName==='INPUT' && !['button','submit','reset','checkbox','radio','file','image','hidden','range','color'].includes(this.type)) return this.type; if(this.tagName==='TEXTAREA' || this.isContentEditable) return 'text'; throw Error('Element is not editable'); }",
+          returnByValue: true }), "Browser editable target failed");
+        if (typeof editable?.value !== "string") throw new Error("Browser editable target could not be verified");
+        if (["date", "datetime-local", "time", "month", "week"].includes(editable.value)) {
+          const filled = actionResult(await command(tabId, "Runtime.callFunctionOn", { objectId,
+            functionDeclaration: "function(text){ if(!this.isConnected || this.disabled || this.matches(':disabled') || this.readOnly) throw Error('Element is not editable'); const probe=this.ownerDocument.createElement('input'); probe.type=this.type; probe.value=text; if(probe.value!==text) throw Error('Invalid native date/time value; use the canonical input format'); this.focus(); const setter=Object.getOwnPropertyDescriptor(this.ownerDocument.defaultView.HTMLInputElement.prototype,'value').set; setter.call(this,text); this.dispatchEvent(new Event('input',{bubbles:true})); this.dispatchEvent(new Event('change',{bubbles:true})); if(this.value!==text || !this.validity.valid) throw Error('Native date/time value was not accepted by the field'); return true; }",
+            arguments: [{ value: text }], returnByValue: true }), "Browser date/time input failed");
+          if (filled?.value !== true) throw new Error("Browser date/time input returned no verified result");
+        } else {
+          await click(tabId, args, objectId);
+          const selected = actionResult(await command(tabId, "Runtime.callFunctionOn", { objectId,
+            functionDeclaration: "function(){ if(!this.isConnected || this.disabled || this.matches(':disabled') || this.readOnly) throw Error('Element is not editable'); this.focus(); if(typeof this.select==='function'){this.select();return true;} if(this.isContentEditable){const r=this.ownerDocument.createRange();r.selectNodeContents(this);const s=this.ownerDocument.defaultView.getSelection();s.removeAllRanges();s.addRange(r);return true;} throw Error('Element is not editable'); }",
+            returnByValue: true }), "Browser editable target failed");
+          if (selected?.value !== true) throw new Error("Browser text selection could not be verified");
+          const insert = async value => {
+            await assertUserIsNotUsingTab(tabId);
+            const focused = actionResult(await command(tabId, "Runtime.callFunctionOn", { objectId,
+              functionDeclaration: "function(){ if(!this.isConnected || this.disabled || this.readOnly) return false; let node=this; for(let depth=0;depth<64;depth++){const root=node.getRootNode();if(root.activeElement!==node)return false;if(!root.host)return root===this.ownerDocument;node=root.host;}return false; }",
+              returnByValue: true }), "Browser text receiver validation failed");
+            if (focused?.value !== true) throw new Error("Browser text receiver changed; take a new snapshot");
+            await command(tabId, "Input.insertText", { text: value });
+          };
+          if (args.slowly) for (const character of text) await insert(character);
+          else await insert(text);
+        }
+        const verified = actionResult(await command(tabId, "Runtime.callFunctionOn", { objectId,
+          functionDeclaration: "function(text){ return this.isConnected && !this.disabled && !this.readOnly && (this.isContentEditable ? this.textContent : this.value)===text; }",
+          arguments: [{ value: text }], returnByValue: true }), "Browser input verification failed");
+        if (verified?.value !== true) throw new Error("Input value does not match the requested text; read the field before continuing");
+        if (args.submit) await run(tabId, "pressKey", { key: "Enter" });
+        return { ok: true };
+      } finally { await releaseObject(tabId, objectId); }
     }
     case "selectOption": {
       const objectId = await targetObject(tabId, args.target || args.ref);
       const values = Array.isArray(args.values) ? args.values.map(String) : [String(args.value || "")];
-      await assertUserIsNotUsingTab(tabId);
-      const { result } = await command(tabId, "Runtime.callFunctionOn", { objectId,
-        functionDeclaration: "function(values){ if(this.tagName!=='SELECT') throw Error('Not a select'); for(const option of this.options) option.selected=values.includes(option.value); this.dispatchEvent(new Event('input',{bubbles:true})); this.dispatchEvent(new Event('change',{bubbles:true})); return this.value; }",
-        arguments: [{ value: values }], returnByValue: true, awaitPromise: true });
-      return { value: result?.value };
+      try {
+        await assertUserIsNotUsingTab(tabId);
+        const result = actionResult(await command(tabId, "Runtime.callFunctionOn", { objectId,
+          functionDeclaration: "function(values){ if(!this.isConnected || this.disabled || this.matches(':disabled') || this.tagName!=='SELECT') throw Error('Target is not an enabled select'); if(!values.length || (!this.multiple && values.length>1)) throw Error('Invalid select option values'); const options=[...this.options]; if(values.some(value=>!options.some(option=>option.value===value && !option.disabled && !option.matches(':disabled')))) throw Error('Requested select option is unavailable'); for(const option of options) option.selected=values.includes(option.value); this.dispatchEvent(new Event('input',{bubbles:true})); this.dispatchEvent(new Event('change',{bubbles:true})); const selected=[...this.selectedOptions].map(option=>option.value); if(selected.length!==new Set(values).size || values.some(value=>!selected.includes(value))) throw Error('Select option value was not accepted'); return this.value; }",
+          arguments: [{ value: values }], returnByValue: true, awaitPromise: true }), "Browser select option failed");
+        if (typeof result?.value !== "string") throw new Error("Browser select option returned no verified result");
+        return { value: result.value };
+      } finally { await releaseObject(tabId, objectId); }
     }
     case "pressKey": {
       const key = String(args.key || "");
@@ -2357,15 +2513,16 @@ async function run(tabId, name, args, commandId) {
 async function handleCommand(message) {
   const tabId = message.tabId;
   if (!Number.isSafeInteger(tabId) || typeof message.id !== "string") return;
+  const connection = socket;
   runningCommands.add(message.id);
   clearIdleDetach(tabId);
   tabCommandCounts.set(tabId, (tabCommandCounts.get(tabId) || 0) + 1);
   try {
     if (!COMMANDS_WITHOUT_DEBUGGER.has(message.command)) await ensureAttached(tabId);
-    const result = await run(tabId, message.command, message.args || {}, message.id);
-    send({ type: "response", id: message.id, ok: true, result });
+    const result = await run(tabId, message.command, message.args || {}, message.id, connection);
+    if (socket === connection) send({ type: "response", id: message.id, ok: true, result });
   } catch (error) {
-    send({ type: "response", id: message.id, ok: false,
+    if (socket === connection) send({ type: "response", id: message.id, ok: false,
       error: pausedTabs.has(tabId) ? USER_CANCELLED_REASON : String(error?.message || error) });
   } finally {
     runningCommands.delete(message.id);

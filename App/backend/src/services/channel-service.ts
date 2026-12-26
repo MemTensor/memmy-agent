@@ -1,5 +1,6 @@
 /** Channel service module. */
 import {
+  OfficeIntegrationStartOptionsSchema, type OfficeIntegrationState, type OfficeIntegrationStartOptions,
   ChannelConnectionsResponseSchema,
   ChannelDefinitionsResponseSchema,
   ConnectChannelResponseSchema,
@@ -54,12 +55,24 @@ const CHANNEL_DEFINITIONS: ChannelDefinitionsResponse = ChannelDefinitionsRespon
       id: "dingtalk",
       runtimeChannel: "dingtalk",
       name: "DingTalk",
-      authKind: "form",
+      authKind: "qrCode",
       enabled: true,
-      capabilities: ["receiveText", "sendText", "streaming"],
+      capabilities: ["receiveText", "sendText", "receiveMedia", "sendMedia"],
       fields: [
         { key: "clientId", label: "Client ID", kind: "text", required: true },
         { key: "clientSecret", label: "Client Secret", kind: "secret", required: true }
+      ]
+    },
+    {
+      id: "wecom",
+      runtimeChannel: "wecom",
+      name: "WeCom",
+      authKind: "qrCode",
+      enabled: true,
+      capabilities: ["receiveText", "sendText", "receiveMedia", "sendMedia", "streaming"],
+      fields: [
+        { key: "botId", label: "Bot ID", kind: "text", required: true },
+        { key: "secret", label: "Secret", kind: "secret", required: true }
       ]
     },
     {
@@ -96,6 +109,7 @@ const PRODUCT_TO_RUNTIME: Record<ChannelProvider, ChannelRuntime> = {
   wechat: "weixin",
   feishu: "feishu",
   dingtalk: "dingtalk",
+  wecom: "wecom",
   telegram: "telegram",
   discord: "discord",
   imessage: "imessage"
@@ -149,10 +163,13 @@ const LOCAL_CHANNEL_CONNECT: Partial<Record<ChannelProvider, { runtimeChannel: C
 };
 
 export interface ChannelService {
+  dingtalkOffice?(action: "state" | "start" | "cancel" | "disable", options?: OfficeIntegrationStartOptions): Promise<OfficeIntegrationState>;
+  wecomOffice?(action: "state" | "start" | "cancel" | "disable", options?: OfficeIntegrationStartOptions): Promise<OfficeIntegrationState>;
   listDefinitions(): Promise<ChannelDefinitionsResponse>;
   listConnections(): Promise<ChannelConnectionsResponse>;
   connect(provider: ChannelProvider, input: ConnectChannelInput): Promise<ConnectChannelResponse>;
   pollConnect(provider: ChannelProvider, pollToken: string): Promise<ConnectChannelResponse>;
+  cancelPendingConnect?(provider: ChannelProvider): Promise<OkResponse>;
   disconnect(provider: ChannelProvider): Promise<OkResponse>;
   reportConnectionEvent(input: ReportIntegrationConnectionEventInput): Promise<OkResponse>;
 }
@@ -170,7 +187,42 @@ export interface CreateChannelServiceOptions {
 export function createChannelService(options: CreateChannelServiceOptions): ChannelService {
   const toolConnectionAnalytics = options.toolConnectionAnalytics ?? createToolConnectionAnalytics();
 
+  type BotProvider = "dingtalk";
+  const registrations: Record<BotProvider, {
+    epoch: number; queue: Promise<unknown>; token?: string;
+    poll?: { token: string; epoch: number; result: Promise<ConnectChannelResponse> };
+  }> = {
+    dingtalk: { epoch: 0, queue: Promise.resolve() },
+  };
+  const expired = (provider: BotProvider) => parseConnectResponse(provider, "expired");
+  const botLogin = (provider: BotProvider, action: "start" | "poll" | "cancel", token?: string) => {
+    const client = options.memmyAgentAdminClient;
+    const login = client.dingtalkLogin;
+    if (!login) throw new Error(`${provider} registration is unavailable. Restart the app.`);
+    return client.dingtalkLogin!(action, token);
+  };
+  const queueRegistration = (provider: BotProvider, epoch: number, run: () => Promise<ConnectChannelResponse>) => {
+    const state = registrations[provider];
+    const next = state.queue.catch(() => undefined).then(() => epoch === state.epoch ? run() : expired(provider));
+    state.queue = next;
+    return next;
+  };
+  const activateBot = (provider: BotProvider, epoch: number, input: ConnectChannelInput) => queueRegistration(provider, epoch, async () => {
+    await options.memmyConfigWriter.patchChannelConfig(provider, FORM_CHANNEL_CONNECT[provider]!.buildRuntimePatch(input));
+    if (epoch !== registrations[provider].epoch) return expired(provider);
+    const result = await options.memmyAgentAdminClient.configureChannel(provider);
+    return epoch === registrations[provider].epoch ? parseConnectResponse(provider, result.status) : expired(provider);
+  });
+
   return {
+    async wecomOffice(action, input) {
+      if (!options.memmyAgentAdminClient.wecomOffice) throw new Error("WeCom office integration is unavailable. Restart the app.");
+      return options.memmyAgentAdminClient.wecomOffice(action, OfficeIntegrationStartOptionsSchema.parse(input ?? {}));
+    },
+    async dingtalkOffice(action, input) {
+      if (!options.memmyAgentAdminClient.dingtalkOffice) throw new Error("DingTalk office integration is unavailable. Restart the app.");
+      return options.memmyAgentAdminClient.dingtalkOffice(action, OfficeIntegrationStartOptionsSchema.parse(input ?? {}));
+    },
     async listDefinitions() {
       return CHANNEL_DEFINITIONS;
     },
@@ -181,6 +233,26 @@ export function createChannelService(options: CreateChannelServiceOptions): Chan
 
     async connect(provider, input) {
       try {
+        if (provider === "wecom") {
+          if (!options.memmyAgentAdminClient.wecomLogin) throw Error("WeCom runtime unavailable");
+          return trackChannelConnectResponse(toolConnectionAnalytics, provider, await options.memmyAgentAdminClient.wecomLogin("start", undefined, input));
+        }
+        if (provider === "dingtalk") {
+          const state = registrations[provider];
+          const epoch = ++state.epoch; state.poll = undefined; state.token = undefined;
+          await botLogin(provider, "cancel");
+          if (epoch !== state.epoch) return expired(provider);
+          if (input.clientId || input.clientSecret) return trackChannelConnectResponse(toolConnectionAnalytics, provider, await activateBot(provider, epoch, input));
+          await queueRegistration(provider, epoch, async () => {
+            await options.memmyAgentAdminClient.stopChannel(provider);
+            return expired(provider);
+          });
+          if (epoch !== state.epoch) return expired(provider);
+          const { credentials: _secret, ...response } = await botLogin(provider, "start");
+          if (epoch !== state.epoch) return expired(provider);
+          state.token = response.pollToken;
+          return parseConnectResponse(provider, response.status, response);
+        }
         if (provider === "wechat") {
           await options.memmyConfigWriter.patchChannelConfig("weixin", {
             enabled: true,
@@ -240,6 +312,29 @@ export function createChannelService(options: CreateChannelServiceOptions): Chan
     async pollConnect(provider, pollToken) {
       try {
         const normalizedPollToken = requireNonEmptyString(pollToken, "pollToken");
+        if (provider === "wecom") {
+          if (!options.memmyAgentAdminClient.wecomLogin) throw Error("WeCom runtime unavailable");
+          return trackChannelConnectResponse(toolConnectionAnalytics, provider, await options.memmyAgentAdminClient.wecomLogin("poll", normalizedPollToken));
+        }
+        if (provider === "dingtalk") {
+          const state = registrations[provider];
+          if (state.token !== normalizedPollToken) return expired(provider);
+          if (state.poll?.token === normalizedPollToken && state.poll.epoch === state.epoch) return state.poll.result;
+          const epoch = state.epoch;
+          const result = (async () => {
+            const { credentials, ...response } = await botLogin(provider, "poll", normalizedPollToken);
+            if (epoch !== state.epoch) return expired(provider);
+            if (response.status !== "connected") return parseConnectResponse(provider, response.status, response);
+            if (!credentials) throw new Error(`${provider} authorization did not include bot credentials`);
+            return trackChannelConnectResponse(toolConnectionAnalytics, provider, await activateBot(provider, epoch, credentials));
+          })();
+          state.poll = { token: normalizedPollToken, epoch, result };
+          try {
+            const response = await result;
+            if (response.status !== "connected" && state.poll?.result === result) state.poll = undefined;
+            return response;
+          } catch (error) { if (state.poll?.result === result) state.poll = undefined; throw error; }
+        }
         if (provider === "feishu") {
           const response = await options.memmyAgentAdminClient.pollFeishuLogin(normalizedPollToken);
           if (response.status !== "connected") {
@@ -283,8 +378,32 @@ export function createChannelService(options: CreateChannelServiceOptions): Chan
       }
     },
 
+    async cancelPendingConnect(provider) {
+      if (provider !== "wecom" || !options.memmyAgentAdminClient.wecomLogin) throw Error("QR cancellation unavailable");
+      await options.memmyAgentAdminClient.wecomLogin("cancel");
+      return { ok: true };
+    },
+
     async disconnect(provider) {
       try {
+        if (provider === "wecom") {
+          if (!options.memmyAgentAdminClient.wecomLogin) throw Error("WeCom runtime unavailable");
+          await options.memmyAgentAdminClient.wecomLogin("disconnect");
+          toolConnectionAnalytics.trackConnection({ surface: "channel", toolkit: provider, event: "disconnected" });
+          return { ok: true };
+        }
+        if (provider === "dingtalk") {
+          const state = registrations[provider];
+          const epoch = ++state.epoch; state.poll = undefined; state.token = undefined;
+          await botLogin(provider, "cancel");
+          await queueRegistration(provider, epoch, async () => {
+            await options.memmyConfigWriter.patchChannelConfig(provider, { enabled: false });
+            await options.memmyAgentAdminClient.stopChannel(provider);
+            return parseConnectResponse(provider, "disabled");
+          });
+          toolConnectionAnalytics.trackConnection({ surface: "channel", toolkit: provider, event: "disconnected" });
+          return OkResponseSchema.parse({ ok: true });
+        }
         const runtimeChannel = PRODUCT_TO_RUNTIME[provider];
         if (provider === "wechat" || FORM_CHANNEL_CONNECT[provider] || LOCAL_CHANNEL_CONNECT[provider]) {
           await options.memmyConfigWriter.patchChannelConfig(runtimeChannel, { enabled: false });

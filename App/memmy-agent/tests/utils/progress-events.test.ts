@@ -9,6 +9,27 @@ import {
   withProgressCapabilities,
 } from "../../src/utils/progress-events.js";
 
+describe("progress event payloads", () => {
+  it("carries the assist request marker through to the UI event", () => {
+    // The tool events surfaced to the UI are assembled from whitelisted fields: the assist request marker has to be
+    // passed through explicitly, otherwise the UI never receives it and falls back to guessing from the command text.
+    const [finish] = buildToolEventFinishPayloads({
+      toolCalls: [{ id: "call-1", name: "exec", arguments: { command: "memmy-project assist ask" } }],
+      toolResults: ["已发送协助请求 8DCD3A。"],
+      toolEvents: [{ status: "ok", assist_request_id: "8dcd3a2c-5cbd" }],
+    });
+
+    expect(finish.assist_request_id).toBe("8dcd3a2c-5cbd");
+    // An ordinary call gains no such field.
+    const [plain] = buildToolEventFinishPayloads({
+      toolCalls: [{ id: "call-2", name: "exec", arguments: { command: "ls" } }],
+      toolResults: ["a.txt"],
+      toolEvents: [{ status: "ok" }],
+    });
+    expect(plain).not.toHaveProperty("assist_request_id");
+  });
+});
+
 describe("progress event capabilities", () => {
   it("does not infer structured support from callback arity", () => {
     const zeroArg = vi.fn();

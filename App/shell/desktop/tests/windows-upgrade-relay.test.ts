@@ -444,6 +444,38 @@ describeOnWindows("Windows upgrade relay", () => {
     expect(log).toContain("source installDir crosses a reparse point");
   }, 15_000);
 
+  it("blocks on detached source and target processes without closing a sibling installation", async () => {
+    const root = await mkdtemp(join(tmpdir(), "memmy-install-guard-"));
+    temporaryDirectories.push(root);
+    const dirs = ["Memmy old", "Memmy", "Memmy other"].map((dir) => join(root, dir));
+    const start = async (dir: string) => {
+      await mkdir(dir, { recursive: true });
+      const exe = join(dir, "Memmy.exe");
+      await copyFile(join(process.env.SystemRoot ?? "C:\\Windows", "System32", "PING.EXE"), exe);
+      const child = spawn(exe, ["127.0.0.1", "-n", "60"], { windowsHide: true, stdio: "ignore" });
+      helperProcesses.push(child);
+      await new Promise<void>((resolve, reject) => {
+        child.once("spawn", resolve);
+        child.once("error", reject);
+      });
+      return child;
+    };
+    const [old, current, sibling] = await Promise.all(dirs.map(start));
+    const guard = (...args: string[]) => execFile("powershell.exe", [
+      "-NoProfile", "-NonInteractive", "-ExecutionPolicy", "Bypass",
+      "-File", join(dirname(relayScriptPath), "MemmyWindowsInstallGuard.ps1"),
+      "-SourceDir", dirs[0]!, "-TargetDir", dirs[1]!, ...args
+    ], { windowsHide: true });
+    await expect(guard("-CheckOnly")).rejects.toMatchObject({ code: 10 });
+    expect(old!.exitCode).toBeNull();
+    expect(current!.exitCode).toBeNull();
+    await guard("-GraceSeconds", "0");
+    expect(old!.exitCode).not.toBeNull();
+    expect(current!.exitCode).not.toBeNull();
+    await guard("-CheckOnly");
+    expect(sibling!.exitCode).toBeNull();
+  }, 40_000);
+
   it("waits for the running source installation before relocating", async () => {
     const fixture = await createRelayFixture(0, { relocate: true });
     const pingPath = join(process.env.SystemRoot ?? "C:\\Windows", "System32", "PING.EXE");
@@ -870,6 +902,21 @@ describeOnWindows("Windows upgrade relay", () => {
     expect(log).not.toContain('"migrationCompleted":true');
   });
 
+  it("leaves the installation untouched if the parent timed out before accepting the relay", async () => {
+    const fixture = await createRelayFixture(0);
+    const powershell = join(process.env.SystemRoot ?? "C:\\Windows", "System32", "WindowsPowerShell", "v1.0", "powershell.exe");
+    await expect(execFile(powershell, [...buildRelayArguments(fixture), "-RequireParentAck"], {
+      timeout: 30_000, windowsHide: true
+    })).rejects.toMatchObject({ code: 1 });
+    const log = await readFile(fixture.logPath, "utf8");
+    expect(log).toContain("parent did not acknowledge relay readiness");
+    expect(log).not.toContain("child installer context");
+    expect(await readFile(join(fixture.dataDir, "sentinel.txt"), "utf8")).toBe("keep-me");
+    expect(existsSync(join(fixture.root, "active.lock"))).toBe(false);
+    expect(existsSync(fixture.backupPath)).toBe(false);
+    expect(existsSync(fixture.migrationStatePath)).toBe(false);
+  }, 35_000);
+
   it("uses the legacy helper's explicit manual reopen intent without restoring install-local data", async () => {
     const fixture = await createRelayFixture(0);
     const helperPid = await startLegacyUpdateHelper(fixture, "1");
@@ -906,6 +953,19 @@ describeOnWindows("Windows upgrade relay", () => {
     expect(log).not.toContain("started app");
     await waitForPathAbsent(fixture.workDir);
   }, 10_000);
+
+  it("reopens after a shortcut click during a silent relay even when the child was told to stay closed", async () => {
+    const fixture = await createRelayFixture(0);
+    const installer = await readFile(fixture.installerPath, "utf8");
+    await writeFile(fixture.installerPath, installer.replace("@echo off", [
+      "@echo off",
+      'ren "%MEMMY_UPGRADE_WORK_DIR%\\..\\active.lock\\reopen-on-click" reopen-requested'
+    ].join("\r\n")), "utf8");
+    await runRelay(fixture, { reopenAfterInstall: "0" });
+    expect(await readFile(join(fixture.workDir, "child-reopen-intent.txt"), "utf8")).toBe("0\r\n");
+    expect((await readFile(fixture.logPath, "utf8")).match(/started app /g)).toHaveLength(1);
+    await waitForPathAbsent(fixture.workDir);
+  }, 15_000);
 
   it("waits for the installer itself without waiting for its long-lived descendant", async () => {
     const fixture = await createRelayFixture(0, { spawnLongLivedDescendant: true });

@@ -128,21 +128,32 @@
       if (!currentIntent()) return { enabled: false, idle: true };
       const context = await contextFor(sender);
       const disabled = { enabled: false };
-      if (!context) return { enabled: false, idle: sender?.tab?.active !== true };
+      if (!context) {
+        const origin = identity(sender);
+        if (origin) leases.delete(keyOf(origin));
+        return { enabled: false, idle: sender?.tab?.active !== true };
+      }
       context.ancestorOrigins = ancestry(ancestorOrigins, context.frameId, context.topUrl);
       // A document's ancestry does not change, so rechecking would not help.
-      if (!context.ancestorOrigins) return { enabled: false, idle: true };
+      if (!context.ancestorOrigins) {
+        leases.delete(keyOf(context));
+        return { enabled: false, idle: true };
+      }
       const authorization = await requestAuthorization(context);
       const fresh = await contextFor(sender);
-      if (!fresh || fresh.epoch !== context.epoch || fresh.topUrl !== context.topUrl || fresh.frameUrl !== context.frameUrl
-        || authorization?.enabled !== true || authorization.generation !== intent.generation
-        || !Number.isFinite(authorization.expiresAt) || authorization.expiresAt <= Date.now()
-        || typeof authorization.captureText !== "boolean") return disabled;
+      if (!fresh || fresh.epoch !== context.epoch || fresh.topUrl !== context.topUrl || fresh.frameUrl !== context.frameUrl) return disabled;
       const previous = leases.get(keyOf(fresh));
-      const reusable = previous && previous.epoch === fresh.epoch && previous.topUrl === fresh.topUrl
-        && previous.frameUrl === fresh.frameUrl && previous.generation === authorization.generation
+      if (authorization?.enabled !== true || authorization.generation !== intent.generation
+        || !Number.isFinite(authorization.expiresAt) || authorization.expiresAt <= Date.now()
+        || typeof authorization.captureText !== "boolean") {
+        leases.delete(keyOf(fresh));
+        return disabled;
+      }
+      const now = Date.now();
+      const reusable = previous && previous.expiresAt > now && previous.epoch === fresh.epoch && originOf(previous.topUrl) === originOf(fresh.topUrl)
+        && originOf(previous.frameUrl) === originOf(fresh.frameUrl) && previous.generation === authorization.generation
         && previous.captureText === authorization.captureText;
-      const lease = { ...fresh, ancestorOrigins: context.ancestorOrigins, leaseId: reusable ? previous.leaseId : uuid(),
+      const lease = { ...fresh, startedAt: reusable ? previous.startedAt : now, ancestorOrigins: context.ancestorOrigins, leaseId: reusable ? previous.leaseId : uuid(),
         generation: authorization.generation, expiresAt: Math.min(authorization.expiresAt, intent.expiresAt, Date.now() + TTL_MS),
         captureText: authorization.captureText };
       if (reusable) Object.assign(previous, lease);
@@ -162,7 +173,14 @@
         || !currentIntent() || lease.generation !== intent.generation || !payload || typeof payload !== "object"
         || Array.isArray(payload) || payload.generation !== lease.generation || payload.documentId !== lease.documentId
         || typeof payload.observedAt !== "number" || !Number.isFinite(payload.observedAt)
-        || payload.observedAt < Date.now() - TTL_MS || payload.observedAt > Date.now() + 1_000) return { accepted: false };
+        || payload.observedAt > Date.now() + 1_000) return { accepted: false };
+      const teachingGeneration = intent.teachingGeneration;
+      // The isolated sensor was installed for this lease. A renewed grant after
+      // a gap has a different ID and cannot vouch for an older operation.
+      const continuous = teachingGeneration && Number.isSafeInteger(payload.firstObservedAt)
+        && payload.firstObservedAt >= lease.startedAt && payload.firstObservedAt <= payload.observedAt;
+      const teachingOnly = payload.observedAt < Date.now() - TTL_MS;
+      if (teachingOnly && !continuous) return { accepted: false };
       // Bound an event before browser API checks; never queue/persist page observations.
       let encoded;
       try { encoded = JSON.stringify(payload); } catch { return { accepted: false }; }
@@ -173,11 +191,20 @@
       if (!context || context.epoch !== lease.epoch || originOf(context.topUrl) !== originOf(lease.topUrl)
         || originOf(context.frameUrl) !== originOf(lease.frameUrl)
         || leases.get(keyOf(context)) !== lease || lease.generation !== intent.generation || lease.expiresAt <= Date.now()) return { accepted: false };
+      if (context.topUrl !== lease.topUrl || context.frameUrl !== lease.frameUrl) {
+        const renewed = await configure(sender, lease.ancestorOrigins);
+        if (!renewed.enabled || renewed.leaseId !== message.leaseId || leases.get(keyOf(context)) !== lease
+          || lease.topUrl !== context.topUrl || lease.frameUrl !== context.frameUrl) return { accepted: false };
+      }
       // Actor provenance comes only from worker-owned input dispatch evidence.
       const evidence = dependencies.activeCommand?.(context.tabId, payload.observedAt);
       const actorEvidence = evidence && safeId(evidence.commandId) ? { kind: "memmy_command", commandId: evidence.commandId,
         ...(safeId(evidence.taskId) ? { taskId: evidence.taskId } : {}) } : undefined;
-      dependencies.send({ type: "browser_history", browser: context.browser, tabId: context.tabId,
+      const teach = continuous && teachingGeneration === intent.teachingGeneration;
+      if (teachingOnly && !teach) return { accepted: false };
+      dependencies.send({ type: teachingOnly ? "browser_teaching_history" : "browser_history",
+        teachingGeneration: teach ? teachingGeneration : null,
+        ...(teach ? { leaseStartedAt: lease.startedAt } : {}), browser: context.browser, tabId: context.tabId,
         windowId: context.windowId, frameId: context.frameId, documentId: context.documentId,
         topUrl: context.topUrl, frameUrl: context.frameUrl, ancestorOrigins: lease.ancestorOrigins,
         privateBrowsing: false, protected: false, generation: lease.generation,
@@ -207,6 +234,16 @@
     api.windows.onFocusChanged.addListener(() => { revoke(); wakeActive(); });
     return {
       receive(message) {
+        if (message?.type === "browser_history_checkpoint") {
+          const frames = [...leases.values()].filter(lease => lease.expiresAt > Date.now());
+          void Promise.allSettled(frames.map(lease => api.tabs.sendMessage(lease.tabId,
+            { type: "memmy_history_checkpoint", leaseId: lease.leaseId },
+            { frameId: lease.frameId, documentId: lease.documentId }))).then(results => {
+            if (connected()) dependencies.send({ type: "response", id: message.id, ok: true,
+              result: results.every(result => result.status === "fulfilled" && result.value?.complete === true) });
+          });
+          return true;
+        }
         if (message?.type === "browser_history_config") {
           const request = pending.get(message.id);
           if (request) { clearTimeout(request.timer); pending.delete(message.id); request.resolve(message); }
@@ -220,7 +257,8 @@
           intent = { enabled: false, generation: null, expiresAt: 0 }; revoke();
         } else {
           if (value.generation !== intent.generation) revoke();
-          intent = { enabled: true, generation: value.generation, expiresAt: value.expiresAt };
+          intent = { enabled: true, generation: value.generation, expiresAt: value.expiresAt,
+            teachingGeneration: safeId(value.teachingGeneration) ? value.teachingGeneration : null };
           if (!wasEnabled || value.generation !== oldGeneration) wakeActive();
         }
         return true;

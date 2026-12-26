@@ -1,11 +1,14 @@
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { MessageBus } from "../../../src/core/runtime-messages/index.js";
 import { ChannelManager } from "../../../src/integrations/channels/manager.js";
-import { WebSocketChannel } from "../../../src/integrations/channels/websocket.js";
+import { WebSocketChannel } from "../../../src/integrations/channels/providers/websocket/channel.js";
 
 vi.mock("../../../src/tools/computer-history/mac/computer-history-api.js", async (importOriginal) => ({
   ...await importOriginal<typeof import("../../../src/tools/computer-history/mac/computer-history-api.js")>(),
-  getComputerHistoryDemoService: () => ({ restoreObservationOnLaunch: vi.fn(async () => undefined) }),
+  getComputerHistoryDemoService: () => ({
+    startHistoryMaintenance: vi.fn(),
+    restoreObservationOnLaunch: vi.fn(async () => undefined),
+  }),
 }));
 
 const local = { remoteAddress: "127.0.0.1" };

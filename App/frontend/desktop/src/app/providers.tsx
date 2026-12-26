@@ -8,6 +8,9 @@ import { ThemeProvider } from "../theme/theme-provider.js";
 import { useWindowFullScreenSync } from "../utils/window-fullscreen.js";
 import { resolveDesktopDisplayLanguage } from "./account-channel.js";
 import { PluginUiProvider } from "./plugin-ui-context.js";
+import { TeachModeRecordingController } from "./teach-mode-recording-controller.js";
+import { isCreditsPreviewMode } from "./credits-preview-mode.js";
+import { CreditAccountContext, useCreditAccountState } from "./use-credit-account.js";
 
 /** Contract for api clients context value. */
 export interface ApiClientsContextValue {
@@ -23,14 +26,21 @@ export function AppProviders(props: { children: ReactNode }) {
   return (
     <AppStateProvider>
       <ApiClientsProvider>
-        <PluginUiProvider>
-          <TaskBusProvider>
-            <VisualProviders>{props.children}</VisualProviders>
-          </TaskBusProvider>
-        </PluginUiProvider>
+        <CreditAccountProvider>
+          <PluginUiProvider>
+            <TaskBusProvider>
+              <VisualProviders>{props.children}</VisualProviders>
+            </TaskBusProvider>
+          </PluginUiProvider>
+        </CreditAccountProvider>
       </ApiClientsProvider>
     </AppStateProvider>
   );
+}
+
+function CreditAccountProvider(props: { children: ReactNode }) {
+  const account = useCreditAccountState();
+  return <CreditAccountContext.Provider value={account}>{props.children}</CreditAccountContext.Provider>;
 }
 
 /** Handles api clients provider. */
@@ -44,13 +54,15 @@ function ApiClientsProvider(props: { children: ReactNode }) {
 /** Handles visual providers. */
 function VisualProviders(props: { children: ReactNode }) {
   const { state } = useAppState();
-  const language = resolveDesktopDisplayLanguage(state.bootstrap?.app.language);
+  const language = typeof window !== "undefined" && isCreditsPreviewMode() && new URLSearchParams(window.location.search).get("preview-language") === "en-US"
+    ? "en-US"
+    : resolveDesktopDisplayLanguage(state.bootstrap?.app.language);
   const theme = state.bootstrap?.app.theme ?? "system";
   useWindowFullScreenSync();
 
   return (
     <I18nProvider language={language}>
-      <ThemeProvider theme={theme}>{props.children}</ThemeProvider>
+      <ThemeProvider theme={theme}>{props.children}<TeachModeRecordingController /></ThemeProvider>
     </I18nProvider>
   );
 }
