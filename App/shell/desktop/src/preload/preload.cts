@@ -205,7 +205,7 @@ const memmyPreloadApi: MemmyPreloadApi = {
     sideDive: {
       status: () => ipcRenderer.invoke("memmy:side-dive:status"),
       configure: patch => ipcRenderer.invoke("memmy:side-dive:configure", patch),
-      open: hint => ipcRenderer.invoke("memmy:side-dive:open", hint),
+      open: hint => ipcRenderer.invoke("memmy:side-dive:open", hint === "first-use" ? hint : undefined),
       setup: () => ipcRenderer.invoke("memmy:side-dive:setup"),
       indexStatus: () => ipcRenderer.invoke("memmy:side-dive:index-status"),
       select: input => ipcRenderer.invoke("memmy:side-dive:select", input),

@@ -1,80 +1,59 @@
-import { BrowserWindow, clipboard, screen, shell } from "electron";
+import { BrowserWindow, clipboard, globalShortcut, screen, shell, type IpcMainEvent } from "electron";
 import { join } from "node:path";
 import { pathToFileURL } from "node:url";
-import { MemoryTrace, publicRow, traceChannel } from "./memory-trace.js";
-import type { RealtimeMemoryPort, RecallEvent } from "./realtime-memory.js";
+import { publicRow, traceChannel } from "./memory-trace.js";
+import type { MemorySession } from "./memory-session.js";
 
 const page = join(import.meta.dirname, "../side-dive-memory.html");
+const location = pathToFileURL(page).href;
+const shortcut = "Control+Alt+Command+M";
 
+// Optional observer. Only the shortcut is armed when a panel opens.
 export class MemoryDebug {
   private win?: BrowserWindow;
-  private trace: MemoryTrace;
-  private directory: string;
-  private life = new AbortController();
-  private heartbeat?: NodeJS.Timeout;
-  readonly port: RealtimeMemoryPort;
+  private detach?: () => void;
+  private binding?: symbol;
+  private disposed = false;
 
-  constructor(source: RealtimeMemoryPort, userData: string, session: string) {
-    this.directory = join(userData, "logs");
-    this.trace = new MemoryTrace(this.directory, session);
-    this.port = {
-      get lifetime() { return source.lifetime; },
-      recall: (query, signal, report, recheck) => source.recall(query, signal, report, recheck),
-      trace: event => this.record(event),
-    };
-    this.record({ stage: "open" });
-    let owner = source.lifetime;
-    const invalidated = () => {
-      this.record({ stage: "invalidated" });
-      this.port.feedback?.({ stage: "invalidated" });
-      owner = source.lifetime;
-      if (!owner.aborted) owner.addEventListener("abort", invalidated, { once: true, signal: this.life.signal });
-    };
-    owner.addEventListener("abort", invalidated, { once: true, signal: this.life.signal });
-    const poll = async () => {
-      if (this.life.signal.aborted) return;
-      try {
-        const index = await source.prepare?.(this.life.signal);
-        if (index) this.record({ stage: "index", index });
-        else this.record({ stage: "prepare_unavailable" });
-      } catch {
-        this.record({ stage: "prepare_failed" });
+  constructor(private session: MemorySession, private current: () => boolean) {}
+
+  bind() {
+    if (this.disposed || this.binding) return;
+    const token = Symbol();
+    try {
+      if (!globalShortcut.isRegistered(shortcut) && globalShortcut.register(shortcut, () => {
+        if (this.binding !== token || !this.current()) return;
+        if (this.win) this.closeWindow();
+        else {
+          try { this.show(); }
+          catch { this.failed(); }
+        }
+      })) {
+        this.binding = token;
+        return;
       }
-      if (!this.life.signal.aborted) {
-        this.heartbeat = setTimeout(poll, this.trace.view.index?.state === "loading" ? 350 : 2000);
-        this.heartbeat.unref();
-      }
-    };
-    void poll();
+    } catch { /* An unavailable inspection shortcut must not fail panel startup. */ }
+    this.session.port.trace?.({ stage: "debug_shortcut_unavailable", diskOnly: true });
   }
 
-  private record(event: RecallEvent) {
-    if (this.life.signal.aborted) return;
-    this.trace.record(event);
-    if (event.diskOnly) return;
-    if (event.stage === "prepare_failed" || event.stage === "prepare_unavailable") this.trace.view.index = undefined;
-    this.publish();
+  unbind() {
+    if (!this.binding) return;
+    this.binding = undefined;
+    try { globalShortcut.unregister(shortcut); }
+    catch { this.session.port.trace?.({ stage: "debug_shortcut_release_failed", diskOnly: true }); }
   }
 
-  private publish() {
-    const win = this.win;
-    if (win && !win.isDestroyed() && !win.webContents.isLoading() && win.webContents.getURL() === pathToFileURL(page).href)
-      win.webContents.send(traceChannel, this.trace.view);
+  private publish(win: BrowserWindow) {
+    if (this.win === win && !win.isDestroyed() && !win.webContents.isLoading() && win.webContents.getURL() === location)
+      win.webContents.send(traceChannel, this.session.view);
   }
 
-  openFailed() { this.record({ stage: "panel_open_failed" }); }
-
-  visual(stage: string, reason: string, metrics: Record<string, number>) {
-    if (!this.life.signal.aborted) this.trace.visual(stage, reason, metrics);
+  private failed() {
+    this.closeWindow();
+    this.session.port.trace?.({ stage: "debug_window_failed", diskOnly: true });
   }
 
-  overlay(source: "marks" | "reply" | "clarification") {
-    if (!this.life.signal.aborted) this.trace.overlay(source);
-  }
-
-  show() {
-    if (this.life.signal.aborted) return;
-    if (this.win && !this.win.isDestroyed()) { this.win.showInactive(); return; }
+  private show() {
     const area = screen.getDisplayNearestPoint(screen.getCursorScreenPoint()).workArea;
     const width = Math.min(414, area.width);
     const height = Math.min(564, area.height);
@@ -87,36 +66,51 @@ export class MemoryDebug {
         preload: join(import.meta.dirname, "../../preload/side-dive-memory.bundle.cjs"),
       },
     });
-    // Only the memory demo opens this window. Its desktop feed excludes our process.
+    // The native desktop feed excludes this process.
     win.setContentProtection(false);
     win.setAlwaysOnTop(true, "floating");
     win.setVisibleOnAllWorkspaces(true, { visibleOnFullScreen: true, skipTransformProcessType: true });
     win.webContents.setWindowOpenHandler(() => ({ action: "deny" }));
     win.webContents.on("will-navigate", event => event.preventDefault());
-    win.webContents.ipc.on(traceChannel, (event, action: unknown) => {
+    const ipc = win.webContents.ipc;
+    const receive = (event: IpcMainEvent, action: unknown) => {
       if (this.win !== win || win.isDestroyed() || event.senderFrame !== win.webContents.mainFrame ||
-        win.webContents.getURL() !== pathToFileURL(page).href) return;
-      if (action === "folder") void shell.openPath(this.directory);
+        win.webContents.getURL() !== location) return;
+      if (action === "folder") void shell.openPath(this.session.directory).catch(() => {});
       if (action === "copy") {
-        const { events, ...other } = this.trace.view;
+        const { events, ...other } = this.session.view;
         clipboard.writeText(JSON.stringify({ ...other, events: events.map(publicRow) }, null, 2));
         win.webContents.send(traceChannel + ":copied");
       }
+    };
+    ipc.on(traceChannel, receive);
+    win.once("closed", () => {
+      ipc.removeListener(traceChannel, receive);
+      if (this.win === win) this.closeWindow();
     });
-    win.once("closed", () => { if (this.win === win) this.win = undefined; });
     void win.loadFile(page).then(() => {
       if (this.win !== win || win.isDestroyed()) return;
-      this.publish();
+      this.detach = this.session.observe(() => this.publish(win));
+      this.publish(win);
       win.showInactive();
-    }).catch(() => this.record({ stage: "debug_window_failed" }));
+    }).catch(() => { if (this.win === win) this.failed(); });
+  }
+
+  private closeWindow() {
+    const win = this.win;
+    this.win = undefined;
+    this.detach?.();
+    this.detach = undefined;
+    try {
+      if (win && !win.isDestroyed()) win.destroy();
+    } catch {
+      this.session.port.trace?.({ stage: "debug_close_failed", diskOnly: true });
+    }
   }
 
   close() {
-    this.record({ stage: "close" });
-    this.life.abort();
-    clearTimeout(this.heartbeat);
-    this.trace.close();
-    this.win?.destroy();
-    this.win = undefined;
+    this.disposed = true;
+    this.unbind();
+    this.closeWindow();
   }
 }

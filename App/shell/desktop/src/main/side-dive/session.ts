@@ -851,8 +851,7 @@ export class SideDiveSession extends PanelSession<SessionOptions, PanelOwner> {
       ? [request.originalRequest, ...request.taskGuidance].join("\n") : request.instruction;
     let searched: string | undefined, readMemory: Request["readMemory"];
     const lookup = (request: SpokenRequest) => {
-      if (!memory || memoryLife?.aborted || liveSpeech?.withdrawn || liveSpeech?.failed ||
-          (native && (r.fromVoice || !native.acceptsTypedMemory))) return;
+      if (native || !memory || memoryLife?.aborted || liveSpeech?.withdrawn || liveSpeech?.failed) return;
       const text = userText(request);
       if (searched !== text) {
         searched = text;

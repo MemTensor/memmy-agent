@@ -25,7 +25,7 @@ export interface SideDiveSettings {
 export interface SideDiveBridge {
   status(): Promise<SideDiveSettings>;
   configure(patch: Partial<SideDivePreferences>): Promise<SideDiveSettings>;
-  open(hint?: "first-use" | "memory"): Promise<void>;
+  open(hint?: "first-use"): Promise<void>;
 }
 
 export const SIDE_DIVE_IPC = {

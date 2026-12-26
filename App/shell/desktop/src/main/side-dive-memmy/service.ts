@@ -324,14 +324,14 @@ export class MemmySideDive {
     this.reset();
     this.stored = stored;
     this.active = active;
-    if (active && this.options.backend.memory) this.memory = new SideDiveMemory(this.options.backend.memory);
+    if (active && active.source !== "codex" && this.options.backend.memory)
+      this.memory = new SideDiveMemory(this.options.backend.memory);
     this.problem = undefined;
     if (active?.source === "cloud") {
       this.accountTimer = setInterval(() => this.checkAccount(), 1000);
       this.accountTimer.unref();
     }
-    // Restoring a shortcut is part of app startup. Only the SideDive page
-    // and an actual panel open initiate preference retrieval.
+    // Only non-Codex routes preload preferences, and only on page or panel open.
     this.host.sync();
   }
 

@@ -14,6 +14,7 @@ const required = [
   "main/permission-guide/marker.js",
   "main/permission-guide/memmy.png",
   "main/side-dive/native-session.js",
+  "main/side-dive/memory-session.js",
   "main/side-dive/memory-debug.js",
   "main/side-dive/memory-evidence.js",
   "main/side-dive/memory-presentation.js",

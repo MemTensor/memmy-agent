@@ -148,7 +148,6 @@ export async function exchange(
   bootstrap?: NativeBootstrap,
 ) {
   if (!validSdp(sdp)) throw new SetupFailure("connection");
-  const context = bootstrap?.realtimeMemory ? undefined : bootstrap?.readMemory?.();
   const response = await request(endpoint, {
     method: "POST",
     redirect: "error",
@@ -164,9 +163,8 @@ export async function exchange(
       session: {
         type: "skydive",
         model: "sd-fast",
-        ...(context && { context }),
         ...(bootstrap && { history: bootstrap.history, state_snapshot: bootstrap.state_snapshot }),
-        tools: bootstrap?.realtimeMemory ? [openAppTool, recallMemoryTool] : [openAppTool],
+        tools: [openAppTool, recallMemoryTool],
         computer: {
           platform: "macos",
           timing: { client_action_freshness: true },

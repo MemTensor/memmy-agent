@@ -36,6 +36,16 @@ vi.mock("../../src/main/side-dive/host.js", () => ({
     dispose() {}
   },
 }));
+vi.mock("../../src/main/side-dive/native-peer.js", () => ({
+  NativePeer: class {
+    async offer() { return "offer"; }
+    async answer() {}
+    async poll() {
+      return { failed: false, messages: [JSON.stringify({ type: "session.created", session: { id: "test" } })] };
+    }
+    close() {}
+  },
+}));
 vi.mock("../../src/main/side-dive-memmy/codex.js", () => ({
   readCodex: fixtures.login,
   negotiate: fixtures.connection,
@@ -134,7 +144,7 @@ describe("Mac SideDive setup and restoration", () => {
     expect(result).toMatchObject({ screenRecording: "unknown", accessibility: "unknown", helperAvailable: false });
     expect(result).not.toHaveProperty("captureStatus");
   });
-  it.each([true, false])("never searches on restore, including the dedicated launcher (local=%s)", async local => {
+  it.each([true, false])("never preloads general preferences on Codex restore or setup (local=%s)", async local => {
     host.dispose();
     vi.stubEnv("MEMMY_SIDE_DIVE_LOCAL", local ? "1" : "");
     mkdirSync(join(path, "side-dive"), { recursive: true });
@@ -142,7 +152,10 @@ describe("Mac SideDive setup and restoration", () => {
       JSON.stringify({ source: "codex", profile: "a".repeat(64), ready: true }));
     const search = vi.fn(() => new Promise<string[]>(() => {}));
     const indexStatus = vi.fn(async () => ({ state: "building" as const, percent: 64 }));
-    host = start("/dev/null", { lifetime: new AbortController().signal, search, add: vi.fn(), indexStatus });
+    const lifetime = new AbortController().signal;
+    const realtime = { lifetime, recall: vi.fn(), prepare: vi.fn() };
+    const add = vi.fn();
+    host = start("/dev/null", { lifetime, search, add, indexStatus, realtime });
     await host.restore();
     expect(() => send("indexStatus", undefined, {})).toThrow("unavailable");
     expect(await send("indexStatus")).toEqual({ state: "building", percent: 64 });
@@ -151,8 +164,53 @@ describe("Mac SideDive setup and restoration", () => {
     expect(search).not.toHaveBeenCalled();
     expect(await send("setup")).toMatchObject({ ready: true });
     await new Promise<void>(resolve => setImmediate(resolve));
-    expect(search).toHaveBeenCalledOnce();
+    expect(search).not.toHaveBeenCalled();
+    const options = fixtures.hostOptions.mock.lastCall![0];
+    expect(options.memory()).toBeUndefined();
+    expect(options.realtimeMemory()).toBe(realtime);
+    expect(realtime.prepare).not.toHaveBeenCalled();
+    expect(add).not.toHaveBeenCalled();
     expect(fixtures.login).not.toHaveBeenCalled();
+  });
+  it("isolates the Codex port from general memory through activation and live model changes", async () => {
+    host.dispose();
+    signedIn = account;
+    const lifetime = new AbortController().signal;
+    const realtime = { lifetime, recall: vi.fn(), prepare: vi.fn() };
+    const search = vi.fn(async () => ["preference"]);
+    host = start("/dev/null", { lifetime, search, add: vi.fn(), realtime });
+    const options = fixtures.hostOptions.mock.lastCall![0];
+    const byok = { source: "openai", model: { model: "demo", url: "https://chat.invalid", key: "dummy" },
+      speech: { model: "speech", url: "wss://asr.invalid", key: "dummy" } };
+    const profile = "a".repeat(64);
+    const chooseCodex = async () => {
+      fixtures.login.mockResolvedValueOnce({ profile });
+      fixtures.connection.mockResolvedValueOnce({ profile, answer: "ok" });
+      expect(await send("select", { source: "codex" })).toEqual({ ok: true });
+    };
+    await chooseCodex();
+    expect(options.realtimeMemory()).toBeUndefined();
+    expect(await send("activate")).toEqual({ ok: true });
+    expect(options.realtimeMemory()).toBe(realtime);
+    expect(options.memory()).toBeUndefined();
+    for (const selection of [omni, cloud, byok]) {
+      search.mockClear();
+      expect(await send("select", selection)).toEqual({ ok: true });
+      expect(await send("activate")).toEqual({ ok: true });
+      expect(await send("setup")).toMatchObject({ ready: true, source: selection.source });
+      await new Promise<void>(resolve => setImmediate(resolve));
+      expect(options.memory()).toBeDefined();
+      expect(options.realtimeMemory()).toBeUndefined();
+      expect(search).toHaveBeenCalledExactlyOnceWith(undefined, expect.any(AbortSignal));
+      expect(await send("indexStatus")).toBeUndefined();
+      await chooseCodex();
+      expect(await send("setup")).toMatchObject({ ready: true, source: "codex" });
+      expect(options.memory()).toBeUndefined();
+      expect(options.realtimeMemory()).toBe(realtime);
+      await new Promise<void>(resolve => setImmediate(resolve));
+      expect(search).toHaveBeenCalledOnce();
+    }
+    expect(realtime.prepare).not.toHaveBeenCalled();
   });
   it("keeps the Codex provider model ID separate from its display name", async () => {
     host.dispose();

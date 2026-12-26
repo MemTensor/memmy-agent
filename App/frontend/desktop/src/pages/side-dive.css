@@ -253,22 +253,6 @@
   gap: 15px;
   align-items: center;
 }
-.sd-launch {
-  display: grid;
-  gap: 8px;
-  flex: none;
-}
-.sd-launch .sd-memory-launch {
-  gap: 5px;
-  color: #197865;
-  border-color: #9ad6c9;
-  background: #f3fbf9;
-}
-.sd-launch .sd-memory-launch:hover:not(:disabled) {
-  background: #dcf5ed;
-  color: #166553;
-  transform: none;
-}
 .sd-heading .sd-mark {
   width: 55px;
   height: 55px;

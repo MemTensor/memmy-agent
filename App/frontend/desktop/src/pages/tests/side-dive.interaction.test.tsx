@@ -171,7 +171,7 @@ describe("SideDive memory index", () => {
     expect(body()).toContain("本地 BGE · 512 维");
     expect(body()).toContain("记忆索引在本地构建，不消耗模型 Token 额度。");
     const tip = document.querySelector('[role="tooltip"]')!;
-    expect(tip.textContent).toContain("已处理完成的历史对话和电脑活动记录");
+    expect(tip.textContent).toBe("此索引仅供 SideDive 使用 Codex 时实时检索已处理的历史对话和电脑活动记录。其他模型使用 Memmy 的通用记忆检索。");
     expect(document.querySelector('[aria-label="索引范围说明"]')?.getAttribute("aria-describedby")).toBe(tip.id);
     await next();
     expect(bar()).toBe("64");
@@ -440,26 +440,12 @@ describe("SideDive setup", () => {
     expect(document.querySelector(".sd-settings .sd-key")).not.toBeNull();
     expect(mock.dispatch).not.toHaveBeenCalled();
   });
-  it("opens memory explicitly and leaves the original button unchanged", async () => {
+  it("reopens the same Codex panel without asking the user to select a version", async () => {
     await renderSettings();
-    await click("打开记忆版");
-    expect(bridge.open).toHaveBeenCalledExactlyOnceWith("memory");
     await click("打开 SideDive");
-    expect(bridge.open).toHaveBeenLastCalledWith();
-    vi.mocked(bridge.open).mockRejectedValueOnce(new Error("side_dive_switch_busy"));
-    await click("打开记忆版");
-    expect(body()).toContain("请先结束当前任务");
+    await click("打开 SideDive");
+    expect(vi.mocked(bridge.open).mock.calls).toEqual([[], []]);
     expect(bridge.configure).not.toHaveBeenCalled();
-  });
-  it("preserves memory mode through permission review", async () => {
-    await renderSettings();
-    vi.mocked(bridge.permissions).mockResolvedValue({ ...granted, microphone: "required" });
-    await click("打开记忆版");
-    expect(bridge.open).not.toHaveBeenCalled();
-    vi.mocked(bridge.permissions).mockResolvedValue(granted);
-    await act(async () => window.dispatchEvent(new Event("focus")));
-    await act(async () => document.querySelector<HTMLButtonElement>(".sd-dialog .button-primary")!.click());
-    expect(bridge.open).toHaveBeenCalledExactlyOnceWith("memory");
   });
   it.each(["required", "unknown"] as const)("waits for a microphone grant when access is %s", async (microphone) => {
     vi.mocked(bridge.setup).mockResolvedValue({ ready: false, signedIn: false, source: "codex" });
@@ -513,7 +499,10 @@ describe("SideDive setup", () => {
     await render(<SideDivePage bridge={bridge} />);
     expect(document.querySelector(".sd-heading h1")?.textContent).toContain("SideDive");
     expect(document.querySelectorAll(".sd-heading .sd-mark rect")).toHaveLength(5);
-    expect(!!findButton("打开记忆版")).toBe(source === "codex");
+    expect(document.querySelectorAll(".sd-heading button")).toHaveLength(1);
+    expect(findButton("打开 SideDive")?.disabled).toBe(false);
+    await click("打开 SideDive");
+    expect(bridge.open).toHaveBeenCalledExactlyOnceWith();
     const labels = [...document.querySelectorAll('.sd-settings [role="combobox"]')].map(el => el.getAttribute("aria-label"));
     expect(labels).toEqual(source === "cloud" ? ["操作速度", "悬浮栏位置", "麦克风灵敏度"] : ["操作速度", "悬浮栏位置"]);
     expect(body()).not.toContain("macOS 系统快捷键偏好");

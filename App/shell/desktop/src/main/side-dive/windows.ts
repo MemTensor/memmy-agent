@@ -73,7 +73,7 @@ function make(bounds: Rectangle, surface: Surface, partition: Electron.Session, 
   });
   win.setAlwaysOnTop(true, "floating", pointer ? 3 : panel ? 2 : 1);
   win.setVisibleOnAllWorkspaces(true, { visibleOnFullScreen: true, skipTransformProcessType: true });
-  // Shared drawing surfaces start protected even in the memory demo.
+  // Shared drawing surfaces start protected even when Codex replies are recordable.
   if (!recordable) win.setContentProtection(true);
   win.webContents.setWindowOpenHandler(() => ({ action: "deny" }));
   win.webContents.on("will-navigate", (e) => e.preventDefault());

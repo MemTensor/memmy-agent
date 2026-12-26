@@ -856,33 +856,107 @@ it("records only after a working panel opens, resumes on display changes and sto
   }
 });
 
-it("allows capture of the memory debug window, including after reopening", async () => {
+it("starts the same Codex memory session from IPC and the launcher, with a panel-scoped optional inspector", async () => {
   vi.resetModules();
-  const userData = mkdtempSync(join(tmpdir(), "side-dive-debug-"));
-  const surfaces: Panel[] = [];
+  const userData = mkdtempSync(join(tmpdir(), "side-dive-launch-"));
+  const bindings = new Map<string, () => void>();
+  const handlers = new Map<string, (sender: object, input?: unknown) => unknown>();
+  const ipcMain = Object.assign(new EventEmitter(), {
+    handle: (key: string, fn: (sender: object, input?: unknown) => unknown) => handlers.set(key, fn),
+    removeHandler: (key: string) => handlers.delete(key),
+  });
+  const display = { id: 1, bounds: area, workArea: area };
+  const debugKey = "Control+Alt+Command+M";
+  const panels: Panel[] = [], viewers: Panel[] = [];
   vi.doMock("electron", () => ({
+    ipcMain, powerMonitor: new EventEmitter(),
+    globalShortcut: {
+      isRegistered: (name: string) => bindings.has(name),
+      register: (name: string, action: () => void) => !!bindings.set(name, action),
+      unregister: (name: string) => bindings.delete(name),
+    },
     BrowserWindow: class extends Panel {
-      constructor() {
+      constructor({ title }: { title: string }) {
         super();
         Object.assign(this.webContents, { ipc: new EventEmitter(), isLoading: () => false });
-        surfaces.push(this);
+        if (title === "SideDive") panels.push(this);
+        if (title === "SideDive 记忆调试") viewers.push(this);
       }
     },
-    screen: { getDisplayNearestPoint: () => ({ workArea: area }), getCursorScreenPoint: () => ({ x: 0, y: 0 }) },
+    screen: { getCursorScreenPoint: () => ({ x: 10, y: 20 }),
+      getDisplayMatching: () => display, getDisplayNearestPoint: () => display },
+    session: { fromPartition: () => ({ setPermissionCheckHandler() {}, setPermissionRequestHandler() {} }) },
   }));
-  const { MemoryDebug } = await import("../src/main/side-dive/memory-debug.js");
-  const debug = new MemoryDebug({ lifetime: new AbortController().signal, recall: vi.fn() }, userData, "test");
+  vi.doMock("../src/main/side-dive/watch.js", () => ({
+    WindowWatch: class { start() {} async active() {} clear() {} dispose() {} },
+  }));
+  vi.doMock("../src/main/side-dive/native.js", () => ({ nativeTask: () => ({ dispose() {} }) }));
+  const prepare = vi.fn(async (_signal: AbortSignal) => undefined);
+  const source = { lifetime: new AbortController().signal, prepare, recall: vi.fn() };
+  const memory = vi.fn();
+  let host: SideDiveHost | undefined;
   try {
-    debug.show();
-    debug.show();
-    expect(surfaces).toHaveLength(1);
-    surfaces[0]!.destroy();
-    debug.show();
-    expect(surfaces).toHaveLength(2);
-    for (const win of surfaces) expect(win.setContentProtection.mock.calls).toEqual([[false]]);
+    const { SideDiveHost } = await import("../src/main/side-dive/host.js");
+    const options = {
+      userData, binary, language: () => "en", revision: () => 0, trusted: () => true,
+      owner: () => ({ profile: "test" }), memory, realtimeMemory: () => source,
+      config: () => ({ agents: [{ id: "assistant" }],
+        modelProxy: { baseUrl: "memmy:side-dive/codex", chatPathTemplate: "" },
+        systemModels: { sky_dive_model_id: { id: "codex", name: "Codex", apiModelId: "sd-fast", realtimeProtocol: "skydive-native" } },
+        transport: { realtime: (current: () => boolean) => ({ current, protocol: "skydive-native", negotiate: vi.fn() }) },
+      }),
+      speech: { getTicket: () => null, refreshTicket: async () => false },
+      controls: { getComputerUseSetting: async () => ({ enabled: true, available: true }) },
+    } as unknown as ConstructorParameters<typeof SideDiveHost>[0];
+    host = new SideDiveHost(options);
+    host.sync();
+    expect([...bindings.keys()]).toEqual(["Alt+Space"]);
+    await handlers.get(SIDE_DIVE_IPC.open)!({}, "first-use");
+    await vi.dynamicImportSettled();
+    const toggle = bindings.get(debugKey)!;
+    expect(toggle).toBeTypeOf("function");
+    expect(prepare).toHaveBeenCalledOnce();
+    expect(viewers).toHaveLength(0);
+    expect(panels[0]!.setContentProtection).not.toHaveBeenCalled();
+    toggle();
+    expect(viewers).toHaveLength(1);
+    expect(bindings.has("Command+D")).toBe(true);
+    const sender = panels[0]!.webContents;
+    ipcMain.emit("side-dive:panel", { sender, senderFrame: sender.mainFrame }, "hide");
+    expect(viewers[0]!.destroyed).toBe(true);
+    expect(prepare.mock.calls[0]![0].aborted).toBe(true);
+    expect([...bindings.keys()]).toEqual(["Alt+Space"]);
+    bindings.get("Alt+Space")!();
+    await vi.waitFor(() => expect(bindings.has(debugKey)).toBe(true));
+    expect(prepare).toHaveBeenCalledTimes(2);
+    expect(panels).toHaveLength(2);
+    toggle();
+    await handlers.get(SIDE_DIVE_IPC.open)!({});
+    expect(viewers).toHaveLength(1);
+    expect(prepare).toHaveBeenCalledTimes(2);
+    // The launcher may claim the inspector chord and release it again while the panel is live.
+    const configure = handlers.get(SIDE_DIVE_IPC.configure)!;
+    configure({}, { shortcut: debugKey });
+    expect(bindings.has("Alt+Space")).toBe(false);
+    bindings.get(debugKey)!();
+    expect(panels[1]!.destroyed).toBe(true);
+    expect(viewers).toHaveLength(1);
+    bindings.get(debugKey)!();
+    await vi.waitFor(() => expect(panels).toHaveLength(3));
+    await vi.dynamicImportSettled();
+    configure({}, { shortcut: "Alt+Space" });
+    bindings.get(debugKey)!();
+    expect(viewers).toHaveLength(2);
+    expect(memory).not.toHaveBeenCalled();
+    host.dispose();
+    expect(viewers[1]!.destroyed).toBe(true);
+    expect(bindings.size).toBe(0);
+    expect(prepare.mock.calls.every(([signal]) => signal.aborted)).toBe(true);
   } finally {
-    debug.close();
+    host?.dispose();
     vi.doUnmock("electron");
+    vi.doUnmock("../src/main/side-dive/watch.js");
+    vi.doUnmock("../src/main/side-dive/native.js");
     vi.resetModules();
     rmSync(userData, { recursive: true, force: true });
   }
@@ -1075,7 +1149,7 @@ it("tracks only rendered annotations across displays, even when the session stil
 });
 
 it.each([[true, false], [false, false], [false, true]])(
-  "separates pointer recording (%s) from memory demo capture (%s)", async (record, memory) => {
+  "separates pointer recording (%s) from Codex reply capture (%s)", async (record, memory) => {
   vi.resetModules();
   const display = { id: 1, bounds: area, workArea: area };
   const surfaces: Panel[] = [];
@@ -1316,6 +1390,7 @@ it.runIf(process.platform === "darwin")("retains the native video generation whi
         transport: { realtime: (current: () => boolean) => ({ current, protocol: "skydive-native", negotiate }) },
       }),
       speech: { getTicket: () => "test", refreshTicket: async () => true },
+      realtimeMemory: () => ({ lifetime: new AbortController().signal, recall: vi.fn(), prepare: vi.fn() }),
       controls: { getComputerUseSetting: async () => ({ enabled: true, available: true }) },
     } as unknown as ConstructorParameters<typeof SideDiveHost>[0]);
     await handlers.get(SIDE_DIVE_IPC.open)!({});

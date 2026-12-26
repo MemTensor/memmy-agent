@@ -397,7 +397,7 @@ describe("continuous native speech and desktop observation", () => {
             return;
           }
           events.push({ type: "session.created", session: { id: "peer-" + n, history: offer.history,
-            tools: offer.realtimeMemory ? ["open_app", "recall_memory"] : ["open_app"],
+            tools: ["open_app", "recall_memory"],
             state_revision: offer.state_snapshot.revision } });
         },
         poll: async () => ({ failed: peer.failed,
@@ -420,7 +420,7 @@ describe("continuous native speech and desktop observation", () => {
       },
     };
     const sample = vi.fn(async () => ({ ...frame, layout: { ...frame.layout, captureTime: performance.now() } }));
-    const session = new NativeSession(connection, sample, make, undefined, memory);
+    const session = new NativeSession(connection, sample, make, memory);
     const execute = vi.fn(async () => ({ dispatch: "not_sent" as const }));
     const panel = new SideDiveSession({
       current: () => true, nativeSession: session, en: true, draw() {}, changed() {},

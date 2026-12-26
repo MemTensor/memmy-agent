@@ -162,7 +162,6 @@ class NativeChannel {
       recovery: { attempted: boolean };
       halt(): void;
       canContinue(offered: boolean): boolean;
-      readMemory?: Request["readMemory"];
       current(): boolean;
       writable(): void;
       dispatch(signal: AbortSignal): Promise<void>;
@@ -245,7 +244,7 @@ class NativeChannel {
     if (this.paused && this.failure && ["connection", "timeout", "throttled"].includes(this.failure.reason)) return;
     if (error && !this.settingUp) this.voice?.failed(error, interrupted);
   }
-  private async negotiate(sdp: string, readMemory?: Request["readMemory"]) {
+  private async negotiate(sdp: string) {
     const signal = this.life.signal;
     if (this.connection.negotiate) {
       this.check();
@@ -256,11 +255,7 @@ class NativeChannel {
           await this.peer.history(packet);
         } else await this.peer.send(packet);
       }, error => this.close(error));
-      if (this.recall) {
-        stream.offer.realtimeMemory = true;
-        this.recall.trace("registering");
-      }
-      else if (readMemory) stream.offer.readMemory = readMemory;
+      this.recall?.trace("registering");
       const answer = await this.connection.negotiate(sdp, signal, stream.offer);
       this.check();
       this.sessionID = answer.sessionID;
@@ -310,7 +305,7 @@ class NativeChannel {
       this.commands = new NativeCommands(first);
       const sdp = await this.peer.offer(first.layout.size);
       await this.picture(first);
-      await this.negotiate(sdp, request?.readMemory ?? this.voice?.readMemory);
+      await this.negotiate(sdp);
       while (!this.ready) {
         this.check();
         await this.read();
@@ -347,7 +342,6 @@ class NativeChannel {
     this.check();
     const event_id = (this.pendingText = randomUUID());
     const instructions = request.preferences.instructions.trim();
-    this.context.submitted(request.submissionID, request.instruction);
     await this.peer.send({
       type: "input.text.append",
       event_id,
@@ -1079,7 +1073,7 @@ class NativeChannel {
 }
 
 export class NativeSession {
-  private readonly context: NativeContext;
+  private readonly context = new NativeContext();
   private active?: NativeChannel;
   private microphone?: NativeChannel;
   private stopListening?: () => void;
@@ -1088,12 +1082,8 @@ export class NativeSession {
     private connection: RealtimeConnection,
     private sample: Sample,
     private make: () => Peer = () => new NativePeer(),
-    private memory?: import("./memory.js").SideDiveMemory,
     private realtimeMemory?: RealtimeMemoryPort,
-  ) {
-    this.context = new NativeContext(memory);
-  }
-  get acceptsTypedMemory() { return !!this.connection.negotiate && !this.stopListening; }
+  ) {}
   ownsVoice(signal: AbortSignal) {
     return !signal.aborted && this.microphone?.life.signal === signal && this.connection.current();
   }
@@ -1107,7 +1097,6 @@ export class NativeSession {
     this.stopListening?.();
     if (signal.aborted || !current() || !this.connection.current()) return;
     if (this.connection.negotiate) this.retire();
-    if (this.connection.negotiate) this.memory?.preload();
     const listening = (): boolean => this.stopListening === discard && !signal.aborted &&
       current(this.microphone?.pausedForDraft) && this.connection.current();
     const history = new RecallHistory();
@@ -1150,7 +1139,6 @@ export class NativeSession {
             if (!view || !listening()) return;
             channel = this.microphone = new NativeChannel(this.connection, this.sample, this.make, this.context, {
               work, history, recovery, halt: () => fail("recoveryStopped"), canContinue: offered => runner.canContinueNativeWork?.(offered) === true,
-              readMemory: this.memory?.readyPreferences,
               current: listening, writable,
               failed: (error, interrupted) => {
                 if (!listening() || this.microphone !== channel) return;
