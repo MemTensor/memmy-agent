@@ -208,6 +208,30 @@ describe("memory-only reply projection", () => {
 
 describe("scoped evidence and exit policy", () => {
   const life = new AbortController().signal;
+  it("keeps only individual provenance attached to the selected windows, even after budget reordering", () => {
+    const metrics = { hit1Source: "codex", hit1FieldType: "userText", hit1Id: "secret_id",
+      hit1CreatedAt: new Date(2026, 11, 24, 0, 5).toISOString(), hit1AttachmentName: "1224-方案.txt",
+      hit2AttachmentName: "/private/dir/raw.txt", hit2FieldType: "agentText", hit2Source: "custom-machine",
+      hit3Source: "cursor", hit3FieldType: "summary", hit3AttachmentName: "not-delivered.txt",
+      hit4Source: "computer_history", hit4FieldType: "observation", hit4AttachmentName: "录屏2026-12-24 09.25.22.mov" };
+    const content = "甲".repeat(1024);
+    const result = new MemoryEvidence().select({ query: "验收" }, [content, "乙", "丙".repeat(1024), "丁"], metrics, false).result;
+    expect(result.historicalReference).toEqual([
+      { content, fieldType: "userText", source: "codex", recordedAt: "2026-12-24", attachmentName: "1224-方案.txt" },
+      { content: "乙", fieldType: "agentText" }, { content: "丁", fieldType: "observation", source: "computer_history" },
+    ]);
+    expect(result.remainingRelevantCount).toBe(1);
+    expect(JSON.stringify(result)).not.toMatch(/not-delivered|secret_id|custom-machine|private|09\.25|2026-12-24T/);
+  });
+
+  it.each(["2026-12-24-计划.txt", "1224-计划.txt", "20261224-计划.txt"])(
+    "accepts day precision in %s but omits clock-like filenames", name => {
+      const { result } = new MemoryEvidence().select({ query: "计划" }, ["甲", "乙", "丙"], {
+        hit1AttachmentName: name, hit2AttachmentName: "20261224-145933.txt", hit3AttachmentName: "会议 14时00分59秒.txt",
+      }, false);
+      expect(result.historicalReference).toEqual([{ content: "甲", attachmentName: name }, { content: "乙" }, { content: "丙" }]);
+    });
+
   it("limits query and mode while leaving progress length to the model", () => {
     expect(recallRequest({ query: "青山", mode: "more" })?.mode).toBe("more");
     expect(recallRequest({ query: "青山", mode: "all" })).toBeUndefined();
@@ -226,10 +250,10 @@ describe("scoped evidence and exit policy", () => {
     expect(recall.mock.calls[1][3]).toHaveLength(1);
     expect(rows[0]).toMatchObject({ remainingRelevantCount: 1, newEvidenceCount: 4, hasMoreRelevantEvidence: true });
     expect(rows[1]?.historicalReference).toBeNull();
-    expect(rows[2]).toMatchObject({ historicalReference: "交付代号", hasMoreRelevantEvidence: false });
+    expect(rows[2]).toMatchObject({ historicalReference: [{ content: "交付代号" }], hasMoreRelevantEvidence: false });
     expect(rows[3]).toMatchObject({ status: "exhausted", retryable: false });
     await lookup.lookup("云海 交接", collect);
-    expect(rows[4]?.historicalReference).toBe("新的结论");
+    expect(rows[4]?.historicalReference).toMatchObject([{ content: "新的结论" }]);
     expect(JSON.stringify(rows)).not.toContain("score");
   });
   it("does not let late pages consume the wrong candidates or merge distinct English terms", () => {
@@ -256,7 +280,7 @@ describe("scoped evidence and exit policy", () => {
     for (let i = 0; i < 7; i++) await memory.lookup("青山", collect);
     expect(collect.mock.calls.at(-1)?.[0]).toMatchObject({ retryable: false, status: "exhausted" });
     await memory.lookup("云海", collect);
-    expect(collect.mock.calls.at(-1)?.[0].historicalReference).toBe("独立的线索");
+    expect(collect.mock.calls.at(-1)?.[0].historicalReference).toMatchObject([{ content: "独立的线索" }]);
     expect(recall).toHaveBeenCalledTimes(2);
   });
   it("returns only new windows and permits many productive refinements", () => {
@@ -301,7 +325,7 @@ describe("scoped evidence and exit policy", () => {
     for (let i = admitted - 2; i >= 0; i--) waits[i](["共享事实", "信息 " + i]);
     await Promise.all([...burst, next]);
     expect(recall).toHaveBeenCalledTimes(admitted + 1);
-    expect(results.filter(r => r.historicalReference?.includes("共享事实"))).toHaveLength(1);
+    expect(results.filter(r => r.historicalReference?.some(r => r.content === "共享事实"))).toHaveLength(1);
     expect(trace).toHaveBeenCalledWith(expect.objectContaining({ stage: "retrieved",
       metrics: expect.objectContaining({ peak: admitted, rejected: Math.max(0, n - 4), concurrent: 0 }) }));
   });
@@ -316,7 +340,7 @@ describe("scoped evidence and exit policy", () => {
     expect(history.slots.size).toBe(0);
     await m.lookup("重试", async () => false as const);
     await m.lookup("重试", send);
-    expect(send.mock.calls[1][0].historicalReference).toBe("可再次提供");
+    expect(send.mock.calls[1][0].historicalReference).toMatchObject([{ content: "可再次提供" }]);
   });
 
   it("does not compare positions between unrelated fields or field versions", () => {
@@ -386,11 +410,11 @@ describe("history, task, direction and delivery", () => {
     expect(send.mock.calls.at(-1)?.[0].historicalReference).toBeNull();
     m.task("task_done", 2);
     await more("产品");
-    expect(send.mock.calls.at(-1)?.[0].historicalReference).toBe("5");
+    expect(send.mock.calls.at(-1)?.[0].historicalReference).toMatchObject([{ content: "5" }]);
     m.task("task_done", 4);
     m.task("task_active", 4);
     await more("设计");
-    expect(send.mock.calls.at(-1)?.[0].historicalReference).toBe("e");
+    expect(send.mock.calls.at(-1)?.[0].historicalReference).toMatchObject([{ content: "e" }]);
     await m.lookup("产品", send);
     expect(recall).toHaveBeenCalledTimes(4);
     m.task("task_done", 4);
@@ -422,7 +446,7 @@ describe("history, task, direction and delivery", () => {
     if (mode === "unconfirmed") b.task("task_active", 4);
     expect(send).toHaveBeenCalledOnce();
     await b.lookup("蓝山", send);
-    expect(send.mock.calls[1][0]).toMatchObject({ historicalReference: mode === "deleted" ? null : "蓝山编号为孔雀蓝。",
+    expect(send.mock.calls[1][0]).toMatchObject({ historicalReference: mode === "deleted" ? null : [{ content: "蓝山编号为孔雀蓝。" }],
       newEvidenceCount: mode === "resume" || mode === "deleted" ? 0 : 1 });
     if (mode === "resume") expect(port.trace).toHaveBeenCalledWith(expect.objectContaining({
       stage: "retrieved", task: 4, metrics: expect.objectContaining({ redelivered: 1, revalidated: 1, noGain: 0 }),
@@ -444,9 +468,9 @@ describe("history, task, direction and delivery", () => {
     next.restore("history", true, [task]);
     last = "other";
     await next.lookup("项目", send, "m", { query: "项目", mode: "more" });
-    expect(send.mock.calls[1][0].historicalReference).toBe("5");
+    expect(send.mock.calls[1][0].historicalReference).toMatchObject([{ content: "5" }]);
     await next.lookup("项目", send);
-    expect(send.mock.calls[2][0].historicalReference).toBe(page.slice(0, 4).join("\n"));
+    expect(send.mock.calls[2][0].historicalReference).toMatchObject(page.slice(0, 4).map(content => ({ content })));
   });
   it.each([true, false])("promotes an early call only on an exact typed submission match (%s)", async match => {
     const recall = paged(() => page);
@@ -457,7 +481,7 @@ describe("history, task, direction and delivery", () => {
     expect(send.mock.calls[0][0].newEvidenceCount).toBe(4);
     m.task("task_active", 4, undefined, match ? "id-1" : undefined);
     await m.lookup("产品", send, "page", { query: "产品", mode: "more" });
-    expect(send.mock.calls[1][0].historicalReference).toBe(match ? "5" : null);
+    expect(send.mock.calls[1][0].historicalReference).toEqual(match ? [{ content: "5", fieldType: "summary" }] : null);
   });
   it("invalidates an in-flight page on a task switch without cancelling ordinary speech", async () => {
     let resolve!: (value: string[]) => void;

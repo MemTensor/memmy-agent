@@ -77,7 +77,7 @@ describe("SideDive Codex memory session", () => {
   it("keeps retrieval, progress, the lease and private diagnostics live without a viewer", async () => {
     model.typed();
     await model.lookup("project", async result => {
-      expect(result.historicalReference).toBe("private evidence");
+      expect(result.historicalReference).toMatchObject([{ content: "private evidence" }]);
     }, "a", { query: "project", progress: "检查资料" });
     expect(feedback).toHaveBeenCalledWith(expect.objectContaining({ progress: "检查资料" }));
     expect(session.view.events.some(e => e.stage === "sent")).toBe(true);
@@ -134,7 +134,7 @@ describe("SideDive Codex memory session", () => {
     const count = first.webContents.send.mock.calls.length;
     pending.resolve(["second evidence"]);
     await delivery;
-    expect(send).toHaveBeenCalledWith(expect.objectContaining({ historicalReference: "second evidence" }));
+    expect(send).toHaveBeenCalledWith(expect.objectContaining({ historicalReference: [{ content: "second evidence" }] }));
     expect(first.webContents.send).toHaveBeenCalledTimes(count);
     toggle();
     await vi.advanceTimersByTimeAsync(0);

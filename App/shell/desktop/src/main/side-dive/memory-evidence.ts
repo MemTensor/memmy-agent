@@ -1,10 +1,12 @@
 import { createHash } from "node:crypto";
+import { recordedDay } from "./calendar-day.js";
 import type { RecallEvent } from "./realtime-memory.js";
 
 type Metrics = NonNullable<RecallEvent["metrics"]>;
 export type RecallRequest = { query: string; mode?: "search" | "more" | "refine" | "replace"; progress?: string };
+type Reference = { content: string; source?: string; fieldType?: string; recordedAt?: string; attachmentName?: string };
 export type RecallResult = {
-  historicalReference: string | null;
+  historicalReference: Reference[] | null;
   status: "found" | "empty" | "no_new_evidence" | "exhausted" | "unavailable";
   newEvidenceCount: number;
   hasMoreRelevantEvidence: boolean;
@@ -44,6 +46,25 @@ function windows(references: string[], metrics: Metrics): Hit[] {
     return [{ text, fieldType: typeof fieldType === "string" ? fieldType : undefined,
       fingerprint: typeof fingerprint === "string" ? fingerprint : undefined, digest: hash(normalized(text)), meta, ...span }];
   });
+}
+
+// Read only the selected, renumbered hit. Internal IDs, locations, search
+// statistics and arbitrary service metadata must not enter the model context.
+function reference(content: string, index: number, metrics: Metrics): Reference {
+  const key = "hit" + (index + 1);
+  const source = metrics[key + "Source"], type = metrics[key + "FieldType"];
+  const name = metrics[key + "AttachmentName"];
+  const result: Reference = { content };
+  if (typeof source === "string" && /^(?:codex|claude(?:[-_]code)?|cursor|gemini(?:[-_]cli)?|memmy|sidedive|opencode|openclaw|copilot|computer_history|user_memory)$/i.test(source))
+    result.source = source;
+  if (typeof type === "string" && /^(?:userText|summary|agentText|observation|userMemory)$/.test(type))
+    result.fieldType = type;
+  const recordedAt = recordedDay(metrics[key + "CreatedAt"]);
+  if (recordedAt) result.recordedAt = recordedAt;
+  if (typeof name === "string" && name.length <= 128 && /^[\p{L}\p{M}\p{N} _.,()（）【】《》-]+\.[a-z0-9]{1,12}$/iu.test(name) &&
+      !/\d{9,}|(?:^|\D)\d{1,2}[.时_-]\d{2}[.分_-]\d{2}|(?:^|\D)\d{6,8}[ _-]\d{4,6}|(?:UTC|GMT)|\b[a-z]{2}[-_][A-Z]{2}\b/.test(name))
+    result.attachmentName = name;
+  return result;
 }
 
 function same(a: Token, b: Token) {
@@ -173,13 +194,14 @@ export class MemoryEvidence {
     const status = out.length ? "found" : !left && (direction.misses >= 2 || more) ? "exhausted" :
       this.seen.length || duplicate ? "no_new_evidence" : "empty";
     const nextAction = out.length
-      ? "If sufficient, answer or act now. Do not verify the same facts again."
+      ? "If sufficient, answer or act now. Do not verify the same facts again. " +
+        "recordedAt is the record date, not necessarily the event date. An attachment name is a clue, not its contents."
       : "Use any fallback the user specified now. Do not open or search apps for this history unless the user requested a source. " +
         (status === "empty"
           ? "Only with a specific new clue, rephrase once. Otherwise clarify or continue what you can."
           : "Stop this direction. Use available evidence, clarify, or continue what you can. Only an independent new lead justifies another search.");
     const result: RecallResult = {
-      historicalReference: out.length ? out.join("\n") : null,
+      historicalReference: out.length ? out.map((text, i) => reference(text, i, metrics)) : null,
       status, newEvidenceCount: fresh, hasMoreRelevantEvidence: left > 0, remainingRelevantCount: left,
       ...(left && { remainingTopics: topics(pool) }),
       ...(Number(metrics.expansion) > 0 && { expanded: true }),

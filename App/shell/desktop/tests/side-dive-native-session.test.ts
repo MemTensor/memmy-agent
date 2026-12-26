@@ -1087,7 +1087,7 @@ describe("continuous native speech and desktop observation", () => {
       await vi.waitFor(() => expect(first.aborted).toBe(true));
       finish(["stale"]);
       await vi.waitFor(() => expect(peer.send).toHaveBeenCalledWith(expect.objectContaining({
-        call_id: "second", output: expect.stringContaining('"historicalReference":"updated"'),
+        call_id: "second", output: expect.stringContaining('"historicalReference":[{"content":"updated"}]'),
       })));
       expect(peer.send).toHaveBeenCalledWith(expect.objectContaining({
         call_id: "first", output: expect.stringContaining('"historicalReference":null'),
@@ -1152,9 +1152,9 @@ describe("continuous native speech and desktop observation", () => {
       peer.events.push({ type: "input.accepted", client_event_id: event.event_id }, call("bad", " "), call("a", "兰亭"),
         call("a", "兰亭"), call("b", "河谷"));
       await vi.waitFor(() => expect(peer.send).toHaveBeenCalledWith(expect.objectContaining({
-        call_id: "b", output: expect.stringContaining('"historicalReference":"second"'),
+        call_id: "b", output: expect.stringContaining('"historicalReference":[{"content":"second"}]'),
       })));
-      expect(peer.send).toHaveBeenCalledWith(expect.objectContaining({ call_id: "a", output: expect.stringContaining('"historicalReference":"first"') }));
+      expect(peer.send).toHaveBeenCalledWith(expect.objectContaining({ call_id: "a", output: expect.stringContaining('"historicalReference":[{"content":"first"}]') }));
       const result = peer.send.mock.calls.find(([v]) => "call_id" in v && v.call_id === "a")![0] as { event_id: string };
       peer.events.push({ type: "input.accepted", client_event_id: result.event_id, delivery: "inference_transport" });
       await vi.waitFor(() => expect(trace).toHaveBeenCalledWith(expect.objectContaining({ stage: "result_accepted", call: "a" })));

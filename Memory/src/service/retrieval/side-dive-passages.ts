@@ -52,7 +52,20 @@ export function windowText(text: string, start: number, end: number) {
   return (start > body ? "…" : "") + text.slice(start, end) + (end < text.length ? "…" : "");
 }
 
-function bodyStart(text: string) {
+// Only accept the display name of a single, unambiguous Codex attachment.
+// The directory never participates in date matching or reference metadata.
+export function attachmentName(text: string) {
+  if (!text.startsWith("# Files mentioned by the user:")) return;
+  const end = text.indexOf("## My request:");
+  if (end < 0) return;
+  const header = text.slice(0, end);
+  const match = /^# Files mentioned by the user:\s*##\s+([^:/\\#\r\n]{1,128}):\s+(?:[A-Za-z]:)?[/\\]/u.exec(header);
+  if (!match || header.indexOf("##", match[0].length) !== -1) return;
+  const name = match[1]!.trim();
+  if (name && !/[\p{Cc}\p{Cf}]/u.test(name)) return name;
+}
+
+export function bodyStart(text: string) {
   const marker = "## My request:";
   const header = text.startsWith("# Files mentioned by the user:") ? text.indexOf(marker) : -1;
   const body = header < 0 ? 0 : header + marker.length;

@@ -1,4 +1,5 @@
 import { createHash } from "node:crypto";
+import { recordedDay } from "./calendar-day.js";
 import { join } from "node:path";
 import { createRotatingWriter } from "./rotating-log-file.js";
 import type { RecallEvent, IndexStatus } from "./realtime-memory.js";
@@ -16,7 +17,7 @@ function scrub(text: string): string {
   if (/password|密码|口令|密钥|api[_ -]?key|token|cookie|authorization|bearer|sk-[\w-]{8,}|BEGIN .*KEY/i.test(text)) return "[敏感查询已隐藏]";
   return text.slice(0, 256).replace(/https?:\/\/\S+|\S+@\S+|\d{7,}|[a-zA-Z0-9_-]{24,}/g, "•••");
 }
-const textMetrics = new Set(["mode", "status", "fallback", "action", "transportState", "blockedReason"]);
+const textMetrics = new Set(["mode", "status", "fallback", "action", "transportState", "blockedReason", "dateKind"]);
 const fields = new Set(["before", "concurrent", "peak", "rejected", "revision", "admittedAt", "executed", "mode",
   "returnedUnits", "keywordMs", "fusionMs", "vectorSearches", "vectorHits", "vectorCount", "vectorMs", "windowMs",
   "filtered_project", "filtered_code", "filtered_date", "rechecked", "hasProgress", "sensitive", "queryMs", "dim", "keywords", "stored", "dense", "eligible", "local", "scored",
@@ -27,6 +28,7 @@ const fields = new Set(["before", "concurrent", "peak", "rejected", "revision", 
   "controlMessageCount", "physicalInputChanged", "transportState", "wouldRecover", "blockedReason", "action", "recoveredNaturally",
   "audioPackets", "audioPacketsDelta", "videoFrames", "videoFramesDelta", "videoPackets", "audioLoss", "videoLoss",
   "disconnected", "bufferedAmount", "merged", "retained", "durationMs", "line", "lines", "status", "remaining", "noGain", "reused", "page", "candidates", "initialCandidates", "relativeDate",
+  "dateKind", "dateNormalized", "dateExpanded", "dateConflict", "dateCandidateConflicts", "dateMs",
   "expansion", "expansionError", "expansionTimeout", "expansionMs", "replyId", "drawingId", "visibleCount",
   "workX", "workY", "workWidth", "workHeight", "display", "x", "y", "width", "height", "paintMs", "layoutMs"]);
 
@@ -34,19 +36,21 @@ const fields = new Set(["before", "concurrent", "peak", "rejected", "revision", 
 function loggedHits(metrics: RecallEvent["metrics"], count: number) {
   if (!metrics || !count) return;
   return ["hit1", "hit2", "hit3", "hit4"].slice(0, count).flatMap(key => {
-    const id = metrics[key + "Id"], source = metrics[key + "Source"], createdAt = metrics[key + "CreatedAt"];
+    const id = metrics[key + "Id"], source = metrics[key + "Source"], createdAt = recordedDay(metrics[key + "CreatedAt"]);
     const start = metrics[key + "Start"], end = metrics[key + "End"], length = metrics[key + "Length"];
     if (typeof id !== "string" || !/^[\w-]{1,96}$/.test(id) ||
         typeof source !== "string" || !/^[\w.-]{1,48}$/.test(source) ||
-        typeof createdAt !== "string" || !/^\d{4}-\d\d-\d\dT[\d:.+Z-]{8,24}$/.test(createdAt) ||
+        !createdAt ||
         typeof start !== "number" || typeof end !== "number" || typeof length !== "number" ||
         !(start >= 0 && end > start && end <= length)) return [];
     const fieldType = metrics[key + "FieldType"], fingerprint = metrics[key + "Fingerprint"];
-    const ranks = Object.fromEntries(["KeywordRank", "DenseRank", "FusedRank"].flatMap(name => {
+    const dateSource = metrics[key + "DateSource"];
+    const ranks = Object.fromEntries(["KeywordRank", "DenseRank", "FusedRank", "RankBefore", "RankAfter"].flatMap(name => {
       const rank = metrics[key + name];
       return typeof rank === "number" ? [[name[0].toLowerCase() + name.slice(1), rank]] : [];
     }));
     return [{ id, source, createdAt, start, end, length, ...ranks,
+      ...(typeof dateSource === "string" && /^(body|attachment|created|none)$/.test(dateSource) && { dateSource }),
       ...(typeof fieldType === "string" && /^(userText|agentText|summary|observation)$/.test(fieldType) && { fieldType }),
       ...(typeof fingerprint === "string" && /^[a-f0-9]{64}$/.test(fingerprint) && { fingerprint }) }];
   });

@@ -81,6 +81,25 @@ done
     expect(result).toEqual({ answer: sdp, profile: grant.profile });
     expect(request).toHaveBeenCalledOnce();
   });
+  it("samples the local calendar on each handshake without clock, locale or zone hints", async () => {
+    vi.useFakeTimers({ toFake: ["Date"] });
+    try {
+      for (const [date, expected] of [
+        [new Date(2026, 11, 27, 0, 1), "2026-12-27, Sunday"],
+        [new Date(2027, 0, 1, 23, 59), "2027-01-01, Friday"],
+      ] as const) {
+        vi.setSystemTime(date);
+        await exchange(sdp, grant, signal(), async (_, init) => {
+          const args = JSON.parse(String(init?.body)).session.tools[1].parameters.properties;
+          const prompt = args.query.description;
+          expect(prompt).toContain("Current date: " + expected + ".");
+          expect(prompt).toMatch(/FIRST query preserve.*original date expression.*YYYY-MM-DD.*YYYY-MM.*vague/);
+          expect(prompt).not.toMatch(/UTC|GMT|[+-]\d{2}:?\d{2}|\d{1,2}:\d{2}|\d{10,}|\w+\/\w+|locale|[a-z]{2}-[A-Z]{2}\b/);
+          return success();
+        });
+      }
+    } finally { vi.useRealTimers(); }
+  });
   it("binds a snapshot to the SDP answer and rechecks the account before a token refresh", async () => {
     const { offer } = new NativeContext().open(async () => {}, vi.fn());
     const request = vi.fn(async (_url: RequestInfo | URL, init?: RequestInit) => {

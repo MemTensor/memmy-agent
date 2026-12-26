@@ -4,9 +4,10 @@ import { embedSideDiveQuery, sideDiveEmbedding } from "../../model/embedder.js";
 import type { Repositories } from "../../storage/repositories.js";
 import type { DenseHit } from "../../storage/side-dive-vector-cache.js";
 import { mergeRetrievalResults } from "./query-rewrite.js";
+import { datePlan, dateSignal, type DatePlan } from "./side-dive-date.js";
 import { makeField, termsFor, type Document, type Field } from "./side-dive-fields.js";
 import type { SideDiveIndex } from "./side-dive-index.js";
-import { referenceWindow, windowText, referenceLimit } from "./side-dive-passages.js";
+import { attachmentName, referenceWindow, windowText, referenceLimit } from "./side-dive-passages.js";
 
 export type SideDiveMetrics = Record<string, number | string>;
 export type Recheck = { id: string; fieldType: string; fingerprint: string; start: number; end: number };
@@ -96,13 +97,13 @@ function documents(ids: string[], options: Options) {
   return docs;
 }
 
-type PickWindow = ReturnType<typeof referenceWindow> & { item: Candidate; keywordRank?: number; denseRank?: number; fusedRank?: number };
+type PickWindow = ReturnType<typeof referenceWindow> & { item: Candidate; keywordRank?: number; denseRank?: number; fusedRank?: number;
+  dateSource?: string; rankBefore?: number; rankAfter?: number };
 function candidate(doc: Document, field: Field): Candidate {
   return { ...field, id: doc.id, createdAt: doc.createdAt, source: doc.source };
 }
 
-function conflict(query: string, text: string, date?: Day) {
-  if (date && !date.match.test(text) && date.other.test(text)) return "date";
+function conflict(query: string, text: string) {
   const codes = (s: string): string[] => s.match(/(?<![a-z0-9])(?:[45]\d{2}|[a-z]{1,8}[-_]?\d{2,})(?![a-z0-9])/gi) ?? [];
   const expected = codes(query);
   if (expected.length === 1 && codes(text).length && !codes(text).includes(expected[0]!)) return "code";
@@ -119,10 +120,11 @@ function conflict(query: string, text: string, date?: Day) {
   if (project && !text.includes(project) && /[\p{L}\d]{2,}项目/u.test(text)) return "project";
 }
 
-async function rank(query: string, options: Options, date?: Day): Promise<PickWindow[]> {
+async function rank(query: string, options: Options, date?: DatePlan): Promise<PickWindow[]> {
   const { repos, userId, signal, metrics, index } = options;
   if (signal?.aborted || !query.trim() || query.length > 256) return [];
-  const terms = termsFor(query, 48);
+  const subjectTerms = termsFor(date?.subject ?? query, 48);
+  const terms = date ? [...new Set([...subjectTerms, ...date.keywords, ...termsFor(date.keywords.join(" "))])] : subjectTerms;
   const started = performance.now();
   const encoding = queryVector(query, metrics);
   const keywords = index.keywords(terms);
@@ -150,27 +152,39 @@ async function rank(query: string, options: Options, date?: Day): Promise<PickWi
   metrics.eligible = docs.size;
   const windowAt = performance.now();
   const subject = subjectFor(date?.subject ?? query);
-  const windows: { primary: PickWindow; others: PickWindow[]; penalty: number }[] = [];
+  const windows: { primary: PickWindow; others: PickWindow[]; penalty: number; boost: number }[] = [];
+  let dateMs = Number(metrics.dateMs ?? 0);
   for (const [i, id] of ids.entries()) {
     const doc = docs.get(id);
     if (!doc?.eligible) continue;
     const text = doc.fields.map(f => f.text).join(" ").toLowerCase();
-    const reason = conflict((date?.subject ?? query).toLowerCase(), text, date);
+    const dateStart = date ? performance.now() : 0;
+    const calendar = date && dateSignal(date, doc);
+    if (calendar) {
+      if (calendar.conflict) metrics.dateCandidateConflicts = Number(metrics.dateCandidateConflicts ?? 0) + 1;
+      dateMs += performance.now() - dateStart;
+    }
+    const reason = conflict((date?.subject ?? query).toLowerCase(), text) ?? (calendar?.exclude ? "date" : undefined);
     if (reason) {
       metrics["filtered_" + reason] = Number(metrics["filtered_" + reason] ?? 0) + 1;
       continue;
     }
     const spans = hits.filter(hit => hit.id === id);
+    const relevant = !subjectTerms.length || subjectTerms.some(term => text.includes(term));
+    // A date by itself cannot make an unrelated keyword hit relevant. Keep
+    // the dense channel available to synonyms without a lexical match.
+    if (date && !relevant && !spans.length) continue;
     const fields = doc.fields.flatMap(field => {
       const span = spans.find(h => h.fieldType === field.fieldType && h.fingerprint === field.fingerprint);
       const lower = field.text.toLowerCase();
-      const matches = terms.filter(term => lower.includes(term)).length;
-      if (!matches && !span) return [];
+      const matches = subjectTerms.filter(term => lower.includes(term)).length;
+      const dateOnly = !subjectTerms.length && (calendar?.weight ?? 0) > 0;
+      if (!matches && !span && !dateOnly) return [];
       const window = referenceWindow(field.text, terms, span);
       const item = candidate(doc, field);
       const hit = { ...window, item, keywordRank: keywords.findIndex(k => k.id === id) + 1,
-        denseRank: dense.indexOf(id) + 1, fusedRank: i + 1 };
-      const weight = matches / Math.max(terms.length, 1) + (span ? 1 - span.distance : 0);
+        denseRank: dense.indexOf(id) + 1, fusedRank: i + 1, dateSource: calendar?.source };
+      const weight = matches / Math.max(subjectTerms.length, 1) + (span ? 1 - span.distance : 0);
       const results = [{ hit, weight }];
       for (const other of spans) {
         if (other.fieldType !== field.fieldType || other.fingerprint !== field.fingerprint ||
@@ -182,35 +196,28 @@ async function rank(query: string, options: Options, date?: Day): Promise<PickWi
       return results;
     }).sort((a, b) => b.weight - a.weight);
     if (!fields.length) continue;
-    const penalty = Number(!!subject && !text.includes(subject)) + Number(!!date && !date.match.test(text));
-    windows.push({ primary: fields[0]!.hit, others: fields.slice(1).map(f => f.hit), penalty });
+    const penalty = Number(!!subject && !text.includes(subject));
+    windows.push({ primary: fields[0]!.hit, others: fields.slice(1).map(f => f.hit), penalty,
+      boost: relevant ? calendar?.weight ?? 0 : 0 });
   }
   windows.sort((a, b) => a.penalty - b.penalty);
+  if (date) {
+    const started = performance.now();
+    windows.forEach((w, i) => w.primary.rankBefore = i + 1);
+    // Use a bounded shift in rank, not an absolute cutoff on the model
+    // score. RRF remains the tie breaker, including on a multi-date record.
+    const score = (w: typeof windows[number]) => w.primary.rankBefore! - 3 * w.boost;
+    windows.sort((a, b) => score(a) - score(b));
+    windows.forEach((w, i) => {
+      for (const hit of [w.primary, ...w.others]) {
+        hit.rankBefore = w.primary.rankBefore;
+        hit.rankAfter = i + 1;
+      }
+    });
+    metrics.dateMs = Number((dateMs + performance.now() - started).toFixed(3));
+  }
   metrics.windowMs = Math.round(performance.now() - windowAt);
   return [...windows.map(w => w.primary), ...windows.flatMap(w => w.others)];
-}
-
-type Day = { subject: string; match: RegExp; other: RegExp; query: string };
-
-// Resolve calendar days once, in the local machine's timezone (including DST).
-function relativeDay(query: string): Day | undefined {
-  const tokens = query.match(/今天|今日|今早|今晨|今晚|昨天|昨日|昨晚|昨早|(?<!大)前天|\b(?:today|yesterday)\b/gi);
-  if (tokens?.length !== 1) return;
-  const token = tokens[0];
-  const day = new Date();
-  day.setDate(day.getDate() - (token === "前天" ? 2 : /昨|yesterday/i.test(token) ? 1 : 0));
-  const m = day.getMonth() + 1, d = day.getDate();
-  const compact = String(m).padStart(2, "0") + String(d).padStart(2, "0");
-  const subject = query.replace(token, " ").trim().replace(/^(?:上午|下午|早上|中午|晚上)(?:和|与|的|\s)+/u, "");
-  if (!subject) return;
-  return {
-    subject,
-    query: (subject + " " + m + "月" + d + "日 " + compact).slice(0, 256),
-    // A matching month and day in a different year is a conflict.
-    match: new RegExp("(?<![0-9A-Za-z])(?:" + day.getFullYear() + "[-/年.]?|(?<!\\d{4}[-/年.]))(?:0?" + m +
-      "[月./-]0?" + d + "(?:日|号)?|" + compact + ")(?!\\d)"),
-    other: /(?:^|\D)\d{1,2}月\d{1,2}[日号]|\d{4}[-/年.]\d{1,2}[-/月.]\d{1,2}/,
-  };
 }
 
 // Follow a single explicit document reference, never free-form instructions in
@@ -265,10 +272,17 @@ function materialize(picks: (Recheck & Partial<PickWindow>)[], options: Options)
     metrics[key + "Source"] = doc.source;
     metrics[key + "CreatedAt"] = doc.createdAt;
     metrics[key + "FieldType"] = field.fieldType;
+    const name = attachmentName(doc.fields.find(f => f.fieldType === "userText")?.text ?? "");
+    if (name) metrics[key + "AttachmentName"] = name;
     metrics[key + "Fingerprint"] = field.fingerprint;
     metrics[key + "Start"] = hit.start;
     metrics[key + "End"] = hit.end;
     metrics[key + "Length"] = field.text.length;
+    if (hit.dateSource && hit.rankBefore && hit.rankAfter) {
+      metrics[key + "DateSource"] = hit.dateSource;
+      metrics[key + "RankBefore"] = hit.rankBefore;
+      metrics[key + "RankAfter"] = hit.rankAfter;
+    }
     if (hit.fusedRank) {
       metrics[key + "FusedRank"] = hit.fusedRank;
       metrics[key + "KeywordRank"] = hit.keywordRank ?? 0;
@@ -296,9 +310,15 @@ export async function recallSideDive(query: string, options: Options): Promise<s
 async function retrieve(query: string, options: Options) {
   const { metrics, signal } = options;
   const start = performance.now();
-  const date = relativeDay(query);
-  if (date) metrics.relativeDate = 1;
-  const picks = await rank(date?.query ?? query, options, date);
+  const date = datePlan(query);
+  if (date) {
+    if (date.kind === "relative") metrics.relativeDate = 1;
+    Object.assign(metrics, { dateKind: date.kind, dateNormalized: 1, dateExpanded: 1,
+      dateConflict: Number(date.conflict), dateMs: performance.now() - start });
+  } else if (/最近|前段时间|近期|前阵子/.test(query)) {
+    Object.assign(metrics, { dateKind: "vague", dateNormalized: 0, dateExpanded: 0 });
+  }
+  const picks = await rank(query, options, date);
   metrics.initialCandidates = picks.length;
   const plan = !signal?.aborted && expansion(date?.subject ?? query, picks);
   // When a project explicitly scopes a document, the lexical channel must
@@ -335,7 +355,8 @@ async function retrieve(query: string, options: Options) {
         const additional = await Promise.race([rank(plan.query, { ...options, signal: stop, metrics: extraMetrics }), fallback]);
         metrics.vectorSearches = Number(metrics.vectorSearches ?? 0) + Number(extraMetrics.vectorSearches ?? 0);
         if (!stop.aborted && performance.now() - at <= ms) {
-          const extra = additional.filter(p => plan.accept(p) && (!date || date.match.test(p.item.text))).slice(0, 2);
+          const extra = additional.filter(p => plan.accept(p) &&
+            (!date || dateSignal(date, { fields: [p.item], createdAt: p.item.createdAt }).weight > 0)).slice(0, 2);
           metrics.expansion = extra.length;
           picks.splice(1, 0, ...extra);
         } else metrics.expansionTimeout = 1;

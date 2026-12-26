@@ -33,8 +33,8 @@ describe("SideDive realtime references", () => {
     await settleCaptureWork(service);
     const { references, metrics } = await service.sideDiveRecall("唐波 调研方向 向量检索");
     expect(references).toEqual([request]);
-    expect(metrics).toMatchObject({ hit1Id: row.id, hit1Start: heading.length, hit1End: heading.length + request.length });
-    expect(JSON.stringify(metrics)).not.toContain("早期记录");
+    expect(metrics).toMatchObject({ hit1Id: row.id, hit1AttachmentName: "1224.txt", hit1Start: heading.length, hit1End: heading.length + request.length });
+    expect(JSON.stringify(metrics)).not.toMatch(/早期记录|Users|Downloads/);
   });
 
   it("scores the tail, restores all passages, invalidates a tail edit and keeps a bounded keyword fallback", async () => {
@@ -296,6 +296,32 @@ describe("SideDive realtime references", () => {
     expect(found.references.join()).not.toMatch(/K16|K17/);
     expect((await service.sideDiveRecall("银海项目 交接记录 交付编号")).references.join()).not.toMatch(/K15|K16/);
     expect((await service.sideDiveRecall("青山项目 旧版本 交付编号")).references.join()).not.toContain("K17");
+  });
+
+  it("expands calendar terms in the lexical channel, ranks before truncation and rechecks the attachment", async () => {
+    const encode = vi.spyOn(model, "embedSideDiveQuery").mockResolvedValue(undefined);
+    const { service } = fixture.createTestService({ llm: createBatchReflectionLlm([]) });
+    const file = "1224-青岚验收.txt";
+    const header = "# Files mentioned by the user: ## " + file + ": /Users/example/" + file + " ## My request: ";
+    const fact = "青岚验收目标为十毫秒。";
+    const row = service.addMemory({ content: "## user\n" + header + fact, source: "codex", layer: "L1" });
+    for (let i = 1; i <= 8; i++) service.addMemory({
+      content: "## user\n青岚验收交接资料 2026年12月" + i + "日，附件编号记录" + i, source: "codex", layer: "L1",
+    });
+    await settleCaptureWork(service);
+    encode.mockClear();
+    const query = "青岚验收 2026-12-24 交接资料";
+    const { references, metrics } = await service.sideDiveRecall(query);
+    expect(encode).toHaveBeenCalledExactlyOnceWith(query);
+    expect(references[0]).toBe(fact);
+    expect(metrics).toMatchObject({ dateNormalized: 1, dateExpanded: 1, dateKind: "explicit", dateMs: expect.any(Number),
+      hit1DateSource: "attachment", hit1Id: row.id, hit1AttachmentName: file, hit1RankAfter: 1 });
+    expect(Number(metrics?.hit1RankBefore)).toBeGreaterThan(1);
+    const check = await service.sideDiveRecall(query, undefined, [{ id: row.id, fieldType: "userText",
+      fingerprint: String(metrics!.hit1Fingerprint), start: header.length, end: header.length + fact.length }]);
+    expect(check.references).toEqual([fact]);
+    expect(check.metrics?.hit1AttachmentName).toBe(file);
+    expect(encode).toHaveBeenCalledTimes(1);
   });
 
   it("normalizes local calendar days and excludes conflicting explicit dates", async () => {
