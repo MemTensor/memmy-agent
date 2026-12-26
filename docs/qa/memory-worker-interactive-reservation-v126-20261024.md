@@ -7,11 +7,11 @@
 
 已实现默认总并发 4、后台最多 3，为 interactive 实时任务专门保留 1 个全局逻辑槽位。后台空闲时也不能借用预留槽位；实时任务可以使用全部尚可用的全局容量。Onboarding 首次报告沿用已持久化的 interactive 分类。
 
-安装包：`/Users/lijia/Desktop/memmy-agent-main/queue-reservation-20261024/Memmy-1.2.3-darwin-arm64-cn-unsigned.dmg`。
+安装包：`~/Desktop/memmy-agent-main/queue-reservation-20261024/Memmy-1.2.3-darwin-arm64-cn-unsigned.dmg`。
 这是 macOS Apple Silicon 中文未签名测试包，应用版本沿用仓库的 Desktop 1.2.3、Memory 2.1.6；开发分支基线为 v1.2.6，未擅自改版本号。
 
-固定工作目录：`/Users/lijia/Desktop/memmy-agent-main/memory-queue-v126-work`。
-测试证据目录：`/Users/lijia/Desktop/memmy-agent-main/queue-reservation-20261024`。
+固定工作目录：`~/Desktop/memmy-agent-main/memory-queue-v126-work`。
+测试证据目录：`~/Desktop/memmy-agent-main/queue-reservation-20261024`。
 
 ## 复现与调整
 

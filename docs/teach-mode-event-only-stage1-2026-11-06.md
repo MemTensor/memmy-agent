@@ -6,8 +6,8 @@
 
 | 仓库 | 工作目录 | 本地分支 | 修改起点 |
 | --- | --- | --- | --- |
-| Teach Mode | `/Users/jovian/workspace/teach-mode` | `codex/teach-event-only-stage1` | `3924e6ac3bd0784cd808a31d6151db002dc7df60` |
-| App / PR #766 | `/Users/jovian/workspace/memmy-agent-pr766` | `codex/teach-event-only-stage1` | `6e0c8b13cf80ef6de66e119b7815158de0236f76` |
+| Teach Mode | `~/workspace/teach-mode` | `codex/teach-event-only-stage1` | `3924e6ac3bd0784cd808a31d6151db002dc7df60` |
+| App / PR #766 | `~/workspace/memmy-agent-pr766` | `codex/teach-event-only-stage1` | `6e0c8b13cf80ef6de66e119b7815158de0236f76` |
 
 ## 已修改
 
