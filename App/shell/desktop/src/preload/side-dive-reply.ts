@@ -12,13 +12,18 @@ export function readingTime(text: string) {
 
 type Reply = { stream?: number; retain?: number; id: number; rolling?: boolean; text: string; en: boolean; pending?: boolean; keepOpen?: boolean; voiceTurn?: number };
 
+const rollDwellMs = 1700;
+const rollShiftMs = 500;
+const rollEdgePx = 11;
+const rollLinePx = 24;
+
 // Use Chromium's measured lines, including soft wraps in Chinese and long
 // English words. Only the inner text moves. No frames run while at rest.
 class ProgressRoll {
   private readonly content = document.createElement("div");
   private top = 0;
   private count = 0;
-  private height = 30;
+  private height = rollLinePx;
   private wait?: ReturnType<typeof setTimeout>;
   private frame?: number;
   private due = 0;
@@ -94,7 +99,7 @@ class ProgressRoll {
 
   measure() {
     if (this.pausedAt != null) return;
-    const height = parseFloat(getComputedStyle(this.viewport).lineHeight) || 30;
+    const height = parseFloat(getComputedStyle(this.viewport).lineHeight) || rollLinePx;
     const count = Math.max(1, Math.round(this.content.scrollHeight / height));
     if (count === this.count && height === this.height) return;
     const expand = this.count === 1 && count >= 2;
@@ -105,7 +110,7 @@ class ProgressRoll {
     if (this.frame != null) return;
     if (expand) return this.animate(true);
     this.paint(0, false);
-    if (!this.due) this.due = performance.now() + 2000;
+    if (!this.due) this.due = performance.now() + rollDwellMs;
     this.schedule();
   }
 
@@ -120,7 +125,7 @@ class ProgressRoll {
   private animate(expand: boolean) {
     const start = performance.now();
     const step = () => {
-      const t = Math.min(1, (performance.now() - start) / (expand ? 240 : 400));
+      const t = Math.min(1, (performance.now() - start) / (expand ? 240 : rollShiftMs));
       if (t < 1) {
         this.paint(t * t * (3 - 2 * t), expand);
         this.frame = requestAnimationFrame(step);
@@ -129,7 +134,7 @@ class ProgressRoll {
       if (!expand) this.top++;
       this.frame = undefined;
       this.paint(0, false);
-      this.due = performance.now() + 2000;
+      this.due = performance.now() + rollDwellMs;
       this.painted(this.top, this.count);
       this.schedule();
     };
@@ -139,7 +144,7 @@ class ProgressRoll {
   private paint(amount: number, expand: boolean) {
     const h = this.height;
     const offset = expand ? 0 : amount;
-    const rim = Math.min(10, offset * h, (1 - offset) * h);
+    const rim = Math.min(rollEdgePx, offset * h, (1 - offset) * h);
     const style = this.viewport.style;
     style.height = (expand ? 1 + amount : Math.min(2, this.count)) * h + "px";
     this.content.style.transform = "translateY(" + -(this.top + offset) * h + "px)";
@@ -290,9 +295,9 @@ export class ReplyView {
         this.message.style.pointerEvents = "none";
         this.roll = new ProgressRoll(this.message, (line, lines) => {
           if (this.current) this.onRoll?.(this.current.id, line, lines);
-          if (line + 2 >= lines && this.deadline < performance.now() + 2000) {
+          if (line + 2 >= lines && this.deadline < performance.now() + rollDwellMs) {
             clearTimeout(this.timer);
-            this.remaining = 2000;
+            this.remaining = rollDwellMs;
             this.resume();
           }
         });
