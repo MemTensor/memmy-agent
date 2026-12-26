@@ -432,8 +432,14 @@ export class SideDiveHost {
       this.settings.position, en, this.hide, current, (open) => this.blockEditor("menuOpen", open),
       () => { if (current()) this.canvases?.checkFocus(); },
       () => { if (current()) this.stop(); },
-      feed.devRecordingEnabled,
+      feed.devRecordingEnabled, !!realtimeMemory,
+      realtimeMemory ? (stage, reason, metrics) => {
+        if (current()) this.memoryDebug?.visual(stage, reason, metrics);
+      } : undefined,
     ));
+    if (this.memoryDebug) this.memoryDebug.port.feedback = event => {
+      if (current()) windows.feedback(event);
+    };
     feed.modelPointer = sample => { if (current()) windows.modelPointer(sample); };
     if (feed.devRecordingEnabled) windows.observeVisibility(() => {
       if (!current()) return;
@@ -699,6 +705,7 @@ export class SideDiveHost {
       busy: this.runner?.state.busy, phase: this.runner?.state.phase });
     this.nextVoice = undefined;
     this.windows?.forgetDragFocus();
+    if (this.memoryDebug) this.windows?.feedback({ stage: "cancel" });
     const keepListening = taskOnly && this.runner?.state.listening && this.voiceAllowed();
     if (!keepListening) this.voice?.end();
     // Stop retires the model (including an in-progress handshake).
@@ -771,6 +778,7 @@ export class SideDiveHost {
       });
       return;
     }
+    if (name === "memory-status-visible") return w.panelPainted(value);
     if (name === "control-settings" || name === "recheck-control") {
       if (typeof value === "number" && value === runner.state.controlPermissionId)
         void runner.controlPermissions(value, name === "control-settings");
@@ -798,6 +806,10 @@ export class SideDiveHost {
     if (name === "drag" && Array.isArray(value) && (value.length === 2 || value.length === 3))
       w.move(value[0], value[1], value[2]);
     if (name === "snap") {
+      if (this.memoryDebug) {
+        w.snap("center");
+        return;
+      }
       try {
         this.configure({ position: w.snap() });
       } catch {
@@ -905,11 +917,11 @@ export class SideDiveHost {
       Math.abs(Date.now() - capturedAt) <= 15000 ? capturedAt : undefined;
     this.voice?.push(data, lastBuffered === true, at);
   };
-  private closeReply = (e: IpcMainEvent, version: number, slot?: number, backdrop?: number) => {
+  private closeReply = (e: IpcMainEvent, version: number, slot?: number | "expired", backdrop?: number) => {
     const windows = this.windows;
     const win = windows?.layerSender(e);
     if (!windows || !win) return;
-    if (slot === undefined) return windows.closeReply(version, win);
+    if (slot === undefined || slot === "expired") return windows.closeReply(version, win, slot === "expired");
     if (!windows.validMark(version, slot, win) ||
         (backdrop !== undefined && !windows.validMark(version, backdrop, win))) return;
     const removed = this.finished?.closeReply(slot, backdrop);
@@ -925,8 +937,9 @@ export class SideDiveHost {
     const w = this.windows?.layerSender(e);
     if (w && typeof enabled === "boolean") this.windows?.hit(enabled, w);
   };
-  private overlayRendered = (e: IpcMainEvent, source: unknown, version: unknown, visible: unknown) => {
-    this.windows?.overlayRendered(e, source, version, visible);
+  private overlayRendered = (e: IpcMainEvent, source: unknown, version: unknown, visible: unknown, geometry?: unknown) => {
+    const debug = this.memoryDebug;
+    this.windows?.overlayRendered(e, source, version, visible, debug ? kind => debug.overlay(kind) : undefined, geometry);
   };
   dispose() {
     if (this.disposed) return;

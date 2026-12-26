@@ -1,0 +1,475 @@
+import { afterEach, describe, expect, it, vi } from "vitest";
+import type { PanelState } from "../src/main/side-dive/contract.js";
+import type { DisplayMark } from "../src/main/side-dive/finished-marks.js";
+import { MemoryPresentation, memoryReplyBounds } from "../src/main/side-dive/memory-presentation.js";
+import { MemoryEvidence, type RecallResult } from "../src/main/side-dive/memory-evidence.js";
+import { RecallHistory, RealtimeMemory, recallRequest, type FeedbackEvent } from "../src/main/side-dive/realtime-memory.js";
+
+function paged(data: (query: string) => string[]) {
+  return vi.fn(async (query: string, _signal: AbortSignal, report?: (stats: Record<string, string | number>) => void,
+    requested?: { id: string }[]) => {
+    const rows = data(query).map((text, i) => ({ text, id: "r" + i + text })).filter(r => !requested || requested.some(d => d.id === r.id));
+    const metrics: Record<string, string | number> = {};
+    rows.forEach(({ id, text }, i) => {
+      const k = "hit" + (i + 1);
+      Object.assign(metrics, { [k + "Id"]: id, [k + "FieldType"]: "summary", [k + "Start"]: 0,
+        [k + "End"]: text.length, [k + "Fingerprint"]: "a".repeat(64) });
+    });
+    report?.(metrics);
+    return rows.map(r => r.text);
+  });
+}
+
+afterEach(() => { vi.useRealTimers(); vi.restoreAllMocks(); });
+
+describe("memory-only reply projection", () => {
+  const state: PanelState = { phase: "thinking", caption: "", listening: true, partial: "",
+    hasMarks: false, usage: 0, busy: true, en: false, canResume: false };
+  function start() {
+    vi.useFakeTimers();
+    const ui = new MemoryPresentation(vi.fn());
+    const emit = (stage: string, fields?: Partial<FeedbackEvent>) => ui.receive({ stage, peer: "p", turn: 1, ...fields });
+    emit("voice");
+    emit("voice_quiet");
+    return { ui, emit, view: () => ui.project(state) };
+  }
+  it("keeps retrieval details out of the launcher and never fabricates progress", () => {
+    const { ui, emit, view } = start();
+    expect(view().memoryStatus).toBe("thinking");
+    emit("task_active", { task: 1, title: "检查交接记录" });
+    expect(view().caption).toBe("正在思考");
+    emit("lookup", { call: "a" });
+    expect(view()).toMatchObject({ caption: "正在思考", reply: undefined });
+    emit("sent", { call: "a", count: 2 });
+    vi.advanceTimersByTime(420);
+    expect(view()).toMatchObject({ memoryStatus: "thinking", reply: undefined });
+    vi.advanceTimersByTime(3600);
+    expect(view().memoryStatus).toBe("thinking");
+    emit("command_offered", { reason: "click" });
+    expect(view().memoryStatus).toBe("acting");
+    emit("action_dispatched", { reason: "click" });
+    expect(view().memoryStatus).toBeUndefined();
+    ui.clear();
+    expect(vi.getTimerCount()).toBe(0);
+  });
+  it("survives a brief speech onset, yields to a new query and retires obsolete results", () => {
+    const { ui, emit, view } = start();
+    emit("task_active", { task: 7 });
+    emit("lookup", { call: "one", progress: "已核实一项" });
+    const original = view().reply;
+    expect(original?.pending).toBe(true);
+    expect(ui.project({ ...state, partial: "等一下" }).reply).toBe(original);
+    vi.advanceTimersByTime(149);
+    emit("voice", { turn: 2 });
+    emit("voice_quiet", { turn: 2 });
+    emit("lookup", { turn: 2, call: "two" });
+    emit("lookup", { call: "late", progress: "过期" });
+    emit("correction", { task: 7, turn: 2 });
+    emit("task_active", { task: 8, turn: 2 });
+    emit("lookup", { task: 7, turn: 2, call: "late", progress: "过期" });
+    emit("action_dispatched", { reason: "click" });
+    expect(view().reply).toBe(original);
+    emit("lookup", { task: 8, turn: 2, call: "three", progress: "下一项" });
+    expect(view().reply?.text).toBe("下一项");
+    emit("cancel");
+    vi.advanceTimersByTime(5000);
+    expect(view().memoryStatus).toBeUndefined();
+  });
+  it("keeps the next utterance eligible when the previous task stops during speech", () => {
+    const { emit, view, ui } = start();
+    emit("task_active", { task: 7 });
+    emit("lookup", { call: "old", progress: "旧结果" });
+    emit("voice", { turn: 2 });
+    emit("task_done", { task: 7, turn: 2 });
+    emit("task_finished", { turn: 2 });
+    expect(view().reply?.text).toBe("旧结果");
+    emit("voice_quiet", { turn: 2 });
+    expect(view().memoryStatus).toBe("thinking");
+    emit("lookup", { turn: 2, call: "new" });
+    expect(view().memoryStatus).toBe("thinking");
+    ui.clear();
+  });
+  it("dismisses subsequent progress but always shows native answers and confirmations", () => {
+    const { ui, emit, view } = start();
+    emit("lookup", { call: "a", progress: "第一项" });
+    ui.dismiss();
+    emit("lookup", { call: "b", progress: "第二项" });
+    expect(view().reply).toBeUndefined();
+    const reply = { text: "最终回答", voiceTurn: 1 };
+    expect(ui.project({ ...state, reply }).reply?.text).toBe(reply.text);
+    ui.project({ ...state, phase: "waiting", reply: { text: "确认？" } });
+    vi.advanceTimersByTime(151);
+    expect(view().reply?.text).toBe("最终回答\n确认？");
+    ui.dismiss(true);
+    expect(view().reply).toBeUndefined();
+  });
+  it("coalesces labels and paired backdrops without dropping spatial marks or replaying older replies", () => {
+    const { ui, emit, view } = start();
+    const mark: DisplayMark = { kind: "note", speed: "fast", rect: [0, 0, 300, 80],
+      window: 0, textStyle: "body", label: "正式回答", replyId: 2 };
+    const older = { ...mark, label: "旧回复", replyId: 1 };
+    const other = { ...mark, window: 12, replyId: undefined };
+    const region: DisplayMark = { ...mark, kind: "platter", rect: [130, 20, 330, 90], label: "", replyId: undefined };
+    emit("lookup", { call: "a", progress: "阶段性回答" });
+    ui.draw([older, other, region, mark, { ...mark, brush: { kind: "text", size: 12 } }]);
+    expect([...ui.suppressed].sort()).toEqual([0, 2, 3]);
+    vi.advanceTimersByTime(151);
+    const current = view().reply;
+    expect(current).toMatchObject({ text: "旧回复\n正式回答", source: "desktop" });
+    ui.draw([older, mark]);
+    expect(view().reply).toBe(current);
+    ui.dismiss();
+    ui.draw([older, mark]);
+    expect(view().reply).toBeUndefined();
+    ui.draw([older]);
+    expect(view().reply).toBeUndefined();
+    ui.draw([{ ...mark, replyId: 3 }]);
+    expect(view().reply?.text).toBe("正式回答");
+    ui.clear();
+  });
+  it("appends across speech, deduplicates consecutive text and accepts further progress after a formal answer", () => {
+    const { ui, emit, view } = start();
+    emit("task_active", { task: 4 });
+    emit("lookup", { task: 4, progress: "独立事实" });
+    emit("voice", { turn: 2 });
+    emit("lookup", { task: 4, turn: 2, progress: "第二" });
+    emit("lookup", { task: 4, turn: 2, progress: "第二句" });
+    emit("lookup", { task: 4, turn: 2, progress: "第二句" });
+    vi.advanceTimersByTime(151);
+    expect(view().reply).toMatchObject({ text: "独立事实\n第二句", voiceTurn: 2 });
+    ui.dismiss();
+    emit("lookup", { task: 4, turn: 2, progress: "不应重播" });
+    expect(view().reply).toBeUndefined();
+    emit("correction", { task: 4, turn: 2 });
+    emit("lookup", { task: 4, turn: 2, progress: "新方向" });
+    expect(view().reply?.text).toBe("新方向");
+    expect(ui.project({ ...state, reply: { text: "完整答复" } }).reply?.text).toBe("完整答复");
+    emit("lookup", { task: 4, turn: 2, progress: "继续核对" });
+    vi.advanceTimersByTime(151);
+    expect(view().reply?.text).toBe("完整答复\n继续核对");
+    ui.clear();
+  });
+  it("keeps the first label readable through an eight-label burst, coalescing duplicates and prefixes", () => {
+    const { ui, view } = start();
+    const labels = ["第一", "第二", "第二", "第三", "第三句", "第四", "第五", "第六"];
+    const times = [0, 73, 61, 53, 48, 63, 112, 57];
+    for (const [i, label] of labels.entries()) {
+      vi.advanceTimersByTime(times[i]);
+      ui.draw([{ kind: "note", speed: "fast", rect: [0, 0, 300, 80], window: 0,
+        textStyle: "body", label, replyId: i + 1 }]);
+      ui.draw([]);
+      expect(view().reply?.text).toBe("第一");
+    }
+    vi.advanceTimersByTime(151);
+    expect(view().reply?.text).toBe("第一\n第二\n第三句\n第四\n第五\n第六");
+    ui.clear();
+    expect(vi.getTimerCount()).toBe(0);
+  });
+
+  it("retains eight independent facts over 513ms without eight replacements, even with fresh drawing IDs", () => {
+    const { ui, view } = start();
+    const replies = new Set();
+    const text: string[] = [];
+    for (const [i, gap] of [0, 73, 68, 59, 55, 75, 112, 71].entries()) {
+      vi.advanceTimersByTime(gap);
+      text.push("事实 " + i);
+      ui.draw([{ kind: "note", speed: "fast", rect: [0, 0, 300, 80], window: 0,
+        textStyle: "body", label: text[i], replyId: i + 1 }]);
+      replies.add(view().reply);
+    }
+    vi.advanceTimersByTime(151);
+    replies.add(view().reply);
+    expect(replies.size).toBe(2);
+    expect(view().reply?.text).toBe(text.join("\n"));
+    ui.clear();
+  });
+
+  it("delivers an ordinary follow-up after queued desktop answers", () => {
+    const { ui, view } = start();
+    for (const id of [1, 2]) ui.draw([{ kind: "note", speed: "fast", rect: [0, 0, 300, 80], window: 0,
+      textStyle: "body", label: "内容 " + id, replyId: id }]);
+    ui.project({ ...state, phase: "waiting", reply: { text: "确认？" } });
+    vi.advanceTimersByTime(800);
+    expect(view().reply?.text).toBe("内容 1\n内容 2\n确认？");
+    ui.clear();
+  });
+
+  it("centers on the panel display, accounting for side and bottom docks and negative origins", () => {
+    for (const x of [-1440, 0, 1200]) for (const y of [-800, 0, 85]) for (const dock of ["left", "right", "bottom"]) {
+      const area = { x: x + (dock === "left" ? 70 : 0), y: y + 25, width: dock === "bottom" ? 1200 : 1130,
+        height: dock === "bottom" ? 385 : 455 };
+      const r = memoryReplyBounds(area, { ...area, y: area.y + 1 }, 83);
+      expect(r.x + r.width / 2).toBe(area.x + area.width / 2);
+      expect(r.y).toBe(area.y + 98);
+      expect(r.y + r.height).toBeLessThanOrEqual(area.y + area.height - 20);
+    }
+  });
+});
+
+describe("scoped evidence and exit policy", () => {
+  const life = new AbortController().signal;
+  it("limits query and mode while leaving progress length to the model", () => {
+    expect(recallRequest({ query: "青山", mode: "more" })?.mode).toBe("more");
+    expect(recallRequest({ query: "青山", mode: "all" })).toBeUndefined();
+    expect(recallRequest({ query: "青山", progress: "a".repeat(128) })?.progress).toHaveLength(128);
+  });
+  it("reuses duplicate queries, pages once, then exits and permits independent clues", async () => {
+    const recall = paged(q => q.startsWith("云海") ? ["新的结论"] : ["蓝色", "今天", "流程", "设计", "交付代号", "交付代号"]);
+    const lookup = new RealtimeMemory({ lifetime: life, recall }, life);
+    const rows: RecallResult[] = [];
+    const collect = async (r: RecallResult) => { rows.push(r); };
+    await lookup.lookup("青山 交接", collect);
+    await lookup.lookup("请再查一下青山交接。", collect);
+    await lookup.lookup("青山 交接", collect, "page", { query: "青山 交接", mode: "more" });
+    await lookup.lookup("青山 交接", collect, "page2", { query: "青山 交接", mode: "more" });
+    expect(recall).toHaveBeenCalledTimes(2);
+    expect(recall.mock.calls[1][3]).toHaveLength(1);
+    expect(rows[0]).toMatchObject({ remainingRelevantCount: 1, newEvidenceCount: 4, hasMoreRelevantEvidence: true });
+    expect(rows[1]?.historicalReference).toBeNull();
+    expect(rows[2]).toMatchObject({ historicalReference: "交付代号", hasMoreRelevantEvidence: false });
+    expect(rows[3]).toMatchObject({ status: "exhausted", retryable: false });
+    await lookup.lookup("云海 交接", collect);
+    expect(rows[4]?.historicalReference).toBe("新的结论");
+    expect(JSON.stringify(rows)).not.toContain("score");
+  });
+  it("does not let late pages consume the wrong candidates or merge distinct English terms", () => {
+    const state = new MemoryEvidence();
+    const texts = ["1", "2", "3", "4", "5"];
+    state.select({ query: "AB C" }, texts, {}, false);
+    expect(state.repeated("A BC")).toBe(false);
+    expect(state.select({ query: "A BC", mode: "more" }, [], {}, false).result).toMatchObject({
+      status: "exhausted", retryable: false, historicalReference: null,
+    });
+    expect(state.select({ query: "AB C", mode: "more" }, ["5"], {}, false).out).toEqual(["5"]);
+  });
+  it("redirects misses to the user's fallback, without prompting an app search", () => {
+    const state = new MemoryEvidence();
+    const first = state.select({ query: "海鸥 交接" }, [], {}, false).result;
+    expect(first.status).toBe("empty");
+    expect(first.nextAction).toMatch(/fallback.*Do not open.*requested a source/);
+    expect(state.select({ query: "海鸥 交接" }, [], {}, true).result).toMatchObject({ status: "exhausted", retryable: false });
+  });
+  it("allows an independent new direction after repeated misses", async () => {
+    const recall = vi.fn(async (query: string) => query === "云海" ? ["独立的线索"] : []);
+    const memory = new RealtimeMemory({ lifetime: life, recall }, life);
+    const collect = vi.fn(async (_r: RecallResult) => {});
+    for (let i = 0; i < 7; i++) await memory.lookup("青山", collect);
+    expect(collect.mock.calls.at(-1)?.[0]).toMatchObject({ retryable: false, status: "exhausted" });
+    await memory.lookup("云海", collect);
+    expect(collect.mock.calls.at(-1)?.[0].historicalReference).toBe("独立的线索");
+    expect(recall).toHaveBeenCalledTimes(2);
+  });
+  it("returns only new windows and permits many productive refinements", () => {
+    const state = new MemoryEvidence();
+    const hit = (i: number, start: number) => state.select({ query: "青山 " + i }, ["passage " + i],
+      { hit1Id: "same", hit1Start: start, hit1End: start + 100 }, false).result;
+    expect(hit(0, 0).newEvidenceCount).toBe(1);
+    expect(hit(1, 5).status).toBe("no_new_evidence");
+    expect(hit(2, 6).status).toBe("no_new_evidence");
+    for (let i = 3; i < 15; i++) expect(hit(i, i * 200).newEvidenceCount).toBe(1);
+  });
+  it("dispatches free-form first-call progress synchronously and logs only sensitivity", async () => {
+    const feedback = vi.fn(), trace = vi.fn();
+    const progress = "准备核对口令。" + "我会先看一下之前的记录。".repeat(20);
+    const m = new RealtimeMemory({ lifetime: life, feedback, trace, recall: async () => [] }, life);
+    const send = vi.fn(async () => {});
+    const pending = m.lookup("青山", send, "first", { query: "青山", progress });
+    expect(feedback).toHaveBeenCalledWith(expect.objectContaining({ stage: "lookup", progress }));
+    expect(send).not.toHaveBeenCalled();
+    await pending;
+    expect(trace).toHaveBeenCalledWith(expect.objectContaining({ stage: "progress_received", reason: "credential" }));
+    expect(JSON.stringify(trace.mock.calls)).not.toContain(progress);
+  });
+  it.each([1, 2, 4, 5, 8])("admits up to four actual lookups, with no queue (burst %i)", async n => {
+    const waits: ((value: string[]) => void)[] = [];
+    const trace = vi.fn();
+    const recall = vi.fn(() => new Promise<string[]>(resolve => waits.push(resolve)));
+    const m = new RealtimeMemory({ lifetime: life, trace, recall }, life);
+    const results: RecallResult[] = [];
+    const send = async (r: RecallResult) => { results.push(r); };
+    const burst = Array.from({ length: n }, (_, i) => m.lookup("试验 " + i, send, "call" + i));
+    expect(waits.length).toBe(Math.min(n, 4));
+    expect(results.filter(r => r.reason === "rate_limit")).toHaveLength(Math.max(0, n - 4));
+    await m.lookup("请试验 0", send, "same");
+    expect(results.at(-1)?.reason).toBe("duplicate");
+    const admitted = waits.length;
+    waits[admitted - 1](["共享事实"]);
+    await burst[admitted - 1];
+    const next = m.lookup("新请求", send, "next");
+    expect(waits).toHaveLength(admitted + 1);
+    waits[admitted](["共享事实", "第二个事实"]);
+    for (let i = admitted - 2; i >= 0; i--) waits[i](["共享事实", "信息 " + i]);
+    await Promise.all([...burst, next]);
+    expect(recall).toHaveBeenCalledTimes(admitted + 1);
+    expect(results.filter(r => r.historicalReference?.includes("共享事实"))).toHaveLength(1);
+    expect(trace).toHaveBeenCalledWith(expect.objectContaining({ stage: "retrieved",
+      metrics: expect.objectContaining({ peak: admitted, rejected: Math.max(0, n - 4), concurrent: 0 }) }));
+  });
+
+  it("releases timeouts even when a transport ignores abort and rolls back only a failed delivery", async () => {
+    const history = new RecallHistory();
+    const recall = vi.fn().mockImplementationOnce(() => new Promise(() => {})).mockResolvedValue(["可再次提供"]);
+    const m = new RealtimeMemory({ lifetime: life, recall }, life, history);
+    const send = vi.fn(async (_r: RecallResult) => {});
+    await m.lookup("超时", send);
+    expect(send.mock.calls[0][0]).toMatchObject({ reason: "timeout", retryable: false });
+    expect(history.slots.size).toBe(0);
+    await m.lookup("重试", async () => false as const);
+    await m.lookup("重试", send);
+    expect(send.mock.calls[1][0].historicalReference).toBe("可再次提供");
+  });
+
+  it("does not compare positions between unrelated fields or field versions", () => {
+    const e = new MemoryEvidence();
+    const take = (query: string, field: string, version: string, text: string) =>
+      e.select({ query }, [text], { hit1Id: "t", hit1FieldType: field, hit1Fingerprint: version, hit1Start: 0, hit1End: 60 }, false).out;
+    expect(take("a", "userText", "a", "用户原话")).toHaveLength(1);
+    expect(take("b", "agentText", "a", "实现结果")).toHaveLength(1);
+    expect(take("c", "agentText", "b", "新结果")).toHaveLength(1);
+    expect(take("d", "summary", "c", "新结果。")).toHaveLength(0);
+  });
+
+  it("presents an earlier fact before the next retrieval settles, with no second lookup for an in-flight duplicate", async () => {
+    const feedback: FeedbackEvent[] = [];
+    let release!: (x: string[]) => void;
+    const recall = vi.fn().mockResolvedValueOnce(["主图配色确认使用浅棕。"])
+      .mockImplementationOnce(() => new Promise(r => { release = r; }));
+    const memory = new RealtimeMemory({ recall, lifetime: life, feedback: e => feedback.push(e) }, life);
+    const deliver = vi.fn(async (_r: RecallResult) => {});
+    await memory.lookup("青山 配色", deliver);
+    const progress = "主图配色确认使用浅棕，正在查交接代号。";
+    const second = memory.lookup("青山 交接", deliver, "b", { query: "青山 交接", progress });
+    expect(feedback.at(-1)).toMatchObject({ stage: "lookup", call: "b", progress });
+    await memory.lookup("青山 交接", deliver, "c");
+    expect(deliver.mock.calls.at(-1)?.[0]).toMatchObject({ reason: "duplicate", retryable: false });
+    release(["第二项"]);
+    await second;
+    expect(recall).toHaveBeenCalledTimes(2);
+  });
+  it("never delivers unused pages across inputs, owner changes or expiry", async () => {
+    const user = new AbortController();
+    const port = { lifetime: user.signal, recall: paged(() => ["a", "b", "c", "d", "private"]) };
+    const memory = new RealtimeMemory(port, life);
+    const deliver = vi.fn(async (_r: RecallResult) => {});
+    for (const reason of ["reset", "owner", "expiry"]) {
+      await memory.lookup("first " + reason, deliver);
+      if (reason === "reset") memory.reset();
+      if (reason === "owner") { user.abort(); port.lifetime = new AbortController().signal; }
+      if (reason === "expiry") vi.spyOn(performance, "now").mockReturnValue(performance.now() + 31_000);
+      await memory.lookup("first " + reason, deliver, "more", { query: "first " + reason, mode: "more" });
+      expect(deliver.mock.calls.at(-1)?.[0].historicalReference).toBeNull();
+      vi.restoreAllMocks();
+    }
+  });
+});
+
+describe("history, task, direction and delivery", () => {
+  const task = { id: 4, state: "active" };
+  const life = new AbortController().signal;
+  const page = ["主图配色确认使用浅棕。", "2", "3", "4", "5"];
+  const collect = () => vi.fn(async (_r: RecallResult) => {});
+  it("keeps separate pages across voice, queued, multiple active and bounded reactivation", async () => {
+    const recall = paged(query => query === "产品" ? page : ["a", "b", "c", "d", "e"]);
+    const m = new RealtimeMemory({ lifetime: life, recall }, life);
+    const send = collect();
+    const more = (query: string) => m.lookup(query, send, "page", { query, mode: "more" });
+    m.task("task_active", 4);
+    await m.lookup("产品", send);
+    m.trace("voice");
+    await m.lookup("设计", send);
+    m.task("task_queued", 4);
+    m.task("task_active", 2);
+    await more("产品");
+    expect(send.mock.calls.at(-1)?.[0].historicalReference).toBeNull();
+    m.task("task_active", 4);
+    await more("产品");
+    expect(send.mock.calls.at(-1)?.[0].historicalReference).toBeNull();
+    m.task("task_done", 2);
+    await more("产品");
+    expect(send.mock.calls.at(-1)?.[0].historicalReference).toBe("5");
+    m.task("task_done", 4);
+    m.task("task_active", 4);
+    await more("设计");
+    expect(send.mock.calls.at(-1)?.[0].historicalReference).toBe("e");
+    await m.lookup("产品", send);
+    expect(recall).toHaveBeenCalledTimes(4);
+    m.task("task_done", 4);
+    vi.spyOn(performance, "now").mockReturnValue(performance.now() + 31_000);
+    m.task("task_active", 4);
+    await m.lookup("产品", send);
+    expect(recall).toHaveBeenCalledTimes(5);
+    m.task("task_removed", 4);
+    m.task("task_active", 4);
+    await more("产品");
+    expect(send.mock.calls.at(-1)?.[0].historicalReference).toBeNull();
+  });
+  it.each(["resume", "history", "owner", "deleted", "unconfirmed"])("revalidates a previously sent fact on %s", async mode => {
+    const history = new RecallHistory();
+    const first = new AbortController();
+    const port = { lifetime: life, recall: vi.fn(async () => ["蓝山编号为孔雀蓝。"]), trace: vi.fn() };
+    const a = new RealtimeMemory(port, first.signal, history);
+    a.restore("H", false, []);
+    a.task("task_active", 4);
+    const send = collect();
+    await a.lookup("蓝山", send);
+    a.trackResult("ack", "call", 0);
+    a.accepted("ack");
+    first.abort();
+    if (mode === "owner") port.lifetime = new AbortController().signal;
+    if (mode === "deleted") port.recall.mockResolvedValue([]);
+    const b = new RealtimeMemory(port, life, history);
+    b.restore(mode === "history" ? "new" : "H", mode !== "unconfirmed", [task]);
+    if (mode === "unconfirmed") b.task("task_active", 4);
+    expect(send).toHaveBeenCalledOnce();
+    await b.lookup("蓝山", send);
+    expect(send.mock.calls[1][0]).toMatchObject({ historicalReference: mode === "deleted" ? null : "蓝山编号为孔雀蓝。",
+      newEvidenceCount: mode === "resume" || mode === "deleted" ? 0 : 1 });
+    if (mode === "resume") expect(port.trace).toHaveBeenCalledWith(expect.objectContaining({
+      stage: "retrieved", task: 4, metrics: expect.objectContaining({ redelivered: 1, revalidated: 1, noGain: 0 }),
+    }));
+    await b.lookup("蓝山", send);
+    expect(send.mock.calls[2][0].historicalReference).toBeNull();
+    expect(port.recall).toHaveBeenCalledTimes(2);
+  });
+  it("rechecks an outstanding page on a new peer without leaking edits or consuming the earlier page", async () => {
+    const history = new RecallHistory();
+    const send = collect();
+    let last = "removed";
+    const port = { lifetime: life, recall: paged(() => [...page, last]) };
+    const first = new RealtimeMemory(port, life, history);
+    first.restore("history", false, []);
+    first.task("task_active", 4);
+    await first.lookup("项目", send);
+    const next = new RealtimeMemory(port, life, history);
+    next.restore("history", true, [task]);
+    last = "other";
+    await next.lookup("项目", send, "m", { query: "项目", mode: "more" });
+    expect(send.mock.calls[1][0].historicalReference).toBe("5");
+    await next.lookup("项目", send);
+    expect(send.mock.calls[2][0].historicalReference).toBe(page.slice(0, 4).join("\n"));
+  });
+  it.each([true, false])("promotes an early call only on an exact typed submission match (%s)", async match => {
+    const recall = paged(() => page);
+    const m = new RealtimeMemory({ lifetime: life, recall }, life);
+    const send = collect();
+    m.typed("id-1");
+    await m.lookup("产品", send);
+    expect(send.mock.calls[0][0].newEvidenceCount).toBe(4);
+    m.task("task_active", 4, undefined, match ? "id-1" : undefined);
+    await m.lookup("产品", send, "page", { query: "产品", mode: "more" });
+    expect(send.mock.calls[1][0].historicalReference).toBe(match ? "5" : null);
+  });
+  it("invalidates an in-flight page on a task switch without cancelling ordinary speech", async () => {
+    let resolve!: (value: string[]) => void;
+    const m = new RealtimeMemory({ lifetime: life, recall: () => new Promise(r => { resolve = r; }) }, life);
+    const send = collect();
+    m.task("task_active", 1);
+    const pending = m.lookup("设计", send);
+    m.trace("voice");
+    m.task("task_removed", 1);
+    m.task("task_active", 2);
+    resolve(page);
+    await pending;
+    expect(send.mock.calls[0][0]).toMatchObject({ historicalReference: null, retryable: false });
+  });
+});

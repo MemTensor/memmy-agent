@@ -16,6 +16,8 @@ const required = [
   "main/permission-guide/memmy.png",
   "main/side-dive/native-session.js",
   "main/side-dive/memory-debug.js",
+  "main/side-dive/memory-evidence.js",
+  "main/side-dive/memory-presentation.js",
   "main/side-dive/memory-trace.js",
   "main/side-dive/rotating-log-file.js",
   "main/side-dive/realtime-memory.js",
