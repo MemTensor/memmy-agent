@@ -17,7 +17,7 @@ import type {
 } from "../api/collab-client.js";
 import type { MessageKey } from "../i18n/messages.js";
 import { useTranslation } from "../i18n/use-translation.js";
-import { agentSourceLogoUrl } from "./agent-source-logos.js";
+import { agentSourceSquareLogoUrl } from "./agent-source-logos.js";
 import { SKIPPED_PREFIX } from "./collab-assist-protocol.js";
 import grantStyles from "./collab-assist-grant.module.css";
 
@@ -279,7 +279,7 @@ export function assistClock(value: string | null, padHours = false): string {
 
 /** The executor agent's icon: a built-in icon when available, otherwise the first character of the name. */
 export function AssistAgentLogo(props: { agent: string | null; name: string; className?: string; markClassName?: string }) {
-  const url = props.agent ? agentSourceLogoUrl(props.agent) : null;
+  const url = props.agent ? agentSourceSquareLogoUrl(props.agent) : null;
   return (
     <span className={props.className}>
       {url ? <img src={url} alt="" /> : <span className={props.markClassName}>{Array.from(props.name)[0] ?? "A"}</span>}
