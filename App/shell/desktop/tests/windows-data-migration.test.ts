@@ -205,6 +205,48 @@ describe.runIf(process.platform === "win32")("Windows data migration helper", ()
     await expect(readFile(standalonePath, "utf8")).resolves.toBe(standaloneContents);
   });
 
+  it("matches multiple workspace aliases in one pass and preserves the original history bytes", async () => {
+    const fixture = await createFixture();
+    const home = join(fixture.sourceDataPath, ".memmy");
+    const sessions = join(home, "workspace", "sessions");
+    const target = join(fixture.targetRuntimeHomePath, "workspace");
+    await mkdir(sessions, { recursive: true });
+    await writeFile(join(home, "config.yaml"), "current-runtime");
+    const header = (root: string, padding = "") => JSON.stringify({
+      key: "websocket:standalone",
+      metadata: { webui: true, webuiProjectId: null, webuiWorkspaceCwd: join(root, "workspace") },
+      padding
+    });
+    // Split CR and LF across two reads. The suffix also contains invalid UTF-8.
+    const prefix = "\uFEFF" + header(fixture.legacyRuntimeHomePath);
+    const padded = "\uFEFF" + header(fixture.legacyRuntimeHomePath, "a".repeat(8191 - Buffer.byteLength(prefix)));
+    const suffix = Buffer.concat([Buffer.from("\r\n"), Buffer.alloc(130_000, 0xff), Buffer.from("\n")]);
+    const original = Buffer.concat([Buffer.from(padded), suffix]);
+    await Promise.all([
+      writeFile(join(sessions, "legacy.jsonl"), original),
+      writeFile(join(sessions, "current.jsonl"), header(home)),
+      writeFile(join(sessions, "lf.jsonl"), header(home) + "\nraw\n"),
+      writeFile(join(sessions, "invalid.jsonl"), "old-data\n" + header(home)),
+      writeFile(join(sessions, "empty.jsonl"), "")
+    ]);
+
+    const result = runMigration("Prepare", fixture, false, "", "current-install-authority", "1.0.9");
+    expect(result.status, result.stderr || result.stdout).toBe(0);
+    const migrated = join(target, "sessions");
+    const legacy = await readFile(join(migrated, "legacy.jsonl"));
+    const cr = legacy.indexOf(13);
+    expect(JSON.parse(legacy.subarray(0, cr).toString()).metadata.webuiWorkspaceCwd).toBe(target);
+    expect(legacy.subarray(cr).equals(suffix)).toBe(true);
+    const current = await readFile(join(migrated, "current.jsonl"), "utf8");
+    expect(JSON.parse(current).metadata.webuiWorkspaceCwd).toBe(target);
+    expect(current).not.toContain("\n");
+    expect(await readFile(join(migrated, "lf.jsonl"), "utf8")).toBe(current + "\nraw\n");
+    expect(await readFile(join(migrated, "invalid.jsonl"), "utf8")).toBe("old-data\n" + header(home));
+    expect(await readFile(join(migrated, "empty.jsonl"), "utf8")).toBe("");
+    expect((await readFile(join(sessions, "legacy.jsonl"))).equals(original)).toBe(true);
+    expect(await readFile(fixture.logPath, "utf8")).toContain("standaloneSessions=3");
+  });
+
   it.each(["desktop", "standalone"] as const)("rebases a copied newer Memory runtime and preserves its identity (%s executable)", async (executableOwner) => {
     const fixture = await createFixture();
     fixture.sourceDataPath = join(fixture.root, "旧 安装", "data");
