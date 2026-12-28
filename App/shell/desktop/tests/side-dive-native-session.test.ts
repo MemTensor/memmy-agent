@@ -382,7 +382,8 @@ it("attaches an explicit confirmation to the following input and withdraws it on
 
 describe("continuous native speech and desktop observation", () => {
   function directTest(rejections: Record<number, { code: string; message?: string; type?: string }> = {},
-                      preferences = defaults, memory?: import("../src/main/side-dive/realtime-memory.js").RealtimeMemoryPort) {
+                      preferences = defaults, memory?: import("../src/main/side-dive/realtime-memory.js").RealtimeMemoryPort,
+                      writeback?: import("../src/main/side-dive/memory.js").MemoryWriter) {
     const offers: NativeBootstrap[] = [];
     function createPeer(n: number) {
       const events: (object | string)[] = [];
@@ -420,7 +421,7 @@ describe("continuous native speech and desktop observation", () => {
       },
     };
     const sample = vi.fn(async () => ({ ...frame, layout: { ...frame.layout, captureTime: performance.now() } }));
-    const session = new NativeSession(connection, sample, make, memory);
+    const session = new NativeSession(connection, sample, make, memory, writeback);
     const execute = vi.fn(async () => ({ dispatch: "not_sent" as const }));
     const panel = new SideDiveSession({
       current: () => true, nativeSession: session, en: true, draw() {}, changed() {},
@@ -1164,6 +1165,40 @@ describe("continuous native speech and desktop observation", () => {
       expect(execute).not.toHaveBeenCalled();
       peer.events.push(batch(1, ready("end", { type: "computer.stop" })));
       await typed;
+    } finally { control.abort(); panel.close(); session.close(); }
+  });
+
+  it("keeps recall live and writes only the original typed input and spoken summary after task completion", async () => {
+    const lifetime = new AbortController().signal;
+    const recall = vi.fn(async () => ["private historical reference"]);
+    const complete = vi.fn();
+    const { session, panel, control, peers, offers, open } = directTest(
+      {}, { ...defaults, instructions: "private instruction" }, { lifetime, recall }, { lifetime, complete },
+    );
+    try {
+      const opening = open(), typed = panel.submit("查项目代号");
+      await opening;
+      const peer = peers[0];
+      await vi.waitFor(() => expect(peer.send).toHaveBeenCalledWith(expect.objectContaining({
+        type: "input.text.append", text: "private instruction\n查项目代号",
+      })), { timeout: 2500 });
+      const append = peer.send.mock.calls.find(([p]) => "text" in p)![0] as { event_id: string; submission_id: string };
+      peer.events.push({ type: "input.accepted", client_event_id: append.event_id },
+        { type: "tool.call", name: "recall_memory", call_id: "lookup", arguments: { query: "代号" } });
+      await vi.waitFor(() => expect(peer.send).toHaveBeenCalledWith(expect.objectContaining({
+        call_id: "lookup", output: expect.stringContaining("private historical reference"),
+      })));
+      expect(complete).not.toHaveBeenCalled();
+      peer.events.push({ type: "memory.update", update: { update_id: "finished", base_revision: 0, upsert_tasks: [
+        { id: 1, state: "done", source: "typed", submission_id: append.submission_id, request: "model rewrite" },
+        { id: 2, state: "done", source: "spoken_summary", request: "补充负责人" },
+      ] } }, batch(1, ready("end", { type: "computer.stop" })));
+      await typed;
+      expect(complete.mock.calls).toEqual([
+        [offers[0].history.id + ":1", "查项目代号", false],
+        [offers[0].history.id + ":2", "补充负责人", true],
+      ]);
+      expect(recall).toHaveBeenCalledOnce();
     } finally { control.abort(); panel.close(); session.close(); }
   });
 

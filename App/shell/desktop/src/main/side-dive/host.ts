@@ -57,6 +57,7 @@ import { loadMacMenuBarIcon } from "../menu-bar-tray.js";
 
 type Options = Pick<PanelOptions, "readControlPermissions" | "manageControlPermissions"> & {
   memory?(): PanelOptions["memory"];
+  nativeWriteback?(): import("./memory.js").MemoryWriter | undefined;
   realtimeMemory?(): import("./realtime-memory.js").RealtimeMemoryPort | undefined;
   userData: string;
   binary: string;
@@ -455,7 +456,7 @@ export class SideDiveHost {
     }));
     const transport = realtime ? { ...realtime, current, jpeg: realtimeJPEG,
       evidenceSheet: (frames: readonly string[]) => evidencePicture(nativeImage, frames) } : undefined;
-    const media = native && new NativeSession(native, desktop.sample, undefined, recall?.port);
+    const media = native && new NativeSession(native, desktop.sample, undefined, recall?.port, o.nativeWriteback?.());
     const models = createPanelInference({
       current, preferences: () => this.settings, voiceAllowed: () => this.voiceAllowed(),
       duplexVoice: !!duplex,

@@ -67,8 +67,33 @@ export class NativeContext {
   private records = new Map<string, Row>();
   private commits = new Map<string, { revision: number; digest: string }>();
   private writer?: NativeContextStream;
+  private typed = new Map<string, string>();
+  private recorded = new Set<number>();
+
+  constructor(private memory?: import("./memory.js").MemoryWriter) {}
+
+  submitted(id: string | undefined, text: string) {
+    if (!this.memory || !id) return;
+    if (this.typed.size >= 32) this.typed.delete(this.typed.keys().next().value!);
+    this.typed.set(id, text);
+  }
+
+  private completed(tasks: Message[]) {
+    if (!this.memory) return;
+    for (const task of tasks) {
+      const id = task.id as number; // validated during commit
+      if (task.state !== "done" || this.recorded.has(id)) continue;
+      const typed = task.source === "typed" && typeof task.submission_id === "string" && task.submission_id;
+      const text = typed ? this.typed.get(typed) : task.source === "spoken_summary" && task.request;
+      if (typeof text !== "string" || !text) continue;
+      if (typed) this.typed.delete(typed);
+      this.recorded.add(id);
+      this.memory.complete(this.id + ":" + id, text, !typed);
+    }
+  }
 
   open(send: Write, fail: (error: unknown) => void) {
+    const memoryLife = this.memory?.lifetime;
     // A late poll or a compression callback from a retired writer cannot
     // mutate this version or send a history page to its successor.
     this.writer?.close();
@@ -113,7 +138,7 @@ export class NativeContext {
           else if (name.startsWith("file/")) files++;
         }
         return { tasks, files, items: this.records.size - tasks - files };
-      });
+      }, tasks => { if (!memoryLife?.aborted) this.completed(tasks); });
   }
 
   // A lost session.created can leave the server ahead of this writer.
@@ -138,6 +163,8 @@ export class NativeContext {
     this.writer?.close();
     this.writer = undefined;
     this.records.clear();
+    this.typed.clear();
+    this.recorded.clear();
     this.commits.clear();
     this.id = randomUUID();
     this.confirmed = false;
@@ -232,6 +259,7 @@ export class NativeContextStream {
     private confirm: () => void,
     private commit: (update: Message) => number,
     private counts: () => { tasks: number; files: number; items: number },
+    private completed: (tasks: Message[]) => void,
   ) {}
 
   created(session: Message, answerID: string) {
@@ -292,6 +320,7 @@ export class NativeContextStream {
     // Only the validated, committed mutation can affect ongoing work.
     const tasks = array(update.upsert_tasks) as Message[];
     const removed = array(update.delete_task_ids) as number[];
+    if (tasks.length) this.completed(tasks);
     if (tasks.length || removed.length) return { tasks, removed };
   }
 
