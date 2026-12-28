@@ -32,6 +32,10 @@ function onScreen(l: number, t: number, r: number, b: number, clip?: Box[]) {
 }
 
 type ReplyOverlay = {
+  stream?: number;
+  retain?: number;
+  centered?: boolean;
+  rolling?: boolean;
   id: number;
   keepOpen: boolean;
   voiceTurn?: number;
@@ -90,7 +94,25 @@ export function setupPointer() {
 
 export function setupMarks(root: HTMLElement, reply?: HTMLElement) {
   root.hidden = false;
-  const answer = reply && new ReplyView(reply);
+  let pendingPaint: number | undefined;
+  function observePaint(id: number) {
+    if (pendingPaint !== id) return;
+    requestAnimationFrame(() => requestAnimationFrame(() => {
+      if (!reply || reply.hidden || !reply.isConnected || pendingPaint !== id || !answer?.updateVisible(id)) return;
+      const r = reply.getBoundingClientRect();
+      if (!onScreen(r.left, r.top, r.right, r.bottom)) return;
+      pendingPaint = undefined;
+      ipcRenderer.send("side-dive:overlay-rendered", "reply-painted", id, true, [r.left, r.top, r.width, r.height]);
+    }));
+  }
+  const answer = reply && new ReplyView(reply, (id, line, lines) => {
+    if (!reply.hidden && reply.isConnected) {
+      const rect = reply.getBoundingClientRect();
+      ipcRenderer.send("side-dive:overlay-rendered", "reply-rolled", id, true,
+        [rect.left, rect.top, rect.width, rect.height, line, lines]);
+      observePaint(id);
+    }
+  });
   let replies = new Map<number, ReplyView>();
   let animation: number | undefined;
   let ink = new Map<string, InkPlayback>();
@@ -146,21 +168,25 @@ export function setupMarks(root: HTMLElement, reply?: HTMLElement) {
     window.removeEventListener("lostpointercapture", refreshHit);
     document.removeEventListener("mouseleave", leave);
   });
-  function closeReply(version: number, ...slots: number[]) {
+  function closeReply(version: number, ...slots: (number | "expired")[]) {
     capturePointer(false);
     ipcRenderer.send("side-dive:close-reply", version, ...slots);
   }
-  if (reply && answer) ipcRenderer.on("side-dive:reply", (_event, payload: ReplyOverlay | null) => {
+  if (reply && answer) ipcRenderer.on("side-dive:reply", (_event, payload: ReplyOverlay | null, suspended?: boolean) => {
     reply.hidden = !payload;
+    pendingPaint = payload?.centered ? payload.id : undefined;
     if (payload) {
       const { x, y, width, height } = payload.bounds;
       Object.assign(reply.style, { left: x + "px", top: y + "px", maxWidth: width + "px", maxHeight: height + "px" });
       document.documentElement.lang = payload.en ? "en" : "zh-CN";
-      answer.show(payload, () => closeReply(payload.id));
+      if (payload.centered) reply.style.width = width + "px";
+      answer.show(payload, automatic => automatic && payload.rolling ? closeReply(payload.id, "expired") : closeReply(payload.id));
       const rect = reply.getBoundingClientRect();
       ipcRenderer.send("side-dive:overlay-rendered", "reply", payload.id,
         !!payload.text.trim() && onScreen(rect.left, rect.top, rect.right, rect.bottom));
-    } else answer.clear();
+      observePaint(payload.id);
+    } else if (suspended) answer.suspend();
+    else answer.clear();
     if (pointer) hit(...pointer);
   });
   ipcRenderer.on(
@@ -472,11 +498,12 @@ export function setupMarks(root: HTMLElement, reply?: HTMLElement) {
             innerHeight - labelHeight - margin,
           );
           at(label, left, top);
-          visible ||= !!m.label.trim() && onScreen(left, top, left + labelWidth, top + labelHeight, regions);
+          const labelVisible = !!m.label.trim() && onScreen(left, top, left + labelWidth, top + labelHeight, regions);
           if (view) {
-            visibleReply ||= visible;
+            visibleReply ||= labelVisible;
             continue;
           }
+          visible ||= labelVisible;
           if (m.kind === "note") {
             l = left;
             t = top;
@@ -523,7 +550,8 @@ export function setupMarks(root: HTMLElement, reply?: HTMLElement) {
       // Cursor-only updates are frequent and have no erase action. The
       // main process clears those immediately, without waiting for a report.
       if (marks.some(mark => mark.kind !== "cursor"))
-        ipcRenderer.send("side-dive:overlay-rendered", "marks", version, visibleReply || hits.some(hit => hit.visible));
+        ipcRenderer.send("side-dive:overlay-rendered", visibleReply ? "desktop-reply" : "marks",
+          version, visibleReply || hits.some(hit => hit.visible));
       if (pointer) hit(...pointer);
     },
   );

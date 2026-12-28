@@ -11,6 +11,7 @@ import {
 import { Button } from "../components/button.js";
 import { Select } from "../components/Select.js";
 import { PermissionList, guideDeviceControl, useSideDivePermissions, type Permission } from "./side-dive-permissions.js";
+import { SideDiveIndexCard } from "./side-dive-index-card.js";
 import { SideDiveMark } from "./side-dive-mark.js";
 
 function Option({
@@ -246,6 +247,9 @@ export function SideDiveSettingsView({
           {t("sideDive.settings.open")}
         </Button>
       </div>
+      {setup.source === "codex" && bridge.indexStatus && (
+        <SideDiveIndexCard bridge={bridge} active={active} />
+      )}
       {message && (
         <p role="alert" className="sd-error">
           {message}

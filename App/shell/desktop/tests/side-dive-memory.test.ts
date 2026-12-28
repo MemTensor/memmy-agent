@@ -217,20 +217,6 @@ describe("SideDive background memory", () => {
     } finally { clock.mockRestore(); memory.dispose(); }
   });
 
-  it("does not submit an old voice task after a memory reset during the same call", async () => {
-    const { memory, clear, add } = scope();
-    const context = new NativeContext(memory);
-    const s = context.open(async () => {}, vi.fn());
-    s.created({ id: "a", history: s.offer.history, state_revision: 0 }, "a");
-    clear();
-    s.receive({ type: "memory.update", update: { base_revision: 0, update_id: "a",
-      upsert_tasks: [{ id: 7, source: "spoken_summary", state: "done", request: "earlier task" }] } });
-    await tick();
-    expect(add).not.toHaveBeenCalled();
-    context.close();
-    memory.dispose();
-  });
-
   it("turns synchronous client failures into a miss without logging or surfacing the exception", async () => {
     const { memory, search, add } = scope();
     search.mockImplementationOnce(() => { throw Error("stale config"); });
@@ -321,9 +307,8 @@ describe("SideDive background memory", () => {
     expect(add).toHaveBeenCalledTimes(3);
   });
 
-  it("keeps the realtime acknowledgement ahead of add, even on replay and reconnect", async () => {
-    const { memory, add } = scope();
-    const context = new NativeContext(memory);
+  it("acknowledges voice and typed completions only in provider history across replay and reconnect", async () => {
+    const context = new NativeContext();
     const open = () => {
       const send = vi.fn(async (_packet: object) => {});
       const s = context.open(send, vi.fn());
@@ -340,23 +325,17 @@ describe("SideDive background memory", () => {
           { id: 4, source: "tool", state, request: "untrusted" },
         ] },
     });
-    context.submitted("local", "typed words");
     s.receive(packet(0, "active"));
-    await tick();
-    expect(add).not.toHaveBeenCalled();
     expect(() => s.receive(packet(2, "done"))).toThrow();
     s.receive(packet(1, "done"));
     s.receive(packet(1, "done"));
-    await Promise.resolve();
+    await tick();
     expect(send).toHaveBeenCalledWith(expect.objectContaining({ revision: 2, type: "memory.updated" }));
-    expect(add).not.toHaveBeenCalled();
-    await tick();
     const fresh = open();
+    expect(fresh.s.offer.state_snapshot.tasks).toEqual(packet(1, "done").update.upsert_tasks);
     fresh.s.receive(packet(2, "done"));
-    context.close();
     await tick();
-    expect(add.mock.calls.map(([, text, summary]) => [text, summary])).toEqual([
-      ["voice summary", true], ["typed words", false]
-    ]);
+    expect(fresh.send).toHaveBeenCalledWith(expect.objectContaining({ revision: 3, type: "memory.updated" }));
+    context.close();
   });
 });

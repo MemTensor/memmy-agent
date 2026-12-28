@@ -209,6 +209,12 @@ async function runMemoryService(argv: string[], lifecycle: {
             config
         });
         startupStage("service.ready");
+        // Desktop demo only. Start at the first usable storage point, before
+        // optional panel/agent warmups, without holding up server readiness.
+        if ((process.platform === "darwin" || process.platform === "win32") && process.env.MEMMY_APP_DATABASE &&
+            process.env.MEMMY_EMBEDDING_MODEL_ROOT && config.storage.backend === "sqlite") {
+            service.startSideDiveIndex(join(dirname(configPath), "side-dive"));
+        }
         service.setViewerEndpoint(url);
         serviceServer = createMemoryHttpServer({
             service,

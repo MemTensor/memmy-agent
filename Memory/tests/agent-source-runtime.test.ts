@@ -767,6 +767,48 @@ describe("standalone Agent source executor", () => {
     });
   });
 
+  it("defers startup scanning for SideDive, then yields mid-scan without losing the pending import", async () => {
+    const root = tempRoot();
+    const configPath = join(root, "config.yaml");
+    writeFileSync(configPath, JSON.stringify({ memmyMemory: { agentAccess: {
+      autoScanKnownAgents: true, watchFileChanges: false, autoInjectSkill: false
+    } } }));
+    let busy = true;
+    let started = false;
+    const delay = vi.fn(() => busy ? 15 : 0);
+    const addMemory = vi.fn(() => ({ id: "fixture-memory" }));
+    const adapter: SourceAdapter = {
+      descriptor: { sourceId: "fixture-agent", displayName: "Fixture", builtin: true, dataPath: join(root, "history") },
+      detect: async () => true,
+      async *scan() {
+        started = true;
+        busy = true;
+        for (const role of ["user", "assistant"] as const) {
+          yield { messageId: role, sourceId: "fixture-agent", conversationId: "conversation", role, content: "Example",
+            createdAt: role === "user" ? "2026-08-28T00:10:00Z" : "2026-08-28T00:10:10Z",
+            workspacePath: null, gitRoot: null, rawMeta: {} };
+        }
+      }
+    };
+    const executor = createAgentSourceExecutor({
+      service: { withAgentSourceScanPermit: withUnrestrictedScanPermit, addMemory, enqueuePendingImportSummaries: vi.fn() } as unknown as MemoryService,
+      configPath, statePath: join(root, "agent-sources.json"), sourceRegistry: createSourceRegistry([adapter]),
+      initialScanDelayMs: 1, scheduledScanIntervalMs: 60000, backgroundDelayMs: delay
+    });
+    try {
+      executor.startAutomation();
+      await vi.waitFor(() => expect(delay).toHaveBeenCalled());
+      expect(executor.scanStatus().running).toBe(false);
+      busy = false;
+      await vi.waitFor(() => expect(started).toBe(true));
+      await waitForIO(40);
+      expect(addMemory).not.toHaveBeenCalled();
+      busy = false;
+      await waitForAutomaticScanCompletion(executor, null);
+      expect(addMemory).toHaveBeenCalledOnce();
+    } finally { await executor.dispose(); }
+  });
+
   it("owns startup and recurring scans in the Memory process", async () => {
     // Keep deadline control separate from adapter/filesystem I/O and scan checkpoints.
     vi.useFakeTimers({ toFake: ["setTimeout", "clearTimeout"] });

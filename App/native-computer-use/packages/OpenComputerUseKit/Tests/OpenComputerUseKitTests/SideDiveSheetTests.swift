@@ -101,14 +101,17 @@ final class SideDiveSheetTests: XCTestCase {
     }
 
     func testTextLabelsDoNotReadAnotherWindowOrCoveredSheet() {
+        let roles: [Int: String] = [
+            1: "AXSheet", 2: "AXTextField", 3: "AXStaticText", 4: "AXWindow",
+            8: "AXSheet", 10: "AXGroup", 11: "AXGroup"
+        ]
         for parent in [8, 1, 4, 10, 11] {
+            let parents: [Int: Int] = [2: 1, 3: parent, 4: 1, 8: 1, 10: 1, 11: 8]
             var touched = false
             let result = SideDiveSheet.caption(field: 2, label: 3, tree: 1, owner: 77,
-                equal: ==, process: { $0 == 10 ? 0 : 77 },
-                role: { [1:"AXSheet", 2:"AXTextField", 3:"AXStaticText", 4:"AXWindow",
-                          8:"AXSheet", 10:"AXGroup", 11:"AXGroup"][$0] },
-                parent: { [2:1, 3:parent, 4:1, 8:1, 10:1, 11:8][$0] }, isPrivate: { _ in false },
-                text: { node, value in
+                equal: ==, process: { (node: Int) -> pid_t in node == 10 ? 0 : 77 },
+                role: { roles[$0] }, parent: { parents[$0] }, isPrivate: { _ in false },
+                text: { (node: Int, value: Bool) -> String? in
                     touched = true
                     XCTAssertEqual(node, 3)
                     return value ? " 存储为\n文件 " : "  "

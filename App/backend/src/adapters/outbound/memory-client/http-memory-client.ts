@@ -29,6 +29,7 @@ import {
   MemoryHealthSnapshotSchema,
   MemoryTokenBudgetDtoSchema,
   MemoryProcessingStatusOutputSchema,
+  SideDiveIndexProgressSchema,
   MemoryReloadConfigOutputSchema,
   RecallEvidenceOutputSchema,
   PanelAnalysisOutputSchema,
@@ -282,6 +283,31 @@ export function createHttpMemoryClient(
 
     async search(input, context) {
       return request("POST", "search", SearchOutputSchema, { body: input, context });
+    },
+
+    async sideDiveRecall(query, signal, recheck) {
+      return request("POST", "sideDiveRecall", z.object({
+        references: z.array(z.string().trim().min(1).max(1024)).max(8),
+        metrics: z.record(z.string(), z.union([z.number(), z.string().max(256)])).optional()
+      }), { body: { query, recheck }, signal, timeoutMs: 500, maxRetries: 0 });
+    },
+
+    async sideDiveIndexStatus(signal) {
+      return request("GET", "sideDiveIndexStatus", SideDiveIndexProgressSchema, { signal, timeoutMs: 1400, maxRetries: 0 });
+    },
+
+    async sideDivePrepare(signal) {
+      return request("POST", "sideDivePrepare", z.object({
+        state: z.enum(["loading", "indexing", "ready", "disabled", "unavailable"]),
+        total: z.number(), indexed: z.number(), skipped: z.number(), warmMs: z.number(),
+        restored: z.number().optional(), persistent: z.boolean().optional(),
+        model: z.literal("Xenova/bge-small-zh-v1.5").optional(), dim: z.number().optional(),
+        scanning: z.boolean().optional(), modelReady: z.boolean().optional(), generation: z.number().optional(),
+        pending: z.number().optional(), failed: z.number().optional(), retries: z.number().optional(),
+        entities: z.number().optional(), notReady: z.number().optional(), excludedType: z.number().optional(),
+        emptyFields: z.number().optional(), prebuilt: z.number().optional(), segments: z.number().optional(),
+        eligibleSegments: z.number().optional()
+      }), { body: {}, signal, timeoutMs: 1400, maxRetries: 0 });
     },
 
     async embeddingInference(input, options) {

@@ -146,6 +146,7 @@ export interface ScheduleEmbeddingAfterTextUpdateInput {
 
 /** The host supplies cross-domain policy rather than this module reaching into MemoryService. */
 export interface EmbeddingJobProcessorDeps {
+  notifySideDive?: (id: string, version: number) => void;
   localMemory?: boolean;
   repos: Pick<Repositories, "isImportedSkillEligibleForEmbedding" | "transaction" | "memories" | "userMemories" | "processing" | "runtime">;
   embedder: Embedder;
@@ -270,6 +271,12 @@ export class EmbeddingJobProcessor {
     if (!processingJobMatchesMemory(job, memory)) return null;
     if (!this.deps.repos.isImportedSkillEligibleForEmbedding(memory)) return null;
     if (isL3FieldSnapshotMemory(memory)) return null;
+    if (!isObservationMemory(memory) || isObservationMemoryProcessed(memory)) {
+      const notify = this.deps.notifySideDive;
+      if (notify) queueMicrotask(() => {
+        try { notify(memory.id, memory.version); } catch { /* independent change stream reconciles missed notices */ }
+      });
+    }
 
     if (isObservationMemory(memory)) {
       if (!isObservationMemoryProcessed(memory)) return null;

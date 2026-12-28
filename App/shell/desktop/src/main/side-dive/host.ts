@@ -1,4 +1,6 @@
 import { NativeSession } from "./native-session.js";
+import { MemorySession } from "./memory-session.js";
+import type { MemoryDebug } from "./memory-debug.js";
 import { evidencePicture } from "./evidence-picture.js";
 import {
   app,
@@ -55,6 +57,7 @@ import { loadMacMenuBarIcon } from "../menu-bar-tray.js";
 
 type Options = Pick<PanelOptions, "readControlPermissions" | "manageControlPermissions"> & {
   memory?(): PanelOptions["memory"];
+  realtimeMemory?(): import("./realtime-memory.js").RealtimeMemoryPort | undefined;
   userData: string;
   binary: string;
   hostWindow?(): string | undefined;
@@ -133,6 +136,8 @@ export class SideDiveHost {
   private watchdog?: NodeJS.Timeout;
   private version = 0;
   private opening?: Promise<void>;
+  private memorySession?: MemorySession;
+  private memoryDebug?: MemoryDebug;
   private draftText = "";
   private menuOpen = false;
   private composing = false;
@@ -293,8 +298,15 @@ export class SideDiveHost {
     if (next.connection !== "realtime") delete next.realtimeAudio;
     else next.thinkingEnabled = false;
     const prior = this.hotkey;
-    if (patch.data.shortcut !== undefined && !this.register(next.shortcut))
-      throw Error("Keyboard shortcut unavailable");
+    // A user-configured launcher always takes priority over the optional inspector.
+    const changingShortcut = patch.data.shortcut !== undefined && next.shortcut !== prior;
+    if (changingShortcut) {
+      this.memoryDebug?.unbind();
+      if (!this.register(next.shortcut)) {
+        this.memoryDebug?.bind();
+        throw Error("Keyboard shortcut unavailable");
+      }
+    }
     try {
       // Save only the edited fields for Memmy. Derived settings must not
       // overwrite a previously saved instruction or microphone preference.
@@ -302,6 +314,8 @@ export class SideDiveHost {
     } catch {
       this.register(prior);
       throw Error("Could not save SideDive preferences");
+    } finally {
+      if (changingShortcut) this.memoryDebug?.bind();
     }
     // Changing the microphone transport starts a new session. Action
     // preferences are read on each turn without interrupting delivery.
@@ -353,6 +367,7 @@ export class SideDiveHost {
       await opening;
     } catch (error) {
       sideDiveDiagnostic("panel.open_failed", { generation, ...sideDiveErrorFields(error) });
+      if (generation === this.version) this.memorySession?.openFailed();
       if (generation === this.version) this.hide();
       throw Error("SideDive could not start");
     } finally {
@@ -376,10 +391,13 @@ export class SideDiveHost {
     if (!existsSync(o.binary) || !current()) throw Error("Desktop operation unavailable");
     const access = { config: id.config, agentId: id.agent.id, tickets: o.speech, current };
     const { chat, realtime, native } = sideDiveModel(access);
-    const memory = o.memory?.();
+    const realtimeMemory = native?.negotiate ? o.realtimeMemory?.() : undefined;
+    if (native?.negotiate && !realtimeMemory) throw Error("SideDive realtime memory unavailable");
+    const memory = native ? undefined : o.memory?.();
     memory?.preload();
     const duplex = this.settings.realtimeAudio ? sideDiveDuplexVoice(access) : undefined;
     const session = randomUUID();
+    const recall = this.memorySession = realtimeMemory && new MemorySession(realtimeMemory, o.userData, session);
     sideDiveDiagnostic("panel.open", { generation, panelSession: session, realtime: !!realtime || !!native, native: !!native, duplex: !!duplex,
       microphone: this.settings.realtimeAudio === true });
     const next = this.nextVoice;
@@ -412,8 +430,12 @@ export class SideDiveHost {
       this.settings.position, en, this.hide, current, (open) => this.blockEditor("menuOpen", open),
       () => { if (current()) this.canvases?.checkFocus(); },
       () => { if (current()) this.stop(); },
-      feed.devRecordingEnabled,
+      feed.devRecordingEnabled, !!recall,
+      recall && ((stage, reason, metrics) => recall.visual(stage, reason, metrics)),
     ));
+    if (recall) recall.port.feedback = event => {
+      if (current()) windows.feedback(event);
+    };
     feed.modelPointer = sample => { if (current()) windows.modelPointer(sample); };
     if (feed.devRecordingEnabled) windows.observeVisibility(() => {
       if (!current()) return;
@@ -433,7 +455,7 @@ export class SideDiveHost {
     }));
     const transport = realtime ? { ...realtime, current, jpeg: realtimeJPEG,
       evidenceSheet: (frames: readonly string[]) => evidencePicture(nativeImage, frames) } : undefined;
-    const media = native && new NativeSession(native, desktop.sample, undefined, memory);
+    const media = native && new NativeSession(native, desktop.sample, undefined, recall?.port);
     const models = createPanelInference({
       current, preferences: () => this.settings, voiceAllowed: () => this.voiceAllowed(),
       duplexVoice: !!duplex,
@@ -581,6 +603,14 @@ export class SideDiveHost {
       return;
     }
     this.recordVisiblePanel(feed, windows, current, en, session);
+    if (recall) {
+      // Never block opening the panel on diagnostics. The panel may close during import.
+      void import("./memory-debug.js").then(({ MemoryDebug }) => {
+        if (!current() || this.memorySession !== recall) return;
+        this.memoryDebug = new MemoryDebug(recall, current);
+        this.memoryDebug.bind();
+      }).catch(() => recall.port.trace?.({ stage: "debug_module_failed", diskOnly: true }));
+    }
     if (!prepared || !next || this.nextVoice !== next || this.draftText || this.editorBlocked ||
         !this.voiceAllowed() || !windows.offerVoice(next.mode)) this.nextVoice = undefined;
     else warmVoice();
@@ -678,6 +708,7 @@ export class SideDiveHost {
       busy: this.runner?.state.busy, phase: this.runner?.state.phase });
     this.nextVoice = undefined;
     this.windows?.forgetDragFocus();
+    if (this.memorySession) this.windows?.feedback({ stage: "cancel" });
     const keepListening = taskOnly && this.runner?.state.listening && this.voiceAllowed();
     if (!keepListening) this.voice?.end();
     // Stop retires the model (including an in-progress handshake).
@@ -705,6 +736,10 @@ export class SideDiveHost {
     this.book = book;
   }
   hide = () => {
+    this.memoryDebug?.close();
+    this.memoryDebug = undefined;
+    this.memorySession?.close();
+    this.memorySession = undefined;
     const watch = this.watch;
     const finish = this.finishDeveloperRecording(watch);
     this.nextVoice = undefined;
@@ -746,6 +781,7 @@ export class SideDiveHost {
       });
       return;
     }
+    if (name === "memory-status-visible") return w.panelPainted(value);
     if (name === "control-settings" || name === "recheck-control") {
       if (typeof value === "number" && value === runner.state.controlPermissionId)
         void runner.controlPermissions(value, name === "control-settings");
@@ -773,6 +809,10 @@ export class SideDiveHost {
     if (name === "drag" && Array.isArray(value) && (value.length === 2 || value.length === 3))
       w.move(value[0], value[1], value[2]);
     if (name === "snap") {
+      if (this.memorySession) {
+        w.snap("center");
+        return;
+      }
       try {
         this.configure({ position: w.snap() });
       } catch {
@@ -880,11 +920,11 @@ export class SideDiveHost {
       Math.abs(Date.now() - capturedAt) <= 15000 ? capturedAt : undefined;
     this.voice?.push(data, lastBuffered === true, at);
   };
-  private closeReply = (e: IpcMainEvent, version: number, slot?: number, backdrop?: number) => {
+  private closeReply = (e: IpcMainEvent, version: number, slot?: number | "expired", backdrop?: number) => {
     const windows = this.windows;
     const win = windows?.layerSender(e);
     if (!windows || !win) return;
-    if (slot === undefined) return windows.closeReply(version, win);
+    if (slot === undefined || slot === "expired") return windows.closeReply(version, win, slot === "expired");
     if (!windows.validMark(version, slot, win) ||
         (backdrop !== undefined && !windows.validMark(version, backdrop, win))) return;
     const removed = this.finished?.closeReply(slot, backdrop);
@@ -900,8 +940,9 @@ export class SideDiveHost {
     const w = this.windows?.layerSender(e);
     if (w && typeof enabled === "boolean") this.windows?.hit(enabled, w);
   };
-  private overlayRendered = (e: IpcMainEvent, source: unknown, version: unknown, visible: unknown) => {
-    this.windows?.overlayRendered(e, source, version, visible);
+  private overlayRendered = (e: IpcMainEvent, source: unknown, version: unknown, visible: unknown, geometry?: unknown) => {
+    const recall = this.memorySession;
+    this.windows?.overlayRendered(e, source, version, visible, recall && (kind => recall.overlay(kind)), geometry);
   };
   dispose() {
     if (this.disposed) return;

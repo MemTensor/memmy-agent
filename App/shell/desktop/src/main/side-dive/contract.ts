@@ -84,7 +84,8 @@ export type PanelState = {
   // Status and controls only. Answers and clarification questions belong to the overlay.
   caption: string;
   previewReply?: true;
-  reply?: { text: string; pending?: true; anchor?: Point; voiceTurn?: number };
+  reply?: { text: string; stream?: number; retain?: number; pending?: true; anchor?: Point; voiceTurn?: number; source?: "progress" | "desktop"; drawing?: number };
+  memoryStatus?: string;
   target?: string;
   // Capture starts before a native peer can accept microphone audio.
   listening: boolean;

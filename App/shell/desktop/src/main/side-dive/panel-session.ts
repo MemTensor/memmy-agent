@@ -32,7 +32,7 @@ import { sideDiveDiagnostic, sideDiveErrorFields } from "./diagnostics.js";
 export interface PanelOptions {
   memory?: import("./memory.js").SideDiveMemory;
   nativeSession?: Pick<NativeSession, "valid" | "receipt"> &
-    Partial<Pick<NativeSession, "close" | "interruptBeforeInput" | "acceptsTypedMemory">>;
+    Partial<Pick<NativeSession, "close" | "interruptBeforeInput">>;
   feed: ScreenFeed;
   readControlPermissions?(): Promise<SideDivePermissions>;
   manageControlPermissions?(): Promise<unknown>;

@@ -29,6 +29,7 @@ import type {
   MemoryHealthSnapshot,
   MemoryTokenBudgetDto,
   MemoryProcessingStatusOutput,
+  SideDiveIndexProgress,
   MemoryReloadConfigInput,
   MemoryReloadConfigOutput,
   RecallEvidenceOutput,
@@ -101,6 +102,12 @@ export interface MemoryClient {
   freezeScanSessions(source: string, sessionIds: string[], context?: MemoryRequestContext): Promise<{ batches: number }>;
 
   search(input: SearchInput, context?: MemoryRequestContext): Promise<SearchOutput>;
+  sideDiveRecall?(query: string, signal: AbortSignal,
+    recheck?: { id: string; fieldType: string; fingerprint: string; start: number; end: number }[]): Promise<{ references: string[]; metrics?: Record<string, string | number> }>;
+  sideDiveIndexStatus?(signal: AbortSignal): Promise<SideDiveIndexProgress>;
+  sideDivePrepare?(signal: AbortSignal): Promise<{ state: string; total: number; indexed: number; skipped: number; warmMs: number; restored?: number; persistent?: boolean;
+    model?: string; dim?: number; modelReady?: boolean; pending?: number; failed?: number; scanning?: boolean;
+    generation?: number; retries?: number; entities?: number; prebuilt?: number; segments?: number; eligibleSegments?: number }>;
   embeddingInference?(input: EmbeddingInferenceInput, options?: { signal?: AbortSignal }): Promise<EmbeddingInferenceOutput>;
   addMemory(input: AddMemoryInput, context?: MemoryRequestContext): Promise<AddMemoryOutput>;
   reconcileAgentSkills(input: AgentSkillReconcileInput, context?: MemoryRequestContext): Promise<AgentSkillReconcileOutput>;

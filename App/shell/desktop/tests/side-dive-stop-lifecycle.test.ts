@@ -856,6 +856,233 @@ it("records only after a working panel opens, resumes on display changes and sto
   }
 });
 
+it("starts the same Codex memory session from IPC and the launcher, with a panel-scoped optional inspector", async () => {
+  vi.resetModules();
+  const userData = mkdtempSync(join(tmpdir(), "side-dive-launch-"));
+  const bindings = new Map<string, () => void>();
+  const handlers = new Map<string, (sender: object, input?: unknown) => unknown>();
+  const ipcMain = Object.assign(new EventEmitter(), {
+    handle: (key: string, fn: (sender: object, input?: unknown) => unknown) => handlers.set(key, fn),
+    removeHandler: (key: string) => handlers.delete(key),
+  });
+  const display = { id: 1, bounds: area, workArea: area };
+  const debugKey = "Control+Alt+Command+M";
+  const panels: Panel[] = [], viewers: Panel[] = [];
+  vi.doMock("electron", () => ({
+    ipcMain, powerMonitor: new EventEmitter(),
+    globalShortcut: {
+      isRegistered: (name: string) => bindings.has(name),
+      register: (name: string, action: () => void) => !!bindings.set(name, action),
+      unregister: (name: string) => bindings.delete(name),
+    },
+    BrowserWindow: class extends Panel {
+      constructor({ title }: { title: string }) {
+        super();
+        Object.assign(this.webContents, { ipc: new EventEmitter(), isLoading: () => false });
+        if (title === "SideDive") panels.push(this);
+        if (title === "SideDive 记忆调试") viewers.push(this);
+      }
+    },
+    screen: { getCursorScreenPoint: () => ({ x: 10, y: 20 }),
+      getDisplayMatching: () => display, getDisplayNearestPoint: () => display },
+    session: { fromPartition: () => ({ setPermissionCheckHandler() {}, setPermissionRequestHandler() {} }) },
+  }));
+  vi.doMock("../src/main/side-dive/watch.js", () => ({
+    WindowWatch: class { start() {} async active() {} clear() {} dispose() {} },
+  }));
+  vi.doMock("../src/main/side-dive/native.js", () => ({ nativeTask: () => ({ dispose() {} }) }));
+  const prepare = vi.fn(async (_signal: AbortSignal) => undefined);
+  const source = { lifetime: new AbortController().signal, prepare, recall: vi.fn() };
+  const memory = vi.fn();
+  let host: SideDiveHost | undefined;
+  try {
+    const { SideDiveHost } = await import("../src/main/side-dive/host.js");
+    const options = {
+      userData, binary, language: () => "en", revision: () => 0, trusted: () => true,
+      owner: () => ({ profile: "test" }), memory, realtimeMemory: () => source,
+      config: () => ({ agents: [{ id: "assistant" }],
+        modelProxy: { baseUrl: "memmy:side-dive/codex", chatPathTemplate: "" },
+        systemModels: { sky_dive_model_id: { id: "codex", name: "Codex", apiModelId: "sd-fast", realtimeProtocol: "skydive-native" } },
+        transport: { realtime: (current: () => boolean) => ({ current, protocol: "skydive-native", negotiate: vi.fn() }) },
+      }),
+      speech: { getTicket: () => null, refreshTicket: async () => false },
+      controls: { getComputerUseSetting: async () => ({ enabled: true, available: true }) },
+    } as unknown as ConstructorParameters<typeof SideDiveHost>[0];
+    host = new SideDiveHost(options);
+    host.sync();
+    expect([...bindings.keys()]).toEqual(["Alt+Space"]);
+    await handlers.get(SIDE_DIVE_IPC.open)!({}, "first-use");
+    await vi.dynamicImportSettled();
+    const toggle = bindings.get(debugKey)!;
+    expect(toggle).toBeTypeOf("function");
+    expect(prepare).toHaveBeenCalledOnce();
+    expect(viewers).toHaveLength(0);
+    expect(panels[0]!.setContentProtection).not.toHaveBeenCalled();
+    toggle();
+    expect(viewers).toHaveLength(1);
+    expect(bindings.has("Command+D")).toBe(true);
+    const sender = panels[0]!.webContents;
+    ipcMain.emit("side-dive:panel", { sender, senderFrame: sender.mainFrame }, "hide");
+    expect(viewers[0]!.destroyed).toBe(true);
+    expect(prepare.mock.calls[0]![0].aborted).toBe(true);
+    expect([...bindings.keys()]).toEqual(["Alt+Space"]);
+    bindings.get("Alt+Space")!();
+    await vi.waitFor(() => expect(bindings.has(debugKey)).toBe(true));
+    expect(prepare).toHaveBeenCalledTimes(2);
+    expect(panels).toHaveLength(2);
+    toggle();
+    await handlers.get(SIDE_DIVE_IPC.open)!({});
+    expect(viewers).toHaveLength(1);
+    expect(prepare).toHaveBeenCalledTimes(2);
+    // The launcher may claim the inspector chord and release it again while the panel is live.
+    const configure = handlers.get(SIDE_DIVE_IPC.configure)!;
+    configure({}, { shortcut: debugKey });
+    expect(bindings.has("Alt+Space")).toBe(false);
+    bindings.get(debugKey)!();
+    expect(panels[1]!.destroyed).toBe(true);
+    expect(viewers).toHaveLength(1);
+    bindings.get(debugKey)!();
+    await vi.waitFor(() => expect(panels).toHaveLength(3));
+    await vi.dynamicImportSettled();
+    configure({}, { shortcut: "Alt+Space" });
+    bindings.get(debugKey)!();
+    expect(viewers).toHaveLength(2);
+    expect(memory).not.toHaveBeenCalled();
+    host.dispose();
+    expect(viewers[1]!.destroyed).toBe(true);
+    expect(bindings.size).toBe(0);
+    expect(prepare.mock.calls.every(([signal]) => signal.aborted)).toBe(true);
+  } finally {
+    host?.dispose();
+    vi.doUnmock("electron");
+    vi.doUnmock("../src/main/side-dive/watch.js");
+    vi.doUnmock("../src/main/side-dive/native.js");
+    vi.resetModules();
+    rmSync(userData, { recursive: true, force: true });
+  }
+});
+
+it("exposes only the memory display with a painted reply and restores protection while drawings remain", async () => {
+  vi.resetModules();
+  const displays = [1, 2].map(id => ({ id, bounds: { ...area, x: (id - 1) * area.width }, workArea: area }));
+  const surfaces: Panel[] = [];
+  vi.doMock("electron", () => ({
+    BrowserWindow: class extends Panel { constructor() { super(); surfaces.push(this); } },
+    screen: {
+      getAllDisplays: () => displays, getDisplayMatching: () => displays[0],
+      getCursorScreenPoint: () => ({ x: 10, y: 20 }), getDisplayNearestPoint: () => displays[0],
+    },
+    session: { fromPartition: () => ({ setPermissionCheckHandler() {}, setPermissionRequestHandler() {} }) },
+  }));
+  const { LiveWindows } = await import("../src/main/side-dive/windows.js");
+  const windows = new LiveWindows("center", false, vi.fn(), () => true, vi.fn(), undefined, undefined, false, true);
+  try {
+    const state: PanelState = { phase: "done", caption: "", listening: false, partial: "", busy: false,
+      hasMarks: true, usage: 0, en: false, canResume: false };
+    await windows.open(state);
+    const mark = { display: 1, kind: "box", window: 1, speed: "fast", label: "", rect: [5, 5, 80, 50] } as const;
+    const box = (display: number) => ({ ...mark, display, rect: [5, 5, 80, 50] as [number, number, number, number] });
+    const card = { ...box(1), kind: "note" as const, window: 0, textStyle: "body" as const, label: "Answer" };
+    windows.draw([box(1), card, box(2)]);
+    await new Promise<void>(resolve => setImmediate(resolve));
+    const [one, two] = surfaces.filter(p => p.url.endsWith("#marks")) as [Panel, Panel];
+    const latest = (channel: string) => one.webContents.send.mock.calls.filter(([k]) => k === channel).at(-1)?.[1];
+    const report = (win: Panel, source: string, id: number, visible = true) => {
+      const sender = { sender: win.webContents, senderFrame: win.webContents.mainFrame };
+      windows.overlayRendered(sender as unknown as import("electron").IpcMainEvent, source, id, visible);
+    };
+    const version = latest("side-dive:marks").version;
+    report(one, "desktop-reply", version - 1);
+    report(two, "desktop-reply", version);
+    report(one, "marks", version);
+    expect(one.setContentProtection.mock.calls).toEqual([[true]]);
+    expect(two.setContentProtection.mock.calls).toEqual([[true]]);
+    report(one, "desktop-reply", version);
+    report(one, "desktop-reply", version);
+    expect(one.setContentProtection.mock.calls).toEqual([[true], [false]]);
+    windows.update({ ...state, reply: { text: "Another answer" } });
+    const id = latest("side-dive:reply").id;
+    report(one, "reply", id);
+    windows.draw([box(1), box(2)]);
+    expect(one.setContentProtection).toHaveBeenLastCalledWith(false);
+    report(one, "reply", id, false);
+    expect(one.isVisible()).toBe(true);
+    expect(one.setContentProtection).toHaveBeenLastCalledWith(true);
+    report(one, "reply", id);
+    windows.hideReply();
+    report(one, "reply", id);
+    report(one, "desktop-reply", version);
+    expect(one.setContentProtection).toHaveBeenLastCalledWith(true);
+    windows.draw([box(1), card]);
+    report(one, "desktop-reply", latest("side-dive:marks").version);
+    expect(one.setContentProtection).toHaveBeenLastCalledWith(false);
+    windows.draw([box(1)]);
+    expect(one.isVisible()).toBe(true);
+    expect(one.setContentProtection).toHaveBeenLastCalledWith(true);
+    expect(two.setContentProtection.mock.calls).toEqual([[true]]);
+  } finally {
+    windows.destroy();
+    vi.doUnmock("electron");
+    vi.resetModules();
+  }
+});
+
+it("centers memory progress, replaces it with a single desktop reply and never revives dismissed drawings", async () => {
+  vi.resetModules();
+  const surfaces: Panel[] = [], log = vi.fn();
+  const display = { id: 1, bounds: area, workArea: { x: 60, y: 25, width: 1340, height: 800 } };
+  vi.doMock("electron", () => ({
+    BrowserWindow: class extends Panel {
+      constructor() { super(); surfaces.push(this); }
+      getBounds() { return this === surfaces[0] ? { x: 470, y: 26, width: 509, height: 190 } : area; }
+    },
+    screen: {
+      getCursorScreenPoint: () => ({ x: 80, y: 70 }), getDisplayMatching: () => display,
+      getDisplayNearestPoint: () => display, getAllDisplays: () => [display],
+    },
+    session: { fromPartition: () => ({ setPermissionCheckHandler() {}, setPermissionRequestHandler() {} }) },
+  }));
+  const { LiveWindows } = await import("../src/main/side-dive/windows.js");
+  const windows = new LiveWindows("right", false, vi.fn(), () => true, vi.fn(), undefined, undefined, false, true, log);
+  try {
+    const state: PanelState = { phase: "thinking", caption: "", listening: true, partial: "", busy: true,
+      hasMarks: false, usage: 0, en: false, canResume: false };
+    await windows.open(state);
+    windows.feedback({ stage: "typing", turn: 1 });
+    windows.feedback({ stage: "lookup", turn: 1, call: "a", progress: "private-progress-text" });
+    await new Promise<void>(resolve => setImmediate(resolve));
+    const overlay = surfaces.find(v => v.url.endsWith("#marks"))!;
+    const latest = (channel = "side-dive:reply") => overlay.webContents.send.mock.calls.filter(([k]) => k === channel).at(-1)?.[1];
+    const progress = latest();
+    expect(progress).toMatchObject({ text: "private-progress-text", pending: true, centered: true, rolling: true, bounds: { x: 520, y: 123, width: 420 } });
+    expect(surfaces[0]!.lastState()).toMatchObject({ caption: "正在思考" });
+    const sender = { sender: overlay.webContents, senderFrame: overlay.webContents.mainFrame } as unknown as import("electron").IpcMainEvent;
+    windows.overlayRendered(sender, "reply", progress.id, true);
+    windows.overlayRendered(sender, "reply-painted", progress.id, true, undefined, [520, 123, 420, 113]);
+    expect(log).toHaveBeenCalledWith("reply_visible", "progress", expect.objectContaining({ visibleCount: 1, width: 420 }));
+    windows.closeReply(progress.id, overlay as unknown as import("electron").BrowserWindow);
+    windows.feedback({ stage: "lookup", turn: 1, call: "b", progress: "more" });
+    expect(latest()).toBeNull();
+    const note = { display: 1, kind: "note" as const, textStyle: "body", window: 0,
+      speed: "fast" as const, rect: [95, 750, 3, 4] as [number, number, number, number], label: "final" };
+    const arrow = { ...note, kind: "arrow" as const, label: "" };
+    windows.draw([{ ...note, replyId: 1 }, arrow, { ...note, replyId: 2 }]);
+    const final = latest();
+    expect(final.text).toBe("final");
+    expect(latest("side-dive:marks").marks.map((v: { slot: number }) => v.slot)).toEqual([1]);
+    windows.closeReply(progress.id, overlay as unknown as import("electron").BrowserWindow);
+    expect(latest()).toEqual(final);
+    windows.closeReply(final.id, overlay as unknown as import("electron").BrowserWindow);
+    windows.draw([{ ...note, replyId: 1 }, arrow]);
+    expect(latest()).toBeNull();
+    windows.update({ ...state, phase: "waiting", reply: { text: "which?" } });
+    expect(latest()).toMatchObject({ text: "which?", keepOpen: false, rolling: true });
+    expect(log).toHaveBeenCalledWith("progress_ready", "received", { retained: 1 });
+    expect(log).toHaveBeenCalledWith("reply_closed", "dismissed", expect.objectContaining({ durationMs: expect.any(Number) }));
+    expect(JSON.stringify(log.mock.calls)).not.toMatch(/private-progress-text|which\?/);
+  } finally { windows.destroy(); vi.doUnmock("electron"); vi.resetModules(); }
+});
+
 it("tracks only rendered annotations across displays, even when the session still retains marks", async () => {
   vi.resetModules();
   const displays = [1, 2].map((id) => ({ id, bounds: { ...area, x: (id - 1) * area.width }, workArea: area }));
@@ -921,7 +1148,8 @@ it("tracks only rendered annotations across displays, even when the session stil
   }
 });
 
-it.each([true, false])("isolates real pointer events from the protected UI with dev recording %s", async (record) => {
+it.each([[true, false], [false, false], [false, true]])(
+  "separates pointer recording (%s) from Codex reply capture (%s)", async (record, memory) => {
   vi.resetModules();
   const display = { id: 1, bounds: area, workArea: area };
   const surfaces: Panel[] = [];
@@ -937,7 +1165,7 @@ it.each([true, false])("isolates real pointer events from the protected UI with 
     session: { fromPartition: () => ({ setPermissionCheckHandler() {}, setPermissionRequestHandler() {} }) },
   }));
   const { LiveWindows } = await import("../src/main/side-dive/windows.js");
-  const windows = new LiveWindows("center", false, vi.fn(), () => true, vi.fn(), undefined, undefined, record);
+  const windows = new LiveWindows("center", false, vi.fn(), () => true, vi.fn(), undefined, undefined, record, memory);
   try {
     const state = { phase: "thinking", caption: "", listening: false, partial: "", busy: true,
       hasMarks: false, usage: 0, en: true, canResume: false } as const;
@@ -952,7 +1180,7 @@ it.each([true, false])("isolates real pointer events from the protected UI with 
       expect(pointer.isVisible()).toBe(true);
     });
     const overlay = surfaces.find(p => p.url.endsWith("#marks"))!;
-    expect(surfaces[0]!.setContentProtection).toHaveBeenCalledWith(true);
+    expect(surfaces[0]!.setContentProtection.mock.calls).toEqual(memory ? [] : [[true]]);
     expect(overlay.setContentProtection).toHaveBeenCalledWith(true);
     expect(pointer.setContentProtection.mock.calls).toEqual(record ? [] : [[true]]);
     expect(pointer.setIgnoreMouseEvents.mock.calls).toEqual([[true]]);
@@ -967,9 +1195,13 @@ it.each([true, false])("isolates real pointer events from the protected UI with 
     const live = { ...state, reply: { text: "still working", voiceTurn: 4 } };
     windows.update(live);
     const sender = { sender: overlay.webContents, senderFrame: overlay.webContents.mainFrame } as unknown as import("electron").IpcMainEvent;
-    windows.overlayRendered(sender, "reply", lastReply().id - 1, true);
+    const observed = vi.fn();
+    windows.overlayRendered(sender, "reply", lastReply().id - 1, true, observed);
+    expect(observed).not.toHaveBeenCalled();
     expect(surfaces[0]!.lastState().hasMarks).toBe(false);
-    windows.overlayRendered(sender, "reply", lastReply().id, true);
+    windows.overlayRendered(sender, "reply", lastReply().id, true, observed);
+    expect(observed).toHaveBeenCalledWith("reply");
+    expect(overlay.setContentProtection.mock.calls).toEqual(memory ? [[true], [false]] : [[true]]);
     expect(surfaces[0]!.lastState()).toMatchObject({ hasMarks: true, busy: true });
     windows.closeReply(lastReply().id, overlay as unknown as import("electron").BrowserWindow);
     expect(overlay.isVisible()).toBe(false);
@@ -977,13 +1209,17 @@ it.each([true, false])("isolates real pointer events from the protected UI with 
     expect(overlay.isVisible()).toBe(false);
     expect(surfaces[0]!.lastState()).toMatchObject({ busy: true, phase: "thinking", hasMarks: false });
     windows.update({ ...state, phase: "waiting", busy: false, reply: { text: "Which one?" } });
-    expect(lastReply()).toMatchObject({ text: "Which one?", keepOpen: true });
+    expect(lastReply()).toMatchObject({ text: "Which one?", keepOpen: !memory });
     expect(overlay.isVisible()).toBe(true);
-    windows.overlayRendered(sender, "reply", lastReply().id, true);
+    windows.overlayRendered(sender, "reply", lastReply().id, true, observed);
+    expect(observed).toHaveBeenCalledWith("clarification");
+    expect(overlay.setContentProtection).toHaveBeenLastCalledWith(!memory);
     expect(surfaces[0]!.lastState().hasMarks).toBe(true);
     windows.hideReply();
     expect(surfaces[0]!.lastState()).toMatchObject({ hasMarks: false, phase: "waiting" });
     expect(overlay.isVisible()).toBe(false);
+    expect(overlay.setContentProtection.mock.calls).toEqual(memory
+      ? [[true], [false], [true], [false], [true]] : [[true]]);
     windows.reconfigureDisplays();
     expect(pointer.destroyed && overlay.destroyed).toBe(true);
   } finally {
@@ -1154,6 +1390,7 @@ it.runIf(process.platform === "darwin")("retains the native video generation whi
         transport: { realtime: (current: () => boolean) => ({ current, protocol: "skydive-native", negotiate }) },
       }),
       speech: { getTicket: () => "test", refreshTicket: async () => true },
+      realtimeMemory: () => ({ lifetime: new AbortController().signal, recall: vi.fn(), prepare: vi.fn() }),
       controls: { getComputerUseSetting: async () => ({ enabled: true, available: true }) },
     } as unknown as ConstructorParameters<typeof SideDiveHost>[0]);
     await handlers.get(SIDE_DIVE_IPC.open)!({});

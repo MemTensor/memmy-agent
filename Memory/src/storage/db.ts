@@ -202,7 +202,7 @@ export function packagedNativeBindingPath(): string | undefined {
   return target;
 }
 
-function packagedNativeAssetPath(source: string): string {
+export function packagedNativeAssetPath(source: string): string {
   if (!(process as NodeJS.Process & { pkg?: unknown }).pkg) return source;
   if (!existsSync(source)) return source;
   const targetDirectory = join(tmpdir(), "memmy-memory-native");

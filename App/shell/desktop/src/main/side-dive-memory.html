@@ -1,0 +1,72 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<meta http-equiv="Content-Security-Policy" content="default-src 'none'; style-src 'unsafe-inline'; base-uri 'none'; form-action 'none'">
+<title>SideDive 记忆调试</title>
+<style>
+:root{font:13px/1.5 -apple-system,BlinkMacSystemFont,"PingFang SC",sans-serif;color:#152c29;background:#fff;font-variant-numeric:tabular-nums;--soft:#647570;--mint:#007963;--line:#e2eae7}
+*{box-sizing:border-box}
+body{margin:0;height:100vh;display:flex;flex-direction:column}
+body,button{font-size:13px}
+header,footer,.pair,.row{display:flex;align-items:center;justify-content:space-between;gap:6px}
+header{height:50px;border-bottom:1px solid var(--line);position:relative;justify-content:center;flex-shrink:0;-webkit-app-region:drag;user-select:none}
+header strong{font-size:14px}header small{position:absolute;right:18px;font-size:11px}
+small,time,.muted{color:var(--soft);font-size:12px}
+main{flex:1;overflow:auto;padding:15px 20px 8px;scrollbar-width:thin}
+strong{font-size:14px;font-weight:600}
+button{appearance:none;background:none;font-family:inherit;cursor:pointer;color:var(--mint);border:0;padding:3px 0}
+button:disabled{opacity:.5;cursor:default}
+button:hover:enabled{color:#004c40;text-decoration:underline}
+.index{background:#f1f9f6;border-radius:12px;padding:12px 14px;margin-bottom:16px}
+.index .pair:first-child{color:var(--mint);margin-bottom:7px}
+.dot::before{content:"";display:inline-block;width:8px;height:8px;border-radius:50%;background:currentColor;margin-right:8px;vertical-align:1px}
+#model{font-size:12px}
+#progress{appearance:none;height:5px;flex:1;min-width:20px;margin:0 10px;max-width:180px;border:none}
+#progress::-webkit-progress-bar{background:#dcece7;border-radius:8px}
+#progress::-webkit-progress-value{background:#35b596;border-radius:8px}
+#query{font-size:16px;font-weight:500;overflow-wrap:anywhere;margin:8px 0 14px;white-space:pre-wrap}
+.counts{display:grid;grid-template-columns:repeat(3,1fr);border:1px solid var(--line);border-radius:11px;text-align:center;padding:12px 0;margin-bottom:13px}
+.counts div+div{border-left:1px solid var(--line)}
+.counts b{display:block;font-size:17px;margin-top:5px;font-weight:600}
+#delivery{color:var(--mint);font-weight:500}#delivery.warn,#tool.warn,#model.warn{color:#a55a10}
+#notice{font-size:11px;text-align:right}
+#refs{white-space:pre-wrap;overflow-wrap:anywhere;max-height:145px;overflow:auto;padding:10px 12px;background:#f3f7f6;border-radius:9px;font-size:12px}
+#timing{font-size:11px;line-height:1.6;color:var(--soft);margin-top:5px}
+.history{border-top:1px solid var(--line);margin-top:13px;padding-top:10px}
+.history strong{font-size:13px}
+#history{max-height:158px;overflow:auto;margin-top:4px}
+#history .row{width:100%;font-size:12px;text-align:left;color:var(--soft);height:26px}
+#history .row span{flex:1;color:#213732;overflow:hidden;white-space:nowrap;text-overflow:ellipsis;margin:0 10px}
+#history .row:hover{background:#f4faf9;text-decoration:none}
+footer{padding:10px 20px;border-top:1px solid var(--line);flex-shrink:0}
+[hidden]{display:none!important}
+</style>
+</head>
+<body>
+<header><strong>SideDive 记忆调试</strong><small id="tool">等待连接</small></header>
+<main>
+<section class="index">
+  <div class="pair"><strong class="dot">本地 BGE · 512 维</strong><span id="model">正在预热</span></div>
+  <div class="pair"><small>向量已完成</small><progress id="progress" max="1" value="0"></progress><span id="coverage">准备中</span></div>
+  <div class="pair" style="margin-top:6px"><small id="disk"></small><small id="remaining"></small></div>
+</section>
+<div class="pair"><strong id="heading">本次查询</strong><time id="time"></time></div>
+<div id="query">等待模型调用记忆工具</div>
+<section class="counts">
+  <div><small>关键词候选</small><b id="keywords">—</b></div>
+  <div><small>向量候选</small><b id="vectors">—</b></div>
+  <div><small>本地检索</small><b id="elapsed">—</b></div>
+</section>
+<div class="pair"><strong id="hits">尚未检索</strong><button id="reveal" disabled>查看本次原文  ›</button></div>
+<div class="pair" style="margin-top:7px"><span class="dot" id="delivery">等待输入</span><small id="notice"></small></div>
+<div id="timing"></div>
+<p id="refs" hidden></p>
+<section class="history">
+  <div class="pair"><strong>最近调用</strong><button id="latest" hidden>回到最新</button></div>
+  <div id="history"></div>
+</section>
+</main>
+<footer><button id="folder">打开日志目录</button><button id="copy">复制本次诊断</button></footer>
+</body>
+</html>

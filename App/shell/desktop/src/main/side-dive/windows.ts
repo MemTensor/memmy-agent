@@ -1,3 +1,5 @@
+import { MemoryPresentation, memoryReplyBounds } from "./memory-presentation.js";
+import type { FeedbackEvent } from "./realtime-memory.js";
 import type { RecoveryOffer } from "./unsent.js";
 import { PanelMenu } from "./panel-menu.js";
 import { StopShortcut } from "./stop-shortcut.js";
@@ -14,7 +16,7 @@ import { join } from "node:path";
 import { pathToFileURL } from "node:url";
 import type { SideDivePosition } from "@memmy/desktop-interface";
 import type { LauncherState, PanelState } from "./contract.js";
-import type { DisplayMark } from "./finished-marks.js";
+import { isDesktopReply, type DisplayMark } from "./finished-marks.js";
 import { panelLayout, panelShift, dragSample, dragAnchor, type DragSample } from "./panel-layout.js";
 import { panelLocation, snap } from "./preferences.js";
 
@@ -35,7 +37,7 @@ function valid(window: BrowserWindow | undefined, event: IpcMainEvent, hash = ""
 const pointerSettleMs = 42;
 
 type Surface = "panel" | "marks" | "pointer";
-function make(bounds: Rectangle, surface: Surface, partition: Electron.Session, recordPointer = false) {
+function make(bounds: Rectangle, surface: Surface, partition: Electron.Session, recordable = false) {
   const panel = surface === "panel";
   const pointer = surface === "pointer";
   const win = new BrowserWindow({
@@ -71,9 +73,8 @@ function make(bounds: Rectangle, surface: Surface, partition: Electron.Session, 
   });
   win.setAlwaysOnTop(true, "floating", pointer ? 3 : panel ? 2 : 1);
   win.setVisibleOnAllWorkspaces(true, { visibleOnFullScreen: true, skipTransformProcessType: true });
-  // Only a pointer-only renderer in the private development recorder may be
-  // composited into playback. Reply, ink and editor windows stay protected.
-  if (!pointer || !recordPointer) win.setContentProtection(true);
+  // Shared drawing surfaces start protected even when Codex replies are recordable.
+  if (!recordable) win.setContentProtection(true);
   win.webContents.setWindowOpenHandler(() => ({ action: "deny" }));
   win.webContents.on("will-navigate", (e) => e.preventDefault());
   win.webContents.on("will-attach-webview", (e) => e.preventDefault());
@@ -91,6 +92,9 @@ type Overlay = {
   reply?: string;
   visibleMarks?: boolean;
   visibleReply?: boolean;
+  hasDesktopReply?: boolean;
+  visibleDesktopReply?: boolean;
+  recordingReply?: boolean;
 };
 
 export function replyBounds(
@@ -142,6 +146,14 @@ export class LiveWindows {
   private replyFrame?: { display: number; bounds: Rectangle };
   private replyId = 0;
   private replyHidden = false;
+  private presentation?: MemoryPresentation;
+  private runnerState?: PanelState;
+  private surfaceBottom = 83;
+  private replyAvoid = 0;
+  private restoreReply?: NodeJS.Timeout;
+  private cardRect?: Rectangle;
+  private replySent = 0;
+  private visibleSince?: number;
   private stopKey?: StopShortcut;
   private dragFocus?: { pid: number; window: number; checking?: boolean };
   constructor(
@@ -153,17 +165,25 @@ export class LiveWindows {
     onBlur?: () => void,
     onStop?: () => void,
     private readonly recordPointer = false,
+    private readonly recordMemoryUI = false,
+    private readonly diagnostic?: (stage: string, reason: string, metrics: Record<string, number>) => void,
   ) {
+    if (recordMemoryUI) {
+      this.position = position = "center";
+      this.presentation = new MemoryPresentation(() => {
+        if (!this.closed && this.runnerState) this.update(this.runnerState);
+      }, this.diagnostic);
+    }
     const display = screen.getDisplayNearestPoint(screen.getCursorScreenPoint());
     this.partition = session.fromPartition("memmy-side-dive-" + randomUUID(), { cache: false });
-    this.panel = make(panelLocation(position, display.workArea, 78), "panel", this.partition);
+    this.panel = make(panelLocation(position, display.workArea, 78), "panel", this.partition, this.recordMemoryUI);
     this.editorMenu = new PanelMenu(this.panel, origin, en, current, pauseMenu, (command) => this.nativeFocus(command));
     if (onStop && process.platform === "darwin") {
       const panel = this.panel;
       const stop = this.stopKey = new StopShortcut(globalShortcut, () =>
         this.ready && !this.closed && current() && !this.editorMenu.open && !panel.isDestroyed() &&
         panel.isVisible() && !panel.isMinimized() ? this.state : undefined, onStop);
-      const refresh = () => { if (this.state) this.update(this.state); };
+      const refresh = () => { if (this.state) this.update(this.runnerState ?? this.state); };
       panel.on("hide", () => stop.release());
       panel.on("minimize", () => stop.release());
       panel.on("show", refresh);
@@ -220,7 +240,7 @@ export class LiveWindows {
     if (this.closed) return;
     this.ready = true;
     this.layout(screen.getDisplayMatching(this.panel.getBounds()).workArea.height);
-    this.update(this.state);
+    this.update(this.runnerState ?? this.state);
     this.paintReply();
     if (draft) this.panel.webContents.send("side-dive:restore", draft);
     this.focus();
@@ -370,18 +390,63 @@ export class LiveWindows {
     for (const { win } of this.layers.values()) if (valid(win, e, "#marks")) return win;
     return;
   }
-  overlayRendered(e: IpcMainEvent, source: unknown, version: unknown, visible: unknown) {
+  feedback(event: FeedbackEvent) {
+    if (!this.closed) this.presentation?.receive(event);
+  }
+  panelPainted(status: unknown) {
+    if (this.presentation && typeof status === "string" && status === this.state?.memoryStatus && this.isVisible())
+      this.diagnostic?.("status_visible", status, {});
+  }
+  private cardEvent(stage: string, reason?: string, extra: Record<string, number> = {}) {
+    if (!this.diagnostic || !this.presentation) return;
+    const now = performance.now();
+    if (stage === "reply_visible") this.visibleSince ??= now;
+    if (stage === "reply_closed" || stage === "reply_replaced" || stage === "reply_hidden") {
+      if (this.visibleSince != null) extra.durationMs = Math.round(now - this.visibleSince);
+      this.visibleSince = undefined;
+    }
+    const frame = this.replyFrame;
+    const area = frame && screen.getDisplayMatching(frame.bounds).workArea;
+    const source = this.state?.phase === "waiting" || this.state?.reviewId != null ? "clarification" :
+      this.state?.reply?.source ?? "reply";
+    const r = this.cardRect ?? frame?.bounds;
+    const count = [...this.layers.values()].filter(layer => !layer.win.isDestroyed() &&
+      layer.win.isVisible() && !layer.win.isMinimized() && layer.visibleReply).length;
+    this.diagnostic(stage, reason ?? source, {
+      replyId: this.replyId, drawingId: this.state?.reply?.drawing ?? 0, visibleCount: count,
+      ...(area && r && { x: r.x, y: r.y, width: r.width, height: r.height, workX: area.x, workY: area.y,
+        workWidth: area.width, workHeight: area.height, display: frame.display }),
+      ...extra,
+    });
+  }
+  overlayRendered(e: IpcMainEvent, source: unknown, version: unknown, visible: unknown,
+    observed?: (kind: "marks" | "reply" | "clarification") => void, geometry?: unknown) {
     if (this.closed || typeof visible !== "boolean") return;
     for (const layer of this.layers.values()) {
       if (!layer.loaded || !valid(layer.win, e, "#marks")) continue;
+      if (source === "reply-painted" || source === "reply-rolled") {
+        if (this.presentation && version === this.replyId && layer.visibleReply && layer.reply && visible &&
+            layer.win.isVisible() && !layer.win.isMinimized() && Array.isArray(geometry) && geometry.length === (source === "reply-rolled" ? 6 : 4) &&
+            geometry.every(n => Number.isFinite(n) && Math.abs(n) <= 32768)) {
+          const [x, y, width, height] = geometry.map(Math.round);
+          this.cardRect = { x: x + layer.bounds.x, y: y + layer.bounds.y, width, height };
+          if (source === "reply-rolled") this.cardEvent("reply_rolled", undefined, { line: geometry[4], lines: geometry[5] });
+          else this.cardEvent("reply_visible", undefined, { paintMs: Math.round(performance.now() - this.replySent) });
+        }
+        return;
+      }
       // A delayed report from a replaced drawing or a dismissed reply
       // must never bring back the button.
-      if (source === "marks" && layer.marks && version === this.version)
+      if ((source === "marks" || source === "desktop-reply") && layer.marks && version === this.version) {
         layer.visibleMarks = visible;
-      else if (source === "reply" && layer.reply && version === this.replyId)
+        layer.visibleDesktopReply = visible && source === "desktop-reply" && layer.hasDesktopReply;
+      } else if (source === "reply" && layer.reply && version === this.replyId)
         layer.visibleReply = visible;
       else return;
       this.syncPanel();
+      if (source === "reply") this.cardEvent("reply_layout", undefined, { layoutMs: Math.round(performance.now() - this.replySent) });
+      if (observed && visible && !layer.win.isDestroyed() && layer.win.isVisible() && !layer.win.isMinimized())
+        observed(source !== "reply" ? "marks" : this.state?.phase === "waiting" ? "clarification" : "reply");
       return;
     }
   }
@@ -446,7 +511,17 @@ export class LiveWindows {
     if (this.closed || input.x == null || input.y == null) return send();
     const token = { passPanel: true };
     this.pointerScopes.add(token);
+    const r = this.cardRect ?? this.replyFrame?.bounds;
+    const avoid = this.presentation && r && this.state?.reply && !this.replyHidden &&
+      Math.max(input.x, input.toX ?? input.x) >= r.x - 6 && Math.min(input.x, input.toX ?? input.x) <= r.x + r.width + 6 &&
+      Math.max(input.y, input.toY ?? input.y) >= r.y - 6 && Math.min(input.y, input.toY ?? input.y) <= r.y + r.height + 6;
     try {
+      if (avoid && ++this.replyAvoid === 1) {
+        clearTimeout(this.restoreReply);
+        if (!this.restoreReply) this.cardEvent("reply_hidden", "target");
+        this.restoreReply = undefined;
+        this.paintReply();
+      }
       const display = screen.getDisplayNearestPoint({ x: Math.round(input.x), y: Math.round(input.y) });
       // A clear path must leave Stop clickable throughout lookup and delivery.
       try { token.passPanel = !this.clearPointerPath(input, display); } catch { /* uncertain geometry */ }
@@ -457,6 +532,13 @@ export class LiveWindows {
       return await send();
     } finally {
       this.pointerScopes.delete(token);
+      if (avoid && --this.replyAvoid === 0 && !this.closed) {
+        this.restoreReply = setTimeout(() => {
+          this.restoreReply = undefined;
+          this.paintReply();
+        }, 150);
+        this.restoreReply.unref();
+      }
       this.syncPointerAccess();
     }
   }
@@ -501,12 +583,14 @@ export class LiveWindows {
     return display == null || this.layers.get(display)?.win === sender;
   }
   // Hide only this presentation. Keep the task result in the session.
-  closeReply(id: number, sender: BrowserWindow) {
+  closeReply(id: number, sender: BrowserWindow, automatic = false) {
     if (id !== this.replyId || !this.replyFrame || this.layers.get(this.replyFrame.display)?.win !== sender) return;
-    this.hideReply();
+    this.hideReply(automatic);
   }
-  hideReply() {
+  hideReply(automatic = false) {
     if (!this.state?.reply || this.replyHidden) return;
+    this.cardEvent("reply_closed", automatic ? "expired" : "dismissed");
+    this.presentation?.dismiss(automatic);
     this.replyHidden = true;
     this.replyFrame = undefined;
     this.paintReply();
@@ -519,9 +603,13 @@ export class LiveWindows {
     if (this.ready && !this.closed && !this.panel.isDestroyed()) this.panel.webContents.send("side-dive:" + name);
   }
   stopKeyInput(notice?: InputNotice) {
-    if (this.stopKey?.input(notice) && this.state?.phase === "paused") this.update(this.state);
+    if (this.stopKey?.input(notice) && this.state?.phase === "paused") this.update(this.runnerState ?? this.state);
   }
   update(state: PanelState) {
+    if (this.presentation) {
+      this.runnerState = state;
+      state = this.presentation.project(state);
+    }
     if (this.pointerLayer) {
       if (state.phase === "paused" || state.phase === "error" || state.phase === "ready" ||
           state.reviewId != null || state.partial) this.clearModelPointer();
@@ -534,7 +622,10 @@ export class LiveWindows {
     const waitingChanged = (this.state?.phase === "waiting") !== (state.phase === "waiting");
     if (replyChanged) {
       // Closing a partial answer applies to the rest of its stream, too.
-      if (!previousReply?.pending || !state.reply || previousReply.voiceTurn !== state.reply.voiceTurn)
+      if (previousReply && !this.replyHidden) this.cardEvent(state.reply ? "reply_replaced" : "reply_closed",
+        state.reply ? "updated" : "retired");
+      this.cardRect = undefined;
+      if (this.presentation || !previousReply?.pending || !state.reply || previousReply.voiceTurn !== state.reply.voiceTurn)
         this.replyHidden = false;
       this.replyId++;
     }
@@ -547,6 +638,18 @@ export class LiveWindows {
   }
   private syncPanel(stateChanged = false) {
     if (!this.ready || this.closed || !this.state || this.panel.isDestroyed()) return;
+    // Native desktop labels and standalone replies share the marks window.
+    // Only expose the display that actually rendered a reply, until both clear.
+    if (this.recordMemoryUI) {
+      for (const layer of this.layers.values()) {
+        const { win } = layer;
+        if (win.isDestroyed()) continue;
+        const record = !!(layer.visibleReply || layer.visibleDesktopReply) && win.isVisible() && !win.isMinimized();
+        if (record === !!layer.recordingReply) continue;
+        win.setContentProtection(!record);
+        layer.recordingReply = record;
+      }
+    }
     // The session retains hidden drawings and transient cursors. Only the
     // display layers know which annotations survived painting and clipping.
     const hasMarks = [...this.layers.values()].some(({ win, visibleMarks, visibleReply }) =>
@@ -592,6 +695,16 @@ export class LiveWindows {
       const right = Math.max(...visible.map(i => rects[i] + rects[i + 2]));
       this.content = right - left;
       this.contentCenter = (left + right) / 2;
+    }
+    if (this.presentation && visible.length) {
+      const bottom = Math.ceil(Math.max(...visible.map(i => rects[i + 1] + rects[i + 3])));
+      if (bottom !== this.surfaceBottom) {
+        this.surfaceBottom = bottom;
+        if (this.state?.reply) {
+          this.replyFrame = this.cardRect = undefined;
+          this.paintReply();
+        }
+      }
     }
     if (this.surface === null) return;
     let applied = false;
@@ -639,7 +752,7 @@ export class LiveWindows {
       ? screen.getDisplayNearestPoint({ x: Math.round(centre), y: Math.round(b.y + Math.min(27, b.height / 2)) })
       : screen.getDisplayMatching(b);
     const area = display.workArea;
-    this.position = position ?? (drag && drag.display === display.id
+    this.position = (this.presentation ? "center" : position) ?? (drag && drag.display === display.id
       ? dragAnchor(this.position, area.width, this.content, centre - area.x, dragSample(drag.sample, 0, performance.now()))
       : snap(centre, area));
     this.panel.setBounds(panelLocation(this.position, area, b.height, this.withAction));
@@ -673,7 +786,7 @@ export class LiveWindows {
     const pool = surface === "pointer" ? this.pointers : this.layers;
     const existing = pool.get(display.id);
     if (existing) return existing;
-    const win = make(display.bounds, surface, this.partition, this.recordPointer);
+    const win = make(display.bounds, surface, this.partition, surface === "pointer" && this.recordPointer);
     const item: Overlay = { win, loaded: false, bounds: display.bounds };
     pool.set(display.id, item);
     if (surface === "marks") {
@@ -713,14 +826,13 @@ export class LiveWindows {
     if (this.closed) return;
     this.version++;
     this.marks = marks;
+    this.presentation?.draw(marks);
     this.paint();
   }
   private paint() {
     const visible = new Set<number>();
-    for (const {
-      rect: [x, y, w, h],
-      display: owner,
-    } of this.marks) {
+    for (const [slot, { rect: [x, y, w, h], display: owner }] of this.marks.entries()) {
+      if (this.presentation?.suppressed.has(slot)) continue;
       const display = owner != null ? screen.getAllDisplays().find((d) => d.id === owner) : screen.getDisplayMatching({
         x: Math.round(x),
         y: Math.round(y),
@@ -737,8 +849,10 @@ export class LiveWindows {
       const shown = visible.has(id);
       if (shown || layer.marks) {
         const marks = shown ? this.marks.map((m, slot) => ({ ...m, slot }))
-          .filter(m => m.display == null || m.display === id) : [];
+          .filter(m => !this.presentation?.suppressed.has(m.slot) && (m.display == null || m.display === id)) : [];
         if (!marks.some(m => m.kind !== "cursor")) layer.visibleMarks = false;
+        layer.hasDesktopReply = marks.some(isDesktopReply);
+        if (!layer.hasDesktopReply) layer.visibleDesktopReply = false;
         win.webContents.send("side-dive:marks", {
           marks,
           x: bounds.x,
@@ -754,13 +868,14 @@ export class LiveWindows {
   }
   private paintReply() {
     if (!this.ready || this.closed || this.panel.isDestroyed()) return;
-    const reply = this.replyHidden ? undefined : this.state?.reply;
+    const reply = this.replyHidden || this.replyAvoid || this.restoreReply ? undefined : this.state?.reply;
     if (reply && !this.replyFrame) {
       const composer = this.panel.getBounds();
       const anchor = reply.anchor && { x: Math.round(reply.anchor[0]), y: Math.round(reply.anchor[1]) };
-      const display = anchor ? screen.getDisplayNearestPoint(anchor) : screen.getDisplayMatching(composer);
+      const display = anchor && !this.presentation ? screen.getDisplayNearestPoint(anchor) : screen.getDisplayMatching(composer);
       const marks = this.marks.map(({ rect: [x, y, width, height] }) => ({ x, y, width, height }));
-      const bounds = replyBounds(display.workArea, composer, screen.getCursorScreenPoint(), marks, anchor);
+      const bounds = this.presentation ? memoryReplyBounds(display.workArea, composer, this.surfaceBottom)
+        : replyBounds(display.workArea, composer, screen.getCursorScreenPoint(), marks, anchor);
       this.replyFrame = { display: display.id, bounds };
       this.layer(display);
     }
@@ -768,16 +883,24 @@ export class LiveWindows {
       const { win, bounds } = layer;
       if (!layer.loaded || win.isDestroyed()) continue;
       const frame = this.replyFrame;
+      const rolling = !!this.presentation && reply?.stream != null;
       const content = reply && frame?.display === id ? {
-        id: this.replyId, keepOpen: this.state?.phase === "waiting",
+        id: this.replyId, keepOpen: !rolling && this.state?.phase === "waiting",
         text: reply.text, pending: reply.pending, voiceTurn: reply.voiceTurn, en: this.en,
+        ...(this.presentation && { centered: true, rolling, stream: reply.stream, retain: reply.retain }),
         bounds: { ...frame.bounds, x: frame.bounds.x - bounds.x, y: frame.bounds.y - bounds.y },
       } : null;
       const key = content ? JSON.stringify(content) : undefined;
       if (layer.reply !== key) {
         layer.reply = key;
-        if (!content) layer.visibleReply = false;
-        win.webContents.send("side-dive:reply", content);
+        if (!content?.text.trim()) layer.visibleReply = false;
+        if (content && this.presentation) {
+          this.replySent = performance.now();
+          this.cardEvent("reply_dispatched");
+        }
+        if (this.presentation && !content && (this.replyAvoid || this.restoreReply) && this.state?.reply && !this.replyHidden)
+          win.webContents.send("side-dive:reply", null, true);
+        else win.webContents.send("side-dive:reply", content);
         this.syncOverlay(layer);
       }
     }
@@ -790,7 +913,11 @@ export class LiveWindows {
   }
   destroy() {
     if (this.closed) return;
+    if (this.visibleSince != null) this.cardEvent("reply_closed", "shutdown");
     this.closed = true;
+    clearTimeout(this.restoreReply);
+    this.presentation?.clear();
+    this.runnerState = undefined;
     this.pointerScopes.clear();
     this.stopKey?.release();
     this.editorMenu.destroy();

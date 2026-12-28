@@ -86,8 +86,12 @@ describe("desktop drawing overlay", () => {
     visible(false, { ...box, clip: [[-100, 60, 20, 50]] });
     visible(true, { ...box, clip: [[-281, 75, 35, 50]] });
     const reply: Mark = { ...box, kind: "note", window: 0, textStyle: "body", label: "收到" };
-    visible(true, reply);
+    send.mockClear();
+    display(reply);
+    expect(send).toHaveBeenCalledWith("side-dive:overlay-rendered", "desktop-reply", 7, true);
     visible(false, { ...reply, clip: [[-100, 60, 20, 50]] });
+    visible(true, box, { ...reply, clip: [] });
+    visible(true, box, { ...reply, label: "   " });
     const cursor: Mark = { ...box, kind: "cursor" };
     visible(true, box, cursor);
     send.mockClear();
@@ -336,7 +340,7 @@ describe("desktop drawing overlay", () => {
       display(text);
       vi.advanceTimersByTime(4000);
       accept({}, { marks: [ring, text], x: -320, y: 40, en: false, version: 8 });
-      expect(send).toHaveBeenLastCalledWith("side-dive:overlay-rendered", "marks", 8, true);
+      expect(send).toHaveBeenLastCalledWith("side-dive:overlay-rendered", "desktop-reply", 8, true);
       send.mockClear();
       vi.advanceTimersByTime(1999);
       expect(send).not.toHaveBeenCalled();

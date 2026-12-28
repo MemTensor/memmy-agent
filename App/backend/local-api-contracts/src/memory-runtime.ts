@@ -818,6 +818,14 @@ export const MemoryProcessingStatusInputSchema = RuntimeRequestFieldsSchema.exte
 });
 export type MemoryProcessingStatusInput = z.infer<typeof MemoryProcessingStatusInputSchema>;
 
+// Only aggregate build progress crosses the settings IPC boundary.
+export const SideDiveIndexProgressSchema = z.object({
+  state: z.enum(["loading", "building", "paused", "ready", "disabled", "unavailable", "retrying"]),
+  percent: z.number().int().min(0).max(100),
+  remainingSeconds: z.number().int().positive().optional()
+});
+export type SideDiveIndexProgress = z.infer<typeof SideDiveIndexProgressSchema>;
+
 export const MemoryProcessingStatusOutputSchema = z.object({
   items: z.array(MemoryProcessingRecordSchema),
   serverTime: IsoTimeSchema

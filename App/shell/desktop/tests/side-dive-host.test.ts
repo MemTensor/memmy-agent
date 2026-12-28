@@ -8,6 +8,21 @@ import { defaults } from "../src/main/side-dive/contract.js";
 import type { SideDiveHost as Host } from "../src/main/side-dive/host.js";
 
 describe("SideDive settings bridge", () => {
+  it("focuses the open panel without discarding a draft or interrupting ongoing work", async () => {
+    vi.doMock("electron", () => ({}));
+    try {
+      const { SideDiveHost } = await import("../src/main/side-dive/host.js");
+      const host = Object.assign(Object.create(SideDiveHost.prototype), {
+        windows: { focus: vi.fn() }, runner: { state: { busy: true } }, draftText: "unsent",
+        start: vi.fn(), hide: vi.fn(),
+      });
+      await host.open();
+      expect(host.windows.focus).toHaveBeenCalledOnce();
+      expect(host.draftText).toBe("unsent");
+      expect(host.hide).not.toHaveBeenCalled();
+      expect(host.start).not.toHaveBeenCalled();
+    } finally { vi.doUnmock("electron"); vi.resetModules(); }
+  });
   it("rechecks an interrupted live reader without replacing the panel or interrupting active work", async () => {
     vi.doMock("electron", () => ({}));
     try {

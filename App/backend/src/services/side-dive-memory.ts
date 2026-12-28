@@ -22,10 +22,34 @@ function declaredPreference(text: string) {
 }
 
 /** Internal desktop port. Never return a raw trace, tool template, id or debug object. */
-export function createSideDiveMemory(client: Pick<MemoryClient, "search" | "addMemory">) {
+export function createSideDiveMemory(client: Pick<MemoryClient, "search" | "addMemory" | "sideDiveRecall" | "sideDivePrepare" | "sideDiveIndexStatus">) {
   let generation = new AbortController();
   const port = {
     get lifetime() { return generation.signal; },
+
+    ...(client.sideDiveIndexStatus && {
+      async indexStatus() {
+        const { signal } = generation;
+        const progress = await client.sideDiveIndexStatus!(signal);
+        return signal.aborted ? undefined : progress;
+      }
+    }),
+
+    ...(client.sideDiveRecall && {
+      realtime: {
+        get lifetime() { return generation.signal; },
+        prepare: client.sideDivePrepare && ((signal: AbortSignal) =>
+          client.sideDivePrepare!(AbortSignal.any([generation.signal, signal]))),
+        async recall(query: string, signal: AbortSignal, report?: (metrics: Record<string, string | number>) => void,
+          recheck?: Parameters<NonNullable<MemoryClient["sideDiveRecall"]>>[2]) {
+          const current = AbortSignal.any([generation.signal, signal]);
+          if (current.aborted || !query.trim() || query.length > 256) return [];
+          const result = await client.sideDiveRecall!(query.trim(), current, recheck);
+          if (!current.aborted && result.metrics) report?.(result.metrics);
+          return current.aborted ? [] : result.references;
+        }
+      }
+    }),
 
     async search(query: string | undefined, signal: AbortSignal) {
       const result = await client.search({

@@ -9,14 +9,14 @@ mkdirSync(resolve(root, "dist/main"), { recursive: true });
 const reader = readFileSync(resolve(root, "../../frontend/desktop/src/assets/mascot/memmy-read.png"));
 const page = readFileSync(resolve(root, "src/main/side-dive.html"), "utf8");
 writeFileSync(resolve(root, "dist/main/side-dive.html"), page.replace("__MEMMY_READER_PNG__", reader.toString("base64")));
-for (const asset of ["side-dive-canvas.html", "side-dive-pcm.js"]) {
+for (const asset of ["side-dive-canvas.html", "side-dive-pcm.js", "side-dive-memory.html"]) {
   copyFileSync(resolve(root, "src/main", asset), resolve(root, "dist/main", asset));
 }
 mkdirSync(resolve(root, "dist/main/permission-guide"), { recursive: true });
 for (const asset of ["index.html", "card.css", "memmy.png"]) {
   copyFileSync(resolve(root, "src/main/permission-guide", asset), resolve(root, "dist/main/permission-guide", asset));
 }
-for (const name of ["side-dive-preload", "side-dive-canvas"]) {
+for (const name of ["side-dive-preload", "side-dive-canvas", "side-dive-memory"]) {
   await build({
     entryPoints: [resolve(root, "src/preload", name + ".cts")],
     // tsc also emits <name>.cjs during incremental builds and type checks.

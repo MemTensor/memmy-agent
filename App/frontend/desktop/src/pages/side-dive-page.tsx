@@ -168,7 +168,7 @@ export function SideDivePage({ bridge }: { bridge: MemmySideDiveBridge }) {
           bridge={bridge}
           setup={setup}
           switchModel={switchModel}
-          permissions={(key) => {
+          permissions={key => {
             setRequested(key);
             go("permissions");
           }}

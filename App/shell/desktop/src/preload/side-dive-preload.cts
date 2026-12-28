@@ -242,6 +242,7 @@ function panel() {
   controls.addEventListener("pointerdown", dismissInputHint);
   draft.addEventListener("compositionstart", dismissInputHint);
   window.addEventListener("keydown", dismissInputHint);
+  let lastStatus = "";
   function render() {
     if (!state) return;
     const l = labels(state.en);
@@ -303,7 +304,7 @@ function panel() {
         (recovering && !state.reviewId ? (state.en ? "Waiting for microphone…" : "正在等待麦克风恢复") : "") ||
         (reconnecting ? (state.en ? "Reconnecting microphone…" : "语音正在重连…") : "") ||
         (showConnecting ? l.starting : "") ||
-        state.partial || (!state.reviewId && state.listening && state.heard) || (repeat ? repeatPrompt : hiddenCaption ? "" : state.caption) ||
+        state.partial || (state.memoryStatus && state.caption) || (!state.reviewId && state.listening && state.heard) || (repeat ? repeatPrompt : hiddenCaption ? "" : state.caption) ||
         (working ? (state.en ? "Working…" : "正在处理…") : state.listening ? l.listening : "");
     answer.hidden = !content && !voice && !state.canResume && state.reviewId == null;
     if (!visible || state.phase !== "ready" || state.listening || state.busy || state.hasMarks ||
@@ -332,7 +333,7 @@ function panel() {
     answer.title = [state.target, ...(state.usage ? [state.usage.toLocaleString() + " " + l.usage] : [])]
       .filter(Boolean)
       .join(" · ");
-    const phaseProgress = state.phase === "looking" || state.phase === "acting";
+    const phaseProgress = !state.memoryStatus && (state.phase === "looking" || state.phase === "acting");
     id("dots").hidden = !!state.reviewId || voice || !((phaseProgress && state.busy && !state.canResume) || showConnecting);
     answer.classList.toggle(
       "progress",
@@ -361,6 +362,14 @@ function panel() {
     launcher.style.setProperty("--caption-limit", Math.max(16, Math.min(98, room)) + "px");
     updateHeight();
     updateSurface();
+    const status = state.memoryStatus ?? "";
+    if (status !== lastStatus) {
+      lastStatus = status;
+      if (status && content === state.caption) requestAnimationFrame(() => requestAnimationFrame(() => {
+        if (lastStatus === status && !answer.hidden && caption.textContent === content && caption.getBoundingClientRect().width > 0)
+          send("memory-status-visible", status);
+      }));
+    }
   }
   function packet(data: ArrayBuffer, level: number, capturedAt: number) {
     if (!active) return;

@@ -81,6 +81,25 @@ done
     expect(result).toEqual({ answer: sdp, profile: grant.profile });
     expect(request).toHaveBeenCalledOnce();
   });
+  it("samples the local calendar on each handshake without clock, locale or zone hints", async () => {
+    vi.useFakeTimers({ toFake: ["Date"] });
+    try {
+      for (const [date, expected] of [
+        [new Date(2026, 11, 27, 0, 1), "2026-12-27, Sunday"],
+        [new Date(2027, 0, 1, 23, 59), "2027-01-01, Friday"],
+      ] as const) {
+        vi.setSystemTime(date);
+        await exchange(sdp, grant, signal(), async (_, init) => {
+          const args = JSON.parse(String(init?.body)).session.tools[1].parameters.properties;
+          const prompt = args.query.description;
+          expect(prompt).toContain("Current date: " + expected + ".");
+          expect(prompt).toMatch(/FIRST query preserve.*original date expression.*YYYY-MM-DD.*YYYY-MM.*vague/);
+          expect(prompt).not.toMatch(/UTC|GMT|[+-]\d{2}:?\d{2}|\d{1,2}:\d{2}|\d{10,}|\w+\/\w+|locale|[a-z]{2}-[A-Z]{2}\b/);
+          return success();
+        });
+      }
+    } finally { vi.useRealTimers(); }
+  });
   it("binds a snapshot to the SDP answer and rechecks the account before a token refresh", async () => {
     const { offer } = new NativeContext().open(async () => {}, vi.fn());
     const request = vi.fn(async (_url: RequestInfo | URL, init?: RequestInit) => {
@@ -97,24 +116,32 @@ done
       refresh ? { ...grant, profile: "other" } : grant, mismatch, offer)).rejects.toThrow("codexAccount");
     expect(mismatch).toHaveBeenCalledOnce();
   });
-  it("reads memory after grant resolution and only serializes a ready, separate session context", async () => {
-    const { offer } = new NativeContext().open(async () => {}, vi.fn());
-    let ready: string | undefined;
-    offer.readMemory = () => ready;
-    const request = vi.fn(async (_url: RequestInfo | URL, init?: RequestInit) => {
-      const { session } = JSON.parse(String(init?.body));
-      if (ready) expect(session.context).toBe(ready);
-      else expect(session).not.toHaveProperty("context");
-      expect(JSON.stringify(session.state_snapshot)).not.toContain("historical");
-      expect(JSON.stringify(session.history)).not.toContain("historical");
-      return Response.json({ transport: { type: "webrtc", sdp }, session: { id: "test-peer" } });
-    });
-    await exchange(sdp, grant, signal(), request, offer);
-    await negotiate(sdp, signal(), grant.profile, async () => {
-      ready = "historical preference";
-      return grant;
-    }, request, offer);
-    expect(request).toHaveBeenCalledTimes(2);
+  it("registers recall on every Codex handshake without taking legacy context from a caller", async () => {
+    const context = new NativeContext();
+    const initial = context.open(async () => {}, vi.fn());
+    initial.created({ id: "a", history: initial.offer.history, state_revision: 0 }, "a");
+    const resumed = context.open(async () => {}, vi.fn());
+    expect(resumed.offer.history.resume).toBe(true);
+    const legacy = vi.fn(() => "legacy preference");
+    for (const offer of [undefined, initial.offer, resumed.offer]) {
+      if (offer) Object.assign(offer, { readMemory: legacy, realtimeMemory: false });
+      await exchange(sdp, grant, signal(), async (_, init) => {
+        const { session } = JSON.parse(String(init?.body));
+        expect(session.tools.map((tool: { name: string }) => tool.name)).toEqual(["open_app", "recall_memory"]);
+        const args = session.tools[1].parameters;
+        expect(args.required).toEqual(["query"]);
+        expect(Object.keys(args.properties).sort()).toEqual(["mode", "progress", "query"]);
+        for (const field of Object.values(args.properties))
+          expect(field).toEqual({ type: "string", description: expect.any(String) });
+        expect(session).not.toHaveProperty("context");
+        expect(session).not.toHaveProperty("realtimeMemory");
+        expect(session.history).toEqual(offer?.history);
+        expect(session.state_snapshot).toEqual(offer?.state_snapshot);
+        return Response.json({ transport: { type: "webrtc", sdp }, session: { id: "peer" } });
+      }, offer);
+    }
+    expect(legacy).not.toHaveBeenCalled();
+    context.close();
   });
   it("renews once only on unauthorized and stops on account changes", async () => {
     const request = vi

@@ -4,7 +4,7 @@ import { nextScanGeneration } from "./scan-version.js";
 import { matchesScanExecution, compareScanVersions, type ScanVersion, type ScanLifecycle, type ScanControlInput } from "@memmy/agent-source-core/scan-state";
 import { readLegacyScanState } from "./legacy-state.js";
 import { openSourceCheckpoints, publishSourceCheckpoints, type SourceCheckpoints } from "./source-checkpoints.js";
-import { setImmediate as yieldEventLoop } from "node:timers/promises";
+import { setImmediate as yieldEventLoop, setTimeout as delay } from "node:timers/promises";
 import { createHash, randomUUID } from "node:crypto";
 import { createReadStream, createWriteStream, existsSync, readdirSync, rmSync } from "node:fs";
 import { mkdir, readFile, readdir, rename, rm, stat, writeFile } from "node:fs/promises";
@@ -172,6 +172,8 @@ export interface CreateAgentSourceExecutorOptions {
   statePath?: string;
   initialScanDelayMs?: number;
   scheduledScanIntervalMs?: number;
+  /** Only automatic work yields. Manual pause/resume and cancellation still own their state. */
+  backgroundDelayMs?: () => number;
   scheduleWorker?: () => void;
   integrationRegistry?: SkillTargetRegistry;
   /** Resolves the Agent root used for optional cross-Agent Skill ingestion. */
@@ -207,6 +209,7 @@ export function createAgentSourceExecutor(options: CreateAgentSourceExecutorOpti
   const snapshot = () => structuredClone(scan);
   const controlResult = (outcome: ScanControlResult["outcome"]): ScanControlResult => ({ ok: true, outcome, snapshot: snapshot() });
   let scanTimer: ReturnType<typeof setTimeout> | undefined;
+  let automaticSignal: AbortSignal | undefined;
   let scanAbortController: AbortController | undefined;
   let activeScanRequest: ReturnType<typeof normalizeScanInput> | undefined;
   let scanPaused = false;
@@ -295,7 +298,7 @@ export function createAgentSourceExecutor(options: CreateAgentSourceExecutorOpti
     await automation;
   }
 
-  async function startScan(input: unknown): Promise<{ accepted: true; jobId: string; attemptId?: string; attemptStartedAt?: string; version?: ScanVersion }> {
+  async function startScan(input: unknown, automatic = false): Promise<{ accepted: true; jobId: string; attemptId?: string; attemptStartedAt?: string; version?: ScanVersion }> {
     if (!canScan()) throw new MemoryServiceError("forbidden", "Agent source scanning is not authorized");
     if (clearing) throw new MemoryServiceError("conflict", "Clearing Memory data; try again after it completes");
     if (canceling) throw new MemoryServiceError("conflict", "Canceling the previous scan");
@@ -356,6 +359,7 @@ export function createAgentSourceExecutor(options: CreateAgentSourceExecutorOpti
     progressBeforePause = null;
     const controller = new AbortController();
     scanAbortController = controller;
+    automaticSignal = automatic ? controller.signal : undefined;
     const sourceIds = request.sourceId === "all"
       ? registry.list().map(adapter => adapter.descriptor.sourceId) : [request.sourceId];
     const activeScan = options.service.withAgentSourceScanPermit(sourceIds, controller.signal,
@@ -766,6 +770,17 @@ export function createAgentSourceExecutor(options: CreateAgentSourceExecutorOpti
   let unitsSinceYield = 0;
   let lastYieldAt = performance.now();
   async function waitWhilePaused(signal: AbortSignal): Promise<void> {
+    if (signal === automaticSignal) {
+      let remaining = options.backgroundDelayMs?.() ?? 0;
+      if (remaining > 0) {
+        logger.info("scan.yield_to_side_dive", { jobId: scan.jobId });
+        while (remaining > 0) {
+          await delay(remaining, undefined, { signal });
+          remaining = options.backgroundDelayMs?.() ?? 0;
+        }
+        logger.info("scan.side_dive_released", { jobId: scan.jobId });
+      }
+    }
     if (performance.now() - lastPermissionCheck >= 16) {
       lastPermissionCheck = performance.now();
       if (!canScan()) {
@@ -1225,6 +1240,12 @@ export function createAgentSourceExecutor(options: CreateAgentSourceExecutorOpti
     if (disposed || clearing) return;
     scanTimer = setTimeout(() => {
       scanTimer = undefined;
+      const remaining = options.backgroundDelayMs?.() ?? 0;
+      if (remaining > 0) {
+        logger.info("scan.deferred_for_side_dive", { startup, delayMs: remaining });
+        scheduleAutomation(remaining, startup);
+        return;
+      }
       activeAutomation = runAutomation(startup)
         .catch((error) => logger.warn("automation.failed", memoryErrorFields(error)))
         .finally(() => scheduleAutomation(
@@ -1291,7 +1312,7 @@ export function createAgentSourceExecutor(options: CreateAgentSourceExecutorOpti
     }
     const current = loadMemmyConfig(configPath).config.agentAccess;
     const enabled = startup ? current.autoScanKnownAgents : current.watchFileChanges;
-    if (enabled && isCurrent()) await startScan({ sourceId: "all" });
+    if (enabled && isCurrent()) await startScan({ sourceId: "all" }, true);
   }
 
   async function clearAllData(): Promise<ReturnType<MemoryService["clearAllData"]>> {

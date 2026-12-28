@@ -118,6 +118,8 @@ export interface WorkerRunSummary {
 export interface WorkerRunExecution {
   continuous?: boolean;
   signal?: AbortSignal;
+  /** Finish leased jobs, but leave further claims to the next automatic drain. */
+  shouldYield?: () => boolean;
   /** Internal handoff signal; a zero-claim yield does not mean the queue is idle. */
   onYieldToPendingRequests?: () => void;
 }
@@ -723,7 +725,7 @@ export class WorkerRunner {
     };
     try {
       while (remaining > 0 && this.deps.memoryAddEnabled() && !this.stopping && !failedDrain && !execution.signal?.aborted &&
-        !(execution.continuous && this.scheduler.hasPendingRequests())) {
+        !execution.shouldYield?.() && !(execution.continuous && this.scheduler.hasPendingRequests())) {
         if (jobsThisTurn >= WORKER_TURN_JOB_LIMIT) {
           // Resolved promises alone do not give HTTP, cancellation or timers a
           // turn. Yield before the next admission wave, not before starting
