@@ -46,6 +46,7 @@ describe("memmy-project skill", () => {
     expect(skill).not.toContain("project_instructions");
     expect(skill).toContain("上下文中有 Memmy 注入的 `<collab_project>` 段");
     expect(skill).toContain("上下文中有 `<collab_project>` 时，问到本项目以前的事");
+    expect(skill).toContain("运行一次不带 `--project` 的 `memmy-project session search`");
     expect(skill).toContain("问代码现在是什么样，以代码为准");
   });
 

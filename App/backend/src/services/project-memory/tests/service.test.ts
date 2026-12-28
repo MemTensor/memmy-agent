@@ -477,6 +477,27 @@ it("recovers search-only message details by exact project, ID and conversation",
   expect(gateway).not.toHaveBeenCalled();
 });
 
+it("shares the result limit across spaces in one batch for turn and workspace searches", async () => {
+  bind("A"); bind("B");
+  gateway.mockImplementation(async (_a, _m, _path, body) => projectMemory(
+    body.project_ids.flatMap(project_id => [1, 2, 3].map(rank => ({ id: project_id + rank, project_id })))));
+  const turn = await post("search", { ...query, limit: 3 });
+  const workspace = await post("search/workspace", { ...origin, query: "409", limit: 3 });
+  for (const response of [turn, workspace]) {
+    expect(response.json().project_mem.topics.map(item => item.id)).toEqual(["A1", "B1", "A2"]);
+  }
+  expect(gateway.mock.calls.map(call => call[3].project_ids)).toEqual([["A", "B"], ["A", "B"]]);
+});
+
+it("checks spaces crowded out by a full gateway page without duplicating the first space", async () => {
+  bind("A"); bind("B");
+  gateway.mockImplementation(async (_a, _m, _path, body) => projectMemory(
+    body.project_ids.flatMap(project_id => [1, 2].map(rank => ({ id: project_id + rank, project_id }))).slice(0, body.limit)));
+  const response = await post("search", { ...query, limit: 2 });
+  expect(gateway.mock.calls.map(call => call[3].project_ids)).toEqual([["A", "B"], ["B"]]);
+  expect(response.json().project_mem.topics.map(item => item.id)).toEqual(["A1", "B1"]);
+});
+
 it("interleaves project ranks across batches of at most twenty bindings", async () => {
   for (let i = 0; i < 21; i++) bind("p" + String(i).padStart(2, "0"));
   gateway.mockImplementation(async (_a, _m, _path, body) => projectMemory(

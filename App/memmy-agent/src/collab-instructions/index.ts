@@ -17,10 +17,10 @@ import path from "node:path";
 import {
   COLLAB_INSTRUCTIONS_FILE_NAME,
   MEMMY_SCOPE_SOURCE,
-  collabInstructionsFor,
+  collabInstructionMatches,
   emptyCollabInstructionsFile,
   parseCollabInstructionsFile,
-  renderCollabProjectContext,
+  renderCollabProjectsContext,
   type CollabInstructionsEntry,
   type CollabInstructionsFile
 } from "@memmy/local-api-contracts";
@@ -31,10 +31,9 @@ import { AgentHook, type SystemPromptBuildContext } from "../core/agent-runtime/
 const SECTION_ID = "collab-project-instructions";
 
 export interface CollabInstructionsSource {
-  /**
-   * 某个 Memmy 任务命中的协作项目条目；没有则返回 null。
-   * Memmy 自己的任务是项目内会话，单位就是项目的工作目录。
-   */
+  /** Memmy 的任务按工作目录匹配，保留每个关联空间。 */
+  allForDirectory(workspace: string | null | undefined): CollabInstructionsEntry[];
+  /** 兼容只读单个项目的调用方。 */
   forDirectory(workspace: string | null | undefined): CollabInstructionsEntry | null;
 }
 
@@ -78,23 +77,21 @@ export function createCollabInstructionsSource(
     }
   }
 
-  return {
-    forDirectory(workspace) {
-      if (!workspace) return null;
-      const hit = collabInstructionsFor(load(), {
-        sourceId: MEMMY_SCOPE_SOURCE,
-        groupId: workspace,
-        directory: workspace
-      });
-      // 没写背景与规范的项目也有条目：这里不按文字过滤，是否有正文交给渲染决定。
-      return hit?.entry ?? null;
-    }
-  };
+  function allForDirectory(workspace: string | null | undefined) {
+    if (!workspace) return [];
+    return collabInstructionMatches(load(), {
+      sourceId: MEMMY_SCOPE_SOURCE,
+      groupId: workspace,
+      directory: workspace
+    }).map(hit => hit.entry);
+  }
+
+  return { allForDirectory, forDirectory: workspace => allForDirectory(workspace)[0] ?? null };
 }
 
 /** 注入用的段落；正文由契约的渲染函数生成，与其他读方（后端、外部 Agent 的钩子）是同一段文字。 */
-export function renderCollabInstructionsSection(entry: CollabInstructionsEntry): string {
-  return ["# 协作项目", "", renderCollabProjectContext(entry)].join("\n");
+export function renderCollabInstructionsSection(entries: CollabInstructionsEntry | CollabInstructionsEntry[]): string {
+  return ["# 协作项目", "", renderCollabProjectsContext(Array.isArray(entries) ? entries : [entries])].join("\n");
 }
 
 /**
@@ -106,10 +103,10 @@ export function createCollabInstructionsHook(
 ): AgentHook {
   return new (class extends AgentHook {
     override onBuildSystemPrompt(ctx: SystemPromptBuildContext): void {
-      const entry = source.forDirectory(ctx.workspace);
-      if (!entry) return;
+      const entries = source.allForDirectory(ctx.workspace);
+      if (!entries.length) return;
       ctx.upsertSection(
-        { id: SECTION_ID, content: renderCollabInstructionsSection(entry), source: "collab_project" },
+        { id: SECTION_ID, content: renderCollabInstructionsSection(entries), source: "collab_project" },
         { after: "project-instructions" }
       );
     }

@@ -1057,7 +1057,7 @@ async function routeRequest(
 
   if (method === "POST" && path === "/api/v1/memory/search") {
     requireMemoryRead(principal);
-    const request = requestWithPrincipal<MemorySearchRequest>(body, "memory.search", principal);
+    const request = requestWithPrincipal<MemorySearchRequest & ProjectCliScope>(body, "memory.search", principal);
     requireStringField(request, "query", "memory.search");
     if (request.recordEvent !== undefined && typeof request.recordEvent !== "boolean") {
       throw new MemoryServiceError("invalid_argument", "memory.search recordEvent must be a boolean");
@@ -1092,7 +1092,7 @@ async function routeRequest(
           ? service.storedSessionForProjectMemory(request.sessionId) : undefined;
         const cloud = projects?.search(session ? {
           ...request, source: session.source, workspacePath: session.workspacePath || request.workspacePath
-        } : request, limit);
+        } : { ...request, ...codexProjectSession(request) }, limit);
         const prepared = cloud && prepareProjectRecall(cloud);
         const search = service.idempotent("memory.search", publicRequest, { path, request: publicRequest }, () =>
           service.search({ ...publicRequest, prepareProjectRecall: prepared })
@@ -1181,7 +1181,7 @@ async function routeRequest(
 
   if (method === "POST" && path === "/api/v1/memory/add") {
     requireMemoryWrite(principal);
-    const request = requestWithPrincipal<MemoryAddRequest & { workspacePath?: string }>(body, "memory.add", principal);
+    const request = requestWithPrincipal<MemoryAddRequest & ProjectCliScope>(body, "memory.add", principal);
     requireStringField(request, "content", "memory.add");
     const publicRequest: MemoryAddRequest = {
       requestId: request.requestId,
@@ -1226,7 +1226,8 @@ async function routeRequest(
     }
     if (projects && typeof request.workspacePath === "string" && !isImportedSkillObservation(publicRequest)) {
       const session = service.storedSessionForProjectMemory(publicRequest.sessionId);
-      const added = await projects.captureManual({ ...publicRequest, source: session?.source ?? publicRequest.source },
+      const added = await projects.captureManual({ ...publicRequest, source: session?.source ?? publicRequest.source,
+        ...codexProjectSession(request) },
         result, session?.workspacePath || request.workspacePath);
       if (added.degraded || (Array.isArray(added.submissions) && added.submissions.length)) {
         return { ...result, projectMemory: added };
@@ -1492,10 +1493,12 @@ async function routeRequest(
     const readProject = projects && workspacePath ? () => {
       const sessionId = sourceString(url.searchParams.get("sessionId"));
       const session = service.storedSessionForProjectMemory(sessionId);
+      const source = session?.source || sourceString(url.searchParams.get("projectSource"));
       return projects.readWorkspaceItem(id, {
         cwd: session?.workspacePath || workspacePath,
-        source: session?.source || sourceString(url.searchParams.get("projectSource")) || "memmy-agent",
+        source: source || "memmy-agent",
         sessionId,
+        ...codexProjectSession({ sessionId, source, codexThreadId: url.searchParams.get("codexThreadId") }),
         turnId: sourceString(url.searchParams.get("turnId"))
       });
     } : undefined;
@@ -1991,6 +1994,14 @@ function namespaceFromRequest(request: IncomingMessage, url: URL): RuntimeNamesp
     profileLabel,
     sessionKey
   };
+}
+
+// A host thread can identify linked projects without being a local Memory session.
+type ProjectCliScope = { workspacePath?: string; codexThreadId?: unknown };
+function codexProjectSession(input: ProjectCliScope & { source?: string; sessionId?: string }) {
+  if (input.sessionId || (input.source && input.source !== "codex")) return {};
+  const id = typeof input.codexThreadId === "string" && input.codexThreadId.trim();
+  return id ? { source: "codex", sessionId: id } : {};
 }
 
 function sourceString(value: string | null | undefined): string | undefined {

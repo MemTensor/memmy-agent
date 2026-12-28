@@ -219,6 +219,22 @@ function commandWorkspace(parsed: ParsedArgs, body?: JsonObject): string {
   return resolve(path);
 }
 
+// Codex project membership follows the thread, even when projects share a directory.
+// Explicit sessions, turns and workspace overrides keep their own scope.
+function codexThread(parsed: ParsedArgs, body?: JsonObject): string | undefined {
+  const source = optionString(parsed.options, "source") ?? body?.source;
+  if (source !== undefined && source !== "codex") return;
+  if (hasOption(parsed.options, "workspace-path")
+    || hasOption(parsed.options, "session-id") || body?.sessionId !== undefined
+    || hasOption(parsed.options, "turn-id") || body?.workspacePath !== undefined || body?.turnId !== undefined) return;
+  return process.env.CODEX_THREAD_ID?.trim() || undefined;
+}
+
+function memoryWorkspace(parsed: ParsedArgs, body: JsonObject) {
+  body.codexThreadId = codexThread(parsed, body);
+  body.workspacePath = commandWorkspace(parsed, body);
+}
+
 async function buildMemorySearchRequest(args: string[], parsed: ParsedArgs): Promise<CliRequest> {
   const query = optionString(parsed.options, "query") ?? args[0];
   return {
@@ -231,7 +247,7 @@ async function buildMemorySearchRequest(args: string[], parsed: ParsedArgs): Pro
       limit: positiveIntegerOption(parsed, "limit"),
       layers: stringArrayOption(parsed, "layers"),
       verbose: optionBoolean(parsed.options, "verbose")
-    }, body => { body.workspacePath = commandWorkspace(parsed, body); })
+    }, body => memoryWorkspace(parsed, body))
   };
 }
 
@@ -248,7 +264,7 @@ async function addMemoryRequest(args: string[], parsed: ParsedArgs): Promise<Cli
       source: optionString(parsed.options, "source"),
       sessionId: optionString(parsed.options, "session-id"),
       turnId: optionString(parsed.options, "turn-id")
-    }, body => { body.workspacePath = commandWorkspace(parsed, body); })
+    }, body => memoryWorkspace(parsed, body))
   };
 }
 
@@ -260,6 +276,7 @@ function getMemoryRequest(args: string[], parsed: ParsedArgs): CliRequest {
     query: {
       workspacePath: commandWorkspace(parsed),
       sessionId: optionString(parsed.options, "session-id"),
+      codexThreadId: codexThread(parsed),
       turnId: optionString(parsed.options, "turn-id"),
       projectSource: optionString(parsed.options, "source")
     }

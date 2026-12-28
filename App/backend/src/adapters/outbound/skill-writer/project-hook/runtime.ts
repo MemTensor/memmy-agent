@@ -13,11 +13,11 @@ import { fileURLToPath } from "node:url";
 import {
   COLLAB_INSTRUCTIONS_FILE_NAME,
   PROJECT_INSTRUCTIONS_FILE_NAME,
-  collabInstructionsFor,
+  collabInstructionMatches,
   parseCollabInstructionsFile,
   parseProjectInstructionsFile,
   projectInstructionsAt,
-  renderCollabProjectContext,
+  renderCollabProjectsContext,
 } from "@memmy/local-api-contracts";
 
 /** 协作授权状态：只有这两项与项目钩子有关。 */
@@ -69,7 +69,7 @@ export async function readCollabProjectInstructions(input: {
   directory?: string | null;
   /** 宿主 Agent 自己的会话 id：单独关联过的会话靠它命中。 */
   conversationId?: string | null;
-}): Promise<{ projectId: string; context: string } | null> {
+}): Promise<{ projectIds: string[]; projectId?: string; context: string } | null> {
   const sourceId = input.sourceId?.trim();
   if (!sourceId) return null;
   const directory = input.directory?.trim() ?? "";
@@ -88,16 +88,17 @@ export async function readCollabProjectInstructions(input: {
   const group = resolveGroup?.({ conversationId, workspacePath: directory });
   try {
     const file = parseCollabInstructionsFile(JSON.parse(raw));
-    const hit = collabInstructionsFor(file, {
+    const hits = collabInstructionMatches(file, {
       sourceId,
       directory: resolveGroup ? "" : directory,
       conversationId,
       ...(group ? { groupId: group.id, unitIsExact: true } : {}),
     });
-    if (!hit) return null;
+    if (!hits.length) return null;
     // 没写背景与规范的项目也要注入：这一段先告诉 Agent 当前目录属于哪个协作项目、成员有谁、该先查哪里。
-    const context = renderCollabProjectContext(hit.entry).trim();
-    return context ? { projectId: hit.projectId, context } : null;
+    const context = renderCollabProjectsContext(hits.map(hit => hit.entry));
+    const projectIds = hits.map(hit => hit.projectId);
+    return { projectIds, ...(hits.length === 1 ? { projectId: projectIds[0] } : {}), context };
   } catch {
     // 钩子不能因为别处的文件读坏了打断宿主 Agent 的这一轮。
     return null;

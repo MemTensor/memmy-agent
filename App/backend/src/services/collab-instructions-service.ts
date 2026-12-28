@@ -252,8 +252,10 @@ export function createCollabInstructionsService(
 
 function sameScopes(left: readonly CollabInstructionScope[], right: readonly CollabInstructionScope[]): boolean {
   if (left.length !== right.length) return false;
-  const keys = new Set(left.map((scope) => `${scope.sourceId}\u0000${scope.groupId}`));
-  return right.every((scope) => keys.has(`${scope.sourceId}\u0000${scope.groupId}`));
+  const key = (scope: CollabInstructionScope) =>
+    JSON.stringify([scope.sourceId, scope.groupId, scope.roots, scope.excluded]);
+  const keys = new Set(left.map(key));
+  return right.every((scope) => keys.has(key(scope)));
 }
 
 function sameMembers(left: readonly string[], right: readonly string[]): boolean {

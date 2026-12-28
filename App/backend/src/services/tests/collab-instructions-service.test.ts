@@ -103,6 +103,20 @@ describe("CollabInstructionsService", () => {
       .resolves.toEqual({ projectId: "outer", text: "外层" });
   });
 
+  it("refreshes exclusions even when the Codex project id stays the same", async () => {
+    const group = { sourceId: "codex", groupId: "workspace" };
+    const scopes = (excluded: string[]) => instructionScopesFrom({
+      workingDirectory: null, groups: [{ ...group, excluded }], sessions: []
+    }, { codexHome: root });
+    const query = { ...group, conversationId: "thread", unitIsExact: true };
+    await service.remember({ projectId: "a", scopes: scopes([]), text: "规范" });
+    await service.updateScopes("a", scopes(["thread"]));
+    expect(await service.forQuery(query)).toBeNull();
+    expect(await service.forQuery({ ...query, conversationId: "another" })).toEqual({ projectId: "a", text: "规范" });
+    await service.updateScopes("a", scopes([]));
+    expect(await service.forQuery(query)).toEqual({ projectId: "a", text: "规范" });
+  });
+
   it("keeps the entry and empties the text when the cloud clears it, and rejects text over the limit", async () => {
     const scopes = [{ sourceId: "claude_code", groupId: "/Users/me/code/memmy" }];
     await service.remember({ projectId: "p-1", scopes, text: "先写指令" });
