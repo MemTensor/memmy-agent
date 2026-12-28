@@ -13,6 +13,11 @@ describe("subagent channel display", () => {
     expect(out).not.toContain("Summarize");
   });
 
+  it("keeps parent scheduling instructions and internal IDs out of channel previews", () => {
+    const raw = "[Subagent 'x' failed]\n\nResult:\npartial work\n\nContinue the original request using the verified result.\n[Subagent result id]";
+    expect(scrubSubagentAnnounceBody(raw)).toBe("[Subagent 'x' failed]\n\npartial work");
+  });
+
   it("mutates matching rows only", () => {
     const messages: Record<string, any>[] = [
       { role: "assistant", content: "hi" },

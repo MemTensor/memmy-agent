@@ -3,7 +3,7 @@ import { ToolSearchIndex } from "./tool-search-index.js";
 
 type Definition = Record<string, any>;
 const SEARCH_NAME = "tool_search";
-const RESIDENT_TOOLS = new Set(["read_file", "exec", "write_stdin", "message"]);
+const RESIDENT_TOOLS = new Set(["read_file", "exec", "write_stdin", "message", "spawn", "wait_subagents"]);
 export const TOOL_DEFINITION_TOKEN_BUDGET = 16_384;
 const MAX_SOURCE_CHARS = 4_096;
 

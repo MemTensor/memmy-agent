@@ -848,7 +848,6 @@ export class AgentLoop {
   private runtimeToolsClosed = false;
   private messageLoopReady = false;
   private readonly memmyMemoryIntegration: MemmyMemoryIntegration;
-  subagentPendingWaitMs = 300_000;
   static readonly RUNTIME_CHECKPOINT_KEY = "runtimeCheckpoint";
   static readonly PENDING_USER_TURN_KEY = "pendingUserTurn";
 
@@ -1160,6 +1159,10 @@ export class AgentLoop {
       resultTurnId: resultTurnId ?? null,
     }));
     this.sessions.saveSubagentSnapshot(parent, tasks);
+    if (this.scheduledGoalSessions.has(parentKey) && !tasks.some(task => task.state === "running" || task.pendingResult)) {
+      // Cancellation has no report to wake a yielded goal.
+      void this.dispatchNextGoalWork(parentKey);
+    }
 
     const chatId = resolveGuiChatId(parent);
     if (!chatId) return;
@@ -1720,7 +1723,8 @@ export class AgentLoop {
       }
       return;
     }
-    if (!scheduled) return;
+    // A yielded goal resumes from the child report. User inbox entries above stay dispatchable.
+    if (!scheduled || this.subagents.hasLiveChildren(sessionKey)) return;
     const goal = this.goalRuntime.get(sessionKey);
     const route = this.goalRuntime.route(sessionKey);
     if (
@@ -1905,7 +1909,7 @@ export class AgentLoop {
       const pending = activeSlot?.pendingSteer
         ?? (slots.length === 0 ? this.pendingQueues.get(sessionKey) : null);
       if (!pending) return false;
-      // A parent may be waiting for this report, so it cannot queue behind that turn.
+      // Keep the notification with the active turn. Residual notices resume a yielded parent.
       pending.put(message);
       return true;
     });
@@ -2887,6 +2891,7 @@ export class AgentLoop {
     return {
       role: "user",
       content: this.context.buildUserContent(content, media),
+      ...(msg.senderId === "subagent" && taskId ? { subagentTaskId: taskId } : {}),
       ...(msg.internal || msg.channel === "system" || msg.senderId === "subagent"
         ? { internal_context: "runtime_notification" } : {}),
       ...(clientRequestId
@@ -2938,50 +2943,25 @@ export class AgentLoop {
     return true;
   }
 
-  private async waitForPendingMessage(queue: AsyncQueue<InboundMessage>, timeoutMs: number): Promise<InboundMessage | null> {
-    const deadline = Date.now() + timeoutMs;
-    while (Date.now() < deadline) {
-      const item = queue.getNowait();
-      if (item) return item;
-      await sleep(Math.min(50, Math.max(1, deadline - Date.now())));
-    }
-    return queue.getNowait() ?? null;
-  }
-
-  private async drainPendingQueue(queue?: AsyncQueue<InboundMessage> | null, limit = 3, sessionKey?: string | null,
+  private async drainPendingQueue(queue?: AsyncQueue<InboundMessage> | null, limit = 3,
     onUserMessage?: (message: InboundMessage) => void): Promise<Record<string, any>[]> {
-    if (!queue) return [];
     const injections: Record<string, any>[] = [];
-    const appendPendingMessage = async (msg: InboundMessage): Promise<boolean> => {
+    if (!queue) return injections;
+    while (injections.length < limit) {
+      const msg = queue.getNowait();
+      if (!msg) break;
       try {
         const userMessage = await this.pendingToUserMessage(msg);
         if (userMessage) {
           injections.push(userMessage);
           onUserMessage?.(msg);
         }
-        return true;
       } catch {
-        // Return any earlier durable injections to the runner even if this
-        // message fails to persist. Retry the failed message first next time.
+        // Preserve order on a failed durable steer transfer.
         const remaining = this.drainInboundQueue(queue);
         queue.put(msg);
         for (const message of remaining) queue.put(message);
-        return false;
-      }
-    };
-    while (injections.length < limit) {
-      const msg = queue.getNowait();
-      if (!msg) break;
-      if (!await appendPendingMessage(msg)) return injections;
-    }
-    if (!injections.length && sessionKey && this.subagents?.getRunningCountBySession?.(sessionKey) > 0) {
-      const timeoutMs = Number(this.subagentPendingWaitMs ?? 300_000);
-      const msg = await this.waitForPendingMessage(queue, Number.isFinite(timeoutMs) && timeoutMs > 0 ? timeoutMs : 300_000);
-      if (msg && !await appendPendingMessage(msg)) return injections;
-      while (injections.length < limit) {
-        const next = queue.getNowait();
-        if (!next) break;
-        if (!await appendPendingMessage(next)) return injections;
+        break;
       }
     }
     return injections;
@@ -3997,16 +3977,18 @@ export class AgentLoop {
     const taskPlanContinuation = createTaskPlanContinuation(() => activeSessionKey
       ? this.taskPlanRuntime.get(activeSessionKey) : null);
     const requestIndex = initialMessages.length - 1;
-    const stagedReports = new Set<string>();
-    const pendingReports = (limit: number) => {
-      if (!activeSessionKey) return [];
-      return this.subagents.pendingResults(activeSessionKey).filter(record => !stagedReports.has(record.taskId)).slice(0, limit)
-        .map(record => {
-          stagedReports.add(record.taskId);
-          return { role: "user", content: record.report!, internal_context: "runtime_notification" };
-        });
-    };
-    initialMessages = [...initialMessages, ...pendingReports(3)];
+    const resumedTurnId = metadata?.injectedEvent === "subagentResult"
+      ? this.subagents.store.get(metadata.subagentTaskId)?.parentTurnId : null;
+    const language = metadata?.[WEBUI_LANGUAGE_METADATA_KEY] ?? session?.metadata?.[WEBUI_LANGUAGE_METADATA_KEY];
+    const leases = new Set<string>();
+    const pendingReports = (limit: number) => activeSessionKey && limit > 0
+      ? this.subagents.inbox.receive(activeSessionKey, limit, leases)
+        .map(record => ({ role: "user", content: record.report!, internal_context: "runtime_notification" }))
+      : [];
+    // A resumed parent can already have its triggering report in persisted history.
+    const freshReports = pendingReports(3).filter(report => !initialMessages.some(message =>
+      message.role === "assistant" && typeof message.content === "string" && message.content.includes(report.content)));
+    initialMessages = [...initialMessages, ...freshReports];
     const originalRequestContent = structuredClone(initialMessages[requestIndex]?.content);
     const turnMemory: { snapshot: MemmyMemoryReplaySnapshot | null } = { snapshot: null };
     const deliveryKey = session?.key ?? null;
@@ -4060,6 +4042,15 @@ export class AgentLoop {
         abortSignal,
         hook,
         concurrentTools: true,
+        subagentYieldMessage: () => {
+          if (!activeSessionKey) return null;
+          const waiting = this.subagents.hasLiveChildren(activeSessionKey, turnId)
+            || (resumedTurnId && this.subagents.hasLiveChildren(activeSessionKey, resumedTurnId));
+          if (!waiting) return null;
+          return usesChineseWebuiLanguage(language)
+            ? "子任务仍在运行，收到结果后我会继续。"
+            : "Work is still running. I’ll continue when the results arrive.";
+        },
         onModelRequestSucceeded: messages => {
           if (activeSessionKey) {
             try { this.subagents.acknowledgeResults(activeSessionKey, messages, turnId); }
@@ -4067,7 +4058,7 @@ export class AgentLoop {
           }
         },
         injectionCallback: async ({ limit = 3 } = {}) => {
-          const injected = await this.drainPendingQueue(pendingQueue, limit, session?.key ?? sessionKey, msg => {
+          const injected = await this.drainPendingQueue(pendingQueue, limit, msg => {
             if (!msg.internal && msg.channel !== "system") outputLocation.addUserText(msg.content);
             const scope = billingScope.getStore();
             const next = inboundBillingTurn(msg, activeSessionKey ?? msg.sessionKey);
@@ -4079,10 +4070,10 @@ export class AgentLoop {
               loopHook.updateRequestContext(msg.channel, msg.chatId, request.messageId, request.metadata, activeSessionKey);
             }
           });
-          for (const record of activeSessionKey ? this.subagents.pendingResults(activeSessionKey) : []) {
-            if (injected.some(message => typeof message.content === "string" && message.content.includes(record.report!))) stagedReports.add(record.taskId);
-          }
-          return [...injected, ...pendingReports(Math.max(0, limit - injected.length))];
+          // Bus notifications wake an idle parent. The inbox alone supplies report
+          // bodies so a concurrent wait or a delayed bus event cannot deliver twice.
+          const steers = injected.filter(message => !message.subagentTaskId);
+          return [...steers, ...pendingReports(limit - steers.length)];
         },
         internalTurnContext,
         actualModelContext: modelSelection ? persistedModelSelection(modelSelection) : null,
@@ -4110,7 +4101,9 @@ export class AgentLoop {
             )
           : null,
       }),
-    );
+    ).finally(() => {
+      if (activeSessionKey) this.subagents.inbox.release(activeSessionKey, leases);
+    });
     // Normal turns were persisted early; system turns are saved by their existing saveTurn path.
     const request = result.messages?.[requestIndex];
     if (turnMemory.snapshot && request?.role === "user") {
@@ -5958,6 +5951,7 @@ export class AgentLoop {
       }
       const goal = this.goalRuntime.get(effectiveKey);
       const shouldPersistGoalInbox = !msg.internal
+        && !(msg.channel === "system" && msg.senderId === "subagent")
         && !ownsGoalReservation
         && (
           this.goalRuntime.hasGoalLease(effectiveKey)

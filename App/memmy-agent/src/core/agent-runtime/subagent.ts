@@ -418,8 +418,10 @@ export class SubagentManager {
     this.runningTasks.set(taskId, running);
     void running.catch(error => console.warn("Subagent execution or persistence failed", error));
     this.startingTasks.delete(taskId);
-    // The parent may not confirm delivery while a child can still write its files.
-    args.outputLocation?.track(() => !settled);
+    // A research task alone must not prevent a later user turn from replying.
+    // Declared files still need verification once their producers finish.
+    const delivery = args.outputLocation;
+    delivery?.track(() => !settled && delivery.hasFiles && this.store.get(taskId)?.state === "running");
     if (origin.sessionKey) {
       const ids = this.sessionTasks.get(origin.sessionKey) ?? new Set<string>();
       ids.add(taskId);
@@ -729,6 +731,14 @@ export class SubagentManager {
 
   getRunningCount(): number {
     return this.runningTasks.size;
+  }
+
+  hasLiveChildren(sessionKey: string, parentTurnId?: string | null): boolean {
+    for (const id of this.sessionTasks.get(sessionKey) ?? []) {
+      const child = this.store.get(id);
+      if (child?.state === "running" && (parentTurnId == null || child.parentTurnId === parentTurnId)) return true;
+    }
+    return false;
   }
 
   getRunningCountBySession(sessionKey?: string | null): number {
