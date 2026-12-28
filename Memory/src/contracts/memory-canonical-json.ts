@@ -36,16 +36,29 @@ export function assertJsonValue(value: unknown): JsonValue {
   return value as JsonValue;
 }
 
-/** Compares strings by Unicode code point rather than locale or UTF-16 collation. */
+/**
+ * Compares strings by Unicode code point rather than locale or UTF-16 collation.
+ * Iterates code points in place with no per-comparison allocation, exactly equivalent to comparing
+ * Array.from(str, c => c.codePointAt(0)) arrays: codePointAt yields the whole code point (a lone
+ * surrogate yields its own code unit), and advancing by its UTF-16 width keeps the cursor on
+ * code-point boundaries. The previous implementation allocated two arrays per comparison, which
+ * made sorting the keys of large canonical-JSON inputs a hotspot.
+ */
 export function compareUnicodeCodePoints(left: string, right: string): number {
-  const leftPoints = Array.from(left, (character) => character.codePointAt(0) ?? 0);
-  const rightPoints = Array.from(right, (character) => character.codePointAt(0) ?? 0);
-  const length = Math.min(leftPoints.length, rightPoints.length);
-  for (let index = 0; index < length; index += 1) {
-    const delta = leftPoints[index]! - rightPoints[index]!;
-    if (delta !== 0) return delta;
+  let leftIndex = 0;
+  let rightIndex = 0;
+  while (leftIndex < left.length && rightIndex < right.length) {
+    const leftCode = left.codePointAt(leftIndex)!;
+    const rightCode = right.codePointAt(rightIndex)!;
+    if (leftCode !== rightCode) return leftCode - rightCode;
+    leftIndex += leftCode > 0xFFFF ? 2 : 1;
+    rightIndex += rightCode > 0xFFFF ? 2 : 1;
   }
-  return leftPoints.length - rightPoints.length;
+  // Prefix case: the string with fewer remaining code points sorts first. Exhausting UTF-16 units
+  // means exhausting code points, so remaining-unit emptiness decides the sign.
+  const leftRemaining = left.length - leftIndex === 0 ? 0 : 1;
+  const rightRemaining = right.length - rightIndex === 0 ? 0 : 1;
+  return leftRemaining - rightRemaining;
 }
 
 /** Portable SHA-256 used by cross-runtime contract identities and fixtures. */

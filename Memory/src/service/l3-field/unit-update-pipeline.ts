@@ -1,4 +1,4 @@
-import { canonicalJson, type JsonValue } from "../../contracts/index.js";
+import { type JsonValue } from "../../contracts/index.js";
 import { createMemoryLogger } from "../../logging/logger.js";
 import { languageSteeringLine, steeredPromptLanguage, traceMetaFromMemory } from "../../algorithm/plugin-algorithms.js";
 import type { MemoryLanguage } from "../../config/index.js";
@@ -207,6 +207,13 @@ export class L3UnitUpdatePipeline {
     const projectItems = group.project ? repos.l3Field.activeItems(group.project.unitKey) : [];
     const activeItems = new Map([...machineItems, ...projectItems].map((item) => [item.id, item]));
     let input = this.buildInput(job, group, machineItems, projectItems, addedToMachine, removedLater, MAX_INPUT_CHARS);
+    // Trimming cannot go below the kept context (L1, items, profiles) plus one evidence fragment:
+    // when that alone exceeds the window, every retry and every smaller fallback fails identically,
+    // so fail the batch terminally (dead letter) instead of burning model calls and queue retries.
+    if (JSON.stringify(input).length > MAX_INPUT_CHARS) {
+      throw new L3WorldModelTerminalEvidenceError(
+        `l3 unit input exceeds ${MAX_INPUT_CHARS} chars even after trimming evidence; kept context alone is too large - the batch needs splitting`);
+    }
     const addedIds = new Set(addedToMachine.map((item) => item.id));
     const language = activeItems.size === 0
       ? steeredPromptLanguage(this.deps.language, group.fragments.filter((f) => !f.toolName).map((f) => f.output))
@@ -230,6 +237,10 @@ export class L3UnitUpdatePipeline {
       if (classifyProcessingError(error).code !== "model_input_too_long") throw error;
       logEvolutionDecision(job, "l3_unit_update", "input_too_long_shrunk", { maxChars: FALLBACK_INPUT_CHARS });
       input = this.buildInput(job, group, machineItems, projectItems, addedToMachine, removedLater, FALLBACK_INPUT_CHARS);
+      if (JSON.stringify(input).length > FALLBACK_INPUT_CHARS) {
+        throw new L3WorldModelTerminalEvidenceError(
+          `l3 unit input exceeds ${FALLBACK_INPUT_CHARS} chars even after fallback trimming; kept context alone is too large - the batch needs splitting`);
+      }
       first = await ask(input);
     }
     const checked = validateL3UnitOps(first.ops, group, activeItems, addedIds);
@@ -309,28 +320,53 @@ export class L3UnitUpdatePipeline {
     };
     // When the input is too long the oldest tool calls go first, the user's own words last;
     // L1, items and profiles are kept.
-    const charsBefore = canonicalJson(input).length;
+    // Length is tracked with JSON.stringify: it emits the same characters as canonicalJson (only
+    // key order differs), so lengths are identical, but it is native and orders of magnitude
+    // faster. Removing one array element removes exactly its serialization plus one comma, so the
+    // running length is updated incrementally: trimming costs O(total evidence) instead of
+    // O(fragments x input size). The previous per-iteration canonicalJson re-validated and
+    // re-serialized the whole input, blocking the event loop for minutes on large batches.
+    const charsBefore = JSON.stringify(input).length;
     const evidenceBefore = evidence.length;
     let droppedTool = 0;
     let droppedUserText = 0;
-    while (canonicalJson(input).length > maxChars && evidence.length > 1) {
+    let currentLen = charsBefore;
+    while (currentLen > maxChars && evidence.length > 1) {
       const oldestTool = evidence.findIndex((fragment) => fragment.type === "tool");
       const [removed] = evidence.splice(oldestTool >= 0 ? oldestTool : 0, 1);
+      if (removed !== undefined) currentLen -= JSON.stringify(removed).length + 1;
       if (removed?.type === "tool") droppedTool += 1;
       else droppedUserText += 1;
     }
+    const charsAfter = JSON.stringify(input).length;
     if (droppedTool + droppedUserText > 0) {
       l3FieldLogger.debug("input.truncated", {
         ...evolutionJobLogFields(job),
         unitKey: group.project?.unitKey ?? group.machine.unitKey,
         maxChars,
         charsBefore,
-        charsAfter: canonicalJson(input).length,
+        charsAfter,
         evidenceBefore,
         evidenceAfter: evidence.length,
         droppedToolFragments: droppedTool,
         droppedUserTextFragments: droppedUserText
       });
+      // Dropping most of a batch's evidence to fit the model window points at batch formation
+      // (one oversized turn becoming thousands of fragments in a single group); make the loss
+      // loud enough to act on instead of swallowing it at debug level.
+      if (evidence.length * 2 <= evidenceBefore || charsAfter * 2 <= charsBefore) {
+        l3FieldLogger.warn("input.truncated_majority_dropped", {
+          ...evolutionJobLogFields(job),
+          unitKey: group.project?.unitKey ?? group.machine.unitKey,
+          maxChars,
+          charsBefore,
+          charsAfter,
+          evidenceBefore,
+          evidenceAfter: evidence.length,
+          droppedToolFragments: droppedTool,
+          droppedUserTextFragments: droppedUserText
+        });
+      }
     }
     return input;
   }
