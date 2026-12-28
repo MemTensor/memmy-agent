@@ -560,28 +560,23 @@
 }
 .entryMore:hover { color: #287e6d; }
 
-.decision { position: relative; margin-bottom: 22px; }
-.dCard {
-  position: relative;
-  z-index: 1;
-  display: block;
+.decision {
+  margin-bottom: 22px;
   padding: 18px 20px 14px;
   border: 1px solid var(--ov-line-soft);
   border-radius: 14px;
   background: var(--ov-paper);
-  cursor: default;
-  transition: box-shadow 320ms var(--ov-ease), border-color 320ms var(--ov-ease);
 }
-.decision[data-history] > .dCard {
-  box-shadow: 0 5px 0 -1px var(--ov-paper), 0 5px 0 0 var(--ov-line-soft), 0 10px 0 -2px var(--ov-paper), 0 10px 0 -1px var(--ov-line-soft);
+.decision > p { font-size: 15px; line-height: 1.75; }
+.decisionActions {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 6px 16px;
+  margin-top: 10px;
 }
-.decision[data-history] > summary { cursor: pointer; list-style: none; }
-.decision[data-history] > summary::-webkit-details-marker { display: none; }
-.decision[open] > .dCard {
-  border-color: color-mix(in srgb, var(--ov-mint) 34%, transparent);
-  box-shadow: 0 1px 2px rgba(17, 29, 28, .03);
-}
-.dCard p { font-size: 15px; line-height: 1.75; }
+.decisionActions > details { min-width: 0; }
+.decisionActions > details[open] { flex-basis: 100%; }
+.decisionActions > details:first-child > .dToggle { font-weight: 600; }
 .dMeta {
   display: flex;
   align-items: center;
@@ -595,15 +590,15 @@
   align-items: center;
   gap: 4px;
   height: 26px;
-  margin-left: auto;
-  padding: 0 8px;
-  border-radius: 7px;
+  cursor: pointer;
+  list-style: none;
   color: var(--ov-mint-deep);
   font-size: 12.5px;
 }
-.dToggle:hover { background: var(--ov-mint-wash); }
+.dToggle::-webkit-details-marker { display: none; }
+.dToggle:hover { text-decoration: underline; }
 .dToggle svg { transition: transform 320ms var(--ov-ease); }
-.decision[open] .dToggle svg { transform: rotate(180deg); }
+details[open] > .dToggle svg { transform: rotate(180deg); }
 .historyList {
   position: relative;
   margin: 0 0 0 22px;
@@ -636,19 +631,6 @@
 .historyItem p { margin-top: 10px; color: var(--ov-ink-3); font-size: 14px; line-height: 1.7; }
 .historyItem small { display: block; margin-top: 6px; color: var(--ov-ink-4); font-size: 12px; }
 
-.conflict { margin: 8px 0 22px 20px; }
-.conflict summary {
-  display: inline-flex;
-  align-items: center;
-  gap: 4px;
-  cursor: pointer;
-  list-style: none;
-  color: var(--ov-mint-deep);
-  font-size: 12.5px;
-}
-.conflict summary::-webkit-details-marker { display: none; }
-.conflict summary svg { transition: transform 320ms var(--ov-ease); }
-.conflict[open] summary svg { transform: rotate(180deg); }
 
 .expCard {
   padding: 16px 18px 13px;
@@ -901,7 +883,7 @@
   font-size: 12px;
 }
 .entryList { display: grid; min-width: 0; color: var(--ov-ink); font-size: 13px; line-height: 1.55; }
-.entryList > div:last-child > .decision:last-child { margin-bottom: 0; }
+.entryList > .decision:last-child { margin-bottom: 0; }
 .entryFooter {
   display: flex;
   flex: none;

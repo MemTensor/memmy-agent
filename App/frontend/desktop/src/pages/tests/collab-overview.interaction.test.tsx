@@ -291,6 +291,7 @@ describe("the project overview", () => {
 
   it("loads the overview and reads messages for titled sources", async () => {
     const first = makeTopic();
+    first.decisions[0].conflicts = [entry("c", "发布时同步验证。", timestamp(new Date(), 12))];
     const second = { ...first, id: "older", topic_name: "早期系统方案" };
     vi.spyOn(globalThis, "fetch").mockImplementation(async (input, init) => {
       const url = new URL(String(input));
@@ -318,7 +319,18 @@ describe("the project overview", () => {
     expect(headings).toContain("最近动态");
     await click("全部 2 个事项");
     await click("早期系统方案");
-    expect(host.querySelector("details summary")?.textContent).toContain("修改过 1 次");
+    const [conflict, history] = host.querySelectorAll("details");
+    expect(conflict.querySelector("summary")?.textContent).toBe("存在不同结论（1）");
+    expect(history.querySelector("summary")?.textContent).toBe("修改过 1 次");
+    expect(conflict.parentElement).toBe(history.parentElement);
+    expect(conflict.open || history.open).toBe(false);
+    await act(async () => conflict.querySelector("summary")!.click());
+    expect(conflict.open).toBe(true);
+    expect(history.open).toBe(false);
+    expect(conflict.textContent).toContain("发布时同步验证。");
+    await act(async () => history.querySelector("summary")!.click());
+    expect(history.open && conflict.open).toBe(true);
+    expect(history.textContent).toContain("提前发现错误。");
     expect(host.textContent).toContain("验证流程已上线。");
     await click("发布联调任务");
     const dialog = document.body.querySelector("[role='dialog']")!;
@@ -351,11 +363,11 @@ describe("the project overview", () => {
     expect(fetcher.mock.calls.filter(([input]) => new URL(String(input)).pathname.endsWith("/topic_1"))).toHaveLength(1);
     const evidenceButtons = [...host.querySelectorAll<HTMLButtonElement>("button")].filter(button => button.textContent === "查看来源");
     const history = host.querySelector("details")!;
-    const summary = history.querySelector("summary")!;
+    const card = history.parentElement!.parentElement!;
     history.open = true;
     expect(evidenceButtons).toHaveLength(4);
-    const decisionButton = evidenceButtons.find(button => summary.contains(button))!;
-    const historyButton = evidenceButtons.find(button => history.contains(button) && !summary.contains(button))!;
+    const decisionButton = evidenceButtons.find(button => card.contains(button) && !history.contains(button))!;
+    const historyButton = evidenceButtons.find(button => history.contains(button))!;
     await act(async () => historyButton.click());
     const historyDialog = document.body.querySelector("[role='dialog']")!;
     expect(historyDialog.textContent).toContain("1 / 2");

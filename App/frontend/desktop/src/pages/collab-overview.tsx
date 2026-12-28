@@ -521,24 +521,28 @@ function TopicDetail({ id, reader, roster, initialTopic, canDelete, onDeleted }:
   };
   const meta = (entry: MemoryEntry) => [dateLabel(dates.day, entry.time), ...people(entry.user_ids, roster).map((member) => member.name)].filter(Boolean).join(" · ");
   const decision = (entry: MemoryTopic["decisions"][number]) => {
-    const card = <><p><InlineText text={entry.content} /></p>
-      <span className={styles.dMeta}><span>{meta(entry)}</span>{entrySourceButton(entry)}
-        {entry.history.length ? <span className={styles.dToggle}>{t("collab.overview.history", { count: entry.history.length })}<ChevronDown size={13} /></span> : null}
-      </span></>;
-    return <div key={entry.id || entry.content}>
-      {entry.history.length ? <details className={styles.decision} data-history>
-        <summary className={styles.dCard}>{card}</summary>
-        <div className={styles.historyList}>{[...entry.history].sort(newestFirst).map((old, i) => <div className={styles.historyItem} key={old.id || i}>
-          {old.reason ? <span className={styles.why}><b>{t("collab.overview.reason")}</b><InlineText text={old.reason} /></span> : null}
-          <p><InlineText text={old.content} /></p><div className={styles.entryMeta}><small>{meta(old)}</small>{entrySourceButton(old)}</div>
-        </div>)}</div>
-      </details> : <div className={styles.decision}><div className={styles.dCard}>{card}</div></div>}
-      {entry.conflicts.length ? <details className={styles.conflict}>
-        <summary>{t("collab.overview.conflicts")}<ChevronDown size={13} /></summary>
-        <div className={styles.historyList}>{[...entry.conflicts].sort(newestFirst).map((conflict, i) => <div className={styles.historyItem} key={conflict.id || i}>
-          <p><InlineText text={conflict.content} /></p><div className={styles.entryMeta}><small>{meta(conflict)}</small>{entrySourceButton(conflict)}</div>
-        </div>)}</div>
-      </details> : null}
+    const { conflicts, history } = entry;
+    const section = (items: MemoryEntry[], label: string, showReason: boolean) => (
+      <details>
+        <summary className={styles.dToggle}>{label}<ChevronDown size={13} /></summary>
+        <div className={styles.historyList}>
+          {[...items].sort(newestFirst).map((item, i) => (
+            <div className={styles.historyItem} key={item.id || i}>
+              {showReason && item.reason ? <span className={styles.why}><b>{t("collab.overview.reason")}</b><InlineText text={item.reason} /></span> : null}
+              <p><InlineText text={item.content} /></p>
+              <div className={styles.entryMeta}><small>{meta(item)}</small>{entrySourceButton(item)}</div>
+            </div>
+          ))}
+        </div>
+      </details>
+    );
+    return <div className={styles.decision} key={entry.id || entry.content}>
+      <p><InlineText text={entry.content} /></p>
+      <div className={styles.dMeta}><span>{meta(entry)}</span>{entrySourceButton(entry)}</div>
+      {conflicts.length || history.length ? <div className={styles.decisionActions}>
+        {conflicts.length ? section(conflicts, t("collab.overview.conflicts", { count: conflicts.length }), false) : null}
+        {history.length ? section(history, t("collab.overview.history", { count: history.length }), true) : null}
+      </div> : null}
     </div>;
   };
   const STEP_PREVIEW = 3;
