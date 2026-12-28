@@ -4,7 +4,8 @@ import type { MemmyAgentClient } from "../../api/memmy-agent-client.js";
 import { useTranslation } from "../../i18n/use-translation.js";
 
 /** The compact settings rows; app and website rules are edited in the scope dialog. */
-export function ComputerHistorySources({ client, syncStatus, onChoose }: {
+export function ComputerHistorySources({ client, syncStatus, onChoose, disabled }: {
+  disabled?: boolean;
   client: MemmyAgentClient | null;
   onChoose(): void;
   syncStatus?: { lastSyncedAt: string | null; error: string | null;
@@ -51,7 +52,7 @@ export function ComputerHistorySources({ client, syncStatus, onChoose }: {
         <div className="ch__setting-label">{t("computerHistory.sources.permissions")}</div>
         <p className="ch__setting-description">{t("computerHistory.sources.permissionsDescription")}</p>
       </div>
-      <button type="button" className="ch__sources-choose" disabled={!client || busy} onClick={onChoose}>
+      <button type="button" className="ch__sources-choose" disabled={disabled || !client || busy} onClick={onChoose}>
         {selectedCount === 0
           ? t("computerHistory.sources.choose")
           : t("computerHistory.sources.selectedCount", { count: selectedCount })}

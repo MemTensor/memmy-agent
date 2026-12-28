@@ -46,10 +46,19 @@ it('shows instructions and actions before the first host update, then enables th
   }
   expect(act).not.toHaveBeenCalled();
   render(initial());
+  expect(button('settings').textContent).toMatch(/Memmy.*选中该行.*「−」移除。\n将下方图标拖入.*打开右侧开关/);
   expectActionsVisible();
   for (const id of ['reopen', 'copyPath', 'primary']) expect(button(id).disabled).toBe(false);
   button('reopen').click(); button('copyPath').click(); button('primary').click();
   expect(act.mock.calls.map(([action]) => action)).toEqual(['accessibility', 'copyPath', 'recheck']);
+});
+
+it.each(['inputMonitoring', 'screenRecording'] as const)('explains how to replace a stale %s grant', requiredPermission => {
+  render({ ...initial(), requiredPermission });
+  expect(button('settings').textContent).toContain(requiredPermission === 'inputMonitoring' ? '输入监控' : '屏幕录制');
+  expect(button('settings').textContent).toMatch(/旧授权.*「−」移除。\n再拖入.*没有「−」时请按系统提示/);
+  button('settings').click();
+  expect(act).toHaveBeenCalledWith(requiredPermission);
 });
 
 it('keeps actions visible during checking, disables duplicate actions, and restores retry on failure', () => {
@@ -68,6 +77,7 @@ it('keeps actions visible during checking, disables duplicate actions, and resto
     permissions: { accessibility: 'unknown', screenRecording: 'unknown', failure: 'unavailable' } });
   expectActionsVisible();
   expect(message()).toBe('暂时无法检测，请重试。');
+  expect(button('settings').textContent).not.toContain('移除');
   expect(button('primary').textContent).toBe('重新检测');
   for (const id of ['reopen', 'copyPath', 'primary']) expect(button(id).disabled).toBe(false);
 });
@@ -77,6 +87,7 @@ it.each([true, false])('keeps the action row in place when permissions are ready
     permissions: { accessibility: 'granted', screenRecording: 'unknown' } });
   expectActionsVisible();
   expect(button('reopen').disabled).toBe(true);
+  expect(button('settings').textContent).not.toContain('移除');
   expect(button('copyPath').disabled).toBe(false);
   expect(button('primary').disabled).toBe(false);
   expect(button('primary').textContent).toBe(canContinue ? '继续任务' : '完成');

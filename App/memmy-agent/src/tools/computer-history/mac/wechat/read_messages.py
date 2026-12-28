@@ -65,6 +65,10 @@ class DatabaseSnapshot:
     def _open_source(path, optional=False):
         try:
             descriptor = os.open(path, os.O_RDONLY | os.O_NOFOLLOW)
+        except PermissionError:
+            if sys.platform == "darwin":
+                raise RuntimeError("wechat_data_access_required") from None
+            raise
         except FileNotFoundError:
             if optional:
                 return None, None
@@ -428,8 +432,16 @@ def scan(root, keys, sqlcipher, cursor, limit, baseline, since=None):
     next_cursor = dict(cursor)
     database_count = 0
     # Search/resource indexes are not chat shards and need no key to read text.
-    databases = sorted(path for path in (root / "message").glob("message_*.db")
-                       if MESSAGE_DATABASE.fullmatch(path.name))
+    # glob can silently turn a denied directory into an empty result.
+    try:
+        databases = sorted(path for path in (root / "message").iterdir()
+                           if MESSAGE_DATABASE.fullmatch(path.name))
+    except FileNotFoundError:
+        databases = []
+    except PermissionError:
+        if sys.platform == "darwin":
+            raise RuntimeError("wechat_data_access_required") from None
+        raise
     if not databases:
         raise RuntimeError("no_message_databases")
     for db_path in databases:
@@ -512,9 +524,14 @@ def main():
         raise RuntimeError("invalid_limit")
     if args.since is not None and (args.mode != "baseline" or args.since < 0):
         raise RuntimeError("invalid_since")
-    root = args.root.resolve(strict=True)
-    if not root.is_dir() or root.name != "db_storage":
-        raise RuntimeError("invalid_database_root")
+    try:
+        root = args.root.resolve(strict=True)
+        if not stat.S_ISDIR(root.stat().st_mode) or root.name != "db_storage":
+            raise RuntimeError("invalid_database_root")
+    except PermissionError:
+        if sys.platform == "darwin":
+            raise RuntimeError("wechat_data_access_required") from None
+        raise
     keys = private_json(args.keys)
     cursor = private_json(args.cursor) if args.cursor else {}
     if not isinstance(cursor, dict) or any(not isinstance(value, int) for value in cursor.values()):
