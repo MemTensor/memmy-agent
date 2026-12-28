@@ -28,15 +28,14 @@ const makeTopic = (now = new Date()): MemoryTopic => ({
 
 it("counts actual detail entries and groups feed rows by topic, local day, and activity kind", () => {
   const now = new Date(2026, 11, 9, 16);
-  const { days } = activityDays(now, null);
+  const { days } = activityDays(now);
   const activity = overviewActivity([makeTopic(now)], days);
-  expect(days).toHaveLength(28);
+  expect(days).toHaveLength(7);
   const today = activity.lanes[0]!.days.get(activityDay(now))!;
   expect(today).toMatchObject({ count: 4, userCount: 2 });
   expect(today.top.map((row) => row.kind)).toEqual(["rewrite", "decision", "progress"]);
   expect(activity.feed.map((row) => [row.activity.kind, row.more])).toEqual([["rewrite", 0], ["progress", 1]]);
   expect(activity.feed[0]!.activity.previous?.content).toBe("发布后验证。");
-  expect(activityDays(now, timestamp(now, 9)).days).toHaveLength(7);
 });
 
 it("does not count previews, stops reading old topics, and marks a detail failure as partial", async () => {
@@ -108,15 +107,15 @@ describe("the project overview", () => {
       .map((cell) => cell.dataset.cell?.split("|")[0]);
 
     await render(project, "one");
-    expect(laneOrder()).toEqual(["recent", "today", "older"]);
-    expect(host.querySelectorAll('[data-cell^="older|"]')).toHaveLength(28);
+    expect(laneOrder()).toEqual(["recent", "today"]);
+    expect(host.querySelectorAll('[data-cell^="recent|"]')).toHaveLength(7);
 
     await act(async () => root.render(null));
     clearOverviewCache();
     vi.setSystemTime(new Date(2026, 11, 24, 12));
     fetcher.mockRejectedValue(new Error("offline"));
     await render(project, "one");
-    expect(laneOrder()).toEqual(["today", "recent", "older"]);
+    expect(laneOrder()).toEqual(["today", "recent"]);
   });
 
   it("refreshes an open board across midnight, reuses unchanged details and stops when unmounted", async () => {
@@ -1001,7 +1000,7 @@ describe("the project overview", () => {
     vi.setSystemTime(today);
     const daysBefore = (days: number) => new Date(today.getFullYear(), today.getMonth(), today.getDate() - days, 12);
     const yesterday = daysBefore(1);
-    const oldestVisible = daysBefore(27);
+    const oldestVisible = daysBefore(6);
     const previousTopic = makeTopic(yesterday);
     const imported = { ...previousTopic, update_time: timestamp(today, 10), timeline: [
       ...previousTopic.timeline,
@@ -1032,7 +1031,7 @@ describe("the project overview", () => {
     await act(async () => emptyBeforeCreation!.dispatchEvent(new MouseEvent("mouseover", { bubbles: true })));
     expect(host.querySelector('[role="tooltip"]')?.textContent).toContain("无更新");
     expect(host.textContent).toContain("最近动态");
-    expect(host.textContent).not.toContain("近 4 周没有事项更新");
+    expect(host.textContent).not.toContain("近 7 天没有事项更新");
     expect(host.textContent).not.toContain(outside.topic_name);
     expect(fetcher.mock.calls.some(([input]) => String(input).includes("/outside"))).toBe(false);
     await act(async () => cells[0]!.click());

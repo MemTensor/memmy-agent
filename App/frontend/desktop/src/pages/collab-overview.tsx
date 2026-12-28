@@ -80,9 +80,9 @@ function LoadState({ failed, retry, partial = false }: { failed?: boolean; retry
   </div>;
 }
 
-function useOverview(cache: BoardCache, reader: ProjectMemoryReader, projectId: string, createdAt: string | null, visible: boolean) {
+function useOverview(cache: BoardCache, reader: ProjectMemoryReader, projectId: string, visible: boolean) {
   const [now, setNow] = useState(() => new Date());
-  const calendar = useMemo(() => activityDays(now, createdAt), [now, createdAt]);
+  const calendar = useMemo(() => activityDays(now), [now]);
   const { windowDays } = calendar;
   const [attempt, retry] = useState(0);
   const [state, setState] = useState<{ cache: BoardCache; data?: OverviewResult; failed?: boolean }>();
@@ -171,13 +171,9 @@ export function CollabOverview({ config, project, members, cache = boardCache(""
   const dates = useDates();
   const reader = useMemo(() => createProjectMemoryReader(config, project.id), [config, project.id]);
   const [view, setView] = useState<View>({ kind: "overview" });
-  const { calendar, loaded, preview, result, forgetTopic } = useOverview(cache, reader, project.id, project.createdAt, view.kind === "overview");
-  const { windowDays, days: defaultDays } = calendar;
+  const { calendar, loaded, preview, result, forgetTopic } = useOverview(cache, reader, project.id, view.kind === "overview");
+  const { windowDays, days } = calendar;
   const activity = useMemo(() => preview?.activity ?? overviewActivity(loaded?.topics ?? [], windowDays), [loaded, preview, windowDays]);
-  // Imported activity can predate the project; keep its original day without expanding an otherwise short calendar.
-  const { firstActiveDay } = activity;
-  const days = firstActiveDay && firstActiveDay < defaultDays[0]!
-    ? windowDays.filter((day) => day >= firstActiveDay) : defaultDays;
   const roster = useMemo(() => new Map(members.map((member) => [member.userId, member])), [members]);
   const [allPage, setAllPage] = useState(1);
   const [allQuery, setAllQuery] = useState("");
@@ -249,12 +245,12 @@ export function CollabOverview({ config, project, members, cache = boardCache(""
       {result.data && !result.data.partial && result.data.total > 0 && !activity.lanes.length ?
         <p className={styles.quiet}>{t("collab.overview.quiet")}</p> : null}
       {activity.lanes.length ? <div className={styles.board} ref={boardRef}
-        style={{ "--days": days.length, "--heat": `${days.length * 12 - 2}px` } as CSSProperties}
+        style={{ "--days": days.length, "--heat": `${days.length * 20 - 4}px` } as CSSProperties}
         onMouseLeave={() => setTip(null)} onBlurCapture={() => setTip(null)}>
         <div className={styles.axis} aria-hidden="true"><span />
           <div className={styles.ticks}>{days.map((day, i) => {
             const remaining = days.length - 1 - i;
-            return remaining % (days.length <= 10 ? 3 : 7) === 0
+            return remaining % 3 === 0
               ? <span key={day} style={{ gridColumn: i + 1 }} data-now={remaining ? undefined : true}>
                 {remaining ? calendarLabel(dates.tick, day) : t("collab.overview.today")}
               </span> : null;

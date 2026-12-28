@@ -9,14 +9,11 @@ const dayAt = (day: string) => Date.parse(`${day}T00:00:00Z`);
 const time = (value: string) => value.trim() ? Date.parse(value) : NaN;
 export const newestFirst = (left: MemoryEntry, right: MemoryEntry) => (time(right.time) || 0) - (time(left.time) || 0);
 
-export function activityDays(now: Date, createdAt: string | null) {
+export function activityDays(now: Date) {
   const end = dayAt(activityDay(now));
-  const created = createdAt ? time(createdAt) : NaN;
-  const createdDay = Number.isFinite(created) ? activityDay(new Date(created)) : "";
   const windowStart = end - 27 * DAY_MS;
-  const start = Math.max(windowStart, Math.min(end - 6 * DAY_MS, createdDay ? dayAt(createdDay) : -Infinity));
   const windowDays = Array.from({ length: 28 }, (_, i) => new Date(windowStart + i * DAY_MS).toISOString().slice(0, 10));
-  return { windowDays, days: windowDays.slice((start - windowStart) / DAY_MS) };
+  return { windowDays, days: windowDays.slice(-7) };
 }
 
 // Leave connections and CPU available for the active task during cold starts.
@@ -221,7 +218,8 @@ function rankActivityLanes<Lane extends {
     recentCount: recentDays.reduce((count, day) => count + (lane.days.get(day)?.count ?? 0), 0),
     totalCount: [...lane.days.values()].reduce((count, day) => count + day.count, 0),
     updatedAt: time(lane.topic.update_time ?? "") || 0
-  })).sort((a, b) => b.recentCount - a.recentCount || b.totalCount - a.totalCount || b.updatedAt - a.updatedAt)
+  })).filter(({ recentCount }) => recentCount > 0)
+    .sort((a, b) => b.recentCount - a.recentCount || b.totalCount - a.totalCount || b.updatedAt - a.updatedAt)
     .map(({ lane }) => lane);
 }
 
