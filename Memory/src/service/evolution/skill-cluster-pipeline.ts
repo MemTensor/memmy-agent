@@ -1,3 +1,4 @@
+import { rejectModelOutput, validateModelOutput } from "../../model/credit-checkpoint.js";
 import { isCreditModelError } from "../../model/http.js";
 import { initialSkillEtaContributions } from "./skill-eta-contributions.js";
 import { revisionInputHash, episodeRewardInputVersion } from "./episode-revision.js";
@@ -331,7 +332,7 @@ export class SkillClusterPipeline {
           batch,
           rebuildScope
         });
-        throw new RejectedDirectSkillDraftError(`direct skill draft rejected: ${rejectReason}`);
+        rejectModelOutput(draft, new RejectedDirectSkillDraftError(`direct skill draft rejected: ${rejectReason}`));
       }
 
       const { upserted, withSkill } = this.deps.repos.transaction(() => {
@@ -505,7 +506,8 @@ export class SkillClusterPipeline {
     if (queryText && this.deps.queryVector) {
       try {
         queryVec = (await this.deps.queryVector(queryText)) ?? null;
-      } catch {
+      } catch (error) {
+        if (isCreditModelError(error)) throw error;
         queryVec = null;
       }
     }
@@ -641,20 +643,22 @@ export class SkillClusterPipeline {
       jsonMode: true,
       temperature: 0.2
     });
-    const procedure = coerceDirectSkillProcedure(result);
-    const changedSections = Array.isArray(result.changed_sections)
-      ? result.changed_sections.filter((item): item is string => typeof item === "string")
-      : Array.isArray(result.changedSections)
-        ? result.changedSections.filter((item): item is string => typeof item === "string")
-        : [];
-    return {
-      name: coerceDirectSkillName(result.name, "direct_skill"),
-      outputLanguage,
-      displayTitle: typeof result.display_title === "string" ? result.display_title.trim() || undefined
-        : typeof result.displayTitle === "string" ? result.displayTitle.trim() || undefined : undefined,
-      procedure,
-      changedSections
-    };
+    return validateModelOutput(result, () => {
+      const procedure = coerceDirectSkillProcedure(result);
+      const changedSections = Array.isArray(result.changed_sections)
+        ? result.changed_sections.filter((item): item is string => typeof item === "string")
+        : Array.isArray(result.changedSections)
+          ? result.changedSections.filter((item): item is string => typeof item === "string")
+          : [];
+      return {
+        name: coerceDirectSkillName(result.name, "direct_skill"),
+        outputLanguage,
+        displayTitle: typeof result.display_title === "string" ? result.display_title.trim() || undefined
+          : typeof result.displayTitle === "string" ? result.displayTitle.trim() || undefined : undefined,
+        procedure,
+        changedSections
+      };
+    });
   }
 
   private upsertSkill(input: {

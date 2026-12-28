@@ -182,6 +182,32 @@ describe("durable paid embedding steps", () => {
     expect(restarted.runtime.getEmbeddingRetry("retry-a")!.status).toBe("succeeded");
   });
 
+  it.each(["main", "retry"])("replaces an invalid %s embedding response on the next attempt", async queue => {
+    const { runtime, runner, db } = setup();
+    const fetch = vi.fn(async (_url: unknown, options?: RequestInit) => embeddingResponse(String(options?.body)))
+      .mockResolvedValueOnce(Response.json({ data: [] }));
+    vi.stubGlobal("fetch", fetch);
+    if (queue === "main") {
+      job(runtime, "invalid-vector");
+      await runner.runLeasedEmbeddingJobs(runtime.leaseQueuedJobs(1));
+      expect(runtime.getJob("invalid-vector")?.status).toBe("failed");
+      db.db.prepare("UPDATE evolution_jobs SET available_at=NULL WHERE id='invalid-vector'").run();
+      runtime.requeueFailedJobs();
+      await runner.runLeasedEmbeddingJobs(runtime.leaseQueuedJobs(1));
+      expect(runtime.getJob("invalid-vector")?.status).toBe("succeeded");
+    } else {
+      runtime.enqueueEmbeddingRetry({ id: "invalid-vector", targetKind: "trace", targetId: "memory",
+        vectorField: "vec_summary", sourceText: "retry text" });
+      const apply = vi.spyOn(runner, "applyEmbeddingRetryVector");
+      await runner.runEmbeddingRetryOnce(1);
+      expect(apply).not.toHaveBeenCalled();
+      db.db.prepare("UPDATE embedding_retry_queue SET next_attempt_at=0 WHERE id='invalid-vector'").run();
+      await runner.runEmbeddingRetryOnce(1);
+      expect(apply).toHaveBeenCalledOnce();
+    }
+    expect(fetch).toHaveBeenCalledTimes(2);
+  });
+
   it("rejects stale retry checkpoint writers and discards checkpoints when the source changes", () => {
     const { runtime } = setup();
     const now = Date.now();
@@ -195,6 +221,7 @@ describe("durable paid embedding steps", () => {
     expect(() => runtime.saveEmbeddingRetryModelStep("retry-a", { ...claim, leaseToken: "prior" }, key, { data: [] }, now)).toThrow(/lease/);
     expect(() => runtime.saveEmbeddingRetryModelStep("retry-a", claim, key, { data: [] }, claim.leaseUntil)).toThrow(/lease/);
     runtime.saveEmbeddingRetryModelStep("retry-a", claim, key, { data: [] }, now);
+    expect(() => runtime.removeEmbeddingRetryModelStep("retry-a", { ...claim, leaseToken: "prior" }, key, now)).toThrow(/lease/);
     expect(runtime.getEmbeddingRetryModelSteps("retry-a")?.[key]).toEqual({ data: [] });
     runtime.enqueueEmbeddingRetry({ ...input, sourceText: "different" });
     expect(runtime.getEmbeddingRetryModelSteps("retry-a")).toBeUndefined();

@@ -211,6 +211,18 @@ export function enqueueJob(
 ): EvolutionJobRecord {
   const at = input.createdAt ?? deps.nowIso();
   const payload = { ...input.payload };
+  // Manual and startup retries can create a successor after a dead letter. Carry forward
+  // paid steps only for the same owner and generation; the request key still has to match.
+  if (input.targetMemoryId && (payload.source === "memory.processing.manual_retry" ||
+      payload.source === "memory.processing.lifecycle_retry")) {
+    const previous = deps.repos.runtime.latestJobForTarget(input.targetMemoryId, input.jobType);
+    if (previous?.status === "dead_letter" && !previous.blockedReason &&
+        previous.userId === input.userId && previous.sessionId === input.sessionId &&
+        isRecord(previous.payload.modelSteps)) {
+      const target = deps.repos.memories.getWithoutVectors(input.targetMemoryId);
+      if (target && processingJobMatchesMemory(previous, target)) payload.modelSteps = previous.payload.modelSteps;
+    }
+  }
   const revisionScoped = ["reflection", "reward", "negative_experience", "span_big_turn", "skill_cluster_assign"].includes(input.jobType);
   const currentEpisode = revisionScoped && input.episodeId ? deps.repos.runtime.getEpisode(input.episodeId) : undefined;
   if (currentEpisode) payload.episodeGeneration = episodeGeneration(currentEpisode);

@@ -1,3 +1,4 @@
+import { trackModelOutput } from "../../model/credit-checkpoint.js";
 import {
   canonicalJson,
   type JsonValue
@@ -23,7 +24,11 @@ export interface StrictJsonCompletionInput<T> {
 }
 
 /** Runs one strict JSON completion and at most one model-based schema repair. */
-export async function completeStrictJson<T>(input: StrictJsonCompletionInput<T>): Promise<T> {
+export function completeStrictJson<T>(input: StrictJsonCompletionInput<T>): Promise<T> {
+  return trackModelOutput(() => completeWithRepair(input));
+}
+
+async function completeWithRepair<T>(input: StrictJsonCompletionInput<T>): Promise<T> {
   const messages: LlmMessage[] = [
     { role: "system", content: input.systemPrompt },
     { role: "user", content: canonicalJson(input.dynamicInput) }

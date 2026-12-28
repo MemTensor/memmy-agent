@@ -1,3 +1,4 @@
+import { rejectModelOutput } from "../../model/credit-checkpoint.js";
 import { languageSteeringLine, steeredPromptLanguage, type PromptLanguage } from "../../algorithm/plugin-algorithms.js";
 import { matchesGeneratedLanguage } from "../../algorithm/generated-language.js";
 import type { RawTurnRecord, Repositories, SessionRecord } from "../../storage/repositories.js";
@@ -73,7 +74,7 @@ ${languageSteeringLine(input.language)}` },
   ], { operation: "episode.select.v1", temperature: 0, maxTokens: 1024 });
   if ((value.episodeId !== null && (typeof value.episodeId !== "string" || !input.candidates.some(c => c.episodeId === value.episodeId))) ||
       typeof value.title !== "string" || !value.title.trim() || typeof value.summary !== "string" || !value.summary.trim()) {
-    throw new TypeError("invalid episode selection: expected a candidate ID or null and non-empty title/summary");
+    rejectModelOutput(value, new TypeError("invalid episode selection: expected a candidate ID or null and non-empty title/summary"));
   }
   const episodeId = value.episodeId as string | null;
   const title = value.title.trim().slice(0, 30);

@@ -1,3 +1,4 @@
+import { rejectModelOutput, validateModelOutput } from "../../model/credit-checkpoint.js";
 import { ModelExecutionInterruptedError } from "../../model/execution-continuity.js";
 import { isCreditModelError } from "../../model/http.js";
 import { revisionInputHash } from "./episode-revision.js";
@@ -303,10 +304,10 @@ export class SkillPipeline<D extends SkillPolicyDeps = SkillPipelineDeps> {
           source: "worker.l2_revision", createdAt: nowIso() });
         return;
       }
-      throw result.error ?? new Error(`skill revision: ${result.reason}`);
+      rejectModelOutput(result, result.error ?? new Error(`skill revision: ${result.reason}`));
     }
     const verdict = verifySkillDraft({ draft: result.draft, evidenceTraces: validationEvidence });
-    if (!verdict.ok) throw new Error(`skill revision: verification failed (${verdict.reason})`);
+    if (!verdict.ok) rejectModelOutput(result, new Error(`skill revision: verification failed (${verdict.reason})`));
     const at = nowIso();
     this.deps.repos.transaction(() => {
       for (const [id, version] of evidenceVersions) {
@@ -606,7 +607,7 @@ export class SkillPipeline<D extends SkillPolicyDeps = SkillPipelineDeps> {
           source: "worker.skill_crystallization.v7",
           createdAt: at
         });
-        throw new Error(`skill verification failed: ${verdict.reason}`);
+        rejectModelOutput(enhancement, new Error(`skill verification failed: ${verdict.reason}`));
       }
       const evidenceAnchorIds = evidenceTraces.map((trace) => trace.id).slice(0, 10);
       let verifiedDraft: SkillDraft = {
@@ -1526,45 +1527,47 @@ export class SkillPipeline<D extends SkillPolicyDeps = SkillPipelineDeps> {
         thinkingMode: "enabled",
         temperature: 0.2
       });
-      if (result.skip === true) return { ok: false, reason: "insufficient_workflow_evidence", llmCalled: true, failureKind: "llm_invalid" };
-      if (detectSkillModelRefusal(result)) {
-        return { ok: false, reason: "llm-refusal", llmCalled: true, failureKind: "llm_refusal" };
-      }
-      const invalidReason = skillCrystallizerInvalidReason(result);
-      if (invalidReason) {
-        return { ok: false, reason: invalidReason, llmCalled: true, failureKind: "llm_invalid" };
-      }
-      const llmProcedureJson = coerceSkillProcedureJson(result);
-      const procedureJson = rebuild
-        ? mergeSkillRebuildProcedureJson(
-            skillProcedureJsonFromMemory(existingSkill?.memory),
-            llmProcedureJson,
-            rebuild.level,
-            stringArray(result.changed_sections ?? result.changedSections),
-            replacesPolicySteps ? policy.id : undefined
-          )
-        : llmProcedureJson;
-      const skillName = rebuild
-        ? existingSkill?.name ?? fallback.name
-        : coerceSkillName(result.name, `skill_${policy.id.slice(-6)}`);
-      const displayTitle = skillText(result.display_title ?? result.displayTitle ?? policy.title ?? skillName) || skillName;
-      const invocationGuide = renderSkillInvocationGuide({
-        name: skillName,
-        displayTitle,
-        procedureJson,
-        policy
-      });
-      return {
-        ok: true,
-        llmCalled: true,
-        draft: {
-          ...fallback,
-          name: skillName,
-          invocationGuide,
-          procedureJson,
-          tags: dedupeCaseInsensitiveStrings([...fallback.tags, ...stringArray(result.tags)])
+      return validateModelOutput<SkillEnhancementResult>(result, () => {
+        if (result.skip === true) return { ok: false, reason: "insufficient_workflow_evidence", llmCalled: true, failureKind: "llm_invalid" };
+        if (detectSkillModelRefusal(result)) {
+          return { ok: false, reason: "llm-refusal", llmCalled: true, failureKind: "llm_refusal" };
         }
-      };
+        const invalidReason = skillCrystallizerInvalidReason(result);
+        if (invalidReason) {
+          return { ok: false, reason: invalidReason, llmCalled: true, failureKind: "llm_invalid" };
+        }
+        const llmProcedureJson = coerceSkillProcedureJson(result);
+        const procedureJson = rebuild
+          ? mergeSkillRebuildProcedureJson(
+              skillProcedureJsonFromMemory(existingSkill?.memory),
+              llmProcedureJson,
+              rebuild.level,
+              stringArray(result.changed_sections ?? result.changedSections),
+              replacesPolicySteps ? policy.id : undefined
+            )
+          : llmProcedureJson;
+        const skillName = rebuild
+          ? existingSkill?.name ?? fallback.name
+          : coerceSkillName(result.name, `skill_${policy.id.slice(-6)}`);
+        const displayTitle = skillText(result.display_title ?? result.displayTitle ?? policy.title ?? skillName) || skillName;
+        const invocationGuide = renderSkillInvocationGuide({
+          name: skillName,
+          displayTitle,
+          procedureJson,
+          policy
+        });
+        return {
+          ok: true,
+          llmCalled: true,
+          draft: {
+            ...fallback,
+            name: skillName,
+            invocationGuide,
+            procedureJson,
+            tags: dedupeCaseInsensitiveStrings([...fallback.tags, ...stringArray(result.tags)])
+          }
+        };
+      });
     } catch (error) {
       if (error instanceof ModelExecutionInterruptedError || isCreditModelError(error)) throw error;
       return {

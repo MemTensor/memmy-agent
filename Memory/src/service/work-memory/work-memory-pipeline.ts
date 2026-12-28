@@ -1,3 +1,5 @@
+import { isCreditModelError } from "../../model/http.js";
+import { validateModelOutput } from "../../model/credit-checkpoint.js";
 import { DEVICE_MEMORY_OWNER } from "../namespace/memory-owner.js";
 import { sharedProjectIds } from "../namespace/shared-project.js";
 import {
@@ -307,7 +309,7 @@ export class WorkMemoryPipeline {
       maxTokens: 2_048,
       jsonMode: true
     });
-    const candidates = validateExtractionOutput(extraction, qa);
+    const candidates = validateModelOutput(extraction, () => validateExtractionOutput(extraction, qa));
     if (candidates.length === 0) return;
 
     const filter: MemoryFilter = {
@@ -438,7 +440,8 @@ export class WorkMemoryPipeline {
     if (this.deps.embedder.isRemote() || this.deps.embedder.config.model) {
       try {
         vectors = await this.deps.embedder.embed(texts, "query");
-      } catch {
+      } catch (error) {
+        if (isCreditModelError(error)) throw error;
         vectors = [];
       }
     }
@@ -524,7 +527,7 @@ export class WorkMemoryPipeline {
       maxTokens: 4_096,
       jsonMode: true
     });
-    return validateDecisionOutput(result, candidates, input.candidates, existing);
+    return validateModelOutput(result, () => validateDecisionOutput(result, candidates, input.candidates, existing));
   }
 
   private persistDecisions(

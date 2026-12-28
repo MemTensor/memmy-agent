@@ -1,3 +1,4 @@
+import { rejectModelOutput, validateModelOutput } from "../../model/credit-checkpoint.js";
 import { isCreditModelError } from "../../model/http.js";
 import { isImportedSkill } from "../../storage/imported-skill.js";
 import type { EpisodeSelectionContext } from "../session/episode-selection.js";
@@ -481,7 +482,7 @@ export class EmbeddingJobProcessor {
       : undefined;
     const judgment = judged?.judgment;
     const proposedDecision = judgment
-      ? captureDecisionFromTurnJudgment(judgment)
+      ? validateModelOutput(judgment, () => captureDecisionFromTurnJudgment(judgment))
       : decideCapture
       ? await this.deps.decideTurnMemoryForCapture({
           trace,
@@ -500,15 +501,13 @@ export class EmbeddingJobProcessor {
     if (!current || !processingJobMatchesMemory(job, current)) return;
     const currentTrace = traceMetaFromMemory(current);
     if (!currentTrace) throw new Error(`trace payload is missing: ${current.id}`);
-    const decision = proposedDecision
-      ? judgment
-        ? constrainTurnJudgeDecision(proposedDecision)
-        : constrainTurnMemoryDecision(proposedDecision, current, currentTrace, observations)
-      : undefined;
+    const decision = proposedDecision && validateModelOutput(proposedDecision, () => judgment
+      ? constrainTurnJudgeDecision(proposedDecision)
+      : constrainTurnMemoryDecision(proposedDecision, current, currentTrace, observations));
     const title = (decision?.l1Title ?? proposedSummary.title).trim();
     const summary = decision?.l1Summary ?? proposedSummary.summary;
     if (decision?.createL1 && (!title || !summary.trim())) {
-      throw new Error("trace summary requires non-empty title and summary");
+      rejectModelOutput(decision, new Error("trace summary requires non-empty title and summary"));
     }
 
     let finalizedEpisodeId: string | undefined;
@@ -843,7 +842,7 @@ export class EmbeddingJobProcessor {
     });
     const upsert = this.deps.repos.userMemories.upsertExact(candidate);
     if (correctionTarget && upsert.memory.id === correctionTarget.id) {
-      throw new Error("user memory correction must change the target content");
+      rejectModelOutput(decision, new Error("user memory correction must change the target content"));
     }
     this.deps.repos.runtime.appendChange({
       memoryId: upsert.memory.id,

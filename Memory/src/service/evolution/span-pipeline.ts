@@ -1,3 +1,4 @@
+import { rejectModelOutput, validateModelOutput } from "../../model/credit-checkpoint.js";
 import { episodeGeneration, episodeRewardInputVersion, rewardInputIsCurrent } from "./episode-revision.js";
 import {
   BATCH_REFLECTION_PROMPT,
@@ -750,7 +751,7 @@ private reflectionDownstreamPreview(job: EvolutionJobRecord, memory: MemoryRow):
       const title = clip(sanitizeSummaryText(stringOr(result.title, "")), CAPTURE_TITLE_MAX_CHARS);
       const summary = sanitizeSummaryText(stringOr(result.summary, ""));
       if (!title || !summary) {
-        throw new Error("trace summary requires non-empty title and summary");
+        rejectModelOutput(result, new Error("trace summary requires non-empty title and summary"));
       }
       return {
         title,
@@ -846,73 +847,75 @@ private reflectionDownstreamPreview(job: EvolutionJobRecord, memory: MemoryRow):
         visibleToolResults = visibleToolResultsAfterBudget(payload.toolResults, userContent, messages.at(-1)?.content ?? "");
       }
     });
-    if (!("l1" in result) || (result.l1 !== null && !isRecord(result.l1))) {
-      throw new Error("turn memory decision requires l1 to be null or an object");
-    }
-    if (!("user" in result) || (result.user !== null && !isRecord(result.user))) {
-      throw new Error("turn memory decision requires user to be null or an object");
-    }
-    const l1 = isRecord(result.l1) ? result.l1 : undefined;
-    const user = isRecord(result.user) ? result.user : undefined;
-    if (mustKeep && !l1) {
-      throw new Error("turn memory decision requires l1 title and summary when capture is forced");
-    }
-    const l1Title = clip(sanitizeSummaryText(stringOr(l1?.title, "")), CAPTURE_TITLE_MAX_CHARS);
-    const rawL1Summary = sanitizeSummaryText(stringOr(l1?.summary, ""));
-    if (l1 && (!l1Title || !rawL1Summary)) {
-      throw new Error("turn memory decision requires l1.title and l1.summary when l1 is not null");
-    }
-    const l1Summary = l1
-      ? clip(sanitizeCaptureSummary(rawL1Summary, input), CAPTURE_SUMMARY_MAX_CHARS)
-      : "";
-    const compactUserAction = user?.action;
-    if (user && compactUserAction !== "create" && compactUserAction !== "confirm" && compactUserAction !== "correct") {
-      throw new Error("turn memory decision requires user.action to be create, confirm, or correct");
-    }
-    const userMemoryAction = compactUserAction === "confirm"
-      ? "confirm_existing"
-      : compactUserAction === "correct"
-        ? "correct_existing"
-        : user
-          ? "create"
-          : "none";
-    const matchedUserMemoryId = typeof user?.target === "string"
-      ? user.target.trim()
-      : "";
-    if (
-      (userMemoryAction === "confirm_existing" || userMemoryAction === "correct_existing") &&
-      !userMemoryCandidates.some((candidate) => candidate.id === matchedUserMemoryId)
-    ) {
-      throw new Error(`turn memory decision requires a valid user.target for ${String(compactUserAction)}`);
-    }
-    const correctedUserMemoryContent = typeof user?.replacement === "string"
-      ? user.replacement.trim()
-      : "";
-    if (userMemoryAction === "correct_existing" && !correctedUserMemoryContent) {
-      throw new Error("turn memory decision requires user.replacement for correct");
-    }
-    if (userMemoryAction !== "correct_existing" && correctedUserMemoryContent) {
-      throw new Error("turn memory decision allows user.replacement only for correct");
-    }
-    if (userMemoryAction === "create" && matchedUserMemoryId) {
-      throw new Error("turn memory decision requires an empty user.target for create");
-    }
-    const userMemoryEvidence = parseUserMemoryEvidence(user?.evidence, input.userText);
-    const l1Evidence = parseL1Evidence(l1?.evidence, input, visibleToolResults);
-    return {
-      createL1: Boolean(l1),
-      l1Title,
-      l1Summary,
-      policyEligible: l1EvidenceSupportsPolicy(l1Evidence),
-      createUserMemory: Boolean(user),
-      userMemoryTypes: [...new Set(userMemoryEvidence.map((item) => item.type))],
-      userMemoryEvidence,
-      userMemoryAction,
-      ...(matchedUserMemoryId ? { matchedUserMemoryId } : {}),
-      ...(correctedUserMemoryContent ? { correctedUserMemoryContent } : {}),
-      l1Evidence,
-      reason: ""
-    };
+    return validateModelOutput(result, () => {
+      if (!("l1" in result) || (result.l1 !== null && !isRecord(result.l1))) {
+        throw new Error("turn memory decision requires l1 to be null or an object");
+      }
+      if (!("user" in result) || (result.user !== null && !isRecord(result.user))) {
+        throw new Error("turn memory decision requires user to be null or an object");
+      }
+      const l1 = isRecord(result.l1) ? result.l1 : undefined;
+      const user = isRecord(result.user) ? result.user : undefined;
+      if (mustKeep && !l1) {
+        throw new Error("turn memory decision requires l1 title and summary when capture is forced");
+      }
+      const l1Title = clip(sanitizeSummaryText(stringOr(l1?.title, "")), CAPTURE_TITLE_MAX_CHARS);
+      const rawL1Summary = sanitizeSummaryText(stringOr(l1?.summary, ""));
+      if (l1 && (!l1Title || !rawL1Summary)) {
+        throw new Error("turn memory decision requires l1.title and l1.summary when l1 is not null");
+      }
+      const l1Summary = l1
+        ? clip(sanitizeCaptureSummary(rawL1Summary, input), CAPTURE_SUMMARY_MAX_CHARS)
+        : "";
+      const compactUserAction = user?.action;
+      if (user && compactUserAction !== "create" && compactUserAction !== "confirm" && compactUserAction !== "correct") {
+        throw new Error("turn memory decision requires user.action to be create, confirm, or correct");
+      }
+      const userMemoryAction = compactUserAction === "confirm"
+        ? "confirm_existing"
+        : compactUserAction === "correct"
+          ? "correct_existing"
+          : user
+            ? "create"
+            : "none";
+      const matchedUserMemoryId = typeof user?.target === "string"
+        ? user.target.trim()
+        : "";
+      if (
+        (userMemoryAction === "confirm_existing" || userMemoryAction === "correct_existing") &&
+        !userMemoryCandidates.some((candidate) => candidate.id === matchedUserMemoryId)
+      ) {
+        throw new Error(`turn memory decision requires a valid user.target for ${String(compactUserAction)}`);
+      }
+      const correctedUserMemoryContent = typeof user?.replacement === "string"
+        ? user.replacement.trim()
+        : "";
+      if (userMemoryAction === "correct_existing" && !correctedUserMemoryContent) {
+        throw new Error("turn memory decision requires user.replacement for correct");
+      }
+      if (userMemoryAction !== "correct_existing" && correctedUserMemoryContent) {
+        throw new Error("turn memory decision allows user.replacement only for correct");
+      }
+      if (userMemoryAction === "create" && matchedUserMemoryId) {
+        throw new Error("turn memory decision requires an empty user.target for create");
+      }
+      const userMemoryEvidence = parseUserMemoryEvidence(user?.evidence, input.userText);
+      const l1Evidence = parseL1Evidence(l1?.evidence, input, visibleToolResults);
+      return {
+        createL1: Boolean(l1),
+        l1Title,
+        l1Summary,
+        policyEligible: l1EvidenceSupportsPolicy(l1Evidence),
+        createUserMemory: Boolean(user),
+        userMemoryTypes: [...new Set(userMemoryEvidence.map((item) => item.type))],
+        userMemoryEvidence,
+        userMemoryAction,
+        ...(matchedUserMemoryId ? { matchedUserMemoryId } : {}),
+        ...(correctedUserMemoryContent ? { correctedUserMemoryContent } : {}),
+        l1Evidence,
+        reason: ""
+      };
+    });
   }
 
   // The single per-turn call on a stored input snapshot.
@@ -938,7 +941,7 @@ private reflectionDownstreamPreview(job: EvolutionJobRecord, memory: MemoryRow):
       snapshot.visible = turnJudgeVisibleAfterBudget(snapshot.visible, original, sent);
       snapshot.messages[snapshot.messages.length - 1] = { role: "user", content: sent };
     }
-    const judgment = parseTurnJudgment(result, {
+    const judgment = validateModelOutput(result, () => parseTurnJudgment(result, {
       taskEmpty: snapshot.taskEmpty,
       mustKeep: snapshot.mustKeep,
       candidateIds: snapshot.candidateIds,
@@ -948,7 +951,7 @@ private reflectionDownstreamPreview(job: EvolutionJobRecord, memory: MemoryRow):
         agentText: input.rawTurn.assistantText ?? "",
         toolCalls: rawTurnToolCalls(input.rawTurn)
       }
-    });
+    }));
     if (judgment.diagnostics.violations.length > 0) {
       pipelineLogger.warn("turn_judge.violations", {
         sourceMemoryId: input.trace.id,
