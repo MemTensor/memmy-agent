@@ -1,5 +1,6 @@
 import { CircleHelp } from "lucide-react";
 import { useTranslation } from "../../i18n/use-translation.js";
+import { SideDiveMark } from "../side-dive-mark.js";
 import {
   agentSourceDisplayName,
   agentSourceLogoUrl,
@@ -23,7 +24,9 @@ export function MemoryAgentSourceTag(props: { sourceAgent: string; label: string
       aria-label={accessibleLabel}
     >
       <span className="memory-agent-source-tag__avatar" aria-hidden="true">
-        {logoUrl ? (
+        {displayName === "SideDive" ? (
+          <SideDiveMark className="memory-agent-source-tag__logo" />
+        ) : logoUrl ? (
           <img
             className={`memory-agent-source-tag__logo${isMemmyAgentSource(props.sourceAgent) ? " memory-agent-source-tag__logo--memmy" : ""}`}
             src={logoUrl}

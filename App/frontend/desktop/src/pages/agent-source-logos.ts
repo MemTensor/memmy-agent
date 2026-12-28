@@ -31,6 +31,8 @@ const AGENT_SOURCE_DISPLAY_NAMES: Record<string, string> = {
   memmy: "Memmy",
   memmy_agent: "Memmy",
   computer_history: "Memmy",
+  sidedive: "SideDive",
+  sky_dive: "SideDive",
   cursor: "Cursor",
   claude_code: "Claude Code",
   codex: "Codex",

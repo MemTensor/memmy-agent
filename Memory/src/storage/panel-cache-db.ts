@@ -3,6 +3,7 @@ import { chmodSync, existsSync, renameSync, statSync } from "node:fs";
 import { installPanelCache, resetPanelCache } from "./panel-cache.js";
 import { packagedNativeBindingPath } from "./db.js";
 import { memoryDisplayedSourceSql } from "./panel-source-sql.js";
+import { LEGACY_SIDE_DIVE_SOURCE, SIDE_DIVE_SOURCE } from "../utils/agent-source-id.js";
 
 export function openPanelCache(source: Database.Database, path: string): Database.Database {
   if(!source.readonly)throw new Error("Persistent panel cache requires a readonly source connection");
@@ -46,8 +47,20 @@ export function openPanelCache(source: Database.Database, path: string): Databas
     // All cross-database joins are reads; only the separate cache handle writes.
     source.prepare("ATTACH DATABASE ? AS panel").run(cachePath);
     if (!state?.migrated) migrateWorkMemorySources(source, cache, state?.identity === identity);
+    refreshSideDiveSource(cache);
     return cache;
   } catch (error) { cache.close(); throw error; }
+}
+
+// A previous desktop version can populate the same cache again after a downgrade.
+// Probe the source index first and leave the original traces and their IDs intact.
+function refreshSideDiveSource(cache: Database.Database): void {
+  const previous = [LEGACY_SIDE_DIVE_SOURCE, SIDE_DIVE_SOURCE.toLowerCase()];
+  if (!cache.prepare("SELECT 1 FROM panel_memory_facts WHERE source IN (?, ?) LIMIT 1").get(...previous)) return;
+  cache.transaction(() => {
+    cache.prepare("UPDATE panel_memory_facts SET source=? WHERE source IN (?, ?)").run(SIDE_DIVE_SOURCE, ...previous);
+    cache.exec("DELETE FROM panel_statistics WHERE section IN ('overview','full')");
+  })();
 }
 
 // New caches use the corrected projection from the start. Only pre-existing v4

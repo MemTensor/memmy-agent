@@ -23,6 +23,9 @@ const AGENT_SOURCE_FAMILY_ALIASES: Record<string, string> = {
   open_code: "opencode"
 };
 
+export const SIDE_DIVE_SOURCE = "SideDive";
+export const LEGACY_SIDE_DIVE_SOURCE = "sky-dive";
+
 export function normalizeAgentIdKey(value: string): string {
   return value.trim().toLowerCase().replace(/[\s-]+/gu, "_");
 }

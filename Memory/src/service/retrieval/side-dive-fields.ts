@@ -2,6 +2,7 @@ import { traceMetaFromMemory } from "../../algorithm/plugin-algorithms.js";
 import { kindFromMemory } from "../../storage/repositories.js";
 import { digest } from "../../storage/side-dive-vector-cache.js";
 import type { MemoryRow } from "../../types.js";
+import { LEGACY_SIDE_DIVE_SOURCE, SIDE_DIVE_SOURCE } from "../../utils/agent-source-id.js";
 import { embeddingTextForMemory, traceSummaryEmbeddingText } from "../embedding/embedding-pipeline.js";
 import { isComputerHistoryObservation, isObservationMemoryProcessed } from "../observation-memory-state.js";
 import { canonicalWorkMemoryText } from "../work-memory/work-memory-pipeline.js";
@@ -58,7 +59,8 @@ export function sideDiveDocument(row: MemoryRow, owner: string, ready: (row: Mem
     fields = makeField(kind, embeddingTextForMemory(row));
   } else return "type";
   if (!fields.length) return "empty";
-  const source = kind === "observed_activity" ? "computer_history" : internal.source_agent_id ?? row.agentId ?? row.appId;
+  const storedSource = kind === "observed_activity" ? "computer_history" : internal.source_agent_id ?? row.agentId ?? row.appId;
+  const source = storedSource === LEGACY_SIDE_DIVE_SOURCE ? SIDE_DIVE_SOURCE : storedSource;
   return { id: row.id, fields, eligible, createdAt: row.createdAt, updatedAt: row.updatedAt,
     source: typeof source === "string" && /^[\w.-]{1,48}$/.test(source) ? source : row.memoryLayer };
 }

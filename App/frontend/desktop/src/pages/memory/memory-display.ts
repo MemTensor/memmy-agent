@@ -224,6 +224,7 @@ function isInternalMetricLine(value: string): boolean {
 
 function normalizedAgentSource(value: string | undefined): string | undefined {
   const normalized = value?.trim().toLowerCase();
+  if (normalized === "sidedive" || normalized === "sky-dive") return "SideDive";
   if (normalized === "claude") return "claude-code";
   if (normalized === "open-code") return "opencode";
   if (normalized === "deepseek_harness") return "deepseek-harness";

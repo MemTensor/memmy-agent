@@ -24,6 +24,15 @@ afterEach(async () => {
 });
 
 describe("SideDive realtime references", () => {
+  it.each(["SideDive", "sky-dive"])("returns SideDive as the source of %s task evidence", async source => {
+    const { service } = fixture.createTestService({ llm: createBatchReflectionLlm([]) });
+    vi.spyOn(model, "embedSideDiveQuery").mockResolvedValue(undefined);
+    const row = service.addMemory({ source, adapterId: source, layer: "L1", content: "## user\n同步白桦项目的交接记录" });
+    await settleCaptureWork(service);
+    const { metrics } = await service.sideDiveRecall("白桦项目 交接记录");
+    expect(metrics).toMatchObject({ hit1Id: row.id, hit1Source: "SideDive" });
+  });
+
   it("returns the complete request after an attachment header and only emits locations as metadata", async () => {
     const { service } = fixture.createTestService({ llm: createBatchReflectionLlm([]) });
     vi.spyOn(model, "embedSideDiveQuery").mockResolvedValue(undefined);

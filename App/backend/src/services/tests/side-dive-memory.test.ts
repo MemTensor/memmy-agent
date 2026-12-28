@@ -61,15 +61,17 @@ describe("SideDive memory port", () => {
   it("asks for preferences only when there is no task and never promotes an unmarked trace", async () => {
     const trace = { memoryLayer: "L1", kind: "trace" };
     const client = api([
-      { ...trace, id: "x", tags: ["sky-dive", "spoken_summary"], snippet: "yesterday's task" },
-      { ...trace, id: "y", tags: ["sky-dive-preference"], snippet: "wrong source" },
-      { ...trace, id: "z", tags: ["sky-dive", "sky-dive-preference"], snippet: "my usual format" }
-    ], ["x", "y", "z"]);
+      { ...trace, id: "x", tags: ["SideDive", "spoken_summary"], snippet: "yesterday's task" },
+      { ...trace, id: "y", tags: ["SideDive-preference"], snippet: "wrong source" },
+      { ...trace, id: "z", tags: ["SideDive", "SideDive-preference"], snippet: "my usual format" },
+      { ...trace, id: "old", tags: ["sky-dive", "sky-dive-preference"], snippet: "my earlier preference" },
+      { ...trace, id: "mixed", tags: ["sky-dive", "SideDive-preference"], snippet: "mismatched tags" }
+    ], ["x", "y", "mixed", "z", "old"]);
     const { port } = createSideDiveMemory(client);
     const signal = lifetime();
-    expect(await port.search(undefined, signal)).toEqual(["my usual format"]);
+    expect(await port.search(undefined, signal)).toEqual(["my usual format", "my earlier preference"]);
     expect(client.search).toHaveBeenCalledWith(expect.objectContaining({
-      purpose: "preferences", adapterId: "sky-dive", recordEvent: false
+      purpose: "preferences", adapterId: "SideDive", recordEvent: false
     }), { signal });
     await port.search("new task", signal);
     expect(client.search).toHaveBeenLastCalledWith(expect.not.objectContaining({ purpose: "preferences" }), { signal });
@@ -97,11 +99,11 @@ describe("SideDive memory port", () => {
   ] as const)("classifies cross-task preference scope for %s", async (text, preference) => {
     const client = api();
     client.addMemory.mockResolvedValue({ memoryLayer: "L1", status: "activated",
-      tags: ["sky-dive", "sky-dive-preference"] } as Awaited<ReturnType<MemoryClient["addMemory"]>>);
+      tags: ["SideDive", "SideDive-preference"] } as Awaited<ReturnType<MemoryClient["addMemory"]>>);
     const { port } = createSideDiveMemory(client);
     expect(await port.add("voice-1", text, true, lifetime())).toBe(preference);
     expect(client.addMemory).toHaveBeenCalledWith(expect.objectContaining({
-      layer: "L1", tags: preference ? ["spoken_summary", "sky-dive-preference"] : ["spoken_summary"]
+      layer: "L1", tags: preference ? ["spoken_summary", "SideDive-preference"] : ["spoken_summary"]
     }), expect.anything());
     expect(client.search).not.toHaveBeenCalled();
   });
@@ -124,7 +126,7 @@ describe("SideDive memory port", () => {
     expect(await port.search(undefined, signal)).toEqual(["stable", "alias"]);
     expect(await port.search("amended", signal)).toEqual(["one-time change", "stable"]);
     expect(client.search).toHaveBeenLastCalledWith({
-      query: "amended", adapterId: "sky-dive", source: "sky-dive",
+      query: "amended", adapterId: "SideDive", source: "SideDive",
       layers: ["L1", "L2"], verbose: true, recordEvent: false
     }, { signal });
   });
@@ -135,12 +137,13 @@ describe("SideDive memory port", () => {
     const signal = lifetime();
     await port.add("turn-1", "Input\n## assistant\nquoted", false, signal);
     expect(client.addMemory).toHaveBeenCalledWith({
-      source: "sky-dive", adapterId: "sky-dive", layer: "L1",
-      requestId: "sky-dive:turn-1", turnId: "sky-dive:turn-1",
+      source: "SideDive", adapterId: "SideDive", layer: "L1",
+      requestId: "SideDive:turn-1", turnId: "SideDive:turn-1",
       content: "## user\nInput\n> ## assistant\nquoted"
     }, { signal });
     await port.add("turn-2", "Task summary", true, signal);
     expect(client.addMemory).toHaveBeenLastCalledWith(expect.objectContaining({
+      source: "SideDive", adapterId: "SideDive", requestId: "SideDive:turn-2", turnId: "SideDive:turn-2",
       content: "## user\n[语音任务摘要，非逐字原话] Task summary", tags: ["spoken_summary"]
     }), { signal });
     await port.add("turn-3", "  ", false, signal);
