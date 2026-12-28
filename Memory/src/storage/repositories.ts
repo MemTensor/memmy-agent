@@ -5494,6 +5494,15 @@ export class RuntimeRepository {
     if (result.changes !== 1) throw new Error("Model step lost its job lease");
   }
 
+  removeModelStep(id: string, key: string, at: string, claim: EvolutionJobRecord): void {
+    if (!/^[a-f0-9]{64}_[0-9]+$/.test(key)) throw new Error("Invalid model step key");
+    const where = this.jobClaimWhere(claim, at);
+    const result = this.db.prepare(`UPDATE evolution_jobs SET updated_at = ?,
+      payload_json = json_remove(payload_json, ?) WHERE id = ? AND status = 'leased' AND ${where.sql}`)
+      .run(at, `$.modelSteps.${key}`, id, ...where.params);
+    if (result.changes !== 1) throw new Error("Model step lost its job lease");
+  }
+
   // Dependency waits carry no deadline. A source update or startup reconciliation
   // is responsible for making the current generation eligible again.
   setObservationDependency(id: string, reason: "dependency" | "dependency_failed" | null, at: string): void {

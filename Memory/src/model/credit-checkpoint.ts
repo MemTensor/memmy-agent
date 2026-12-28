@@ -4,14 +4,55 @@ import { createHash } from "node:crypto";
 interface Steps {
   read: (key: string) => unknown;
   save: (key: string, value: unknown) => void;
+  remove?: (key: string) => void;
+  output?: { key: string; replay?: unknown };
   occurrences: Map<string, number>;
 }
 const current = new AsyncLocalStorage<Steps>();
 
 /** Scope completed model steps to one durable job; credentials and prompts are not keys. */
-export function withCreditCheckpoints<T>(read: Steps["read"], save: Steps["save"], run: () => Promise<T>): Promise<T> {
-  return current.run({ read, save, occurrences: new Map() }, run);
+export function withCreditCheckpoints<T>(
+  read: Steps["read"], save: Steps["save"], run: () => Promise<T>, remove?: Steps["remove"]
+): Promise<T> {
+  return current.run({ read, save, remove, occurrences: new Map() }, run);
 }
+
+/** Scope to one JSON completion and its validation, never to subsequent storage or other model calls. */
+export async function validatedModelStep<T, R>(complete: () => Promise<T>, validate: (value: T) => R): Promise<R> {
+  const parent = current.getStore();
+  if (!parent?.remove) return validate(await complete());
+  const step: Steps = {
+    ...parent,
+    read(key) {
+      const replay = parent.read(key);
+      step.output = replay === undefined ? undefined : { key, replay };
+      return replay;
+    },
+    save(key, value) {
+      parent.save(key, value);
+      step.output = { key };
+    }
+  };
+  try {
+    return validate(await current.run(step, complete));
+  } catch (error) {
+    if (step.output) parent.remove(step.output.key);
+    throw error;
+  }
+}
+
+export function recordModelUsage(response: unknown, record: () => void): void {
+  const step = current.getStore();
+  if (step?.output && step.output.replay === response) return;
+  try {
+    record();
+  } catch (error) {
+    // A local accounting failure does not invalidate a paid response.
+    if (step?.output) step.output = undefined;
+    throw error;
+  }
+}
+
 export function creditCheckpoint(operation: string | undefined, body: unknown): { read(): unknown; save(value: unknown): void } | undefined {
   const store = current.getStore();
   if (!store) return undefined;

@@ -1,4 +1,5 @@
 import { afterEach, describe, expect, it, vi } from "vitest";
+import { createLlmClient } from "../../../src/model/llm.js";
 import type { LlmClient } from "../../../src/model/types.js";
 import { Repositories, type EvolutionJobRecord } from "../../../src/storage/repositories.js";
 import type { MemoryRow } from "../../../src/types.js";
@@ -10,6 +11,7 @@ import {
 } from "../../../src/service/work-memory/work-memory-pipeline.js";
 import { stableHash } from "../../../src/utils/id.js";
 import {
+  accountRuntimeConfig,
   createCapturingEmbedder,
   createMemoryServiceFixture,
   runWorkerRounds
@@ -406,6 +408,122 @@ describe("Work Memory pipeline", () => {
     await expect(pipeline.extract(findWorkMemoryJob(repos))).rejects.toThrow("review model is unavailable");
     expect(completeJson).toHaveBeenCalledTimes(1);
     expect(repos.memories.list({ memoryKind: "work_memory" }, 20)).toEqual([]);
+  });
+
+  describe("工作记忆自动重试", () => {
+    afterEach(() => {
+      vi.useRealTimers();
+      vi.unstubAllGlobals();
+    });
+
+    const requirement = "SFT 训练固定使用数据清洗流程 A";
+    const reason = "保证训练结果可复现";
+    const query = `${requirement}，因为要${reason}。`;
+    const extraction = { work_memories: [{
+      requirement, reason, evidence: [{ qa_ref: "qa_1", role: "user", quote: query }]
+    }] };
+    const decision = { decisions: [{
+      candidate_ref: "new_1", action: "create", matched_memory_ref: null, work_topic: "SFT 训练"
+    }] };
+
+    async function prepareRetry(...responses: unknown[]) {
+      const calls: string[] = [];
+      vi.stubGlobal("fetch", async (_url: unknown, init: RequestInit) => {
+        const body = String(init.body);
+        let output: unknown;
+        if (body.includes("queryVecText")) {
+          output = { queryVecText: "SFT 训练", keywords: ["SFT"], timeFilter: null };
+        } else if (body.includes("CANDIDATES:")) {
+          output = { selected: [1, 2], sufficient: true };
+        } else {
+          calls.push(body.includes("## 待判断的新 Work Memory") ? "merge" : "extract");
+          output = responses.shift();
+        }
+        if (output instanceof Response) return output;
+        if (output === undefined) throw new Error("unexpected model request");
+        const content = typeof output === "string" ? output : JSON.stringify(output);
+        return Response.json({ choices: [{ message: { content }, finish_reason: "stop" }] });
+      });
+      const record = vi.fn(() => "recorded" as const);
+      const config = accountRuntimeConfig();
+      const llm = createLlmClient({ ...config.summary, malformedRetries: 0 }, {
+        modelRole: "memory_summary", usageRecorder: { record }
+      });
+      const { db, service } = createTestService({ config, llm });
+      const opened = openWorkMemorySession(service, "work-retry", "retry-user");
+      const turn = await service.completeTurn("work-retry-turn", {
+        sessionId: opened.sessionId, query, answer: "明白。", status: "succeeded"
+      });
+      service.l3WorldModelBoundary(opened.sessionId, {
+        requestId: "work-retry-boundary", adapterId: "codex-memory", source: "codex",
+        namespace: opened.namespace, trigger: "token_compaction", throughL1MemoryId: turn.l1MemoryId
+      });
+      const repos = new Repositories(db.db);
+      const job = findWorkMemoryJob(repos);
+      // Isolate this job and advance only the clock, leaving the worker's retry policy intact.
+      db.db.prepare("UPDATE evolution_jobs SET status='succeeded' WHERE id<>?").run(job.id);
+      const run = async () => {
+        const due = repos.runtime.getJob(job.id)?.availableAt;
+        if (due) {
+          vi.useFakeTimers({ toFake: ["Date"] });
+          vi.setSystemTime(new Date(due));
+        }
+        await service.runWorkerOnce(1);
+        return repos.runtime.getJob(job.id)!;
+      };
+      return { calls, record, run, repos, service, namespace: opened.namespace };
+    }
+
+    it.each([
+      ["JSON 解析错误", "JSON object", ["bad json", extraction, decision], ["extract", "extract", "merge"]],
+      ["提取格式错误", "work_memories must be an array", [{ work_memories: null }, extraction, decision], ["extract", "extract", "merge"]],
+      ["决策数量错误", "decision count mismatch", [extraction, { decisions: [] }, decision], ["extract", "merge", "merge"]],
+      ["决策接口限流", "429", [extraction, new Response("busy", { status: 429 }), decision], ["extract", "merge", "merge"]],
+      ["用量记录失败", "usage failure", [extraction, decision], ["extract", "merge"]],
+      ["写入失败", "temporary write failure", [extraction, decision], ["extract", "merge"]]
+    ] as const)("%s后恢复并在新会话召回要求和原因", async (failure, error, responses, expectedCalls) => {
+      const { calls, record, run, repos, service, namespace } = await prepareRetry(...responses);
+      if (failure === "用量记录失败") record.mockImplementationOnce(() => { throw new Error("usage failure"); });
+      if (failure === "写入失败") repos.db.exec(`CREATE TEMP TRIGGER fail_write BEFORE INSERT ON memories
+        BEGIN SELECT RAISE(ABORT, 'temporary write failure'); END`);
+
+      const failed = await run();
+      expect(failed.lastError).toContain(error);
+      expect(failed.status).toBe("failed");
+      expect(repos.memories.list({ memoryKind: "work_memory" })).toHaveLength(0);
+      if (failure === "写入失败") repos.db.exec("DROP TRIGGER fail_write");
+
+      const completed = await run();
+      expect(completed.status).toBe("succeeded");
+      expect(completed.payload.modelSteps).toBeUndefined();
+      expect(calls).toEqual(expectedCalls);
+      expect(record).toHaveBeenCalledTimes(responses.filter(item => !(item instanceof Response)).length);
+      const rows = repos.memories.list({ memoryKind: "work_memory" });
+      expect(rows).toHaveLength(1);
+      await runWorkerRounds(service, 2);
+      const next = service.openSession({ namespace: { ...namespace, sessionKey: "next-training" } });
+      const recall = await service.startTurn({
+        sessionId: next.sessionId, turnId: "next-turn", query: "开始下一轮 SFT 训练"
+      });
+      expect(recall.sourceMemoryIds).toContain(rows[0]!.id);
+      expect(recall.injectedContext.markdown).toContain(`Requirement: ${requirement}`);
+      expect(recall.injectedContext.markdown).toContain(`Requirement rationale: ${reason}`);
+    });
+
+    it("积分暂时冻结时等待队列重新调度，只重试决策", async () => {
+      const reserved = Response.json({ code: "CREDIT_BALANCE_RESERVED" }, { status: 409 });
+      const { run, calls } = await prepareRetry(extraction, reserved, decision);
+      expect((await run()).payload.runAfter).toBeDefined();
+      expect((await run()).status).toBe("succeeded");
+      expect(calls).toEqual(["extract", "merge", "merge"]);
+    });
+
+    it("平台扣费结果不确定时停止自动重试", async () => {
+      const { run, calls } = await prepareRetry(extraction, new Response("busy", { status: 503 }));
+      expect(await run()).toMatchObject({ status: "dead_letter", blockedReason: "credit_uncertain" });
+      await run();
+      expect(calls).toEqual(["extract", "merge"]);
+    });
   });
 
   it("沿用 L1 tier2 检索并按 topic 分组注入 Work Memory", async () => {

@@ -1151,7 +1151,8 @@ export class WorkerRunner {
     return this.withJobLease(job, () => withCreditCheckpoints(
       key => (this.deps.repos.runtime.getJob(job.id)?.payload.modelSteps as Record<string, unknown> | undefined)?.[key],
       (key, value) => this.deps.repos.runtime.saveModelStep(job.id, key, value, this.deps.nowIso(), job),
-      run
+      run,
+      key => this.deps.repos.runtime.removeModelStep(job.id, key, this.deps.nowIso(), job)
     ));
   }
 
