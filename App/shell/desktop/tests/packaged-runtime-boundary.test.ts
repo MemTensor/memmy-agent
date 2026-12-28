@@ -78,6 +78,7 @@ interface PackageJson {
   devDependencies?: Record<string, string>;
   name?: string;
   scripts?: Record<string, string>;
+  version?: string;
   workspaces?: string[];
 }
 

@@ -22,9 +22,9 @@ async function writeFile(path: string, data: string | Uint8Array, encoding?: Buf
   await writeFileRaw(path, data, encoding);
 }
 
-function readFile(path: string, encoding: "utf8"): Promise<string>;
+function readFile(path: string, encoding: "utf8" | "utf16le"): Promise<string>;
 function readFile(path: string): Promise<Buffer>;
-async function readFile(path: string, encoding?: "utf8"): Promise<string | Buffer> {
+async function readFile(path: string, encoding?: "utf8" | "utf16le"): Promise<string | Buffer> {
   if (path.toLowerCase().endsWith("app.sqlite") && encoding === "utf8") {
     const contents = await readFileRaw(path);
     const markerEnd = contents.indexOf(0, 100);
