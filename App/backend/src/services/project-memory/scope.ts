@@ -102,8 +102,17 @@ export class ProjectMemoryScope {
     return Boolean(location?.folder || location?.workspace || location?.workspace_roots);
   }
 
+  /** A Codex CLI has the native thread id. Reuse the launch folder pinned by its Memory v2 hook. */
+  workspaceSession(account: string, session: Session): Session {
+    if (session.source !== "codex" || this.location(account, session)) return session;
+    const stored = this.db.prepare(`SELECT conversation FROM project_memory_sessions
+      WHERE account=? AND source=? AND native_conversation=? AND conversation NOT LIKE 'manual:%'
+      ORDER BY rowid DESC LIMIT 1`).get(account, session.source, session.conversation_id);
+    return stored ? { ...session, conversation_id: String(stored.conversation) } : session;
+  }
+
   async workspaceProjects(account: string, cwd: string, session?: Session) {
-    if (session) return (await this.resolve(account, session, cwd)).projects();
+    if (session) return (await this.resolve(account, this.workspaceSession(account, session), cwd)).projects();
     return [...new Set(this.matchesLocation(account, { folder: canonical(cwd) }).map(row => String(row.project)))];
   }
 

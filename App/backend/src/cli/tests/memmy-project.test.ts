@@ -107,7 +107,7 @@ describe("memmy-project", () => {
     }) as typeof fetch;
     const runtimeConfigPath = runtimeFile({ baseUrl: "http://127.0.0.1:62315", localToken: "t" });
 
-    expect(await run(["session", "search", "重复分享", "--member", "用户C", "--limit", "3"], { fetch: fetcher, runtimeConfigPath }))
+    expect(await run(["session", "search", "重复分享", "--member", "用户C", "--limit", "3"], { fetch: fetcher, runtimeConfigPath, env: {} }))
       .toBe("s-409  重复分享返回 409  Memmy 开发 · 用户C");
     const url = new URL(lastUrl);
     expect(url.pathname).toBe("/api/collab/sessions/search");
@@ -196,7 +196,7 @@ describe("memmy-project", () => {
     }) as typeof fetch;
     const runtimeConfigPath = runtimeFile({ baseUrl: "http://127.0.0.1:62315", localToken: "t" });
 
-    expect(await run(["session", "search", "项目", "记忆", "--since", "30d"], { fetch: fetcher, runtimeConfigPath }))
+    expect(await run(["session", "search", "项目", "记忆", "--since", "30d"], { fetch: fetcher, runtimeConfigPath, env: {} }))
       .toBe("a  Memmy项目协作记忆方案  Markdown事项验证、测试 · 用户C");
     expect(Object.fromEntries(new URL(lastUrl).searchParams)).toEqual({ q: "项目 记忆", since: "30d" });
   });

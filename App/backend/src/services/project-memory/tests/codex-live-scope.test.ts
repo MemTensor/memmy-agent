@@ -19,7 +19,7 @@ import { ProjectActivity } from "../activity.js";
 const pick = (conversationId: string) => ({ sourceId: "codex", conversationId });
 const group = (groupId: string, ...excluded: string[]) => ({ sourceId: "codex", groupId, excluded });
 
-function fixture(withDecisions = false) {
+function fixture(search?: (ids: string[]) => Record<string, unknown>, withDecisions = false) {
   const root = mkdtempSync(join(tmpdir(), "memmy-linked-live-"));
   vi.stubEnv("MEMMY_AGENT_DATA_DIR", root);
   const sessionsRoot = join(root, "sessions"), projects = join(root, "projects");
@@ -67,7 +67,8 @@ function fixture(withDecisions = false) {
       const ids = body?.project_ids as string[];
       if (path === "search") {
         searches.push(ids);
-        return { project_mem: { topics: withDecisions ? [] : ids.map(project_id => ({ project_id, id: "topic-" + project_id, topic_summary: "Only for this space" })) } };
+        if (search) return { project_mem: search(ids) };
+        return { project_mem: { topics: ids.map(project_id => ({ project_id, id: "topic-" + project_id, topic_summary: "Only for this space" })) } };
       }
       if (withDecisions && path === "topics/target?project_id=space") return {
         id: "target", project_id: "space", decisions: [
@@ -127,7 +128,7 @@ function fixture(withDecisions = false) {
 }
 
 it("recalls a named topic's decision and conflict within the linked project", async () => {
-  const f = fixture(true);
+  const f = fixture(() => ({ topics: [] }), true);
   try {
     f.selections.space = { groups: [group("B")], sessions: [] };
     await f.linked.save("space");
@@ -139,6 +140,23 @@ it("recalls a named topic's decision and conflict within the linked project", as
     expect(result.project_mem.decisions[0].conflicts).toEqual([{ content: "Bind on startup" }]);
     expect(await f.linked.codexPrompt({ conversation_id: "linked", turn_id: "next", query }))
       .toEqual(["Use explicit binding Conflicting decision: Bind on startup"]);
+  } finally { await f.close(); }
+});
+
+it("resolves both linked spaces for manual commands before any Memory session opens", async () => {
+  const f = fixture();
+  try {
+    f.write("native", "B", 0);
+    for (const id of ["one", "two", "excluded"]) {
+      f.selections[id] = { groups: [id === "excluded" ? group("B", "native") : group("B")], sessions: [] };
+      await f.linked.save(id);
+    }
+    const input = { source: "codex", conversation_id: "native", cwd: f.B };
+    await f.post("search/workspace", { ...input, query: "release" });
+    expect(f.searches).toEqual([["one", "two"]]);
+    const result = await f.post("add", { ...input, memory_id: "manual-1", chat_time: "2026-12-01T00:00:00Z", content: "release" });
+    expect(result.submissions.map((s: { project_id: string }) => s.project_id).sort()).toEqual(["one", "two"]);
+    expect(f.writes).toHaveLength(2);
   } finally { await f.close(); }
 });
 
@@ -296,8 +314,11 @@ it("recognizes the earlier folder-only receipt when the same thread is later lin
   } finally { await f.close(); }
 });
 
-it("runs the installed project-only hook against real local routes without enabling personal memory", async () => {
-  const f = fixture();
+it("runs the installed project-only hook for every space bound to a Codex project without enabling personal memory", async () => {
+  const f = fixture(() => ({
+    topics: Array.from({ length: 5 }, (_, i) => ({ project_id: "one", topic_summary: "Only for this space " + i })),
+    messages: [{ project_id: "two", content: "Release progress" }, { project_id: "unrelated", content: "Wrong project" }]
+  }));
   const home = dirname(f.projects);
   const app = projectMemoryTestApp(f.memory, f.linked);
   try {
@@ -319,34 +340,51 @@ it("runs the installed project-only hook against real local routes without enabl
         prompt: "unique request text", last_assistant_message: "Never accept an answer from stdin" }));
     });
 
-    f.selections.space = { groups: [group("B", "private")], sessions: [] };
+    const shared = group("B", "private");
+    const entry = { scopes: [shared], text: "", updatedAt: "2026-12-12T00:00:00Z" };
+    writeFileSync(join(home, "collab-project-instructions.json"), JSON.stringify({ version: 1, projects: {
+      one: { ...entry, name: "研发", text: "团队约定" },
+      two: { ...entry, name: "发布", members: ["小李"] },
+      other: { ...entry, name: "其他", scopes: [{ sourceId: "codex", groupId: "C", roots: [f.B] }] }
+    } }));
     f.memory.scope.replace("local", "unrelated", [], [f.B]);
-    await f.linked.save("space");
+    for (const id of ["one", "two"]) {
+      f.selections[id] = { groups: [shared], sessions: [] };
+      await f.linked.save(id);
+    }
     f.write("selected", "B", 0);
     f.write("private", "B");
     f.write("staying", "A");
     for (const id of ["private", "staying"]) {
-      expect(await hook(id)).not.toContain("Only for this space");
+      expect(await hook(id)).not.toMatch(/Only for this space|Release progress|collab_project/u);
       await hook(id, "Stop");
     }
     expect(f.searches).toEqual([]);
     expect(f.writes).toEqual([]);
-    expect(await hook("selected")).toContain("Only for this space");
-    expect(f.searches).toEqual([["space"]]);
+    const context = JSON.parse(await hook("selected")).hookSpecificOutput.additionalContext;
+    expect(context).toContain('<collab_project name="研发">');
+    expect(context).toContain('<collab_project name="发布">');
+    expect(context).toContain("检索全部关联项目");
+    expect(context).toContain("Only for this space");
+    expect(context).toContain("Release progress");
+    expect(context).not.toMatch(/Wrong project|其他/u);
+    expect(f.searches).toEqual([["one", "two"]]);
     f.write("selected", "B");
     await hook("selected", "Stop");
-    await vi.waitFor(() => expect(f.writes).toEqual(["space/codex:selected"]));
+    const expectedWrites = ["one/codex:selected", "two/codex:selected"];
+    await vi.waitFor(() => expect(f.writes.sort()).toEqual(expectedWrites));
     await hook("selected", "Stop");
     await f.sync();
-    expect(f.writes).toEqual(["space/codex:selected"]);
+    expect(f.writes.sort()).toEqual(expectedWrites);
     const activity = new ProjectActivity(f.store.db, () => "local");
     const page = await activity.list({ sourceAgent: "codex" }, async () => ({
       logs: [], total: 0, limit: 20, offset: 0, serverTime: new Date().toISOString()
     }));
-    expect(page.logs.map(log => log.toolName)).toEqual(["memory_add", "memory_search"]);
-    expect(page.logs.map(log => JSON.parse(log.inputJson).projectIds)).toEqual([["space"], ["space"]]);
-    expect(JSON.stringify(page.logs)).not.toMatch(/unique request text|Only for this space|Never accept an answer|private|staying/u);
-    expect(JSON.parse(page.logs[1]!.outputJson)).toMatchObject({ status: "success", count: 1 });
+    expect(page.logs.map(log => log.toolName)).toEqual(["memory_add", "memory_add", "memory_search"]);
+    expect(page.logs.slice(0, 2).map(log => JSON.parse(log.inputJson).projectIds).sort()).toEqual([["one"], ["two"]]);
+    expect(JSON.parse(page.logs[2]!.inputJson).projectIds).toEqual(["one", "two"]);
+    expect(JSON.stringify(page.logs)).not.toMatch(/unique request text|Only for this space|Release progress|Never accept an answer|private|staying/u);
+    expect(JSON.parse(page.logs[2]!.outputJson)).toMatchObject({ status: "success", count: 6 });
     f.access.granted = false;
     expect(await hook("selected")).not.toContain("Only for this space");
     f.access.granted = true;
@@ -355,7 +393,7 @@ it("runs the installed project-only hook against real local routes without enabl
     f.write("selected", "B", 2);
     await hook("selected", "Stop");
     expect(f.searches).toHaveLength(1);
-    expect(f.writes).toHaveLength(1);
+    expect(f.writes).toHaveLength(2);
   } finally {
     await app.close();
     await f.close();

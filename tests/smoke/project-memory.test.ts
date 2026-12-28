@@ -387,6 +387,27 @@ it("keeps a Codex hook's native identity through Memory v2, including exclusions
         expect(requests[0]![3]).toMatchObject({ conversation_id: "codex:new", project_ids: ["space"] });
       }
     }
+
+    // The CLI has only CODEX_THREAD_ID, not the Memory v2 session id. Both spaces link B,
+    // and a different folder binding at the CLI's cwd must not override the launch folder.
+    await linked.save("second");
+    memory.scope.replace("test", "wrong-folder", [], [process.cwd()]);
+    const cli = (command: string, ...args: string[]) => runCommand({
+      argv: [command, "HTTP 409", ...args, "--url", url, "--token", "memory-test"]
+    });
+    gateway.mockClear();
+    vi.stubEnv("CODEX_THREAD_ID", "private");
+    await cli("search", "--source", "codex");
+    await cli("add", "--source", "codex");
+    expect(gateway).not.toHaveBeenCalled();
+    vi.stubEnv("CODEX_THREAD_ID", "new");
+    await cli("search");
+    const added = await cli("add");
+    expect(gateway.mock.calls.filter(call => call[2] === "search").map(call => call[3].project_ids))
+      .toEqual([["second", "space"]]);
+    expect(gateway.mock.calls.filter(call => call[2] === "add").map(call => call[3].project_ids).sort())
+      .toEqual([["second"], ["space"]]);
+    expect(added).toMatchObject({ projectMemory: { submissions: [{ project_id: "second" }, { project_id: "space" }] } });
   } finally {
     await closeMemoryHttpServer(server);
     await desktop.close();

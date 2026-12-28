@@ -1,7 +1,7 @@
 import { mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { afterEach, describe, expect, it, vi } from "vitest";
+import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { runCommand } from "../src/cli/commands.js";
 import { PROJECT_VERSION } from "../src/cli/project-version.js";
 
@@ -15,7 +15,9 @@ interface CapturedRequest {
 const baseUrl = "http://memmy.test";
 const roots: string[] = [];
 
+beforeEach(() => { vi.stubEnv("CODEX_THREAD_ID", undefined); });
 afterEach(() => {
+  vi.unstubAllEnvs();
   for (const root of roots.splice(0)) {
     rmSync(root, { recursive: true, force: true });
   }
@@ -287,6 +289,22 @@ describe("memmy CLI command map", () => {
     const expected = join(process.cwd(), "project", "child");
     if (command === "get") expect(new URL(request.url).searchParams.get("workspacePath")).toBe(expected);
     else expect(request.body).toMatchObject({ workspacePath: expected });
+  });
+
+  it.each(["search", "add", "get"])("passes the Codex thread only to project memory for %s in the current workspace", async command => {
+    vi.stubEnv("CODEX_THREAD_ID", "native-thread");
+    const scope = async (...args: string[]) => {
+      const { requests } = await runMappedCommand([command, "example", ...args]);
+      const request = requests[0]!;
+      return command === "get" ? Object.fromEntries(new URL(request.url).searchParams) : request.body;
+    };
+    const implicit = await scope();
+    expect(implicit).toMatchObject({ codexThreadId: "native-thread" });
+    expect(implicit).not.toHaveProperty("sessionId");
+    expect(await scope("--source", "codex")).toMatchObject({ codexThreadId: "native-thread" });
+    expect(await scope("--source", "cursor")).not.toHaveProperty("codexThreadId");
+    expect(await scope("--session-id", "registered")).not.toHaveProperty("codexThreadId");
+    expect(await scope("--workspace-path", "another")).not.toHaveProperty("codexThreadId");
   });
 
   it("does not silently write to the working directory on an invalid workspace override", async () => {

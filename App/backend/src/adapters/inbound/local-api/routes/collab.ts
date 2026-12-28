@@ -97,12 +97,14 @@ const LocalSessionsSchema = z.object({
 }).strict();
 const SearchSchema = z.object({
   q: z.string().max(200).optional(),
+  sourceId: SourceIdSchema.optional(),
+  conversationId: ConversationIdSchema.optional(),
   member: z.string().max(100).optional(),
   project: z.string().max(100).optional(),
   limit: z.coerce.number().int().min(1).max(20).optional(),
   since: z.string().max(10).optional()
     .refine((value) => value === undefined || sinceWindowMs(value) !== null, "--since 的写法如 7d、24h 或 2w")
-});
+}).refine((value) => Boolean(value.sourceId) === Boolean(value.conversationId), "会话身份不完整");
 const TurnNumberSchema = z.number().int().min(1).max(100_000);
 /** What `sessions read` prints inline; the CLI always sends one, the @ menu never does. */
 const ReadViewSchema = z.object({
@@ -483,6 +485,7 @@ export function registerCollabRoutes(app: FastifyInstance, options: RegisterColl
   app.get("/api/collab/sessions/search", guard, withErrorEnvelope(async (request, reply) => {
     const input = SearchSchema.parse(request.query ?? {});
     return reply.send(await options.collab.searchSessions({
+      ...(input.sourceId && input.conversationId ? { session: { sourceId: input.sourceId, conversationId: input.conversationId } } : {}),
       ...(input.q === undefined ? {} : { query: input.q }),
       ...(input.member === undefined ? {} : { member: input.member }),
       ...(input.project === undefined ? {} : { project: input.project }),

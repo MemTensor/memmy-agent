@@ -3,6 +3,7 @@ import type { DatabaseSync } from "node:sqlite";
 import { cleanProjectMessage as cleanMessage, projectQueryContent, projectQuestionText, redactSecrets } from "@memmy/agent-source-core";
 import { isStructuredProjectMemoryId } from "@memmy/local-api-contracts";
 import type { CloudClient } from "../../adapters/outbound/cloud-client/types.js";
+import { interleave, interleaveProjectHits } from "../../shared/project-search.js";
 import { ProjectMemoryScope } from "./scope.js";
 import { recordProjectCall } from "./activity.js";
 import { ADD_TOKEN_LIMIT, linkedBatches, linkedEncoder } from "./linked-batches.js";
@@ -30,11 +31,6 @@ const segment = (id: string) => {
   if (id === "." || id === "..") throw error("invalid_argument", "Invalid resource ID");
   return encodeURIComponent(id);
 };
-
-function interleave(batches: { items: Data[] }[]) {
-  return batches.flatMap(batch => batch.items.map((item, rank) => ({ item, rank })))
-    .sort((a, b) => a.rank - b.rank).map(({ item }) => item);
-}
 
 type AddMessage = ProjectAdd["messages"][number];
 
@@ -167,14 +163,26 @@ export class ProjectMemoryService {
     for (let i = 0; i < ids.length; i += 20) batches.push(ids.slice(i, i + 20));
     type Result = { lists: Record<string, Data[]>; degraded: unknown[] };
     const merge = (batches: Result[]) => Object.fromEntries(fields.map(field => [field,
-      interleave(batches.map(batch => ({ items: batch.lists[field] ?? [] })))]));
+      interleave(batches.map(batch => batch.lists[field] ?? []))]));
     const read = async (project_ids: string[]): Promise<Result> => {
       try {
         const data = await this.request(a, path, { ...body, project_ids });
         const groups = path === "search" ? record.parse(data.project_mem) : data;
         const lists = Object.fromEntries(fields.map(field => [field,
           rows(groups[field]).filter(row => project_ids.includes(String(row.project_id)))]));
-        return { lists, degraded: Array.isArray(data.degraded) ? data.degraded : [] };
+        const result = { lists, degraded: Array.isArray(data.degraded) ? data.degraded : [] };
+        // Some gateways cap each category across the entire batch. Check spaces that
+        // got no slot on a full page before applying the local result limit.
+        if (path === "search" && project_ids.length > 1 && !result.degraded.length
+          && Object.values(lists).some(items => items.length >= Number(body.limit))) {
+          const seen = new Set(Object.values(lists).flat().map(item => String(item.project_id)));
+          const missing = project_ids.filter(id => !seen.has(id));
+          if (missing.length) {
+            const extra = await Promise.all(missing.map(id => read([id])));
+            return { lists: merge([result, ...extra]), degraded: extra.flatMap(r => r.degraded) };
+          }
+        }
+        return result;
       } catch (e) {
         const code = codeOf(e);
         if (project_ids.length > 1 && (code === "forbidden" || code === "not_found")) {
@@ -228,7 +236,7 @@ export class ProjectMemoryService {
       query: s.query, limit: s.limit
     }, PROJECT_GROUPS, allowed);
     return {
-      project_mem: Object.fromEntries(PROJECT_GROUPS.map(group => [group, found.lists[group]!.slice(0, s.limit)])),
+      project_mem: Object.fromEntries(PROJECT_GROUPS.map(group => [group, interleaveProjectHits(found.lists[group]!).slice(0, s.limit)])),
       degraded: found.degraded
     };
   }
@@ -290,7 +298,7 @@ export class ProjectMemoryService {
     if (wantIndex && current.length && !index.degraded.length) this.scope.markIndex(a.id, s, false);
     const visible = (list: Data[]) => list.filter(item => this.current()?.id === a.id && current.includes(String(item.project_id)));
     const projectMemory = Object.fromEntries(PROJECT_GROUPS.map(group => [
-      group, visible(found.lists[group]!).slice(0, s.limit)
+      group, interleaveProjectHits(visible(found.lists[group]!)).slice(0, s.limit)
     ]));
     // Ordinary turn recall is already logged by Memory. A project-only hook has no local turn.
     if (linkedOnly && current.length && this.current()?.credential === a.credential && !this.localOnly()) {
@@ -419,10 +427,11 @@ export class ProjectMemoryService {
   async addManual(a: Account, input: ManualProjectAdd) {
     if (this.localOnly()) return { submissions: [] };
     const turn_id = `manual:${input.memory_id}`;
-    const session = { source: input.source, conversation_id: input.conversation_id ?? turn_id };
+    const session = this.scope.workspaceSession(a.id, { source: input.source, conversation_id: input.conversation_id ?? turn_id });
     // A working directory supplied by the command must not override the scope of an open conversation.
     const scope = this.scope.hasLocation(a.id, session) ? session
-      : { source: input.source, conversation_id: turn_id, cwd: input.cwd };
+      : { source: input.source, conversation_id: turn_id, cwd: input.cwd,
+        native_conversation_id: input.source === "codex" ? input.conversation_id : undefined };
     this.scope.open(a.id, scope);
     await this.scope.projects(a.id, scope, turn_id, true);
     return this.add(a, {
