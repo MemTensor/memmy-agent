@@ -864,6 +864,22 @@ describe("desktop packaged runtime boundaries", () => {
     );
   });
 
+  it("times the old uninstaller separately from file installation without consuming its result", () => {
+    const source = readFileSync(winUnsignedInstallerIncludePath, "utf8");
+    const section = readFileSync(electronBuilderInstallSectionPath, "utf8");
+    expect(section).toMatch(/CHECK_APP_RUNNING[\s\S]*uninstallOldVersion SHELL_CONTEXT[\s\S]*handleUninstallResult SHELL_CONTEXT[\s\S]*installApplicationFiles[\s\S]*registryAddInstallInfo[\s\S]*!insertmacro customInstall/u);
+    expect(source).toMatch(/memmy_check_app_running_complete:[^!]*!insertmacro MemmyStartTiming\s+!endif/u);
+    const check = source.slice(source.indexOf("!macro customUnInstallCheck"), source.indexOf("!macro customInstall\n"));
+    expect(check.trimStart()).toMatch(/^!macro customUnInstallCheck\s+IfErrors /u);
+    expect(check).toContain("MemmyTiming old-uninstall launch-failed");
+    expect(check).toMatch(/MemmyTiming old-uninstall "\$R0"[\s\S]*\$\{If\} \$R0 != 0\s+Call MemmyRecoverDirectDataMigration/u);
+    expect(source).toMatch(/!macro customInstall\s+(?:;[^\n]+\s+)?!insertmacro MemmyTiming install-files-and-registration/u);
+    expect(source).toContain("installer-timing.log");
+    expect(source).toContain("pid=$MemmyInstallerPid route=$MemmyUpgradeRoute $MemmyStageResult elapsedMs=");
+    expect(source).toContain("MemmyTiming uninstall-guard");
+    expect(source).toContain("MemmyTiming uninstall-files-and-registration failed");
+  });
+
   it("records the final Windows install directory in uninstall metadata", () => {
     const includeSource = readFileSync(winUnsignedInstallerIncludePath, "utf8");
     const installSectionSource = readFileSync(electronBuilderInstallSectionPath, "utf8");
