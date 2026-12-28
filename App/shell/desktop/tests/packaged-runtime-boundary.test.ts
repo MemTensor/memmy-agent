@@ -1,7 +1,7 @@
 import { existsSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, rmSync, writeFileSync } from "node:fs";
 import { execFileSync } from "node:child_process";
 import { tmpdir } from "node:os";
-import { join } from "node:path";
+import { dirname, join } from "node:path";
 import { fileURLToPath } from "node:url";
 import { runInNewContext } from "node:vm";
 import { describe, expect, it } from "vitest";
@@ -873,7 +873,8 @@ describe("desktop packaged runtime boundaries", () => {
     expect(check.trimStart()).toMatch(/^!macro customUnInstallCheck\s+IfErrors /u);
     expect(check).toContain("MemmyTiming old-uninstall launch-failed");
     expect(check).toMatch(/MemmyTiming old-uninstall "\$R0"[\s\S]*\$\{If\} \$R0 != 0\s+Call MemmyRecoverDirectDataMigration/u);
-    expect(source).toMatch(/!macro customInstall\s+(?:;[^\n]+\s+)?!insertmacro MemmyTiming install-files-and-registration/u);
+    expect(source).toMatch(/!macro customInstall\s+!ifdef MEMMY_TIMED_EXTRACTION\s+!insertmacro MemmyTiming uninstaller-and-registration/u);
+    expect(source).toContain("MemmyTiming install-files-and-registration");
     expect(source).toContain("installer-timing.log");
     expect(source).toContain("pid=$MemmyInstallerPid route=$MemmyUpgradeRoute $MemmyStageResult elapsedMs=");
     expect(source).toContain("MemmyTiming uninstall-guard");
@@ -2027,6 +2028,39 @@ describe("desktop packaged runtime boundaries", () => {
     expect(source).toContain("NPM_CONFIG_SCRIPT_SHELL");
     expect(source).toContain("MEMMY_NPM_SCRIPT_SHELL");
     expect(source).toContain("command -v bash");
+  });
+
+  it("skips only the redundant updater cache on updates and keeps relay staging", () => {
+    const installer = readFileSync(winUnsignedInstallerIncludePath, "utf8");
+    const script = readFileSync(packageWinX64Path, "utf8");
+    const hook = script.indexOf("patch-nsis-installer-cache.mjs");
+    expect(hook).toBeGreaterThan(-1);
+    expect(hook).toBeLessThan(packagingInvocationIndex(script));
+    expect(installer).toMatch(/!macro MemmyCacheInstaller[\s\S]*?\$\{If\} \$\{isUpdated\}\s+!insertmacro MemmyTiming installer-cache skipped\s+ClearErrors\s+\$\{Else\}\s+!insertmacro copyFile "\$EXEPATH"/u);
+    expect(installer).toContain('CopyFiles /SILENT "$EXEPATH" "$R4"');
+    expect(readFileSync(mainSourcePath, "utf8")).toContain('rm(join(localAppData, "@memmydesktop-updater")');
+  });
+
+  it("patches the embedded installer cache hook once and rejects unexpected templates", () => {
+    const root = mkdtempSync(join(tmpdir(), "memmy-nsis-cache-"));
+    const template = join(root, "installer.nsh");
+    const patch = join(dirname(packageWinX64Path), "patch-nsis-installer-cache.mjs");
+    const run = () => execFileSync(process.execPath, [patch, template], { stdio: "pipe" });
+    try {
+      const original = readFileSync(join(dirname(electronBuilderInstallSectionPath), "include", "installer.nsh"), "utf8");
+      writeFileSync(template, original.replace(/\r?\n/gu, "\r\n"));
+      run();
+      const patched = readFileSync(template, "utf8");
+      expect(patched).toMatch(/extractEmbeddedAppPackage[\s\S]*!ifmacrodef MemmyCacheInstaller\s+!insertmacro MemmyCacheInstaller\s+!else\s+!insertmacro copyFile "\$EXEPATH"/u);
+      expect(patched).toContain('File "/oname=${UNINSTALL_FILENAME}"');
+      run();
+      expect(readFileSync(template, "utf8")).toBe(patched);
+      writeFileSync(template, "unknown template");
+      expect(run).toThrow(/Unexpected electron-builder installer cache block/u);
+      expect(readFileSync(template, "utf8")).toBe("unknown template");
+    } finally {
+      rmSync(root, { recursive: true, force: true });
+    }
   });
 
   it("gates electron-builder uninstaller desktop refresh during keep-shortcuts updates", () => {

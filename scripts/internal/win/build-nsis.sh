@@ -1163,6 +1163,7 @@ cp -R "$EMBEDDING_MODELS_DIR" "$RUNTIME_DIR/memory/embedding-models"
 
 package_step_start "Patch electron-builder NSIS template"
 patch_electron_builder_nsis_refresh
+node "$ROOT_DIR/scripts/internal/win/patch-nsis-installer-cache.mjs"
 patch_electron_builder_nsis_uninstaller_extraction
 
 package_step_start "Run electron-builder Windows NSIS packaging"

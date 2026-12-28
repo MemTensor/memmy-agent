@@ -353,9 +353,32 @@ FunctionEnd
       ${EndIf}
   !macroend
 
+  ; Memmy's updater keeps its own downloaded package and relay staging copy.
+  ; The electron-updater cache is discarded by pruneWindowsLegacyUpdateCaches.
+  !macro MemmyCacheInstaller
+    !define MEMMY_TIMED_EXTRACTION
+    !insertmacro MemmyTiming extract-and-copy ok
+    ${If} ${isUpdated}
+      !insertmacro MemmyTiming installer-cache skipped
+      ClearErrors
+    ${Else}
+      !insertmacro copyFile "$EXEPATH" "$LOCALAPPDATA\${APP_INSTALLER_STORE_FILE}"
+      ${If} ${Errors}
+        SetErrors
+        !insertmacro MemmyTiming installer-cache failed
+      ${Else}
+        !insertmacro MemmyTiming installer-cache copied
+      ${EndIf}
+    ${EndIf}
+  !macroend
+
   !macro customInstall
-    ; The builder installs files, registry entries and links between these hooks.
-    !insertmacro MemmyTiming install-files-and-registration ok
+    !ifdef MEMMY_TIMED_EXTRACTION
+      !insertmacro MemmyTiming uninstaller-and-registration ok
+    !else
+      ; Direct electron-builder invocations may use an unpatched template.
+      !insertmacro MemmyTiming install-files-and-registration ok
+    !endif
     WriteRegStr SHELL_CONTEXT "${UNINSTALL_REGISTRY_KEY}" "InstallLocation" "$INSTDIR"
     Call MemmyAddCliToUserPath
     !insertmacro MemmyTiming cli-path done
