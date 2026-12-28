@@ -52,7 +52,10 @@ export function modelCreditFailure(error: unknown) {
   return creditFailure(code, generic ? [error.message, error.detail].join(" ") : undefined);
 }
 
+export class ModelRecoveryRateLimitError extends ModelHttpError {}
+
 export function isCreditModelError(error: unknown): boolean {
+  if (error instanceof ModelRecoveryRateLimitError) return true;
   if (modelCreditFailure(error)) return true;
   if (error instanceof ModelHttpError && error.errorCode !== undefined) {
     return error.errorCode === "40308" || error.errorCode === "40309";
@@ -92,6 +95,9 @@ export async function postJsonWithRetry<T>(
     // 1.2.901 servers have a wildcard chat route. The reserved operation also makes
     // those servers reject this envelope before selecting a model or opening a hold.
     input = { ...input, url: url.toString(), body: { billingOperation: "RECOVER_MODEL_STEP", ...recovery, request: input.body } };
+  } else if (account) {
+    // A one-way compatibility signal. The server uses its own call IDs and authenticated account.
+    input = { ...input, headers: { ...input.headers, "X-Memmy-Model-Steps": "2" } };
   }
   if (isBackgroundModelRequest()) await modelExecutionContinuity.waitForBackgroundAdmission();
   const executionAbort = new AbortController();
@@ -147,7 +153,9 @@ async function postJsonAttempts<T>(
         interactiveModelSignal()?.throwIfAborted();
         const failure = parseProviderFailure(text, input.businessEnvelope);
         if (!response.ok || failure.isBusinessError) {
-          throw new ModelHttpError(
+          const Failure = checkpoint?.recovery && response.status === 429 && failure.errorCode === "MODEL_STEP_RATE_LIMITED"
+            ? ModelRecoveryRateLimitError : ModelHttpError;
+          throw new Failure(
             formatHttpFailure(input.provider, response, text, failure.message),
             input.provider,
             response.status,

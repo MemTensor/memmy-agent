@@ -3,7 +3,7 @@ import { creditCheckpoint, InvalidCachedOutputError, withCreditCheckpoints } fro
 import { finishStartupSteps, type StartupSteps } from "./startup-reconciliation.js";
 import { WINDOWS_CRT_SHA256 } from "../../runtime-build.js";
 import { isImportedSkill } from "../../storage/imported-skill.js";
-import { ModelHttpError } from "../../model/http.js";
+import { ModelHttpError, ModelRecoveryRateLimitError } from "../../model/http.js";
 /**
  * Worker scheduling and execution domain.
  *
@@ -1259,12 +1259,13 @@ export class WorkerRunner {
       return { succeeded: 0, failed: 0, ref: { ...jobToRef(deferred), status: "queued" } };
     }
     const classification = classifyProcessingError(error);
-    if (classification.code === "PAUSED_CREDIT" || classification.code === "CREDIT_BALANCE_RESERVED") {
+    const throttled = error instanceof ModelRecoveryRateLimitError;
+    if (throttled || classification.code === "PAUSED_CREDIT" || classification.code === "CREDIT_BALANCE_RESERVED") {
       const at = this.deps.nowIso();
       const paused = classification.code === "PAUSED_CREDIT";
       const queued = paused
         ? this.deps.repos.runtime.pauseForCredits(job.id, at, job)
-        : this.deps.repos.runtime.deferProcessingJob(job.id, new Date(Date.parse(at) + 30_000).toISOString(), at, job);
+        : this.deps.repos.runtime.deferProcessingJob(job.id, new Date(Date.parse(at) + (throttled ? 60_000 : 30_000)).toISOString(), at, job);
       if (!queued) return this.lostLeaseResult(job);
       const stage = processingStageForJob(job.jobType);
       if (job.jobType === "observation_extract" && job.targetMemoryId
@@ -1706,11 +1707,13 @@ export class WorkerRunner {
       }
       const message = sanitizeProcessingError(error);
       const classification = classifyProcessingError(error);
-      if (classification.code === "PAUSED_CREDIT" || classification.code === "CREDIT_BALANCE_RESERVED") {
+      const throttled = error instanceof ModelRecoveryRateLimitError;
+      if (throttled || classification.code === "PAUSED_CREDIT" || classification.code === "CREDIT_BALANCE_RESERVED") {
         const now = this.nowMs();
         const deferred = this.deps.repos.runtime.markEmbeddingRetryRetryClaimed(retry.id, {
-          ...claim, attempts: retry.attempts, now, error: classification.code,
-          nextAttemptAt: classification.code === "PAUSED_CREDIT" ? 253402300799000 : now + 30_000
+          ...claim, attempts: retry.attempts, now, error: throttled ? "MODEL_STEP_RATE_LIMITED" : classification.code,
+          nextAttemptAt: classification.code === "PAUSED_CREDIT" ? 253402300799000 :
+            now + (throttled ? 60_000 : 30_000)
         });
         if (deferred) this.deps.appendEmbeddingRetryChange(deferred, "retry", retry);
         this.observeWork({ queue: "embedding_retry", retry }, "finished", deferred ? "released" : "fenced");

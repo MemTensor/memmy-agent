@@ -169,6 +169,61 @@ describe("1.2.901 paid work memory upgrade", () => {
     expect(requests[1]!.body.request.input).toEqual([query + "\nAvoid rounding errors"]);
   });
 
+  it("revisits the old cutoff rejection once after a completed v1 scan, retaining the original call", async () => {
+    const { run, job, service, repos } = await upgrade901();
+    const rejected = { code: "MODEL_STEP_NOT_ELIGIBLE", message: "未能核验历史调用，已停止恢复" };
+    const urls: string[] = [];
+    vi.stubGlobal("fetch", async (url: string, init: RequestInit) => {
+      urls.push(url);
+      expect(JSON.parse(String(init.body)).callId).toBe(oldCall);
+      if (urls.length === 1) return Response.json({ ...rejected, error: rejected }, { status: 403 });
+      return Response.json({ choices: [{ message: { content: '{"work_memories":[]}' } }] });
+    });
+    expect(await run()).toMatchObject({ status: "failed", blockedReason: "configuration" });
+    // The first desktop persisted its scan and the backend denied an otherwise eligible request.
+    repos.db.prepare("UPDATE runtime_kv SET key=replace(key,'model_steps.v2','model_steps.v1') WHERE key LIKE 'upgrade.model_steps.v2:%'").run();
+    service.reconcileWorkerStartup();
+    expect(repos.runtime.getJob(job.id)).toMatchObject({ status: "queued", payload: { modelStepsRecovery: { extraction: oldCall } } });
+    expect((await run()).status).toBe("succeeded");
+    service.reconcileWorkerStartup();
+    expect(urls).toEqual(Array(2).fill(accountRuntimeConfig().summary.endpoint + "/model-step-recovery"));
+  });
+
+  it("does not reopen an unrelated 403 even with a saved recovery marker", async () => {
+    const { run, job, service, repos } = await upgrade901();
+    responses(Response.json({ error: { code: "40101", message: "Access forbidden" } }, { status: 403 }));
+    expect((await run()).blockedReason).toBe("configuration");
+    repos.db.prepare("DELETE FROM runtime_kv WHERE key LIKE 'upgrade.model_steps.v2:%'").run();
+    service.reconcileWorkerStartup();
+    expect(repos.runtime.getJob(job.id)?.blockedReason).toBe("configuration");
+  });
+
+  it("waits out the account limit without using attempts or switching to the paid endpoint", async () => {
+    const { run } = await upgrade901();
+    const urls: string[] = [];
+    vi.stubGlobal("fetch", async (url: string) => {
+      urls.push(url);
+      if (urls.length < 4) return Response.json({ error: { code: "MODEL_STEP_RATE_LIMITED" } }, { status: 429 });
+      return Response.json({ choices: [{ message: { content: '{"work_memories":[]}' } }] });
+    });
+    for (let i = 0; i < 3; i++) {
+      expect(await run()).toMatchObject({ status: "queued", attempts: 0, failureCount: 0 });
+    }
+    expect((await run()).status).toBe("succeeded");
+    expect(urls).toEqual(Array(4).fill(accountRuntimeConfig().summary.endpoint + "/model-step-recovery"));
+  });
+
+  it("marks normal account calls without altering the provider body or adding recovery data", async () => {
+    const fetch = vi.fn(async (_url: string, _init: RequestInit) => Response.json({ ok: true }));
+    vi.stubGlobal("fetch", fetch);
+    const body = { model: "memory_summary", messages: [] };
+    await postJsonWithRetry({ url: accountRuntimeConfig().summary.endpoint + "/chat/completions",
+      body, provider: "openai_compatible", businessEnvelope: "memmy_account", timeoutMs: 1000, maxRetries: 0 });
+    expect(fetch.mock.calls[0]![1]).toMatchObject({
+      headers: { "X-Memmy-Model-Steps": "2" }, body: JSON.stringify(body)
+    });
+  });
+
   it("keeps recovery scoped after a lost merge response and startup reconciliation", async () => {
     const worker = await upgrade901();
     const requests: string[] = [];
@@ -252,7 +307,7 @@ describe("model checkpoint upgrade", () => {
         .run(patch.lastError ?? failed.lastError, patch.blockedReason ?? null, JSON.stringify({ ...failed.payload, ...patch.payload }), job.id);
       service.reconcileWorkerStartup();
       expect(repos.runtime.getJob(job.id)?.status).toBe("dead_letter");
-      repos.db.prepare("DELETE FROM runtime_kv WHERE key LIKE 'upgrade.model_steps.v1:%'").run();
+      repos.db.prepare("DELETE FROM runtime_kv WHERE key LIKE 'upgrade.model_steps.v2:%'").run();
     }
     expect(calls).toHaveLength(2);
   });
@@ -305,6 +360,26 @@ describe("model checkpoint upgrade", () => {
     fail.run(JSON.stringify(steps));
     expect(context.service.reconcileWorkerStartup().requeuedEmbeddingRetries).toBe(0);
     expect(repos.runtime.getEmbeddingRetry("vector")?.status).toBe("failed");
+  });
+
+  it("retains the original vector call when v1 already evicted the bad response before the cutoff rejection", async () => {
+    const context = fixture.createTestService({ config: accountRuntimeConfig() });
+    const { turn } = await capture(context);
+    const repos = new Repositories(context.db.db);
+    const memory = repos.memories.get(turn.l1MemoryId!)!;
+    repos.runtime.enqueueEmbeddingRetry({ id: "blocked-vector", targetKind: "trace", targetId: memory.id,
+      vectorField: "vec_action", sourceText: traceActionEmbeddingText(memory) });
+    context.service.reconcileWorkerStartup();
+    repos.db.prepare("UPDATE runtime_kv SET key=replace(key,'model_steps.v2','model_steps.v1') WHERE key LIKE 'upgrade.model_steps.v2:%'").run();
+    const steps = { modelStepsRecovery: { calls: { ["c".repeat(64) + "_0"]: oldCall } } };
+    const reject = repos.db.prepare(`UPDATE embedding_retry_queue SET status='failed', blocked_reason='configuration',
+      last_error='未能核验历史调用，已停止恢复', model_steps_json=? WHERE id='blocked-vector'`);
+    reject.run(JSON.stringify(steps));
+    expect(context.service.reconcileWorkerStartup().requeuedEmbeddingRetries).toBe(1);
+    expect(repos.runtime.getEmbeddingRetry("blocked-vector")?.status).toBe("pending");
+    expect(repos.runtime.getEmbeddingRetryModelSteps("blocked-vector")).toEqual(steps);
+    reject.run(JSON.stringify(steps));
+    expect(context.service.reconcileWorkerStartup().requeuedEmbeddingRetries).toBe(0);
   });
 
   it("does not let lifecycle recovery bypass a stale source hash", async () => {

@@ -33,8 +33,20 @@ function hasSteps(value: unknown): boolean {
     /^[a-f0-9]{64}_\d+$/.test(key) && isRecord(result));
 }
 
+// The first recovery gateway returned this exact 403 for calls after the global cutoff.
+// Only revisit attributed recovery work, never generic configuration or credit failures.
+function rejectedByOldGateway(marker: unknown, lastError?: string | null): boolean {
+  return isRecord(marker) && isRecord(marker.calls) &&
+    Object.values(marker.calls).some(id => typeof id === "string" && /^call_[a-f0-9]{32}$/.test(id)) &&
+    /^(?:openai_compatible HTTP 403: )?未能核验历史调用，已停止恢复$/.test(lastError ?? "");
+}
+
 function matchesFailure(job: EvolutionJobRecord): boolean {
   const { jobType, payload, lastError } = job;
+  if (payload?.modelStepsRecovery && !payload.creditState && rejectedByOldGateway(payload.modelStepsRecovery, lastError)) {
+    return (job.status === "failed" && job.blockedReason === "configuration") ||
+      (job.status === "dead_letter" && !job.blockedReason);
+  }
   if (job.status !== "dead_letter" || job.blockedReason || !lastError || creditFailure(undefined, lastError)
       || !isRecord(payload) || payload.creditState || payload.modelStepsRecovery || !hasSteps(payload.modelSteps)) return false;
   // Strict payload parsers rejected the queue's own field before reading the cached result.
@@ -52,9 +64,9 @@ function matchesFailure(job: EvolutionJobRecord): boolean {
 function currentInput(repos: Repositories, job: EvolutionJobRecord): boolean {
   const { runtime } = repos;
   const { targetMemoryId: id, jobType, payload } = job;
-  if (job.dedupeKey && (runtime.getActiveJobByDedupeKey(job.dedupeKey) ||
-      repos.db.prepare(`SELECT 1 FROM evolution_jobs WHERE dedupe_key=? AND rowid >
-        (SELECT rowid FROM evolution_jobs WHERE id=?) LIMIT 1`).get(job.dedupeKey, job.id))) return false;
+  if (job.dedupeKey && repos.db.prepare(`SELECT 1 FROM evolution_jobs WHERE dedupe_key=? AND id<>?
+      AND (status IN ('queued','leased','failed') OR rowid > (SELECT rowid FROM evolution_jobs WHERE id=?))
+      LIMIT 1`).get(job.dedupeKey, job.id, job.id)) return false;
   if (jobType === "work_memory_extract") {
     const session = job.sessionId ? runtime.getSession(job.sessionId) : undefined;
     if (!session || session.meta.work_memory_disabled === true || !job.scopeSeq) return false;
@@ -81,7 +93,7 @@ function currentInput(repos: Repositories, job: EvolutionJobRecord): boolean {
       payload.userId === job.userId && repos.projectEnvironments.isCurrentScan(job.userId, payload.projectId, payload.scanId);
   }
   if (id && (runtime.latestJobForTarget(id, jobType)?.id !== job.id || repos.db.prepare(`SELECT 1 FROM evolution_jobs
-      WHERE target_memory_id=? AND job_type=? AND status IN ('queued','leased','failed') LIMIT 1`).get(id, jobType))) return false;
+      WHERE target_memory_id=? AND job_type=? AND id<>? AND status IN ('queued','leased','failed') LIMIT 1`).get(id, jobType, job.id))) return false;
   if (jobType === "user_memory_embedding") {
     const userMemory = id && repos.userMemories.get(id);
     return !!userMemory && userMemory.userId === job.userId && !userMemory.deletedAt && !userMemory.archivedAt &&
@@ -142,15 +154,15 @@ function restoreJob(repos: Repositories, id: string, at: string, due: number): b
   if ((job.jobType === "l3_unit_update" || job.jobType === "l3_world_model_update") && !reopenBatch(repos, job, at)) return false;
   const payload: Record<string, unknown> = {
     ...job.payload,
-    modelStepsRecovery: recoveryReferences(job.payload.modelSteps, job.jobType === "work_memory_extract")
+    modelStepsRecovery: job.payload.modelStepsRecovery ?? recoveryReferences(job.payload.modelSteps, job.jobType === "work_memory_extract")
   };
   if (job.jobType === "l3_unit_update") payload.autoRequeued = 1;
   const runAfter = due > Date.parse(at) ? new Date(due).toISOString() : null;
   if (runAfter) payload.runAfter = runAfter;
   else delete payload.runAfter;
   repos.db.prepare(`UPDATE evolution_jobs SET status='queued', attempts=0, failure_count=0, leased_until=NULL,
-    lease_owner=NULL, lease_token=NULL, available_at=?, last_error=NULL, payload_json=?, updated_at=?
-    WHERE id=? AND status='dead_letter' AND blocked_reason IS NULL`).run(runAfter, JSON.stringify(payload), at, id);
+    lease_owner=NULL, lease_token=NULL, available_at=?, last_error=NULL, payload_json=?, updated_at=?,
+    blocked_reason=NULL WHERE id=? AND status=?`).run(runAfter, JSON.stringify(payload), at, id, job.status);
   const stage = processingStageForJob(job.jobType);
   if (stage && job.targetMemoryId) {
     repos.processing.update(job.targetMemoryId, {
@@ -164,17 +176,20 @@ function restoreJob(repos: Repositories, id: string, at: string, due: number): b
 
 function restoreEmbedding(repos: Repositories, id: string, at: string, due: number): boolean {
   const retry = repos.runtime.getEmbeddingRetry(id);
-  if (retry?.status !== "failed" || retry.blockedReason || retry.attempts < 2 || !INVALID_VECTOR.test(retry.lastError ?? "") ||
-      !hasSteps(repos.runtime.getEmbeddingRetryModelSteps(id))) return false;
+  if (retry?.status !== "failed") return false;
+  const steps = repos.runtime.getEmbeddingRetryModelSteps(id);
+  const rejected = retry.blockedReason === "configuration" && rejectedByOldGateway(steps?.modelStepsRecovery, retry.lastError);
+  if (!rejected && (retry.blockedReason || steps?.modelStepsRecovery || retry.attempts < 2 ||
+      !INVALID_VECTOR.test(retry.lastError ?? "") || !hasSteps(steps))) return false;
   const memory = repos.memories.getWithoutVectors(retry.targetId);
   if (!memory || memory.deletedAt || memory.status === "archived" || repos.memories.hasVector(memory.id, retry.vectorField) ||
       (retry.vectorField !== "vec_action" && (repos.processing.get(memory.id) || repos.runtime.getPendingJob(memory.id, "embedding")))) return false;
   const text = retry.vectorField === "vec_action" ? traceActionEmbeddingText(memory)
     : memory.memoryLayer === "L1" && !isObservationMemory(memory) && retry.vectorField === "vec_summary" ? traceSummaryEmbeddingText(memory) : embeddingTextForMemory(memory);
   if (!text || text !== retry.sourceText) return false;
-  const refs = recoveryReferences(repos.runtime.getEmbeddingRetryModelSteps(id));
+  const refs = steps?.modelStepsRecovery ?? recoveryReferences(steps);
   const now = Date.parse(at);
-  repos.db.prepare(`UPDATE embedding_retry_queue SET status='pending', attempts=0, next_attempt_at=?, last_error=NULL,
+  repos.db.prepare(`UPDATE embedding_retry_queue SET status='pending', attempts=0, next_attempt_at=?, last_error=NULL, blocked_reason=NULL,
     model_steps_json=json_set(model_steps_json,'$.modelStepsRecovery',json(?)),
     claimed_by=NULL, lease_until=NULL, lease_token=NULL, updated_at=? WHERE id=? AND status='failed'`)
     .run(due, JSON.stringify(refs), now, id);
@@ -192,14 +207,16 @@ export function* recoverModelStepDeadLetters(repos: Repositories, at: string, en
     ["evolution_jobs", "dead_letter", restoreJob, "jobs"],
     ["embedding_retry_queue", "failed", restoreEmbedding, "embeddings"]
   ] as const) {
-    const key = `upgrade.model_steps.v1:${table}`;
+    const key = `upgrade.model_steps.v2:${table}`;
     while (enabled()) {
       const done = repos.transaction(() => {
         const progress = repos.runtime.getKv(key)?.value;
         if (progress === "done") return true;
         const cursor = isRecord(progress) ? progress.cursor : 0;
         const end = isRecord(progress) ? progress.end : repos.db.prepare(`SELECT COALESCE(MAX(rowid),0) FROM ${table}`).pluck().get();
-        const rows = repos.db.prepare(`SELECT rowid AS seq, id FROM ${table} WHERE status=? AND blocked_reason IS NULL
+        const rows = repos.db.prepare(`SELECT rowid AS seq, id FROM ${table} WHERE
+          ((status=? AND blocked_reason IS NULL) OR (status='failed' AND blocked_reason='configuration'
+            AND last_error LIKE '%未能核验历史调用，已停止恢复'))
           AND rowid>? AND rowid<=? ORDER BY rowid LIMIT ?`).all(status, cursor, end, pageSize) as { seq: number; id: string }[];
         let restored = isRecord(progress) && typeof progress.restored === "number" ? progress.restored : 0;
         for (const row of rows) {
