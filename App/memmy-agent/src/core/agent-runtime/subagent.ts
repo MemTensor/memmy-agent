@@ -2,7 +2,6 @@ import { agentTaskActivity } from "./task-activity.js";
 import { billingScope } from "../../providers/billing-turn.js";
 import path from "node:path";
 import { getWorkspaceStatePath } from "../../config/paths.js";
-import { SubagentInbox } from "./subagent-inbox.js";
 import { SubagentStore, type SubagentRecord } from "./subagent-store.js";
 import type { OutputDelivery } from "./tools/output-location.js";
 import { performance } from "node:perf_hooks";
@@ -146,7 +145,6 @@ type CancelableSubagentTask = Promise<void> & {
 
 export class SubagentManager {
   readonly store: SubagentStore;
-  readonly inbox: SubagentInbox;
   private readonly onStateChange?: SubagentManagerInit["onStateChange"];
   provider: any;
   workspace: string;
@@ -194,7 +192,6 @@ export class SubagentManager {
     this.lifecycleHook = init.lifecycleHook ?? null;
     this.computerUseTools = init.computerUseTools ?? null;
     this.store = new SubagentStore(init.stateDir ?? path.join(getWorkspaceStatePath(this.workspace), "subagents"));
-    this.inbox = new SubagentInbox(this.store, key => this.publishState(key));
     this.onStateChange = init.onStateChange;
     for (const key of new Set(this.store.list().map(record => record.parentSessionKey))) this.publishState(key);
   }
@@ -418,10 +415,8 @@ export class SubagentManager {
     this.runningTasks.set(taskId, running);
     void running.catch(error => console.warn("Subagent execution or persistence failed", error));
     this.startingTasks.delete(taskId);
-    // A research task alone must not prevent a later user turn from replying.
-    // Declared files still need verification once their producers finish.
-    const delivery = args.outputLocation;
-    delivery?.track(() => !settled && delivery.hasFiles && this.store.get(taskId)?.state === "running");
+    // The parent may not confirm delivery while a child can still write its files.
+    args.outputLocation?.track(() => !settled);
     if (origin.sessionKey) {
       const ids = this.sessionTasks.get(origin.sessionKey) ?? new Set<string>();
       ids.add(taskId);
@@ -583,9 +578,8 @@ export class SubagentManager {
       task,
       result,
     }) + `\n[Subagent result ${taskId}]`;
-    this.store.update(taskId, { report: content, resultText: result, consumed: false, state: status === "ok" ? "complete" : "failed" });
+    this.store.update(taskId, { report: content, consumed: false, state: status === "ok" ? "complete" : "failed" });
     const override = origin.sessionKey ?? `${origin.channel}:${origin.chatId}`;
-    this.inbox.wake(override);
     const owner = billingScope.getStore()?.turn;
     const metadata: Record<string, any> = {
       ...(owner ? { subagentBillingTurnId: owner.id } : {}),
@@ -614,7 +608,6 @@ export class SubagentManager {
   }
 
   private publishState(parentSessionKey: string): void {
-    this.inbox.wake(parentSessionKey);
     this.onStateChange?.(parentSessionKey, this.store.list(parentSessionKey));
   }
 
@@ -735,14 +728,6 @@ export class SubagentManager {
 
   getRunningCount(): number {
     return this.runningTasks.size;
-  }
-
-  hasLiveChildren(sessionKey: string, parentTurnId?: string | null): boolean {
-    for (const id of this.sessionTasks.get(sessionKey) ?? []) {
-      const child = this.store.get(id);
-      if (child?.state === "running" && (parentTurnId == null || child.parentTurnId === parentTurnId)) return true;
-    }
-    return false;
   }
 
   getRunningCountBySession(sessionKey?: string | null): number {

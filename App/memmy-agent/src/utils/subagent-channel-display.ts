@@ -18,7 +18,7 @@ export function scrubSubagentAnnounceBody(content: string): string {
   if (index === -1) return header || stripped;
 
   let body = stripped.slice(index + key.length).trimStart();
-  const summaryIndex = body.search(/summarize this naturally|\n\nContinue the original request using the verified result/i);
+  const summaryIndex = body.toLowerCase().indexOf("summarize this naturally");
   if (summaryIndex !== -1) body = body.slice(0, summaryIndex).trimEnd();
   body = body.trim();
   if (SUBAGENT_CHANNEL_RESULT_MAX_CHARS && body.length > SUBAGENT_CHANNEL_RESULT_MAX_CHARS) {

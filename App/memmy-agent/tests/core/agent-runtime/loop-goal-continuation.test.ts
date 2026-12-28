@@ -268,28 +268,6 @@ describe("Goal continuation scheduling", () => {
       .toEqual(["user", "assistant", "user", "assistant"]);
   });
 
-  it("holds goal continuations while children run and resumes after cancellation without a report", async () => {
-    const loop = makeLoop();
-    const goal = await createGoal(loop);
-    loop.subagents.runner.run = async spec => {
-      await new Promise<void>(resolve => {
-        if (spec.abortSignal?.aborted) resolve();
-        else spec.abortSignal?.addEventListener("abort", () => resolve(), { once: true });
-      });
-      return new AgentRunResult({ stopReason: "cancelled" });
-    };
-    await loop.subagents.spawn({ task: "check", sessionKey: SESSION_KEY, parentTurnId: "turn-create" });
-    loop.scheduleGoalWork(SESSION_KEY, goal);
-    loop.goalRuntime.releaseTurn(SESSION_KEY, "turn-create");
-    await loop["dispatchNextGoalWork"](SESSION_KEY);
-    expect(loop.bus.inboundSize).toBe(0);
-    const [child] = loop.subagents.listTasks(SESSION_KEY);
-    expect(await loop.subagents.cancelTask(child.taskId, SESSION_KEY)).toBe(true);
-    await waitFor(() => loop.bus.inboundSize > 0);
-    expect(loop.bus.inbound.getNowait()?.internal?.kind).toBe("goal_continuation");
-    expect(loop.bus.inboundSize).toBe(0);
-  });
-
   it("reserves exactly one next item and gives the persisted inbox FIFO priority", async () => {
     const loop = makeLoop();
     const goal = await createGoal(loop);

@@ -117,6 +117,7 @@ describe('real WebSocket user → asynchronous progress hook → managed Compute
     responses.push(new LLMResponse({ content: null, toolCalls: [new ToolCallRequest({
       id: 'spawn', name: 'spawn', arguments: { task: 'report' },
     })] }));
+    loop.subagentPendingWaitMs = state === 'ended' ? 1 : 2_000;
     if (state === 'ended') {
       // Finish the user turn first, then handle the same child's report as a system turn.
       await loop.dispatchMessage(user);
@@ -132,10 +133,8 @@ describe('real WebSocket user → asynchronous progress hook → managed Compute
       expect(send).not.toHaveBeenCalled();
       return;
     }
-    responses.push(new LLMResponse({ content: null, toolCalls: [new ToolCallRequest({
-      id: 'wait', name: 'wait_subagents', arguments: {},
-    })] }), close);
-    const waiting = vi.spyOn(loop.subagents.inbox, 'wait');
+    responses.push(close);
+    const waiting = vi.spyOn(loop as any, 'waitForPendingMessage');
     const running = loop.run();
     try {
       await bus.publishInbound(user);
@@ -149,9 +148,8 @@ describe('real WebSocket user → asynchronous progress hook → managed Compute
         return;
       }
       await vi.waitFor(() => expect(!loop.isSessionBusy(user.sessionKey)).toBe(true), { timeout: 5_000 });
-      expect(JSON.parse(await waiting.mock.results[0].value)).toMatchObject({
-        reports: [{ text: 'child report delivered' }],
-      });
+      expect(await waiting.mock.results[0].value).toMatchObject({ senderId: 'subagent',
+        metadata: { injectedEvent: 'subagentResult', originMessageId: requestID } });
       expect(send).toHaveBeenCalledExactlyOnceWith(expect.objectContaining({ sessionKey: user.sessionKey }),
         'cdpWrite', { targetBrowser: 'edge', method: 'Page.close' }, expect.any(AbortSignal));
     } finally {

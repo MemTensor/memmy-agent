@@ -167,7 +167,6 @@ export class AgentRunSpec {
   reasoningEffort?: string | null;
   maxToolResultChars: number;
   toolResultCompressionEnabled: boolean;
-  subagentYieldMessage?: () => string | null;
   onModelRequestSucceeded?: (messages: Record<string, any>[]) => void;
   memoryContextCallback?: (turnId: string, content: Record<string, any>[]) => void;
   memoryTurnContext: MemmyMemoryTurnContext | null = null;
@@ -216,7 +215,6 @@ export class AgentRunSpec {
     reasoningEffort?: string | null;
     maxToolResultChars?: number;
     toolResultCompressionEnabled?: boolean;
-    subagentYieldMessage?: () => string | null;
     onModelRequestSucceeded?: (messages: Record<string, any>[]) => void;
     memoryContextCallback?: (turnId: string, content: Record<string, any>[]) => void;
     toolResultMaxCharsByName?: ToolResultMaxCharsByName;
@@ -281,7 +279,6 @@ export class AgentRunSpec {
     this.streamProgressDeltas = init.streamProgressDeltas ?? true;
     this.retryWaitCallback = init.retryWaitCallback ?? null;
     this.checkpointCallback = init.checkpointCallback ?? null;
-    this.subagentYieldMessage = init.subagentYieldMessage;
     this.onModelRequestSucceeded = init.onModelRequestSucceeded;
     this.injectionCallback = init.injectionCallback ?? null;
     this.llmTimeoutS = init.llmTimeoutS ?? null;
@@ -1160,9 +1157,7 @@ export class AgentRunner {
       }
     }
     if (trackImages) content = this.toolImageHistories.get(spec)?.prepare(callId, content) ?? content;
-    // A wait acknowledges the entire batch. Truncating it would discard reports
-    // and leave the model with invalid JSON and no way to request a second copy.
-    if (!spec.toolResultCompressionEnabled || name === "wait_subagents") return content;
+    if (!spec.toolResultCompressionEnabled) return content;
     const maxChars = resolveToolResultMaxChars(name, spec.maxToolResultChars, spec.toolResultMaxCharsByName);
     try {
       content = maybePersistToolResult(
@@ -1811,10 +1806,7 @@ export class AgentRunner {
         context,
         imageTextState,
         // A reply claiming delivery must not reach the user before it is verified.
-        {
-          toolsOverride: toolsForRequest,
-          forceNonStreaming: requiresBufferedLlmContent || Boolean(spec.outputLocation?.hasFiles || spec.subagentYieldMessage?.()),
-        },
+        { toolsOverride: toolsForRequest, forceNonStreaming: requiresBufferedLlmContent || Boolean(spec.outputLocation?.hasFiles) },
       );
       const iterationUsage = this.usageDict(response.usage);
       this.accumulateUsage(usage, iterationUsage);
@@ -1973,7 +1965,7 @@ export class AgentRunner {
       }
 
       let clean = hook.finalizeContent(context, response.content);
-      if (response.finishReason !== "error" && isBlankText(clean) && !spec.subagentYieldMessage?.()) {
+      if (response.finishReason !== "error" && isBlankText(clean)) {
         emptyContentRetries += 1;
         if (emptyContentRetries < MAX_EMPTY_RETRIES) {
           if (streamsHookContent) {
@@ -2060,20 +2052,6 @@ export class AgentRunner {
           hadInjections = true;
           continue;
         }
-        break;
-      }
-
-      // A parent that stops calling tools can yield without claiming delivery or
-      // spending further model calls retrying a check that needs a child report.
-      const pending = spec.subagentYieldMessage?.();
-      if (pending) {
-        if (streamsHookContent) await hook.onStreamEnd(context, { resuming: false });
-        finalContent = pending;
-        stopReason = "waitingForSubagents";
-        AgentRunner.appendFinalMessage(messages, pending);
-        context.finalContent = pending;
-        context.stopReason = stopReason;
-        await hook.afterIteration(context);
         break;
       }
 

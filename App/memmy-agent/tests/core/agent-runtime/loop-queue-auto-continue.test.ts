@@ -79,7 +79,7 @@ async function startFixture(activeGoal: boolean) {
     if (label === "A") {
       await Promise.race([finish.A.promise, consume.promise, aborted(options.abortSignal)]);
       if (shouldConsume && !options.abortSignal.aborted) {
-        injections = await (loop as any).drainPendingQueue(options.pendingQueue, 3);
+        injections = await (loop as any).drainPendingQueue(options.pendingQueue, 3, SESSION_KEY);
         injected.push(...injections.map((entry) => entry.content));
         consumed.resolve();
         await Promise.race([finish.A.promise, aborted(options.abortSignal)]);

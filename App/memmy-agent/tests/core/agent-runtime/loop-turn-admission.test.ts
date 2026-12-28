@@ -102,6 +102,7 @@ describe("AgentLoop Turn admission", () => {
   it.each([false, true])("delivers a child result into its waiting parent without waiting for the parent to finish (failed=%s)", async (failed) => {
     const loop = makeLoop();
     const sessionKey = "websocket:child-report";
+    loop.subagentPendingWaitMs = 1_500;
     let releaseChild!: () => void;
     const childGate = new Promise<void>(resolve => { releaseChild = resolve; });
     loop.subagents.runner.run = vi.fn(async () => {
@@ -119,8 +120,11 @@ describe("AgentLoop Turn admission", () => {
         await loop.subagents.spawn({ task: "child", originChannel: "websocket",
           originChatId: "child-report", sessionKey, parentTurnId: options.turnId });
         waiting = true;
-        const payload = await loop.subagents.inbox.wait(sessionKey, options.turnId, {}, options.abortSignal);
-        injections = JSON.parse(payload).reports;
+        injections = await (loop as any).drainPendingQueue(options.pendingQueue, 3, sessionKey);
+        expect(injections[0]?.internal_context).toBe("runtime_notification");
+        expect(loop.subagents.pendingResults(sessionKey)).toHaveLength(1);
+        // Simulate the successful parent request after the report was injected.
+        loop.subagents.acknowledgeResults(sessionKey, injections);
       }
       options.slot.stopReason = "completed";
       return null;
@@ -137,13 +141,14 @@ describe("AgentLoop Turn admission", () => {
       await waitUntil(() => loop.turnSlots.get(sessionKey)?.length === 2);
       releaseChild();
       await waitUntil(() => injections.length === 1, 800);
-      expect(injections[0].text).toContain(failed ? "Connection error." : "child done");
+      expect(injections[0].content).toContain(failed ? "Connection error." : "child done");
       await waitUntil(() => !loop.isSessionBusy(sessionKey));
       expect(started).toEqual(["parent", "next user turn"]);
       expect(loop.subagents.pendingResults(sessionKey)).toHaveLength(0);
     } finally {
       releaseChild();
       await Promise.allSettled(loop.subagents.runningTasks.values());
+      await new Promise(resolve => setTimeout(resolve, injections.length ? 0 : 1_600));
       loop.stop();
       await running;
     }

@@ -209,7 +209,7 @@ describe("subagent tools", () => {
     expect(loop.runner.run).toHaveBeenCalledTimes(1);
   });
 
-  it("drains immediately while children run and accepts later injections", async () => {
+  it("blocks pending-message drain while subagents are still running for the session", async () => {
     const loop = new AgentLoop({ bus: new MessageBus(), provider: provider(), workspace: tempRoot(), model: "test-model" });
     const pendingQueue = new AsyncQueue<InboundMessage>();
     const session = new Session({ key: "test:drain-block" });
@@ -227,7 +227,13 @@ describe("subagent tools", () => {
       chatId: "c1",
       pendingQueue,
     });
-    await expect(injectionCallback()).resolves.toEqual([]);
+    const drainTask = injectionCallback();
+    let settled = false;
+    drainTask.then(() => {
+      settled = true;
+    });
+    await new Promise((resolve) => setTimeout(resolve, 40));
+    expect(settled).toBe(false);
 
     pendingQueue.put(new InboundMessage({
       senderId: "subagent",
@@ -237,7 +243,7 @@ describe("subagent tools", () => {
       media: [],
       metadata: {},
     }));
-    const results = await injectionCallback();
+    const results = await drainTask;
 
     expect(results.length).toBeGreaterThanOrEqual(1);
     expect(results[0].role).toBe("user");
@@ -262,5 +268,30 @@ describe("subagent tools", () => {
     });
 
     await expect(injectionCallback()).resolves.toEqual([]);
+  });
+
+  it("returns an empty injection list after pending-message drain timeout", async () => {
+    const loop = new AgentLoop({ bus: new MessageBus(), provider: provider(), workspace: tempRoot(), model: "test-model" });
+    loop.subagentPendingWaitMs = 20;
+    const pendingQueue = new AsyncQueue<InboundMessage>();
+    const session = new Session({ key: "test:drain-timeout" });
+    let injectionCallback: any = null;
+    loop.runner.run = vi.fn(async (spec: any) => {
+      injectionCallback = spec.injectionCallback;
+      return loopResult() as any;
+    });
+    (loop.subagents as any).sessionTasks.set(session.key, new Set(["sub-timeout-1"]));
+    (loop.subagents as any).runningTasks.set("sub-timeout-1", new Promise<void>(() => undefined));
+
+    await loop.runAgentLoop([{ role: "user", content: "test" }], {
+      session,
+      channel: "test",
+      chatId: "c1",
+      pendingQueue,
+    });
+
+    await expect(injectionCallback()).resolves.toEqual([]);
+    (loop.subagents as any).runningTasks.clear();
+    (loop.subagents as any).sessionTasks.clear();
   });
 });

@@ -440,7 +440,7 @@ describe("runner delivery check", () => {
 });
 
 describe("AgentLoop parent and subagent delivery", () => {
-  async function runParentChild({ attachments }: { attachments: boolean }) {
+  async function runParentChild({ attachments, childWaitMs }: { attachments: boolean; childWaitMs: number }) {
     const task = path.join(root, "task");
     await fs.mkdir(task);
     const parentFile = path.join(task, "parent.txt");
@@ -464,8 +464,7 @@ describe("AgentLoop parent and subagent delivery", () => {
             new ToolCallRequest({ id: `p-${sequence++}`, name: "spawn", arguments: { label: "child", task: "write child.txt" } }),
           ] });
         }
-        if (attachments && parentCalls === 2) return call("wait_subagents", {});
-        if (attachments && parentCalls === 3) return call("message", { content: "attachments", media: [parentFile, childFile] });
+        if (attachments && parentCalls === 2) return call("message", { content: "attachments", media: [parentFile, childFile] });
         return reply(`FINAL ${parentFile} ${childFile}`);
       }
     }
@@ -478,6 +477,7 @@ describe("AgentLoop parent and subagent delivery", () => {
       sessionDir: path.join(root, "sessions"),
       config: new Config({ fileMemory: { enabled: false }, memmyMemory: { enabled: false }, sessionDag: { enabled: false }, contextCompaction: { summaryMode: "text" } }),
     });
+    agent.subagentPendingWaitMs = childWaitMs;
     const session = agent.sessions.getOrCreate(key);
     Object.assign(session.metadata, { webui: true, webuiProjectId: null, webuiWorkspaceCwd: task });
     agent.sessions.save(session);
@@ -504,14 +504,14 @@ describe("AgentLoop parent and subagent delivery", () => {
   }
 
   it("delivers attachments from a task workspace without losing the list (child result in the turn)", async () => {
-    const { finals, metadata, childFile } = await runParentChild({ attachments: true });
+    const { finals, metadata, childFile } = await runParentChild({ attachments: true, childWaitMs: 10_000 });
     expect(await fs.readFile(childFile, "utf8")).toBe("CHILD");
     expect(finals.some((content) => content.includes(DELIVERY_NOT_CONFIRMED) || content.includes("不可用"))).toBe(false);
     expect(hasOutputObligations(metadata)).toBe(false);
   });
 
   it("confirms delivery on the later subagent-result turn instead of reporting a lost list", async () => {
-    const { finals, metadata, parentFile, childFile } = await runParentChild({ attachments: false });
+    const { finals, metadata, parentFile, childFile } = await runParentChild({ attachments: false, childWaitMs: 1 });
     expect(finals.some((content) => content.includes("不可用"))).toBe(false);
     expect(finals.at(-1)).toBe(`FINAL ${parentFile} ${childFile}`);
     expect(hasOutputObligations(metadata)).toBe(false);
@@ -577,6 +577,7 @@ describe("review regressions", () => {
       return publish(message);
     };
     const agent = new AgentLoop({ bus, provider: new Provider(), workspace, model: "test-model", maxIterations: 6, sessionDir: path.join(root, "sessions"), config: config() });
+    agent.subagentPendingWaitMs = 1;
     const running = agent.run();
     try {
       await bus.publishInbound(new InboundMessage({ channel: "cli", senderId: "user", chatId: "late-child", content: "let a child write missing-child.md", sessionKeyOverride: key }));
