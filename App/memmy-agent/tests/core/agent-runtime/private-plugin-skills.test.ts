@@ -1,6 +1,6 @@
 import { describe, expect, it, vi } from "vitest";
 import { AgentHook, type AgentHookContext } from "../../../src/core/agent-runtime/hook.js";
-import { withMemmyMemoryPrompt } from "../../../src/memmy-memory/protocol.js";
+import { withMemmyMemoryPrompt, withMemmyMemoryTurnContext } from "../../../src/memmy-memory/protocol.js";
 import { estimatePromptTokens } from "../../../src/utils/helpers.js";
 import { AgentRunner, AgentRunSpec } from "../../../src/core/agent-runtime/runner.js";
 import { collectPrivateSkillRefs, projectPrivateSkillInstructions } from "../../../src/core/agent-runtime/private-plugin-skills.js";
@@ -41,15 +41,22 @@ describe("private plugin instruction projection", () => {
     class ScopeHook extends AgentHook {
       override async beforeRun(ctx: AgentHookContext) { ctx.spec!.memoryTurnContext = context; }
     }
+    const exchange = (id: string, content: string) => [
+      { role: "assistant", content: "", tool_calls: [{ id, type: "function", function: { name: "exec", arguments: "{}" } }] },
+      { role: "tool", tool_call_id: id, content },
+    ];
     const messages = [
       { role: "system", content: "Stable system instructions" },
       withMemmyMemoryPrompt({ role: "user", content: "ORIGINAL_REQUEST_SENTINEL: keep the requested report scope" }, context, "user_request"),
-      { role: "assistant", content: "old partial output ".repeat(100) },
-      { role: "assistant", content: "Latest observation before continuing the requested report" },
+      ...exchange("old", "old partial output ".repeat(300)),
+      ...exchange("recent", "Recent observation"),
+      ...exchange("last", "Latest observation before continuing the requested report"),
     ];
+    // The public request fits exactly. Only reserving the private instructions forces trimming.
+    const contextBlockLimit = estimatePromptTokens(withMemmyMemoryTurnContext(messages, context));
     const result = await new AgentRunner(provider).run(new AgentRunSpec({
       provider, tools, messages, privateSkillRefs: [ref], hook: new ScopeHook(),
-      contextWindowTokens: 10_000, contextBlockLimit: 650, maxIterations: 1,
+      contextWindowTokens: 10_000, contextBlockLimit, maxIterations: 1,
     }));
     expect(result.stopReason).toBe("completed");
     expect(requests).toHaveLength(1);
@@ -57,13 +64,31 @@ describe("private plugin instruction projection", () => {
     expect(wire).toContain(secret);
     expect(wire).toContain("ORIGINAL_REQUEST_SENTINEL");
     expect(wire).not.toContain("old partial output");
+    expect(requests[0].messages.filter((m: any) => m.role === "tool").map((m: any) => m.tool_call_id)).toEqual(["recent", "last"]);
+    expect(estimatePromptTokens(requests[0].messages)).toBeLessThanOrEqual(contextBlockLimit);
+    expect(result.messages.slice(0, messages.length)).toEqual(messages);
     expect(wire.match(/active_turn_id/g)).toHaveLength(1);
     expect(JSON.stringify(requests[0].messages.at(-1))).toContain("MERGED-TURN");
     expect(JSON.stringify(requests[0].messages.filter((message: any) => message.role === "system"))).not.toContain("MERGED-TURN");
     expect(JSON.stringify(result)).not.toContain(secret);
   });
 
-
+  it("rejects an oversized private request without dropping unpaired assistant text", async () => {
+    const { tools } = loader(secret.repeat(30));
+    const provider = new Provider([]);
+    const messages = [
+      { role: "user", content: "Keep the requested report scope" },
+      { role: "assistant", content: "old partial output ".repeat(100) },
+      { role: "assistant", content: "Latest observation" },
+    ];
+    const result = await new AgentRunner(provider).run(new AgentRunSpec({
+      provider, tools, messages, privateSkillRefs: [ref],
+      contextWindowTokens: 10_000, contextBlockLimit: 650, maxIterations: 1,
+    }));
+    expect(result.response?.errorCode).toBe("context_length_exceeded");
+    expect(provider.requests).toHaveLength(0);
+    expect(JSON.stringify(result)).not.toContain(secret);
+  });
 
   it("recovers a transient private load before issuing exactly one model request", async () => {
     const { tools, callTool } = loader();
