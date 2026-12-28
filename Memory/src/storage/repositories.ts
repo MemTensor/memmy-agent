@@ -390,7 +390,7 @@ export interface ApiLogRecord {
 /** Keep existing on-disk checkpoints readable across upgrades and rollbacks.
  * Only the worker owns these fields; they are never part of the evidence. */
 export function jobBusinessPayload(payload: Record<string, unknown>): Record<string, unknown> {
-  const { modelSteps, runAfter, creditState, ...business } = payload;
+  const { modelSteps, modelStepsRecovery, runAfter, creditState, ...business } = payload;
   return business;
 }
 

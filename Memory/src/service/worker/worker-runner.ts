@@ -78,7 +78,7 @@ export const SUMMARY_WORKER_CONCURRENCY = 4;
 export const EMBEDDING_RETRY_LEASE_MS = 5 * 60_000;
 export const WORKER_LEASE_SECONDS = 60;
 export const WORKER_HEARTBEAT_MS = 20_000;
-const SUMMARY_JOBS_REQUIRING_MODEL: readonly string[] = ["episode_assignment", "trace_summary", "import_summary", "observation_extract", "episode_title"];
+const SUMMARY_JOBS_REQUIRING_MODEL: readonly string[] = ["episode_assignment", "trace_summary", "import_summary", "observation_extract", "episode_title", "work_memory_extract"];
 const WORKER_TURN_JOB_LIMIT = 32;
 
 const workerLogger = createMemoryLogger("worker");
@@ -154,6 +154,7 @@ type EmbeddingRetryResult = {
 export interface WorkerRunnerDeps {
   repos: Pick<Repositories, "isImportedSkillEligibleForEmbedding" | "transaction" | "memories" | "processing" | "runtime"> & Partial<Pick<Repositories, "l3WorldModels">>;
   onJobSettled?: (job: EvolutionJobRecord, at: string) => void;
+  recoverModelSteps?: (at: string) => Generator<void, { jobs: number; embeddings: number }>;
   recoverDependencies?: (at: string) => Generator<void>;
   reconcileObservation?: (job: EvolutionJobRecord, at: string) => void;
   embedder: Embedder;
@@ -296,6 +297,8 @@ export class WorkerRunner {
     if (WINDOWS_CRT_SHA256 && this.deps.embedder.config.provider === "local") {
       this.deps.repos.runtime.resumeWindowsOnnxFailures(WINDOWS_CRT_SHA256, at);
     }
+    // Claim historical failures before backfill or lifecycle retries create successors.
+    const recoveredSteps = this.deps.recoverModelSteps ? yield* this.deps.recoverModelSteps(at) : { jobs: 0, embeddings: 0 };
     this.deps.enqueueObservationBackfill?.(Math.min(limit, 100), at);
     yield;
     const interruptedJobs = this.deps.repos.runtime.requeueLeasedJobsAfterRestart(at);
@@ -554,8 +557,8 @@ export class WorkerRunner {
     if (this.deps.recoverL3Startup) yield* this.deps.recoverL3Startup(at);
     this.refreshObservationModelConfiguration();
     return {
-      requeuedJobs: interruptedJobs.length + failedJobs.length,
-      requeuedEmbeddingRetries: embeddingRetries.length,
+      requeuedJobs: recoveredSteps.jobs + interruptedJobs.length + failedJobs.length,
+      requeuedEmbeddingRetries: recoveredSteps.embeddings + embeddingRetries.length,
       restartedFailedProcessing,
       reconciledOrphanPolicies,
       policyEvidencePreflight,

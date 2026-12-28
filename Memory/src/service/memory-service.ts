@@ -233,6 +233,7 @@ import {
 } from "./session/session-turn-service.js";
 import { SkillTrialResolver } from "./trials/skill-trial-resolver.js";
 import { WorkMemoryPipeline } from "./work-memory/work-memory-pipeline.js";
+import { recoverModelStepDeadLetters } from "./worker/model-step-recovery.js";
 import { DependencyRecovery } from "./worker/dependency-recovery.js";
 import { ObservationMemoryPipeline } from "./evidence/observation-memory-pipeline.js";
 import { lookupExternalEvidence, lookupExternalEvidenceSkill, externalEvidenceSourceMatchesMemory, externalEvidenceNamespaceForMemory, namespaceIdFromMemory, namespaceIdFromContext } from "./external-evidence-source.js";
@@ -774,6 +775,7 @@ export class MemoryService {
       observer: this.workerMetrics,
       prepareExecution: this.prepareWorkerExecution.bind(this),
       prepareExecutionBatch: this.prepareWorkerExecutionBatch.bind(this),
+      recoverModelSteps: at => recoverModelStepDeadLetters(this.repos, at, () => this.memoryAddEnabled()),
       recoverDependencies: at => dependencies.startup(at),
       reconcileObservation,
       onJobSettled: (job, at) => {

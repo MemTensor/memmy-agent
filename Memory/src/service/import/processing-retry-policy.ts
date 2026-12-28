@@ -1,7 +1,19 @@
 import { creditFailure } from "../../model/credit-failure.js";
 import { traceMetaFromMemory } from "../../algorithm/plugin-algorithms.js";
 import type { MemoryProcessingRecord, MemoryRow } from "../../types.js";
-import { isObservationMemory } from "../observation-memory-state.js";
+import type { EvolutionJobRecord } from "../../storage/repositories.js";
+import { isRecord } from "../../utils/json.js";
+import { isObservationMemory, observationMemoryState } from "../observation-memory-state.js";
+
+export function processingJobMatchesMemory(job: EvolutionJobRecord, memory: MemoryRow): boolean {
+  const contentHash = typeof job.payload.contentHash === "string" ? job.payload.contentHash : undefined;
+  const generation = job.payload.observationGeneration;
+  const skillOrigin = memory.properties.internal_info.external_evidence_candidate;
+  const externalSkillGeneration = isRecord(skillOrigin) ? skillOrigin.content_generation : undefined;
+  return (!contentHash || contentHash === memory.contentHash)
+    && (generation === undefined || generation === observationMemoryState(memory)?.generation)
+    && job.payload.externalSkillGeneration === externalSkillGeneration;
+}
 
 export function isManualRecoveryCandidate(processing: MemoryProcessingRecord): boolean {
   return !creditFailure(processing.errorCode, processing.errorMessage) && processing.retryAction === "none" && processing.errorCode === "invalid_model_request";

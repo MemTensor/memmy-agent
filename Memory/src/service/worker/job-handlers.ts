@@ -24,7 +24,8 @@ import {
   embeddingRetryVectorFieldForMemory
 } from "../embedding/embedding-pipeline.js";
 import { memoryHasImportPipeline } from "../import/import-job-processor.js";
-import { observationMemoryState } from "../observation-memory-state.js";
+import { processingJobMatchesMemory } from "../import/processing-retry-policy.js";
+export { processingJobMatchesMemory };
 import { isTerminalL3WorldModelError } from "../evolution/l3-world-model-pipeline.js";
 import { isNeutralFeedback, turnJudgeJobFlags } from "../evolution/turn-judge.js";
 import {
@@ -135,7 +136,7 @@ export function appendJobChange(
 
 /** Directly append an embedding-retry queue change, including optional model error metadata. */
 export function appendEmbeddingRetryChange(
-  deps: WorkerJobHandlerDeps,
+  deps: Pick<WorkerJobHandlerDeps, "repos">,
   retry: EmbeddingRetryRecord,
   op: EmbeddingRetryChangeOperation,
   before?: EmbeddingRetryRecord,
@@ -613,16 +614,6 @@ export function processingStageForJob(jobType: JobType): ProcessingStage | undef
   if (jobType === "trace_summary" || jobType === "import_summary" || jobType === "observation_extract") return "summary";
   if (jobType === "embedding") return "embedding";
   return undefined;
-}
-
-export function processingJobMatchesMemory(job: EvolutionJobRecord, memory: MemoryRow): boolean {
-  const contentHash = typeof job.payload.contentHash === "string" ? job.payload.contentHash : undefined;
-  const generation = job.payload.observationGeneration;
-  const skillOrigin = memory.properties.internal_info.external_evidence_candidate;
-  const externalSkillGeneration = isRecord(skillOrigin) ? skillOrigin.content_generation : undefined;
-  return (!contentHash || contentHash === memory.contentHash)
-    && (generation === undefined || generation === observationMemoryState(memory)?.generation)
-    && job.payload.externalSkillGeneration === externalSkillGeneration;
 }
 
 export function sanitizeProcessingError(error: unknown): string {

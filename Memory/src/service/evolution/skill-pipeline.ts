@@ -543,7 +543,7 @@ export class SkillPipeline<D extends SkillPolicyDeps = SkillPipelineDeps> {
           createdAt: at
         });
         if (enhancement.reason.startsWith("llm-failed:")) {
-          throw enhancement.error ?? new Error(enhancement.reason);
+          rejectModelOutput(enhancement, enhancement.error ?? new Error(enhancement.reason));
         }
         continue;
       }

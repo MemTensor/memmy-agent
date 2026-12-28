@@ -25,7 +25,7 @@ import { hasObservationInterruptionRecovery, isComputerHistoryObservation, isLeg
   observationMemoryState, OBSERVATION_MEMORY_SCHEMA_VERSION } from "../observation-memory-state.js";
 import { externalSkillJobPayload } from "../evidence/history-skill-policy.js";
 import { creditFailure } from "../../model/credit-failure.js";
-import { canRetryMemoryProcessing, isManualRecoveryCandidate, processingWithRetryAction } from "./processing-retry-policy.js";
+import { canRetryMemoryProcessing, isManualRecoveryCandidate, processingJobMatchesMemory, processingWithRetryAction } from "./processing-retry-policy.js";
 import { importedSkillInfoFields, importedSkillInternalFields, isImportedSkillObservation, skillInternalFields, type ImportedSkillMemoryAddOptions } from "./memory-import-pipeline.js";
 
 
@@ -478,13 +478,15 @@ export class ImportJobProcessor {
       if (failed.activeJobId && d.runtime.getJob(failed.activeJobId)?.blockedReason === "configuration") continue;
       const memory = d.memories.get(failed.memoryId);
       if (!memory) continue;
-      if (failed.stage === "summary") {
-        const previous = d.runtime.latestJobForTarget(failed.memoryId, summaryProcessingJobType(memory));
-        // Preserve normal capture recovery. A restart must not grant each
-        // failed Computer History generation an unlimited model retry budget.
-        if (previous?.status === "dead_letter" && (previous.blockedReason === "credit_uncertain" || creditFailure(previous.blockedReason, previous.lastError)
-            || (previous.jobType === "observation_extract" && previous.payload.source === "memory.processing.lifecycle_retry"))) continue;
-      }
+      // Never turn a one-time upgrade recovery into a new paid job on each restart.
+      const previous = d.runtime.latestJobForTarget(failed.memoryId,
+        failed.stage === "summary" ? summaryProcessingJobType(memory) : "embedding");
+      if (previous?.status === "dead_letter" && isRecord(previous.payload.modelSteps) &&
+          (previous.blockedReason || previous.payload.creditState || previous.userId !== memory.userId ||
+           (previous.sessionId && previous.sessionId !== memory.sessionId) || !processingJobMatchesMemory(previous, memory))) continue;
+      if (previous?.status === "dead_letter" && (previous.payload.modelStepsRecovery ||
+          previous.blockedReason === "credit_uncertain" || creditFailure(previous.blockedReason, previous.lastError) ||
+          (previous.jobType === "observation_extract" && previous.payload.source === "memory.processing.lifecycle_retry"))) continue;
       if (isComputerHistoryObservation(memory) && observationMemoryState(memory)?.schema_version === OBSERVATION_MEMORY_SCHEMA_VERSION
         && observationMemoryState(memory)?.status === "pending"
         && (hasObservationInterruptionRecovery(memory) || isLegacyObservationAbort(failed.errorMessage))) continue;
