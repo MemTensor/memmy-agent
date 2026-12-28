@@ -10,6 +10,7 @@ import {
 import { MEMORY_SUMMARY_MAX_TOKENS, type MemmyConfig } from "../../config/index.js";
 import { createMemoryLogger,memoryErrorFields } from "../../logging/logger.js";
 import type { LlmClient } from "../../model/types.js";
+import { validatedModelStep } from "../../model/credit-checkpoint.js";
 import { isCreditModelError } from "../../model/http.js";
 import {
   kindFromMemory,
@@ -926,28 +927,30 @@ private reflectionDownstreamPreview(job: EvolutionJobRecord, memory: MemoryRow):
     const { snapshot } = input;
     const original = snapshot.messages.at(-1)!.content;
     let sent = original;
-    const result = await this.deps.llm.completeJson<Record<string, unknown>>(snapshot.messages, {
+    // A successful HTTP response is only reusable once it passes the turn checks.
+    const judgment = await validatedModelStep(() => this.deps.llm.completeJson<Record<string, unknown>>(snapshot.messages, {
       operation: "capture.summarize",
       thinkingMode: "disabled",
       temperature: 0,
       maxTokens: TURN_JUDGE_MAX_TOKENS,
       inputTokenBudget: TURN_JUDGE_INPUT_TOKEN_BUDGET,
       onInputPrepared: messages => { sent = messages.at(-1)?.content ?? ""; }
-    });
-    if (sent !== original) {
-      snapshot.visible = turnJudgeVisibleAfterBudget(snapshot.visible, original, sent);
-      snapshot.messages[snapshot.messages.length - 1] = { role: "user", content: sent };
-    }
-    const judgment = parseTurnJudgment(result, {
-      taskEmpty: snapshot.taskEmpty,
-      mustKeep: snapshot.mustKeep,
-      candidateIds: snapshot.candidateIds,
-      visible: snapshot.visible,
-      source: {
-        userText: input.rawTurn.userText ?? "",
-        agentText: input.rawTurn.assistantText ?? "",
-        toolCalls: rawTurnToolCalls(input.rawTurn)
+    }), result => {
+      if (sent !== original) {
+        snapshot.visible = turnJudgeVisibleAfterBudget(snapshot.visible, original, sent);
+        snapshot.messages[snapshot.messages.length - 1] = { role: "user", content: sent };
       }
+      return parseTurnJudgment(result, {
+        taskEmpty: snapshot.taskEmpty,
+        mustKeep: snapshot.mustKeep,
+        candidateIds: snapshot.candidateIds,
+        visible: snapshot.visible,
+        source: {
+          userText: input.rawTurn.userText ?? "",
+          agentText: input.rawTurn.assistantText ?? "",
+          toolCalls: rawTurnToolCalls(input.rawTurn)
+        }
+      });
     });
     if (judgment.diagnostics.violations.length > 0) {
       pipelineLogger.warn("turn_judge.violations", {
