@@ -79,6 +79,20 @@ export async function postJsonWithRetry<T>(
   const checkpoint = creditCheckpoint(input.operation, input.body);
   const completed = checkpoint?.read();
   if (completed !== undefined) return completed as T;
+  const recovery = checkpoint?.recovery;
+  const account = input.businessEnvelope === "memmy_account" || input.actualModelContext?.source === "account" ||
+    /\/agentExternal(?:\/|$)/i.test(input.url);
+  if (recovery?.callId && !account) throw new Error("MODEL_STEP_NOT_ELIGIBLE: account provider changed");
+  if (recovery && account) {
+    const url = new URL(input.url);
+    if (!recovery.callId || !/\/agentExternal(?:\/v1)?\/(?:chat\/completions|embeddings)\/?$/.test(url.pathname)) {
+      throw new Error("MODEL_STEP_NOT_ELIGIBLE: missing original call or unsupported recovery route");
+    }
+    url.pathname = url.pathname.replace(/\/(?:chat\/completions|embeddings)\/?$/, "/model-step-recovery");
+    // 1.2.901 servers have a wildcard chat route. The reserved operation also makes
+    // those servers reject this envelope before selecting a model or opening a hold.
+    input = { ...input, url: url.toString(), body: { billingOperation: "RECOVER_MODEL_STEP", ...recovery, request: input.body } };
+  }
   if (isBackgroundModelRequest()) await modelExecutionContinuity.waitForBackgroundAdmission();
   const executionAbort = new AbortController();
   const execution = modelExecutionContinuity.watch(error => executionAbort.abort(error));
@@ -120,6 +134,7 @@ async function postJsonAttempts<T>(
       try {
         response = await fetch(input.url, {
           method: "POST",
+          ...(checkpoint?.recovery ? { redirect: "error" as const } : {}),
           headers: {
             "content-type": "application/json",
             ...(input.headers ?? {})
@@ -166,7 +181,7 @@ async function postJsonAttempts<T>(
       }
       if (error instanceof ModelExecutionInterruptedError && input.actualModelContext?.source !== "account") throw error;
       // Without a cloud call ID, transport failure cannot prove the paid request was not accepted.
-      if (input.actualModelContext?.source === "account" &&
+      if (!checkpoint?.recovery && input.actualModelContext?.source === "account" &&
           (!(error instanceof ModelHttpError) || error.httpStatus >= 500)) {
         const uncertain = new ModelHttpError("平台调用结果待核实，已停止自动重试", input.provider, 502,
           "CREDIT_CALL_UNCERTAIN", "平台调用结果待核实；请先核对消费明细，再手动重试未完成步骤。", input.actualModelContext);

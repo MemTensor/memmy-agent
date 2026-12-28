@@ -4693,8 +4693,9 @@ export class RuntimeRepository {
     const snapshot = (value: unknown) => {
       if (value === undefined) return null;
       // Retry checkpoints contain raw model responses and belong only in the queue.
-      if (kind === "job" && isRecord(value) && isRecord(value.payload) && "modelSteps" in value.payload) {
-        const { modelSteps, ...payload } = value.payload;
+      if (kind === "job" && isRecord(value) && isRecord(value.payload) &&
+          ("modelSteps" in value.payload || "modelStepsRecovery" in value.payload)) {
+        const { modelSteps, modelStepsRecovery, ...payload } = value.payload;
         return toJson({ ...value, payload });
       }
       return toJson(compactHistoryChangePayload(value));
@@ -5442,7 +5443,7 @@ export class RuntimeRepository {
   completeJob(id: string, at = nowIso(), claim?: EvolutionJobRecord): EvolutionJobRecord | undefined {
     const where = this.jobClaimWhere(claim, at);
     const result = cachedStatement(this.db, `UPDATE evolution_jobs SET status = 'succeeded',
-      payload_json = json_remove(payload_json, '$.modelSteps'),
+      payload_json = json_remove(payload_json, '$.modelSteps', '$.modelStepsRecovery'),
       leased_until = NULL, lease_owner = NULL, lease_token = NULL,
       available_at = NULL, blocked_reason = NULL, updated_at = ?
       WHERE id = ? AND ${where.sql}`).run(at, id, ...where.params);

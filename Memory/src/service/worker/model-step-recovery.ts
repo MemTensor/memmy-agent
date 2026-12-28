@@ -1,3 +1,4 @@
+import { recoveryReferences } from "../../model/credit-checkpoint.js";
 import { creditFailure } from "../../model/credit-failure.js";
 import { jobBusinessPayload, type EvolutionJobRecord, type Repositories } from "../../storage/repositories.js";
 import { stableHash } from "../../utils/id.js";
@@ -139,7 +140,10 @@ function restoreJob(repos: Repositories, id: string, at: string, due: number): b
   const job = repos.runtime.getJob(id);
   if (!job || !matchesFailure(job) || !currentInput(repos, job)) return false;
   if ((job.jobType === "l3_unit_update" || job.jobType === "l3_world_model_update") && !reopenBatch(repos, job, at)) return false;
-  const payload: Record<string, unknown> = { ...job.payload, modelStepsRecovery: true };
+  const payload: Record<string, unknown> = {
+    ...job.payload,
+    modelStepsRecovery: recoveryReferences(job.payload.modelSteps, job.jobType === "work_memory_extract")
+  };
   if (job.jobType === "l3_unit_update") payload.autoRequeued = 1;
   const runAfter = due > Date.parse(at) ? new Date(due).toISOString() : null;
   if (runAfter) payload.runAfter = runAfter;
@@ -168,9 +172,12 @@ function restoreEmbedding(repos: Repositories, id: string, at: string, due: numb
   const text = retry.vectorField === "vec_action" ? traceActionEmbeddingText(memory)
     : memory.memoryLayer === "L1" && !isObservationMemory(memory) && retry.vectorField === "vec_summary" ? traceSummaryEmbeddingText(memory) : embeddingTextForMemory(memory);
   if (!text || text !== retry.sourceText) return false;
+  const refs = recoveryReferences(repos.runtime.getEmbeddingRetryModelSteps(id));
   const now = Date.parse(at);
   repos.db.prepare(`UPDATE embedding_retry_queue SET status='pending', attempts=0, next_attempt_at=?, last_error=NULL,
-    claimed_by=NULL, lease_until=NULL, lease_token=NULL, updated_at=? WHERE id=? AND status='failed'`).run(due, now, id);
+    model_steps_json=json_set(model_steps_json,'$.modelStepsRecovery',json(?)),
+    claimed_by=NULL, lease_until=NULL, lease_token=NULL, updated_at=? WHERE id=? AND status='failed'`)
+    .run(due, JSON.stringify(refs), now, id);
   appendEmbeddingRetryChange({ repos }, repos.runtime.getEmbeddingRetry(id)!, "queued", retry);
   return true;
 }

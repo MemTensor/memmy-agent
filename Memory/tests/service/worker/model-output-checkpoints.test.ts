@@ -1,9 +1,11 @@
+import { createHash } from "node:crypto";
 import { pathToFileURL } from "node:url";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import type { MemmyConfig } from "../../../src/config/index.js";
 import { traceMetaFromMemory } from "../../../src/algorithm/plugin-algorithms.js";
 import { createEmbedder } from "../../../src/model/embedder.js";
 import { rejectModelOutput, withCreditCheckpoints } from "../../../src/model/credit-checkpoint.js";
+import { postJsonWithRetry } from "../../../src/model/http.js";
 import { createLlmClient } from "../../../src/model/llm.js";
 import { traceActionEmbeddingText } from "../../../src/service/embedding/embedding-pipeline.js";
 import { recoverModelStepDeadLetters } from "../../../src/service/worker/model-step-recovery.js";
@@ -32,12 +34,19 @@ function responses(...outputs: unknown[]) {
   const calls: string[] = [];
   vi.stubGlobal("fetch", async (_url: unknown, init: RequestInit) => {
     const body = String(init.body);
-    calls.push(body);
+    const parsed = JSON.parse(body);
+    if (parsed.billingOperation === "RECOVER_MODEL_STEP") {
+      expect(String(_url)).toMatch(/\/model-step-recovery$/);
+      expect(parsed.callId).toMatch(/^call_[0-9a-f]{32}$/);
+      calls.push(JSON.stringify(parsed.request));
+    } else {
+      calls.push(body);
+    }
     const output = outputs.shift();
     if (output instanceof Response) return output;
     if (output === undefined) throw new Error("unexpected model call");
     const content = typeof output === "string" ? output : JSON.stringify(output);
-    return Response.json({ choices: [{ message: { content }, finish_reason: "stop" }] });
+    return Response.json({ callId: "call_" + String(calls.length).padStart(32, "0"), choices: [{ message: { content }, finish_reason: "stop" }] });
   });
   return calls;
 }
@@ -104,8 +113,110 @@ async function legacyFailure({ repos, job, run }: ReturnType<typeof isolate>) {
   return failed;
 }
 
+// Captured with upstream/release/v1.2.901 (4ec19680), including its JSON prefix,
+// serialization order and occurrence. This result predates mandatory evidence.
+const oldKey = "0e8dbd6bc2077ecb7792ae34cd5dbbd30cd05231cd9c76849048773cd3a09c5b_0";
+const oldCall = "call_" + "a".repeat(32);
+
+async function upgrade901(callId: string | null = oldCall) {
+  const worker = await workJob({ embedder: createEmbedder(accountRuntimeConfig().embedding) });
+  const { job, repos, service } = worker;
+  const modelSteps = {
+    [oldKey]: {
+      callId, userId: "42", settlementStatus: "SETTLED", chargedCredits: "1.23", resumeToken: "old-secret",
+      choices: [{ message: { content: JSON.stringify({ work_memories: [{ requirement: query, reason: "Avoid rounding errors" }] }) } }]
+    },
+    ["b".repeat(64) + "_0"]: {
+      callId: callId && "call_" + "b".repeat(32), choices: [{ message: { content: '{"decisions":[]}' } }]
+    }
+  };
+  repos.db.prepare(`UPDATE evolution_jobs SET status='dead_letter', attempts=3, failure_count=3,
+    last_error=?,payload_json=? WHERE id=?`).run(`invalid work memory job payload: ${job.id}`,
+    JSON.stringify({ ...job.payload, modelSteps }), job.id);
+  service.reconcileWorkerStartup();
+  return worker;
+}
+
+describe("1.2.901 paid work memory upgrade", () => {
+  it("binds the changed extraction, query and merge to one old call and never posts to the paid gateway", async () => {
+    const worker = await upgrade901();
+    const requests: Array<{ url: string; body: {
+      stage: string;
+      request: { messages: Array<{ content: string }>; input?: string[] };
+    } }> = [];
+    vi.stubGlobal("fetch", async (url: string, init: RequestInit) => {
+      const body = JSON.parse(String(init.body));
+      requests.push({ url, body });
+      if (body.stage === "query") return Response.json({ data: [{ embedding: [0.1, 0.2, 0.3] }] });
+      const content = JSON.stringify(body.stage === "extract" ? extraction : decision);
+      return Response.json({ choices: [{ message: { content }, finish_reason: "stop" }] });
+    });
+    expect((await worker.run()).status).toBe("succeeded");
+    worker.service.reconcileWorkerStartup();
+    expect(worker.repos.memories.list({ memoryKind: "work_memory" })).toHaveLength(1);
+    expect(worker.repos.runtime.getJob(worker.job.id)?.payload.modelStepsRecovery).toBeUndefined();
+    expect(JSON.stringify(worker.repos.runtime.listChanges())).not.toContain(oldCall);
+    expect(requests.map(r => r.body.stage)).toEqual(["extract", "query", "merge"]);
+    for (const { url, body } of requests) {
+      expect(url).toBe(accountRuntimeConfig().summary.endpoint + "/model-step-recovery");
+      expect(body).toMatchObject({ billingOperation: "RECOVER_MODEL_STEP", callId: oldCall });
+      expect(JSON.stringify(body)).not.toContain("old-secret");
+    }
+    const systemHash = (i: number) => createHash("sha256")
+      .update(requests[i]!.body.request.messages[0]!.content.split("\n\n").slice(0, -1).join("\n\n")).digest("hex");
+    expect(systemHash(0)).toBe("33bc44656ddd9d1e3ea01e56031e1ebacdd0fd75b885a2b9679983d135ca397a");
+    expect(systemHash(2)).toBe("bdac4c06bb942ead69426461c1abdbc95962c0699fa0f57cdf0ecc3fa1fde7de");
+    expect(requests[1]!.body.request.input).toEqual([query + "\nAvoid rounding errors"]);
+  });
+
+  it("keeps recovery scoped after a lost merge response and startup reconciliation", async () => {
+    const worker = await upgrade901();
+    const requests: string[] = [];
+    vi.stubGlobal("fetch", async (url: string, init: RequestInit) => {
+      requests.push(url);
+      const { stage } = JSON.parse(String(init.body));
+      if (stage === "query") return Response.json({ data: [{ embedding: [0.1, 0.2, 0.3] }] });
+      if (stage === "merge" && requests.length === 3) throw new TypeError("lost response");
+      const content = JSON.stringify(stage === "extract" ? extraction : decision);
+      return Response.json({ choices: [{ message: { content } }] });
+    });
+    expect((await worker.run()).status).toBe("failed");
+    worker.service.reconcileWorkerStartup();
+    expect((await worker.run()).status).toBe("succeeded");
+    expect(requests).toEqual(Array(4).fill(accountRuntimeConfig().summary.endpoint + "/model-step-recovery"));
+  });
+
+  it("does not expose a paid recovery to a changed provider or an unsupported gateway path", async () => {
+    const fetch = vi.fn();
+    vi.stubGlobal("fetch", fetch);
+    for (const url of ["https://other.invalid/chat/completions", "https://example.invalid/agentExternal/other"]) {
+      await expect(withCreditCheckpoints({
+        recovery: { extraction: oldCall }, read: () => undefined, save: vi.fn(), remove: vi.fn()
+      }, () => postJsonWithRetry({
+        url, provider: "openai_compatible", operation: "capture.work_memory_extract",
+        body: {}, timeoutMs: 1000, maxRetries: 0
+      }))).rejects.toThrow("MODEL_STEP_NOT_ELIGIBLE");
+    }
+    expect(fetch).not.toHaveBeenCalled();
+  });
+
+  it.each([403, 404, 409, 502, null])("never falls back to paid calls on rejection %s or missing proof", async status => {
+    const worker = await upgrade901(status ? oldCall : null);
+    const urls: string[] = [];
+    vi.stubGlobal("fetch", async (url: string) => {
+      urls.push(url);
+      return Response.json({ error: { code: "MODEL_STEP_NOT_ELIGIBLE" } }, { status: status ?? 400 });
+    });
+    for (let i = 0; i < 3; i++) await worker.run();
+    worker.service.reconcileWorkerStartup();
+    expect(urls.length).toBe(status === 502 ? 3 : status ? 1 : 0);
+    expect(urls.every(url => url.endsWith("/model-step-recovery"))).toBe(true);
+    expect(worker.repos.memories.list({ memoryKind: "work_memory" })).toHaveLength(0);
+  });
+});
+
 describe("model checkpoint upgrade", () => {
-  it("restores a strict-payload dead letter in place and pays only for the rejected decision", async () => {
+  it("restores a strict-payload dead letter in place and recovers just the rejected decision", async () => {
     const calls = responses(extraction, { decisions: [] }, decision);
     const worker = await workJob();
     const { repos, job, service, run } = worker;
@@ -189,7 +300,7 @@ describe("model checkpoint upgrade", () => {
     fail.run(JSON.stringify(steps));
     expect(context.service.reconcileWorkerStartup().requeuedEmbeddingRetries).toBe(1);
     expect(repos.runtime.getEmbeddingRetry("vector")).toMatchObject({ status: "pending", attempts: 0 });
-    expect(repos.runtime.getEmbeddingRetryModelSteps("vector")).toEqual(steps);
+    expect(repos.runtime.getEmbeddingRetryModelSteps("vector")).toEqual({ ...steps, modelStepsRecovery: { calls: {} } });
     expect(repos.runtime.getEmbeddingRetry("stale")?.status).toBe("failed");
     fail.run(JSON.stringify(steps));
     expect(context.service.reconcileWorkerStartup().requeuedEmbeddingRetries).toBe(0);

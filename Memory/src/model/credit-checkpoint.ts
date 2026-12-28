@@ -1,10 +1,38 @@
 import { AsyncLocalStorage } from "node:async_hooks";
 import { createHash } from "node:crypto";
+import { isRecord } from "../utils/json.js";
 
 interface CheckpointStore {
+  recovery?: unknown;
   read: (key: string) => unknown;
   save: (key: string, value: unknown) => void;
   remove: (key: string) => void;
+}
+
+// A rejected output will be deleted. Keep only the original billing references across
+// eviction, retry and restart. A missing reference must never turn recovery into a paid call.
+export function recoveryReferences(steps: unknown, workMemory = false) {
+  const calls: Record<string, string> = {};
+  let extraction: string | undefined;
+  for (const [key, result] of Object.entries(isRecord(steps) ? steps : {})) {
+    if (!/^[a-f0-9]{64}_\d+$/.test(key) || !isRecord(result) || typeof result.callId !== "string" ||
+        !/^call_[a-f0-9]{32}$/.test(result.callId)) continue;
+    calls[key] = result.callId;
+    // Work memory always starts with extraction. The server independently checks the old template and QA.
+    if (workMemory && Array.isArray(result.choices)) extraction ??= result.callId;
+  }
+  return { calls, extraction };
+}
+
+function recoveryForStep(recovery: unknown, key: string, operation?: string) {
+  if (recovery === undefined) return undefined;
+  const refs = isRecord(recovery) ? recovery : {};
+  const exact = isRecord(refs.calls) ? refs.calls[key] : undefined;
+  if (typeof exact === "string") return { callId: exact, stage: "exact" };
+  const stage = operation === "capture.work_memory_extract" ? "extract"
+    : operation === "capture.work_memory_merge" ? "merge"
+    : operation === "embedding.query" ? "query" : undefined;
+  return { callId: stage && typeof refs.extraction === "string" ? refs.extraction : undefined, stage };
 }
 
 interface Steps {
@@ -90,7 +118,7 @@ export function recordFreshUsage(response: unknown, record: () => void): void {
   }
 }
 
-export function creditCheckpoint(operation: string | undefined, body: unknown): { read(): unknown; save(value: unknown): void } | undefined {
+export function creditCheckpoint(operation: string | undefined, body: unknown) {
   const steps = current.getStore();
   if (!steps) return undefined;
   const identity = body && typeof body === "object" && !Array.isArray(body) ? { ...body } as Record<string, unknown> : body;
@@ -103,6 +131,7 @@ export function creditCheckpoint(operation: string | undefined, body: unknown): 
   const key = `${hash}_${occurrence}`;
   steps.responseKey = undefined;
   return {
+    recovery: recoveryForStep(steps.store.recovery, key, operation),
     read() {
       const value = steps.store.read(key);
       if (value !== undefined) {
@@ -111,7 +140,7 @@ export function creditCheckpoint(operation: string | undefined, body: unknown): 
       }
       return value;
     },
-    save(value) {
+    save(value: unknown) {
       steps.store.save(key, value);
       steps.activity.saved = true;
       steps.responseKey = key;

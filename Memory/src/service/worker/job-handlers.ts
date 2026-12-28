@@ -221,7 +221,10 @@ export function enqueueJob(
         previous.userId === input.userId && previous.sessionId === input.sessionId &&
         isRecord(previous.payload.modelSteps)) {
       const target = deps.repos.memories.getWithoutVectors(input.targetMemoryId);
-      if (target && processingJobMatchesMemory(previous, target)) payload.modelSteps = previous.payload.modelSteps;
+      if (target && processingJobMatchesMemory(previous, target)) {
+        payload.modelSteps = previous.payload.modelSteps;
+        if (previous.payload.modelStepsRecovery) payload.modelStepsRecovery = previous.payload.modelStepsRecovery;
+      }
     }
   }
   const revisionScoped = ["reflection", "reward", "negative_experience", "span_big_turn", "skill_cluster_assign"].includes(input.jobType);

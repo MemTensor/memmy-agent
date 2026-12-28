@@ -1155,6 +1155,7 @@ export class WorkerRunner {
   private runWithJobCheckpoints<T>(job: EvolutionJobRecord, run: () => Promise<T>): Promise<T> {
     const runtime = this.deps.repos.runtime;
     return this.withJobLease(job, () => withCreditCheckpoints({
+      recovery: job.payload.modelStepsRecovery,
       read: key => (runtime.getJob(job.id)?.payload.modelSteps as Record<string, unknown> | undefined)?.[key],
       save: (key, value) => runtime.saveModelStep(job.id, key, value, this.deps.nowIso(), job),
       remove: key => runtime.removeModelStep(job, key, this.deps.nowIso())
@@ -1553,6 +1554,7 @@ export class WorkerRunner {
       this.captureExecutionConfiguration(claim);
       const vector = await withJobLeaseGuard(retry, () => this.isEmbeddingRetryLeaseHeld(retry, claim), () =>
         withCreditCheckpoints({
+          recovery: this.deps.repos.runtime.getEmbeddingRetryModelSteps(retry.id)?.modelStepsRecovery,
           read: key => this.deps.repos.runtime.getEmbeddingRetryModelSteps(retry.id)?.[key],
           save: (key, value) => this.deps.repos.runtime.saveEmbeddingRetryModelStep(retry.id, claim, key, value, this.nowMs()),
           remove: key => this.deps.repos.runtime.removeEmbeddingRetryModelStep(retry.id, claim, key, this.nowMs())
