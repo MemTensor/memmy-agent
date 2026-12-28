@@ -173,7 +173,6 @@ export class AgentRunSpec {
   memoryTurnContext: MemmyMemoryTurnContext | null = null;
   toolResultMaxCharsByName: ToolResultMaxCharsByName;
   failOnToolError: boolean;
-  toolErrorRecovery?: { maxFailedRounds: number };
   concurrentTools: boolean;
   hook?: AgentHook | null;
   errorMessage: string | null;
@@ -222,7 +221,6 @@ export class AgentRunSpec {
     memoryContextCallback?: (turnId: string, content: Record<string, any>[]) => void;
     toolResultMaxCharsByName?: ToolResultMaxCharsByName;
     failOnToolError?: boolean;
-    toolErrorRecovery?: AgentRunSpec["toolErrorRecovery"];
     concurrentTools?: boolean;
     hook?: AgentHook | null;
     errorMessage?: string | null;
@@ -267,7 +265,6 @@ export class AgentRunSpec {
     this.memoryContextCallback = init.memoryContextCallback;
     this.toolResultMaxCharsByName = init.toolResultMaxCharsByName ?? {};
     this.failOnToolError = init.failOnToolError ?? false;
-    this.toolErrorRecovery = init.toolErrorRecovery;
     this.concurrentTools = init.concurrentTools ?? false;
     this.hook = init.hook ?? null;
     this.errorMessage = init.errorMessage === undefined ? DEFAULT_ERROR_MESSAGE : init.errorMessage;
@@ -1238,11 +1235,9 @@ export class AgentRunner {
         return { call, result: authorized.result, event: { name: call.name, status: "ok" } };
       } catch (error) {
         const message = error instanceof Error ? error.message : "Managed runtime execution failed";
-        // Only a confirmed execution error can be corrected. Never replay a denied or unconfirmed operation.
-        const recoverable = error instanceof ManagedExecutionError && error.detail.kind === "execution";
         return { call, result: `Error: ${message}`, event: { name: call.name, status: "error", detail: message,
           ...(error instanceof ManagedExecutionError ? { executionError: error.detail } : {}) },
-          error: spec.failOnToolError || (spec.toolErrorRecovery && !recoverable) ? error : null };
+          error: spec.failOnToolError ? error : null };
       }
     }
     const repeatedLookup = repeatedExternalLookupError(call.name, call.arguments, externalLookupCounts);
@@ -1362,10 +1357,8 @@ export class AgentRunner {
       if (spec.abortSignal?.aborted) throw createAbortError();
       let event: Record<string, any>;
       let error: any = null;
-      // web_fetch retains a JSON envelope for blocked URLs and redirects.
-      const fetchError = spec.toolErrorRecovery && call.name === "web_fetch" && typeof raw === "string" && raw.startsWith('{"error":');
-      if (typeof raw === "string" && (raw.startsWith("Error") || fetchError)) {
-        if (progressCallback && fileEditTrackers.length) {
+      if (typeof raw === "string" && raw.startsWith("Error")) {
+          if (progressCallback && fileEditTrackers.length) {
           await invokeFileEditProgress(
             progressCallback,
             fileEditTrackers.map((tracker) => buildFileEditErrorEvent(tracker, raw)),
@@ -1742,8 +1735,6 @@ export class AgentRunner {
     const usage: Record<string, any> = {};
     const externalLookupCounts: Record<string, number> = {};
     const workspaceViolationCounts: Record<string, number> = {};
-    let failedTool: string | undefined;
-    let failedRounds = 0;
     let response = new LLMResponse({ content: "" });
     let finalContent: string | null = null;
     let finalContentStreamed = false;
@@ -1936,8 +1927,7 @@ export class AgentRunner {
         const stopped = executed.find(item => item.stopTurn)?.stopTurn;
         if (stopped) {
           finalContent = stopped;
-          stopReason = spec.toolErrorRecovery ? "toolError" : "completed";
-          if (spec.toolErrorRecovery) error = stopped;
+          stopReason = 'completed';
           AgentRunner.appendFinalMessage(messages, finalContent);
           await this.emitCheckpoint(spec, { phase: 'toolsCompleted', iteration, model: spec.model,
             assistantMessage: assistant, completedToolResults: completed, pendingToolCalls: [] });
@@ -1947,19 +1937,8 @@ export class AgentRunner {
           break;
         }
         const fatal = executed.find((item) => item.error)?.error;
-        let toolFailure = fatal ? `Error: ${fatal.constructor?.name ?? "Error"}: ${fatal.message ?? fatal}` : null;
-        if (!fatal && spec.toolErrorRecovery) {
-          // Count model decisions, not parallel calls. Progress or a new strategy resets the streak.
-          const name = executed[0]?.call.name;
-          const failed = name && executed.every(item => item.call.name === name && item.event.status === "error");
-          failedRounds = failed ? (failedTool === name ? failedRounds + 1 : 1) : 0;
-          failedTool = failed ? name : undefined;
-          if (failed && failedRounds >= spec.toolErrorRecovery.maxFailedRounds) {
-            toolFailure = `Error: ${name} failed for ${failedRounds} consecutive rounds`;
-          }
-        }
-        if (toolFailure) {
-          error = toolFailure;
+        if (fatal) {
+          error = `Error: ${fatal.constructor?.name ?? "Error"}: ${fatal.message ?? fatal}`;
           finalContent = error;
           stopReason = "toolError";
           AgentRunner.appendFinalMessage(messages, finalContent);
