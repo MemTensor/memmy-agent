@@ -83,7 +83,7 @@ node node_modules/typescript/bin/tsc -p Memory/tsconfig.json --noEmit
 
 - 新增诊断及对照 14 项、现有 worker-runtime 19 项：**33/33 通过**。
 - Memory TypeScript 检查：通过。
-- 原始结果副本：`docs/qa/memory-queue-baseline-20261022.json`。
+- 原始结果副本：`internal-docs/qa/memory-queue-baseline-20261022.json`。
 - 完整执行日志：`/private/tmp/memmy-queue-baseline-v126-20261022/test.log`。
 - 此时尚未进行仓库全量回归、lint、打包或安装验证；这些属于后续整体交付阶段。
 
