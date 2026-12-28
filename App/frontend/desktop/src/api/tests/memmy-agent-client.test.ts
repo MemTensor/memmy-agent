@@ -2027,6 +2027,32 @@ describe("memmy-agent client", () => {
     expect(settled).toBe(true);
   });
 
+  it("sends a paused turn id without replaying the previous prompt", async () => {
+    vi.useFakeTimers();
+    const sockets: FakeSocket[] = [];
+    const client = createMemmyAgentClient({
+      baseUrl: "https://agent.local:18980",
+      clientId: "frontend-test",
+      fetchFn: vi.fn(async () => json(bootstrap)) as typeof fetch,
+      webSocketFactory: (url) => {
+        const socket = new FakeSocket(url);
+        sockets.push(socket);
+        return socket;
+      }
+    });
+    const connection = await connectReady(client, sockets);
+    const clientRequestId = "33333333-3333-4333-8333-333333333333";
+    const submission = connection.submitMessage({
+      chatId: "paused", clientRequestId, content: "", continueTurnId: "old-turn",
+    }, 1);
+    expect(JSON.parse(sockets[0]!.sent.at(-1)!)).toMatchObject({
+      type: "message", chat_id: "paused", content: "", continue_turn_id: "old-turn",
+    });
+    sockets[0]!.emit({ event: "message_accepted", chat_id: "paused", client_request_id: clientRequestId });
+    await expect(submission).resolves.toMatchObject({ status: "accepted" });
+    connection.close();
+  });
+
   it("returns the first composer queue confirmation and preserves its surface across reconnect", async () => {
     vi.useFakeTimers();
     const sockets: FakeSocket[] = [];

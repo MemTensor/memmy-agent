@@ -66,6 +66,7 @@ const AgentSubagentTaskSchema = z.object({
   state: z.enum(["running", "complete", "failed", "cancelled", "interrupted"]),
   startedAt: z.string(), updatedAt: z.string(),
   pendingResult: z.boolean().optional(), resultTurnId: z.string().nullable().optional(),
+  pausedByTurnId: z.string().nullable().optional(),
 });
 export type AgentSubagentTask = z.infer<typeof AgentSubagentTaskSchema>;
 export function parseSubagentTasks(value: unknown): AgentSubagentTask[] | null {
@@ -473,6 +474,8 @@ const WebuiThreadSchema = z.object({
   last_turn_id: z.string().min(1).optional(),
   last_turn_closed: z.boolean().optional(),
   last_turn_interrupted: z.boolean().optional(),
+  delegation_interrupted: z.boolean().optional(),
+  paused_by_user: z.boolean().optional(),
   last_turn_goal_id: z.string().uuid().optional(),
   last_turn_goal_outcome: z.union([
     z.literal("active"),
@@ -767,6 +770,7 @@ export type MemmyAgentSendMessageInput = {
   thinkingEnabled?: boolean;
   thinkingLevel?: string | null;
   interruptPendingTurnId?: string;
+  continueTurnId?: string;
 };
 
 export type MemmyAgentQuestionResponseInput = {
@@ -832,6 +836,7 @@ export type MemmyAgentWsEvent = {
   status?: string;
   started_at?: number;
   stopped?: number;
+  paused?: boolean;
   scope?: string;
   model_name?: string;
   model_preset?: string;
@@ -2928,6 +2933,7 @@ class MemmyAgentWebSocketSession implements MemmyAgentWebSocketConnection {
       ...(input.modelPreset !== undefined ? { model_preset: input.modelPreset } : {}),
       ...(input.thinkingEnabled !== undefined ? { thinking_enabled: input.thinkingEnabled } : {}),
       ...(input.thinkingLevel ? { thinking_level: input.thinkingLevel } : {}),
+      ...(input.continueTurnId ? { continue_turn_id: input.continueTurnId } : {}),
       ...(input.interruptPendingTurnId ? { interrupt_pending_turn_id: input.interruptPendingTurnId } : {}),
       ...(input.media?.length ? { media_paths: input.media.map((item) => item.path) } : {})
     }, expectedGeneration);
@@ -3454,6 +3460,7 @@ function sameMessageAttempt(
     chatId: left.chatId,
     content: left.content,
     clientRequestId: left.clientRequestId,
+    continueTurnId: left.continueTurnId,
     target: left.target ?? null,
     language: left.language ?? null,
     modelPreset: left.modelPreset ?? null,
@@ -3462,6 +3469,7 @@ function sameMessageAttempt(
     chatId: right.chatId,
     content: right.content,
     clientRequestId: right.clientRequestId,
+    continueTurnId: right.continueTurnId,
     target: right.target ?? null,
     language: right.language ?? null,
     modelPreset: right.modelPreset ?? null,

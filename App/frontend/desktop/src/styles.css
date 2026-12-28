@@ -4232,7 +4232,7 @@ body.memmy-thread-panel-fullscreen .app-frame-main {
   padding: 2px 0;
   border: 0;
   background: transparent;
-  color: color-mix(in srgb, var(--color-text-ink) 50%, transparent);
+  color: color-mix(in srgb, var(--color-text-ink) 60%, transparent);
   cursor: pointer;
   text-align: left;
   transition: color 120ms ease;
@@ -4457,6 +4457,24 @@ button.agent-activity-file-link.agent-activity-timeline-item__detail {
   text-overflow: ellipsis;
   white-space: nowrap;
   color: color-mix(in srgb, var(--color-text-ink) 68%, transparent);
+}
+
+.agent-subagent-row--idle .agent-activity-timeline-item__detail {
+  color: color-mix(in srgb, var(--color-text-ink) 46%, transparent);
+}
+
+.agent-activity-timeline-item__status {
+  align-self: center;
+  flex: 0 0 auto;
+  max-width: 35%;
+  margin-left: 8px;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  color: color-mix(in srgb, var(--color-text-ink) 52%, transparent);
+  font-size: 12px;
+  font-weight: 400;
+  line-height: 1.55;
 }
 
 /* Process-timeline failures are intermediate steps the agent works through;

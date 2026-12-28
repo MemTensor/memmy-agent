@@ -58,7 +58,3 @@
 .agent-subagent-bar__status { flex-shrink: 0; color: var(--subagent-ink); font-size: 11px; }
 @keyframes subagent-bar-wave { 0%, 100% { transform: scaleY(.45); opacity: .45; } 50% { transform: scaleY(1); opacity: 1; } }
 @media (prefers-reduced-motion: reduce) { .agent-subagent-bar__bars i { animation: none; } }
-
-.agent-subagent-bar__resume { flex-shrink: 0; color: var(--subagent-ink); border-radius: 6px; padding: 3px 6px; cursor: pointer; }
-.agent-subagent-bar__resume:disabled { opacity: .4; cursor: default; }
-.agent-subagent-bar__resume:focus-visible { outline: 2px solid var(--color-action-sky); outline-offset: 2px; }
