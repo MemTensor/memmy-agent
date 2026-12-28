@@ -14,6 +14,7 @@ import type {
   RetrievalResult
 } from "../../algorithm/plugin-algorithms.js";
 import { isRecord } from "../../utils/json.js";
+import { LEGACY_SIDE_DIVE_SOURCE, SIDE_DIVE_SOURCE } from "../../utils/agent-source-id.js";
 import type { EpisodeReadAccess } from "../read-model/episode.js";
 import {
   HISTORICAL_EVIDENCE_BOUNDARY,
@@ -2012,10 +2013,14 @@ export class RetrievalService {
   // Only a task-independent SideDive lookup may use the explicit preference
   // tag. The original user part of add is available before summary/embedding.
   private sideDivePreferences(request: InternalMemorySearchRequest, userId: string) {
-    const memories = this.deps.repos.memories.listForRecall({
-      userId, agentId: "sky-dive", memoryLayer: "L1", status: "activated",
-      tags: ["sky-dive", "sky-dive-preference"]
-    }, Math.min(2, request.limit ?? 2));
+    const limit = Math.min(2, request.limit ?? 2);
+    // Apply the limit across both sources so the most recent preferences win.
+    const memories = [SIDE_DIVE_SOURCE, LEGACY_SIDE_DIVE_SOURCE].flatMap(agentId =>
+      this.deps.repos.memories.listForRecall({
+        userId, agentId, memoryLayer: "L1", status: "activated", tags: [agentId, `${agentId}-preference`]
+      }, limit)
+    ).sort((a, b) => b.createdAt.localeCompare(a.createdAt) ||
+      b.updatedAt.localeCompare(a.updatedAt) || b.id.localeCompare(a.id)).slice(0, limit);
     const hits = memories.flatMap(memory => {
       const trace = traceMetaFromMemory(memory);
       if (!trace?.userText.trim() || trace.agentText || trace.toolCalls.length) return [];
@@ -2101,7 +2106,7 @@ export class RetrievalService {
     const userMemoryRecallEnabled = this.deps.config.algorithm.enableUserMemoryRecall === true;
     const direct = onboardingFirstReportHit && onboardingFirstReportMemory
       ? { hits: [onboardingFirstReportHit], memories: [onboardingFirstReportMemory], status: "first_report_handoff:latest_only" }
-      : request.purpose === "preferences" && request.adapterId === "sky-dive" &&
+      : request.purpose === "preferences" && request.adapterId === SIDE_DIVE_SOURCE &&
         retrievalMode === "search" && semanticLayers.includes("L1") && !request.tags?.length &&
         !request.sessionId && !request.episodeId && !context.namespace.projectId
       ? this.sideDivePreferences(request, context.userId) : undefined;

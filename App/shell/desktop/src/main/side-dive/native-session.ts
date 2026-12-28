@@ -14,6 +14,7 @@ import type { CanvasResult } from "./canvas-protocol.js";
 import { sameVideoDesktop } from "./desktop-picture.js";
 import { NativeCommands, oldestCaptureAgeMs } from "./native-commands.js";
 import { NativeContext, type NativeContextStream } from "./native-context.js";
+import type { MemoryWriter } from "./memory.js";
 import { NativePeer } from "./native-peer.js";
 import { RecallHistory, RealtimeMemory, recallRequest, type RealtimeMemoryPort } from "./realtime-memory.js";
 import { NativeObservation } from "./native-observation.js";
@@ -340,6 +341,7 @@ class NativeChannel {
     this.check();
     const event_id = (this.pendingText = randomUUID());
     const instructions = request.preferences.instructions.trim();
+    this.context.submitted(request.submissionID, request.instruction);
     await this.peer.send({
       type: "input.text.append",
       event_id,
@@ -1022,7 +1024,7 @@ class NativeChannel {
 }
 
 export class NativeSession {
-  private readonly context = new NativeContext();
+  private readonly context: NativeContext;
   private active?: NativeChannel;
   private microphone?: NativeChannel;
   private stopListening?: () => void;
@@ -1032,7 +1034,10 @@ export class NativeSession {
     private sample: Sample,
     private make: () => Peer = () => new NativePeer(),
     private realtimeMemory?: RealtimeMemoryPort,
-  ) {}
+    writeback?: MemoryWriter,
+  ) {
+    this.context = new NativeContext(writeback);
+  }
   ownsVoice(signal: AbortSignal) {
     return !signal.aborted && this.microphone?.life.signal === signal && this.connection.current();
   }

@@ -171,6 +171,14 @@ describe("Mac SideDive setup and restoration", () => {
     expect(realtime.prepare).not.toHaveBeenCalled();
     expect(add).not.toHaveBeenCalled();
     expect(fixtures.login).not.toHaveBeenCalled();
+    // A saved preference normally starts a background search. Codex only writes it.
+    add.mockResolvedValueOnce(true);
+    options.nativeWriteback().complete("history:1", "以后使用中文");
+    await new Promise<void>(resolve => setImmediate(resolve));
+    await new Promise<void>(resolve => setImmediate(resolve));
+    expect(add).toHaveBeenCalledExactlyOnceWith("history:1", "以后使用中文", false, expect.any(AbortSignal));
+    expect(search).not.toHaveBeenCalled();
+    expect(realtime.recall).not.toHaveBeenCalled();
   });
   it("isolates the Codex port from general memory through activation and live model changes", async () => {
     host.dispose();
@@ -178,7 +186,8 @@ describe("Mac SideDive setup and restoration", () => {
     const lifetime = new AbortController().signal;
     const realtime = { lifetime, recall: vi.fn(), prepare: vi.fn() };
     const search = vi.fn(async () => ["preference"]);
-    host = start("/dev/null", { lifetime, search, add: vi.fn(), realtime });
+    const add = vi.fn();
+    host = start("/dev/null", { lifetime, search, add, realtime });
     const options = fixtures.hostOptions.mock.lastCall![0];
     const byok = { source: "openai", model: { model: "demo", url: "https://chat.invalid", key: "dummy" },
       speech: { model: "speech", url: "wss://asr.invalid", key: "dummy" } };
@@ -190,10 +199,13 @@ describe("Mac SideDive setup and restoration", () => {
     };
     await chooseCodex();
     expect(options.realtimeMemory()).toBeUndefined();
+    expect(options.nativeWriteback()).toBeUndefined();
     expect(await send("activate")).toEqual({ ok: true });
     expect(options.realtimeMemory()).toBe(realtime);
     expect(options.memory()).toBeUndefined();
     for (const selection of [omni, cloud, byok]) {
+      const previous = options.nativeWriteback();
+      expect(previous).toBeDefined();
       search.mockClear();
       expect(await send("select", selection)).toEqual({ ok: true });
       expect(await send("activate")).toEqual({ ok: true });
@@ -201,14 +213,18 @@ describe("Mac SideDive setup and restoration", () => {
       await new Promise<void>(resolve => setImmediate(resolve));
       expect(options.memory()).toBeDefined();
       expect(options.realtimeMemory()).toBeUndefined();
+      expect(options.nativeWriteback()).toBeUndefined();
+      previous.complete("old:1", "late completion");
       expect(search).toHaveBeenCalledExactlyOnceWith(undefined, expect.any(AbortSignal));
       expect(await send("indexStatus")).toBeUndefined();
       await chooseCodex();
       expect(await send("setup")).toMatchObject({ ready: true, source: "codex" });
       expect(options.memory()).toBeUndefined();
       expect(options.realtimeMemory()).toBe(realtime);
+      expect(options.nativeWriteback()).not.toBe(previous);
       await new Promise<void>(resolve => setImmediate(resolve));
       expect(search).toHaveBeenCalledOnce();
+      expect(add).not.toHaveBeenCalled();
     }
     expect(realtime.prepare).not.toHaveBeenCalled();
   });

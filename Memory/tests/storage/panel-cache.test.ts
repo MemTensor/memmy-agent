@@ -18,6 +18,28 @@ function log(db: MemoryDb, content: string, source = "codex") {
   return new Repositories(db.db).runtime.insertApiLog({ toolName: "memory_add", sourceAgent: source, inputJson: JSON.stringify({ content }), outputJson: "{}", success: true, durationMs: 3, calledAt: now });
 }
 describe("persistent panel projections", () => {
+  it("refreshes cached SideDive source labels and stale overview snapshots without editing the source database", () => {
+    const root = mkdtempSync(join(tmpdir(), "panel-sidedive-")), path = join(root, "memory.sqlite");
+    const db = new MemoryDb({ path });
+    let reader = openCacheFixture(path);
+    try {
+      addMemory(db, "old");
+      db.db.exec("UPDATE memories SET agent_id='sky-dive' WHERE id='old'");
+      reader.prepare(["memories"]);
+      reader.cache.exec(`UPDATE panel_memory_facts SET source='sky-dive' WHERE id='old';
+        INSERT INTO panel_statistics VALUES('overview','old','{}'),('full','old','{}'),('unrelated','keep','{}')`);
+      reader.close();
+      reader = openCacheFixture(path);
+      expect(reader.cache.prepare("SELECT source FROM panel_memory_facts WHERE id='old'").pluck().get()).toBe("SideDive");
+      expect(reader.cache.prepare("SELECT section FROM panel_statistics").pluck().all()).toEqual(["unrelated"]);
+      expect(db.db.prepare("SELECT agent_id FROM memories WHERE id='old'").pluck().get()).toBe("sky-dive");
+      reader.cache.exec("INSERT INTO panel_statistics VALUES('overview','fresh','{}')");
+      reader.close();
+      reader = openCacheFixture(path);
+      expect(reader.cache.prepare("SELECT cache_key FROM panel_statistics WHERE section='overview'").pluck().get()).toBe("fresh");
+    } finally { if (reader.source.db.open) reader.close(); db.close(); rmSync(root, { recursive: true, force: true }); }
+  });
+
   it("keeps internal spans and imported plugin registrations out of the shared panel projection", () => {
     const db = new MemoryDb({ path: ":memory:" });
     try {

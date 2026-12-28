@@ -1,9 +1,10 @@
 import type { MemoryClient } from "../adapters/outbound/memory-client/index.js";
 
-// Stored adapter IDs and tags must match existing traces in the memory database.
-const source = "sky-dive";
+const source = "SideDive";
+// Older traces carry both the old source and its matching preference tag.
+const preferenceSources = [source, "sky-dive"];
 const preferenceQuery = "我明确要求今后沿用的习惯和偏好有哪些？包括称呼、用语、格式和常用名称。";
-const preferenceTag = "sky-dive-preference";
+const preferenceTag = `${source}-preference`;
 
 // Narrow scope for cross-task reuse. A request to remember a one-off detail
 // or a question about a preference is still an ordinary trace. This never
@@ -65,7 +66,7 @@ export function createSideDiveMemory(client: Pick<MemoryClient, "search" | "addM
       for (const hit of hits) {
         if (!selected.has(hit.id) || hit.status !== "activated") continue;
         // memory.add stores even a deliberate preference as an L1 trace.
-        const declared = hit.tags?.includes(source) && hit.tags.includes(preferenceTag);
+        const declared = preferenceSources.some(id => hit.tags?.includes(id) && hit.tags.includes(`${id}-preference`));
         if (!(hit.memoryLayer === "L2" && hit.kind === "policy") &&
             !(hit.memoryLayer === "UserMemory" && hit.kind === "user_memory") &&
             !((query || declared) && hit.memoryLayer === "L1" && hit.kind === "trace")) continue;

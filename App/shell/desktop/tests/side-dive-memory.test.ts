@@ -217,6 +217,20 @@ describe("SideDive background memory", () => {
     } finally { clock.mockRestore(); memory.dispose(); }
   });
 
+  it("does not submit an old voice task after a memory reset during the same call", async () => {
+    const { memory, clear, add } = scope();
+    const context = new NativeContext(memory);
+    const s = context.open(async () => {}, vi.fn());
+    s.created({ id: "a", history: s.offer.history, state_revision: 0 }, "a");
+    clear();
+    s.receive({ type: "memory.update", update: { base_revision: 0, update_id: "a",
+      upsert_tasks: [{ id: 7, source: "spoken_summary", state: "done", request: "earlier task" }] } });
+    await tick();
+    expect(add).not.toHaveBeenCalled();
+    context.close();
+    memory.dispose();
+  });
+
   it("turns synchronous client failures into a miss without logging or surfacing the exception", async () => {
     const { memory, search, add } = scope();
     search.mockImplementationOnce(() => { throw Error("stale config"); });
@@ -307,8 +321,9 @@ describe("SideDive background memory", () => {
     expect(add).toHaveBeenCalledTimes(3);
   });
 
-  it("acknowledges voice and typed completions only in provider history across replay and reconnect", async () => {
-    const context = new NativeContext();
+  it("keeps the realtime acknowledgement ahead of add, even on replay and reconnect", async () => {
+    const { memory, add } = scope();
+    const context = new NativeContext(memory);
     const open = () => {
       const send = vi.fn(async (_packet: object) => {});
       const s = context.open(send, vi.fn());
@@ -323,19 +338,33 @@ describe("SideDive background memory", () => {
           { id: 2, source: "typed", state, submission_id: "local", request: "expanded instructions" },
           { id: 3, source: "typed", state, submission_id: "foreign", request: "unknown input" },
           { id: 4, source: "tool", state, request: "untrusted" },
+          { id: 5, source: "spoken_summary", state, request: "" },
+          { id: 6, source: "typed", state, request: "missing submission ID" },
         ] },
     });
+    context.submitted("local", "typed words");
     s.receive(packet(0, "active"));
-    expect(() => s.receive(packet(2, "done"))).toThrow();
-    s.receive(packet(1, "done"));
-    s.receive(packet(1, "done"));
     await tick();
+    expect(add).not.toHaveBeenCalled();
+    expect(() => s.receive(packet(2, "done"))).toThrow();
+    await tick();
+    expect(add).not.toHaveBeenCalled();
+    s.receive(packet(1, "done"));
+    s.receive(packet(1, "done"));
+    await Promise.resolve();
     expect(send).toHaveBeenCalledWith(expect.objectContaining({ revision: 2, type: "memory.updated" }));
+    expect(add).not.toHaveBeenCalled();
+    await tick();
     const fresh = open();
     expect(fresh.s.offer.state_snapshot.tasks).toEqual(packet(1, "done").update.upsert_tasks);
     fresh.s.receive(packet(2, "done"));
     await tick();
     expect(fresh.send).toHaveBeenCalledWith(expect.objectContaining({ revision: 3, type: "memory.updated" }));
     context.close();
+    expect(add.mock.calls.map(([id, text, summary]) => [id, text, summary])).toEqual([
+      [s.offer.history.id + ":1", "voice summary", true],
+      [s.offer.history.id + ":2", "typed words", false],
+    ]);
+    memory.dispose();
   });
 });

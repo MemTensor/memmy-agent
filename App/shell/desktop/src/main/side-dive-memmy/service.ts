@@ -136,7 +136,8 @@ export class MemmySideDive {
       validateRequest: async () => {},
     });
     this.host = new SideDiveHost({
-      memory: () => this.memory,
+      memory: () => this.memory?.mode === "read-write" ? this.memory : undefined,
+      nativeWriteback: () => this.memory?.mode === "write-only" ? this.memory : undefined,
       realtimeMemory: () => this.active?.source === "codex" ? this.options.backend.memory?.realtime : undefined,
       userData: options.userData,
       binary: options.binary ?? "",
@@ -324,8 +325,8 @@ export class MemmySideDive {
     this.reset();
     this.stored = stored;
     this.active = active;
-    if (active && active.source !== "codex" && this.options.backend.memory)
-      this.memory = new SideDiveMemory(this.options.backend.memory);
+    if (active && this.options.backend.memory)
+      this.memory = new SideDiveMemory(this.options.backend.memory, active.source === "codex" ? "write-only" : "read-write");
     this.problem = undefined;
     if (active?.source === "cloud") {
       this.accountTimer = setInterval(() => this.checkAccount(), 1000);

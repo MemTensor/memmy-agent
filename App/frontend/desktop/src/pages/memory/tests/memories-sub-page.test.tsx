@@ -161,6 +161,21 @@ describe("MemoriesSubPage", () => {
     expect(html).not.toContain("memory-pill--source");
   });
 
+  it.each(["SideDive", "sky-dive"])("在记忆列表和详情中统一显示 SideDive 来源及图标（%s）", (source) => {
+    const item = { ...memoryListItemFixture, metadata: { source } };
+    const detail = { ...memoryDetailFixture, item: { ...memoryDetailFixture.item,
+      metadata: { ...memoryDetailFixture.item.metadata, source }
+    } };
+    const html = renderMemories({ status: "ready", data: panelItemsOutput([item]), detail: { status: "ready", data: detail } });
+
+    expect(html.match(/aria-label="来源: SideDive"/g)).toHaveLength(2);
+    expect(html.match(/title="来源: SideDive"/g)).toHaveLength(2);
+    expect(html.match(/>SideDive<\/span>/g)).toHaveLength(2);
+    expect(html.match(/<svg class="memory-agent-source-tag__logo"/g)).toHaveLength(2);
+    expect(html).not.toContain("sky-dive");
+    expect(agentSourceDisplayName(memoryDisplaySource({ tags: ["trace", source] }))).toBe("SideDive");
+  });
+
   it("电脑历史记忆显示为 Memmy，同时保留真实来源供详情溯源", () => {
     const item = {
       ...memoryListItemFixture,

@@ -6,6 +6,8 @@ export interface MemoryPort {
   add(id: string, text: string, summary: boolean, signal: AbortSignal): Promise<boolean | void>;
 }
 
+export type MemoryWriter = Pick<SideDiveMemory, "lifetime" | "complete">;
+
 type Lookup = {
   query?: string;
   controller: AbortController;
@@ -31,12 +33,12 @@ export class SideDiveMemory {
   private writes: Write[] = [];
   private writing = false;
 
-  constructor(private port: MemoryPort) {}
+  constructor(private port: MemoryPort, readonly mode: "read-write" | "write-only" = "read-write") {}
 
   get lifetime() { return this.port.lifetime; }
 
   preload() {
-    if (this.life.signal.aborted) return;
+    if (this.mode === "write-only" || this.life.signal.aborted) return;
     const prior = this.preferences;
     if (prior && !prior.signal.aborted && (prior.expires == null || Date.now() < prior.expires)) return;
     if (this.task && !this.task.signal.aborted) return;
@@ -47,7 +49,7 @@ export class SideDiveMemory {
 
   lookup(query: string, owner: AbortSignal) {
     const prior = this.task;
-    if (!query.trim() || owner.aborted || this.life.signal.aborted) return;
+    if (this.mode === "write-only" || !query.trim() || owner.aborted || this.life.signal.aborted) return;
     prior?.controller.abort();
     const warming = this.preferences;
     if (warming && warming.expires == null && !warming.signal.aborted) {
@@ -144,7 +146,8 @@ export class SideDiveMemory {
       const signal = AbortSignal.any([this.life.signal, job.lifetime, AbortSignal.timeout(10000)]);
       try {
         const changed = await this.port.add(job.id, job.text, job.summary, signal);
-        if (changed && !signal.aborted) {
+        // Native Codex reads through recall_memory only, even after saving a preference.
+        if (changed && this.mode === "read-write" && !signal.aborted) {
           // A different task may already be reading the old preference.
           // Invalidate its search, not the task or its synchronous reader.
           // Only Search can supply the replacement, never the write body.

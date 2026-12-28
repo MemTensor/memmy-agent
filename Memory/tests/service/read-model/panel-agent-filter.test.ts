@@ -7,6 +7,17 @@ const { cleanup, createTestService } = createMemoryServiceFixture();
 afterEach(cleanup);
 
 describe("MemoryService / read model / panel Agent filter", () => {
+  it("groups both generations of SideDive memories under one display name", () => {
+    const { service } = createTestService();
+    const ids = ["sky-dive", "SideDive"].map(source => service.addMemory({
+      source, adapterId: source, content: `## user\nTest task from ${source}`, layer: "L1"
+    }).id);
+    const panel = service.panelItems({ layer: "L1", sourceAgent: "SideDive" });
+    expect(panel.items.map(item => item.id).sort()).toEqual(ids.sort());
+    expect(panel.items.map(item => item.metadata?.source)).toEqual(["SideDive", "SideDive"]);
+    expect(service.panelOverviewSummary().sourceDistribution).toEqual([{ source: "SideDive", count: 2, percentage: 100 }]);
+  });
+
   it("keeps derived Agent sources under the Agent that the panel displays", () => {
     const { db, service } = createTestService();
     const onboarding = service.addMemory({

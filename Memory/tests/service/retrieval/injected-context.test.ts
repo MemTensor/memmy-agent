@@ -26,22 +26,23 @@ describe("MemoryService / retrieval / injected context", () => {
   it("recalls only recent, explicitly tagged SideDive preferences, even before indexing", async () => {
     const { service } = createTestService();
     const request = {
-      adapterId: "sky-dive", purpose: "preferences" as const, recordEvent: false,
+      adapterId: "SideDive", purpose: "preferences" as const, recordEvent: false,
       query: "How do I usually work?", verbose: true
     };
-    const preference = ["sky-dive-preference", "spoken_summary"];
+    const preference = ["SideDive-preference", "spoken_summary"];
     let index = 0;
-    const add = (text: string, tags = preference, source = "sky-dive") => service.addMemory({
+    const add = (text: string, tags = preference, source = "SideDive") => service.addMemory({
       source, adapterId: source, tags, layer: "L1", turnId: "voice-" + (++index),
       createdAt: new Date(Date.UTC(2026, 10, 1, 10, index)).toISOString(),
       content: "## user\n" + text
     });
     expect((await service.search(request)).hits).toHaveLength(0);
     add("Old preference");
-    const previous = add("Remember that I prefer prose.");
+    const previous = add("Remember that I prefer prose.", ["sky-dive-preference"], "sky-dive");
     const latest = add("Remember to use my initials by default.");
     add("This time only", ["spoken_summary"]);
-    add("Not from this adapter", [...preference, "sky-dive"], "different-source");
+    add("Wrong preference tag", ["sky-dive-preference"]);
+    add("Not from this adapter", [...preference, "SideDive"], "different-source");
     const recalled = await service.search(request);
     expect(recalled.status).toContain("preferences:explicit");
     expect(recalled.hits.map(row => row.id)).toEqual([latest.id, previous.id]);
@@ -55,17 +56,17 @@ describe("MemoryService / retrieval / injected context", () => {
     expect((await service.search({ ...request, limit: 1 })).hits.map(h => h.id)).toEqual([latest.id]);
     expect((await service.search({ ...request, contextBudget: 0 })).sourceMemoryIds).toHaveLength(0);
     service.deleteMemory(latest.id);
-    expect((await service.search(request)).hits.map(h => h.id)).not.toContain(latest.id);
+    expect((await service.search(request)).hits[0]?.id).toBe(previous.id);
   });
 
   it("keeps the disable-search gate in force for tagged preferences", async () => {
     const { service } = createTestService({ config: configWithMemoryGates({ enableMemorySearch: false }) });
     service.addMemory({
-      adapterId: "sky-dive", source: "sky-dive", layer: "L1", tags: ["sky-dive-preference"],
+      adapterId: "SideDive", source: "SideDive", layer: "L1", tags: ["SideDive-preference"],
       content: "## user\nRemember my default writing style."
     });
     const result = await service.search({
-      adapterId: "sky-dive", purpose: "preferences", query: "My preferences", recordEvent: false
+      adapterId: "SideDive", purpose: "preferences", query: "My preferences", recordEvent: false
     });
     expect(result.status).toContain("memory_search:disabled");
     expect(result.hits).toEqual([]);
