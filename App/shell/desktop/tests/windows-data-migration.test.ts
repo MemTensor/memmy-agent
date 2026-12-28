@@ -56,6 +56,14 @@ describe.runIf(process.platform === "win32")("Windows data migration helper", ()
 
     const prepared = runMigration("Prepare", fixture, false, "", "current-install-authority", "1.1.0");
     expect(prepared.status, prepared.stderr || prepared.stdout).toBe(0);
+    const log = await readFile(fixture.logPath, "utf8");
+    const timings = [...log.matchAll(/timing pid=\d+ owner=installer mode=Prepare stage=([\w-]+) result=ok elapsedMs=\d+/gu)];
+    expect(timings.map((match) => match[1])).toEqual([
+      "account-lock", "account-copy", "account-source-scan", "account-verify", "account-journal-and-swap",
+      "runtime-lock", "runtime-copy", "runtime-source-scan", "runtime-verify", "runtime-rebase", "runtime-journal-and-swap",
+      "total"
+    ]);
+    expect(log).toMatch(/stage=account-source-scan .* files=1 bytes=4096/u);
     expect(await readFile(join(fixture.targetUserDataPath, "app.sqlite"), "utf8"))
       .toBe("login-state");
     expect(await readFile(join(fixture.targetRuntimeHomePath, "memory-service", "memory.sqlite"), "utf8"))
@@ -80,6 +88,18 @@ describe.runIf(process.platform === "win32")("Windows data migration helper", ()
       join(fixture.sourceDataPath, ".memmy")
     ]);
     expect(existsSync(fixture.lockPath)).toBe(true);
+  });
+
+  it("keeps migration and rollback usable when the log path is a directory", async () => {
+    const fixture = await createFixture();
+    await mkdir(fixture.logPath);
+    await mkdir(join(fixture.sourceDataPath, "Memmy"), { recursive: true });
+    await writeFile(join(fixture.sourceDataPath, "Memmy", "app.sqlite"), "before-update");
+    expect(runMigration("Prepare", fixture).status).toBe(0);
+    expect(await readFile(join(fixture.targetUserDataPath, "app.sqlite"), "utf8")).toBe("before-update");
+    expect(runMigration("Rollback", fixture).status).toBe(0);
+    expect(existsSync(fixture.statePath)).toBe(false);
+    expect(await readFile(join(fixture.sourceDataPath, "Memmy", "app.sqlite"), "utf8")).toBe("before-update");
   });
 
   it("rejects a migration target whose existing ancestor is a directory junction", async () => {

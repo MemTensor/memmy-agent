@@ -61,6 +61,7 @@ param(
 
 $ErrorActionPreference = "Stop"
 Set-StrictMode -Version 2.0
+$migrationTimer = [Diagnostics.Stopwatch]::StartNew()
 $lockAcquiredHere = $false
 $ownershipDenied = $false
 $effectiveSourceDataPath = $SourceDataPath
@@ -110,6 +111,12 @@ function Write-MigrationLog {
     Add-Content -LiteralPath $LogPath -Value $line -Encoding UTF8
   }
   catch {}
+}
+
+# Log only phase metadata. A failed log write must never change transaction output.
+function Write-MigrationTiming([Diagnostics.Stopwatch]$Timer, [string]$Stage, [string]$Result = "ok", [string]$Details = "") {
+  Write-MigrationLog -Message "timing pid=$PID owner=$Owner mode=$Mode stage=$Stage result=$Result elapsedMs=$($Timer.ElapsedMilliseconds) $Details"
+  $Timer.Restart()
 }
 
 function Get-NormalizedPath {
@@ -943,7 +950,10 @@ function Invoke-TransactionalDirectoryCopy {
   }
 
   Assert-NoReparsePath -Path $Destination -Description 'migration destination'
+  $category = if ($RuntimeTargetHomePath) { "runtime" } else { "account" }
+  $timer = [Diagnostics.Stopwatch]::StartNew()
   $criticalFileStreams = @(Open-CriticalFilesForMigration -RootPath $Source)
+  Write-MigrationTiming $timer "$category-lock" -Details "handles=$($criticalFileStreams.Count)"
   $destinationParent = Split-Path -Parent $Destination
   if (-not (Test-Path -LiteralPath $destinationParent -PathType Container)) {
     New-Item -ItemType Directory -Path $destinationParent -Force | Out-Null
@@ -956,19 +966,24 @@ function Invoke-TransactionalDirectoryCopy {
   $journalUpdated = $false
   try {
     Copy-DirectoryContents -Source $Source -Destination $stagingPath -ExcludeTopLevelNames $ExcludeTopLevelNames
+    Write-MigrationTiming $timer "$category-copy"
     Assert-NoReparsePath -Path $Destination -Description 'migration destination'
     Assert-NoReparsePath -Path $stagingPath -Description 'migration staging path'
     $sourceFingerprint = Get-DirectoryFingerprint -Path $Source -ExcludeTopLevelNames $ExcludeTopLevelNames
+    Write-MigrationTiming $timer "$category-source-scan" -Details "files=$($sourceFingerprint.FileCount) bytes=$($sourceFingerprint.TotalBytes)"
     $stagingFingerprint = Get-DirectoryFingerprint -Path $stagingPath
     if ($sourceFingerprint.FileCount -ne $stagingFingerprint.FileCount -or
         $sourceFingerprint.TotalBytes -ne $stagingFingerprint.TotalBytes) {
+      Write-MigrationTiming $timer "$category-verify" "failed"
       throw "Copied data verification failed for $Source"
     }
+    Write-MigrationTiming $timer "$category-verify"
     if ($RuntimeSourceHomePaths.Count -gt 0 -and $RuntimeTargetHomePath) {
       Update-StagedRuntimePaths `
         -StagingPath $stagingPath `
         -SourceRuntimeHomePaths $RuntimeSourceHomePaths `
         -TargetRuntimeHomePath $RuntimeTargetHomePath
+      Write-MigrationTiming $timer "$category-rebase"
     }
 
     $destinationExisted = Test-Path -LiteralPath $Destination
@@ -994,6 +1009,7 @@ function Invoke-TransactionalDirectoryCopy {
       Move-Item -LiteralPath $Destination -Destination $backupPath -Force -ErrorAction Stop
     }
     Move-Item -LiteralPath $stagingPath -Destination $Destination -Force -ErrorAction Stop
+    Write-MigrationTiming $timer "$category-journal-and-swap"
     Write-MigrationLog -Message "Prepared data copy: $Source -> $Destination"
     return $copyRecord
   }
@@ -1703,6 +1719,7 @@ try {
     Write-JsonFileAtomically -Path $StatePath -Value $state
     Write-MigrationLog -Message "Migration marked as requiring startup rollback."
   }
+  Write-MigrationTiming $migrationTimer "total"
   exit 0
 }
 catch {
@@ -1724,6 +1741,7 @@ catch {
     Write-MigrationLog -Message ("Migration failed: {0}" -f $_.Exception.Message)
   }
   catch {}
-  Write-Error $_.Exception.Message
+  Write-MigrationTiming $migrationTimer "total" "failed"
+  Write-Error $migrationError.Exception.Message
   exit 5
 }
