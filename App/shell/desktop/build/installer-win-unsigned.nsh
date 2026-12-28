@@ -31,6 +31,7 @@
 !ifdef BUILD_UNINSTALLER
   ; Only the standalone uninstaller uses electron-builder's process macro.
   Var pid
+  Var IsPowerShellAvailable
 !endif
 
 Var MemmyInstallerPid
@@ -144,7 +145,8 @@ FunctionEnd
     Pop $MemmyInstallerPid
     StrCpy $MemmyUpgradeRoute "uninstaller"
     !insertmacro MemmyStartTiming
-    !insertmacro IS_POWERSHELL_AVAILABLE
+    ; _CHECK_APP_RUNNING uses 1 for tasklist/taskkill. Probing CIM and the
+    ; execution policy first would start PowerShell up to twice for no effect.
     StrCpy $IsPowerShellAvailable "1"
     !insertmacro _CHECK_APP_RUNNING
     !insertmacro MemmyTiming uninstall-guard ok
@@ -1248,6 +1250,7 @@ Function un.MemmyRemoveCliFromUserPath
   StrCpy $0 "$INSTDIR\resources\cli"
   ReadRegStr $1 HKCU "Environment" "Path"
   StrCmp $1 "" memmy_remove_cli_done
+  StrCpy $2 $1
 
   Push "$1"
   Push "$0;"
@@ -1264,6 +1267,8 @@ Function un.MemmyRemoveCliFromUserPath
   Push ""
   Call un.MemmyRemovePathSegment
   Pop $1
+  ; No environment change to broadcast when the CLI path was already absent.
+  StrCmpS $1 $2 memmy_remove_cli_done
   WriteRegExpandStr HKCU "Environment" "Path" "$1"
   System::Call 'user32::SendMessageTimeout(i 0xffff, i ${MEMMY_WM_SETTINGCHANGE}, i 0, t "Environment", i 0x0002, i 5000, *i .r0)'
 

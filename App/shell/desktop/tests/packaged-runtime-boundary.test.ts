@@ -927,7 +927,8 @@ describe("desktop packaged runtime boundaries", () => {
     expect(includeSource).toContain('StrCpy $MemmyTargetRuntimeHomePath "$PROFILE\\.memmy"');
     expect(includeSource).toContain("Call MemmyPrepareDirectDataMigration");
     expect(includeSource).toContain("Call MemmyCompleteDirectDataMigration");
-    expect(customCheckSource).toContain("!insertmacro IS_POWERSHELL_AVAILABLE");
+    expect(includeSource).toContain("Var IsPowerShellAvailable");
+    expect(customCheckSource).not.toContain("!insertmacro IS_POWERSHELL_AVAILABLE");
     expect(customCheckSource).toContain("!insertmacro _CHECK_APP_RUNNING");
     expect(includeSource).toContain("Var pid");
     expect(customCheckSource).toContain('StrCpy $IsPowerShellAvailable "1"');
@@ -1007,6 +1008,8 @@ describe("desktop packaged runtime boundaries", () => {
     expect(includeSource).toContain("!insertmacro MemmyPointShortcutsToLaunchProxy");
     expect(includeSource).toContain("!macro customUnInstall");
     expect(includeSource).toContain("Call un.MemmyRemoveCliFromUserPath");
+    const removeCli = includeSource.slice(includeSource.indexOf("Function un.MemmyRemoveCliFromUserPath"));
+    expect(removeCli).toMatch(/StrCpy \$2 \$1[\s\S]*Call un\.MemmyRemovePathSegment\s+Pop \$1[^!]*StrCmpS \$1 \$2 memmy_remove_cli_done\s+WriteRegExpandStr/u);
     expect(includeSource).toContain("Call un.MemmyRemoveLaunchProxy");
     expect(includeSource).not.toContain("Call un.MemmyPointShortcutsToInstalledApp");
     expect(includeSource).toContain('StrCpy $0 "$INSTDIR\\resources\\cli"');
