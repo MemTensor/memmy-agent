@@ -1,4 +1,3 @@
-import { validateModelOutput } from "../../model/credit-checkpoint.js";
 import { get_encoding } from "tiktoken";
 import type { LlmClient, LlmMessage } from "../../model/types.js";
 import { kindFromMemory, type EvolutionJobRecord, type Repositories } from "../../storage/repositories.js";
@@ -260,8 +259,7 @@ export class ObservationMemoryPipeline {
       const correction = `The previous response failed validation: ${error.reason}.${itemHint} ${VALIDATION_CORRECTIONS[error.reason]} Regenerate the complete response using the original schema and exact source quotes; title and summary must cover only the grounded items.`;
       const messages = input.messages.map((message) => message.role === "system"
         ? { ...message, content: `${message.content}\n\n${correction}` } : message);
-      const corrected = await complete(messages);
-      output = validateModelOutput(corrected, () => validateOutput(corrected, input.sources));
+      output = validateOutput(await complete(messages), input.sources);
     }
     const at = this.deps.nowIso();
     this.deps.repos.transaction(() => {

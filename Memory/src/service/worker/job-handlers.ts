@@ -24,8 +24,7 @@ import {
   embeddingRetryVectorFieldForMemory
 } from "../embedding/embedding-pipeline.js";
 import { memoryHasImportPipeline } from "../import/import-job-processor.js";
-import { processingJobMatchesMemory } from "../import/processing-retry-policy.js";
-export { processingJobMatchesMemory };
+import { observationMemoryState } from "../observation-memory-state.js";
 import { isTerminalL3WorldModelError } from "../evolution/l3-world-model-pipeline.js";
 import { isNeutralFeedback, turnJudgeJobFlags } from "../evolution/turn-judge.js";
 import {
@@ -136,7 +135,7 @@ export function appendJobChange(
 
 /** Directly append an embedding-retry queue change, including optional model error metadata. */
 export function appendEmbeddingRetryChange(
-  deps: Pick<WorkerJobHandlerDeps, "repos">,
+  deps: WorkerJobHandlerDeps,
   retry: EmbeddingRetryRecord,
   op: EmbeddingRetryChangeOperation,
   before?: EmbeddingRetryRecord,
@@ -212,21 +211,6 @@ export function enqueueJob(
 ): EvolutionJobRecord {
   const at = input.createdAt ?? deps.nowIso();
   const payload = { ...input.payload };
-  // Manual and startup retries can create a successor after a dead letter. Carry forward
-  // paid steps only for the same owner and generation; the request key still has to match.
-  if (input.targetMemoryId && (payload.source === "memory.processing.manual_retry" ||
-      payload.source === "memory.processing.lifecycle_retry")) {
-    const previous = deps.repos.runtime.latestJobForTarget(input.targetMemoryId, input.jobType);
-    if (previous?.status === "dead_letter" && !previous.blockedReason &&
-        previous.userId === input.userId && previous.sessionId === input.sessionId &&
-        isRecord(previous.payload.modelSteps)) {
-      const target = deps.repos.memories.getWithoutVectors(input.targetMemoryId);
-      if (target && processingJobMatchesMemory(previous, target)) {
-        payload.modelSteps = previous.payload.modelSteps;
-        if (previous.payload.modelStepsRecovery) payload.modelStepsRecovery = previous.payload.modelStepsRecovery;
-      }
-    }
-  }
   const revisionScoped = ["reflection", "reward", "negative_experience", "span_big_turn", "skill_cluster_assign"].includes(input.jobType);
   const currentEpisode = revisionScoped && input.episodeId ? deps.repos.runtime.getEpisode(input.episodeId) : undefined;
   if (currentEpisode) payload.episodeGeneration = episodeGeneration(currentEpisode);
@@ -617,6 +601,16 @@ export function processingStageForJob(jobType: JobType): ProcessingStage | undef
   if (jobType === "trace_summary" || jobType === "import_summary" || jobType === "observation_extract") return "summary";
   if (jobType === "embedding") return "embedding";
   return undefined;
+}
+
+export function processingJobMatchesMemory(job: EvolutionJobRecord, memory: MemoryRow): boolean {
+  const contentHash = typeof job.payload.contentHash === "string" ? job.payload.contentHash : undefined;
+  const generation = job.payload.observationGeneration;
+  const skillOrigin = memory.properties.internal_info.external_evidence_candidate;
+  const externalSkillGeneration = isRecord(skillOrigin) ? skillOrigin.content_generation : undefined;
+  return (!contentHash || contentHash === memory.contentHash)
+    && (generation === undefined || generation === observationMemoryState(memory)?.generation)
+    && job.payload.externalSkillGeneration === externalSkillGeneration;
 }
 
 export function sanitizeProcessingError(error: unknown): string {

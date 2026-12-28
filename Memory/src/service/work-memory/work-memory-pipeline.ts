@@ -1,5 +1,3 @@
-import { isCreditModelError } from "../../model/http.js";
-import { validateModelOutput } from "../../model/credit-checkpoint.js";
 import { DEVICE_MEMORY_OWNER } from "../namespace/memory-owner.js";
 import { sharedProjectIds } from "../namespace/shared-project.js";
 import {
@@ -270,8 +268,29 @@ export class WorkMemoryPipeline {
     if (job.jobType !== "work_memory_extract") {
       throw new Error(`invalid work memory job type: ${job.id}`);
     }
-    const { qa, session, projectId, trajectoryHash } = workMemoryJobInput(job,
-      job.sessionId ? this.deps.repos.runtime.getSession(job.sessionId) : undefined);
+    const payload = parseJobPayload(job);
+    const qa = payload.qa;
+    const trajectoryHash = trajectoryHashForQa(qa);
+    if (trajectoryHash !== payload.trajectoryHash) {
+      throw new Error(`work memory trajectory hash mismatch: ${job.id}`);
+    }
+    const session = job.sessionId ? this.deps.repos.runtime.getSession(job.sessionId) : undefined;
+    if (!session) {
+      throw new Error(`work memory job session scope mismatch: ${job.id}`);
+    }
+    const projectId = normalizeProjectId(session.projectId);
+    const source = session.source.trim() || "unknown";
+    const expectedScopeKey = stableHash(["work_memory", job.userId, projectId]);
+    const expectedDedupeKey = stableHash([
+      "work_memory_extract",
+      job.userId,
+      source,
+      projectId,
+      payload.trajectoryHash
+    ]);
+    if (job.scopeKey !== expectedScopeKey || job.dedupeKey !== expectedDedupeKey) {
+      throw new Error(`work memory job scope mismatch: ${job.id}`);
+    }
     if (qa.length === 0 || !this.deps.llm.isConfigured()) return;
 
     const language = steeredPromptLanguage(this.deps.language, qa.map((pair) => pair.user));
@@ -288,7 +307,7 @@ export class WorkMemoryPipeline {
       maxTokens: 2_048,
       jsonMode: true
     });
-    const candidates = validateModelOutput(extraction, () => validateExtractionOutput(extraction, qa));
+    const candidates = validateExtractionOutput(extraction, qa);
     if (candidates.length === 0) return;
 
     const filter: MemoryFilter = {
@@ -300,7 +319,7 @@ export class WorkMemoryPipeline {
     };
     const candidatesWithMatches = await this.retrieveCandidates(candidates, filter);
     const decisions = await this.decide(candidatesWithMatches, language, qa);
-    this.persistDecisions(job, projectId, session, trajectoryHash, candidates, candidatesWithMatches, decisions);
+    this.persistDecisions(job, projectId, session, payload.trajectoryHash, candidates, candidatesWithMatches, decisions);
   }
 
   private scheduleBatchInTransaction(batchId: string, at: string): EvolutionJobRecord | undefined {
@@ -419,8 +438,7 @@ export class WorkMemoryPipeline {
     if (this.deps.embedder.isRemote() || this.deps.embedder.config.model) {
       try {
         vectors = await this.deps.embedder.embed(texts, "query");
-      } catch (error) {
-        if (isCreditModelError(error)) throw error;
+      } catch {
         vectors = [];
       }
     }
@@ -506,7 +524,7 @@ export class WorkMemoryPipeline {
       maxTokens: 4_096,
       jsonMode: true
     });
-    return validateModelOutput(result, () => validateDecisionOutput(result, candidates, input.candidates, existing));
+    return validateDecisionOutput(result, candidates, input.candidates, existing);
   }
 
   private persistDecisions(
@@ -717,33 +735,6 @@ export function normalizeRequirement(value: string): string {
 
 export function normalizeWorkTopic(value: string): string {
   return value.replace(/[\r\n]+/gu, " ").replace(/\s+/gu, " ").trim();
-}
-
-/** A recovery must check the same immutable input and scope as the worker. */
-export function workMemoryJobInput(job: EvolutionJobRecord, session: SessionRecord | undefined) {
-  const payload = parseJobPayload(job);
-  const qa = payload.qa;
-  const trajectoryHash = trajectoryHashForQa(qa);
-  if (trajectoryHash !== payload.trajectoryHash) {
-    throw new Error(`work memory trajectory hash mismatch: ${job.id}`);
-  }
-  if (!session || session.id !== job.sessionId) {
-    throw new Error(`work memory job session scope mismatch: ${job.id}`);
-  }
-  const projectId = normalizeProjectId(session.projectId);
-  const source = session.source.trim() || "unknown";
-  const expectedScopeKey = stableHash(["work_memory", job.userId, projectId]);
-  const expectedDedupeKey = stableHash([
-    "work_memory_extract",
-    job.userId,
-    source,
-    projectId,
-    payload.trajectoryHash
-  ]);
-  if (job.scopeKey !== expectedScopeKey || job.dedupeKey !== expectedDedupeKey) {
-    throw new Error(`work memory job scope mismatch: ${job.id}`);
-  }
-  return { qa, session, projectId, trajectoryHash };
 }
 
 function parseJobPayload(job: EvolutionJobRecord): { trajectoryHash: string; qa: WorkMemoryQaPair[] } {

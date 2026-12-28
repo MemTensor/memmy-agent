@@ -1,4 +1,3 @@
-import { rejectModelOutput } from "../../model/credit-checkpoint.js";
 import { canonicalJson, type JsonValue } from "../../contracts/index.js";
 import { createMemoryLogger } from "../../logging/logger.js";
 import { languageSteeringLine, steeredPromptLanguage, traceMetaFromMemory } from "../../algorithm/plugin-algorithms.js";
@@ -243,7 +242,7 @@ export class L3UnitUpdatePipeline {
     });
     const rechecked = validateL3UnitOps(second.ops, group, activeItems, addedIds);
     if (rechecked.problems.length > 0) {
-      rejectModelOutput(second, new Error(`l3 unit output rejected twice: ${rechecked.problems.join("; ")}`));
+      throw new Error(`l3 unit output rejected twice: ${rechecked.problems.join("; ")}`);
     }
     return rechecked.ops;
   }

@@ -1,4 +1,3 @@
-import { rejectModelOutput } from "../../model/credit-checkpoint.js";
 import { l2SupportRelation, revisedL2Memory } from "./l2-content-revision.js";
 import { embeddingTextForMemory, updateMemoryVectorField } from "../embedding/embedding-pipeline.js";
 import { l2EmbeddingSpace, l2VectorCacheKey, readL2VectorCache } from "../embedding/l2-vector-cache.js";
@@ -320,8 +319,9 @@ export class UnifiedL2ExtractionPipeline {
       status: "pending", jobId: job.id, scope, input: JSON.parse(input), createdAt: at
     }, at);
     const targetVersions = new Map(batch.targets.map((target) => [target.id, target.version]));
-    let validated: L2ExtractionOperation[];
-    for (let attemptsLeft = 3; ; attemptsLeft -= 1) {
+    let operations: L2ExtractionOperation[] | undefined;
+    let invalid: unknown;
+    for (let attempt = 0; attempt < 3; attempt += 1) {
       renew();
       const response = await this.deps.skillLlm.completeJson<Record<string, unknown>>([
         { role: "system", content: L2_EXTRACTION_SYSTEM_PROMPT },
@@ -345,12 +345,12 @@ export class UnifiedL2ExtractionPipeline {
             throw new Error("l2 revision: unchanged content");
           }
         }
-        validated = result;
+        operations = result;
         break;
-      } catch (error) {
-        if (attemptsLeft === 1) rejectModelOutput(response, error);
-      }
+      } catch (error) { invalid = error; }
     }
+    if (!operations) throw invalid ?? new Error("l2 extraction: model output validation failed");
+    const validated = operations;
     const revisions = new Map<string, MemoryRow>();
     for (const operation of validated) {
       if (operation.operation === "revise") revisions.set(operation.target_l2.id, await this.prepareRevision(operation, batch.sources, at, renew));

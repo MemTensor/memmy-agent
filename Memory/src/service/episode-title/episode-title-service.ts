@@ -16,7 +16,6 @@ import { matchesGeneratedLanguage } from "../../algorithm/generated-language.js"
 import { languageSteeringLine, pinnedPromptLanguage, steeredPromptLanguage, type PromptLanguage } from "../../algorithm/plugin-algorithms.js";
 import type { MemoryLanguage } from "../../config/index.js";
 import type { JsonValue } from "../../contracts/index.js";
-import { validateModelOutput } from "../../model/credit-checkpoint.js";
 import type { LlmClient } from "../../model/types.js";
 import { SummaryModelUnconfiguredError } from "../embedding/embedding-job-processor.js";
 import type {
@@ -149,10 +148,8 @@ export class EpisodeTitleService {
       validate: validateEpisodeTitleOutput
     });
 
-    validateModelOutput(output, () => {
-      validateEpisodeTitleLanguage(output.title, built.language, "title");
-      validateEpisodeTitleLanguage(output.summary, built.language, "summary");
-    });
+    validateEpisodeTitleLanguage(output.title, built.language, "title");
+    validateEpisodeTitleLanguage(output.summary, built.language, "summary");
 
     const current = this.deps.repos.runtime.getEpisode(episodeId);
     if (!current || !shouldGenerateEpisodeTitle(current, stage, built.language, job.payload.selectionSourceHash)) return;

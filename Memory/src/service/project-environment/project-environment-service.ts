@@ -2,11 +2,10 @@ import { pathToFileURL } from "node:url";
 import { DEVICE_MEMORY_OWNER } from "../namespace/memory-owner.js";
 import type { MemoryLanguage } from "../../config/index.js";
 import type { LlmClient } from "../../model/types.js";
-import {
-  jobBusinessPayload,
-  type EvolutionJobRecord,
-  type Repositories,
-  type SessionRecord
+import type {
+  EvolutionJobRecord,
+  Repositories,
+  SessionRecord
 } from "../../storage/repositories.js";
 import { newId } from "../../utils/id.js";
 import { nowIso } from "../../utils/time.js";
@@ -126,7 +125,7 @@ export class ProjectEnvironmentService {
       const stored = this.deps.repos.runtime.getJob(job.id);
       const session = job.sessionId ? this.deps.repos.runtime.getSession(job.sessionId) : undefined;
       if (!stored || stored.userId !== job.userId || stored.sessionId !== job.sessionId ||
-          JSON.stringify(jobBusinessPayload(stored.payload)) !== JSON.stringify(jobBusinessPayload(job.payload)) ||
+          JSON.stringify(stored.payload) !== JSON.stringify(job.payload) ||
           !session || session.projectId !== payload.projectId) {
         throw new Error("project_environment_job_scope_mismatch");
       }

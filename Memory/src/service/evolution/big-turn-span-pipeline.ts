@@ -1,4 +1,3 @@
-import { validateModelOutput } from "../../model/credit-checkpoint.js";
 import { revisionInputHash, episodeGeneration, episodeRewardInputVersion, rewardInputIsCurrent } from "./episode-revision.js";
 import { languageSteeringLine, steeredPromptLanguage } from "../../algorithm/plugin-algorithms.js";
 import type { MemmyConfig } from "../../config/index.js";
@@ -141,7 +140,7 @@ export class BigTurnSpanPipeline {
       temperature: 0.6,
       maxTokens: 4096
     }) : { spans: [] };
-    const spans = validateModelOutput(result, () => validateSpanResult(result, rawTurn.toolCalls.length));
+    const spans = validateSpanResult(result, rawTurn.toolCalls.length);
     this.deps.repos.transaction(() => {
       const current = this.deps.repos.memories.get(source.id);
       if (!current || current.status !== "activated" || current.version !== source.version

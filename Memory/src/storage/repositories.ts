@@ -387,13 +387,6 @@ export interface ApiLogRecord {
   calledAt: string;
 }
 
-/** Keep existing on-disk checkpoints readable across upgrades and rollbacks.
- * Only the worker owns these fields; they are never part of the evidence. */
-export function jobBusinessPayload(payload: Record<string, unknown>): Record<string, unknown> {
-  const { modelSteps, modelStepsRecovery, runAfter, creditState, ...business } = payload;
-  return business;
-}
-
 export interface EvolutionJobRecord extends SchedulingMetadata {
   id: string;
   jobType: JobType;
@@ -4690,16 +4683,6 @@ export class RuntimeRepository {
   appendChange(change: Omit<ChangeLogRecord, "seq">): number {
     const kind = change.kind ?? inferChangeKind(change);
     const op = change.op ?? inferChangeOp(change.changeType);
-    const snapshot = (value: unknown) => {
-      if (value === undefined) return null;
-      // Retry checkpoints contain raw model responses and belong only in the queue.
-      if (kind === "job" && isRecord(value) && isRecord(value.payload) &&
-          ("modelSteps" in value.payload || "modelStepsRecovery" in value.payload)) {
-        const { modelSteps, modelStepsRecovery, ...payload } = value.payload;
-        return toJson({ ...value, payload });
-      }
-      return toJson(compactHistoryChangePayload(value));
-    };
     const result = this.db
       .prepare(
         `INSERT INTO memory_change_log (
@@ -4716,8 +4699,8 @@ export class RuntimeRepository {
         change.userId,
         change.changeType,
         change.version ?? versionFromChangePayload(change.after),
-        snapshot(change.before),
-        snapshot(change.after),
+        change.before === undefined ? null : toJson(compactHistoryChangePayload(change.before)),
+        change.after === undefined ? null : toJson(compactHistoryChangePayload(change.after)),
         change.source,
         change.createdAt
     );
@@ -5443,7 +5426,7 @@ export class RuntimeRepository {
   completeJob(id: string, at = nowIso(), claim?: EvolutionJobRecord): EvolutionJobRecord | undefined {
     const where = this.jobClaimWhere(claim, at);
     const result = cachedStatement(this.db, `UPDATE evolution_jobs SET status = 'succeeded',
-      payload_json = json_remove(payload_json, '$.modelSteps', '$.modelStepsRecovery'),
+      payload_json = json_remove(payload_json, '$.modelSteps'),
       leased_until = NULL, lease_owner = NULL, lease_token = NULL,
       available_at = NULL, blocked_reason = NULL, updated_at = ?
       WHERE id = ? AND ${where.sql}`).run(at, id, ...where.params);
@@ -5508,15 +5491,6 @@ export class RuntimeRepository {
     const result = this.db.prepare(`UPDATE evolution_jobs SET updated_at = ?,
       payload_json = json_set(payload_json, ?, json(?)) WHERE id = ? AND status = 'leased' AND ${where.sql}`)
       .run(at, `$.modelSteps.${key}`, toJson(value), id, ...where.params);
-    if (result.changes !== 1) throw new Error("Model step lost its job lease");
-  }
-
-  removeModelStep(job: EvolutionJobRecord, key: string, at: string): void {
-    if (!/^[a-f0-9]{64}_[0-9]+$/.test(key)) throw new Error("Invalid model step key");
-    const where = this.jobClaimWhere(job, at);
-    const result = this.db.prepare(`UPDATE evolution_jobs SET updated_at=?,
-      payload_json = json_remove(payload_json, ?) WHERE id=? AND ${where.sql}`)
-      .run(at, `$.modelSteps.${key}`, job.id, ...where.params);
     if (result.changes !== 1) throw new Error("Model step lost its job lease");
   }
 
@@ -5926,15 +5900,6 @@ export class RuntimeRepository {
       model_steps_json=json_set(model_steps_json, ?, json(?))
       WHERE id=? AND status='in_progress' AND claimed_by=? AND lease_until=? AND lease_token=? AND lease_until>?`)
       .run(now, `$.${key}`, toJson(value), id, claim.workerId, claim.leaseUntil, claim.leaseToken, now);
-    if (result.changes !== 1) throw new Error("Model step lost its embedding retry lease");
-  }
-
-  removeEmbeddingRetryModelStep(id: string, claim: { workerId: string; leaseUntil: number; leaseToken: string }, key: string, now: number): void {
-    if (!/^[a-f0-9]{64}_[0-9]+$/.test(key)) throw new Error("Invalid model step key");
-    const result = this.db.prepare(`UPDATE embedding_retry_queue SET updated_at=?,
-      model_steps_json=json_remove(model_steps_json, ?)
-      WHERE id=? AND status='in_progress' AND claimed_by=? AND lease_until=? AND lease_token=? AND lease_until>?`)
-      .run(now, `$.${key}`, id, claim.workerId, claim.leaseUntil, claim.leaseToken, now);
     if (result.changes !== 1) throw new Error("Model step lost its embedding retry lease");
   }
 

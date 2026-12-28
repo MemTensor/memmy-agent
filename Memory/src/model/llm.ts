@@ -1,6 +1,5 @@
 import { get_encoding } from "tiktoken";
 import { randomUUID } from "node:crypto";
-import { recordFreshUsage, trackModelOutput } from "./credit-checkpoint.js";
 import { openCodeGoLlmHeaders } from "./opencode-go.js";
 import { MEMORY_SUMMARY_MAX_TOKENS, type LlmConfig } from "../config/index.js";
 import { createMemoryLogger, memoryErrorFields } from "../logging/logger.js";
@@ -200,11 +199,7 @@ class HttpLlmClient implements LlmClient {
     }
   }
 
-  completeJson<T extends Record<string, unknown>>(messages: LlmMessage[], options: LlmCompletionOptions): Promise<T> {
-    return trackModelOutput(() => this.parseCompletion<T>(messages, options));
-  }
-
-  private async parseCompletion<T extends Record<string, unknown>>(
+  async completeJson<T extends Record<string, unknown>>(
     messages: LlmMessage[],
     options: LlmCompletionOptions
   ): Promise<T> {
@@ -708,18 +703,19 @@ class HttpLlmClient implements LlmClient {
   }
 
   private recordTokenUsage(response: unknown, options: LlmCompletionOptions): void {
-    const kind = this.options.modelRole;
-    if (!kind) return;
+    if (!this.options.modelRole) {
+      return;
+    }
 
-    recordFreshUsage(response, () => this.usageRecorder.record({
-      kind,
+    this.usageRecorder.record({
+      kind: this.options.modelRole,
       operation: options.operation,
       provider: this.config.sourceProvider ?? this.config.provider,
       model: this.config.model,
       endpoint: this.config.endpoint,
       actualModelContext: this.config.actualModelContext,
       usage: extractModelTokenUsage(response)
-    }));
+    });
   }
 }
 

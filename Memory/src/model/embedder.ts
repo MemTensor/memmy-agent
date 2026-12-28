@@ -6,7 +6,6 @@ import { createRequire } from "node:module";
 import type { EmbeddingConfig } from "../config/index.js";
 import { createMemoryLogger, memoryErrorFields } from "../logging/logger.js";
 import { stableHash } from "../utils/id.js";
-import { recordFreshUsage, trackModelOutput } from "./credit-checkpoint.js";
 import { interactiveModelSignal } from "./request-scope.js";
 import { bearer, postJsonWithRetry, trimTrailingSlash } from "./http.js";
 import {
@@ -160,7 +159,7 @@ class HttpEmbedder implements Embedder {
     };
     logger.debug("request.started", fields);
     try {
-      const vectors = await trackModelOutput(() => this.embedRemoteOnce(texts, role));
+      const vectors = await this.embedRemoteOnce(texts, role);
       this.lastOkAt = new Date().toISOString();
       this.lastError = undefined;
       logger.info("request.succeeded", { ...fields, durationMs: Date.now() - startedAt });
@@ -345,7 +344,7 @@ class HttpEmbedder implements Embedder {
       ? response.embeddings
       : response.embeddings?.float;
     const validated = validateVectors("cohere", vectors, texts.length);
-    this.recordEmbeddingUsage(response, "cohere", role, cohereUsagePayload(response));
+    this.recordEmbeddingUsage(cohereUsagePayload(response), "cohere", role);
     return validated;
   }
 
@@ -359,17 +358,17 @@ class HttpEmbedder implements Embedder {
     return stableHash(`${this.config.provider}:${this.config.model}:${role}:${text}`);
   }
 
-  private recordEmbeddingUsage(response: unknown, provider: string, role: "query" | "document", usage = response): void {
-    recordFreshUsage(response, () => this.usageRecorder.record({
+  private recordEmbeddingUsage(response: unknown, provider: string, role: "query" | "document"): void {
+    this.usageRecorder.record({
       kind: "embedding",
       operation: `embedding.${role}`,
       provider,
       model: this.config.model,
       endpoint: this.config.endpoint,
       actualModelContext: this.config.actualModelContext,
-      usage: extractModelTokenUsage(usage),
+      usage: extractModelTokenUsage(response),
       metadata: { role }
-    }));
+    });
   }
 }
 
@@ -488,7 +487,7 @@ function validateVectors(provider: string, vectors: Array<number[] | undefined> 
     throw new Error(`${provider} returned ${vectors?.length ?? 0} embeddings for ${expected} inputs`);
   }
   return vectors.map((vector, index) => {
-    if (!Array.isArray(vector) || vector.length === 0 || !vector.every(Number.isFinite)) {
+    if (!Array.isArray(vector)) {
       throw new Error(`${provider} embedding row ${index} is missing vector`);
     }
     return vector;

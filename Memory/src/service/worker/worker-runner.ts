@@ -1,9 +1,9 @@
 import { MODEL_BACKGROUND_RECOVERY_MS, ModelExecutionInterruptedError } from "../../model/execution-continuity.js";
-import { creditCheckpoint, InvalidCachedOutputError, withCreditCheckpoints } from "../../model/credit-checkpoint.js";
+import { creditCheckpoint, withCreditCheckpoints } from "../../model/credit-checkpoint.js";
 import { finishStartupSteps, type StartupSteps } from "./startup-reconciliation.js";
 import { WINDOWS_CRT_SHA256 } from "../../runtime-build.js";
 import { isImportedSkill } from "../../storage/imported-skill.js";
-import { ModelHttpError, ModelRecoveryRateLimitError } from "../../model/http.js";
+import { ModelHttpError } from "../../model/http.js";
 /**
  * Worker scheduling and execution domain.
  *
@@ -24,7 +24,6 @@ import { JobLeaseLostError, withJobLeaseGuard, withoutJobLeaseGuard } from "../.
 import { newId } from "../../utils/id.js";
 import { isTerminalL3WorldModelError } from "../evolution/l3-world-model-pipeline.js";
 import {
-  jobBusinessPayload,
   jobToRef,
   type EmbeddingRetryRecord,
   type EmbeddingRetryTargetKind,
@@ -78,7 +77,7 @@ export const SUMMARY_WORKER_CONCURRENCY = 4;
 export const EMBEDDING_RETRY_LEASE_MS = 5 * 60_000;
 export const WORKER_LEASE_SECONDS = 60;
 export const WORKER_HEARTBEAT_MS = 20_000;
-const SUMMARY_JOBS_REQUIRING_MODEL: readonly string[] = ["episode_assignment", "trace_summary", "import_summary", "observation_extract", "episode_title", "work_memory_extract"];
+const SUMMARY_JOBS_REQUIRING_MODEL: readonly string[] = ["episode_assignment", "trace_summary", "import_summary", "observation_extract", "episode_title"];
 const WORKER_TURN_JOB_LIMIT = 32;
 
 const workerLogger = createMemoryLogger("worker");
@@ -154,7 +153,6 @@ type EmbeddingRetryResult = {
 export interface WorkerRunnerDeps {
   repos: Pick<Repositories, "isImportedSkillEligibleForEmbedding" | "transaction" | "memories" | "processing" | "runtime"> & Partial<Pick<Repositories, "l3WorldModels">>;
   onJobSettled?: (job: EvolutionJobRecord, at: string) => void;
-  recoverModelSteps?: (at: string) => Generator<void, { jobs: number; embeddings: number }>;
   recoverDependencies?: (at: string) => Generator<void>;
   reconcileObservation?: (job: EvolutionJobRecord, at: string) => void;
   embedder: Embedder;
@@ -297,8 +295,6 @@ export class WorkerRunner {
     if (WINDOWS_CRT_SHA256 && this.deps.embedder.config.provider === "local") {
       this.deps.repos.runtime.resumeWindowsOnnxFailures(WINDOWS_CRT_SHA256, at);
     }
-    // Claim historical failures before backfill or lifecycle retries create successors.
-    const recoveredSteps = this.deps.recoverModelSteps ? yield* this.deps.recoverModelSteps(at) : { jobs: 0, embeddings: 0 };
     this.deps.enqueueObservationBackfill?.(Math.min(limit, 100), at);
     yield;
     const interruptedJobs = this.deps.repos.runtime.requeueLeasedJobsAfterRestart(at);
@@ -557,8 +553,8 @@ export class WorkerRunner {
     if (this.deps.recoverL3Startup) yield* this.deps.recoverL3Startup(at);
     this.refreshObservationModelConfiguration();
     return {
-      requeuedJobs: recoveredSteps.jobs + interruptedJobs.length + failedJobs.length,
-      requeuedEmbeddingRetries: recoveredSteps.embeddings + embeddingRetries.length,
+      requeuedJobs: interruptedJobs.length + failedJobs.length,
+      requeuedEmbeddingRetries: embeddingRetries.length,
       restartedFailedProcessing,
       reconciledOrphanPolicies,
       policyEvidencePreflight,
@@ -1045,8 +1041,7 @@ export class WorkerRunner {
     try {
       if (job.queueLane === "unregistered") throw new UnknownJobPolicyError(job.jobType);
       this.captureExecutionConfiguration(job);
-      const input = { ...job, payload: jobBusinessPayload(job.payload) };
-      await this.runWithJobCheckpoints(job, () => this.deps.jobHandlers.processJob(input));
+      await this.runWithJobCheckpoints(job, () => this.deps.jobHandlers.processJob(job));
       return this.completeLeasedWorkerJob(job);
     } catch (error) {
       if (error instanceof JobLeaseLostError) return this.lostLeaseResult(job);
@@ -1153,13 +1148,11 @@ export class WorkerRunner {
   }
 
   private runWithJobCheckpoints<T>(job: EvolutionJobRecord, run: () => Promise<T>): Promise<T> {
-    const runtime = this.deps.repos.runtime;
-    return this.withJobLease(job, () => withCreditCheckpoints({
-      recovery: job.payload.modelStepsRecovery,
-      read: key => (runtime.getJob(job.id)?.payload.modelSteps as Record<string, unknown> | undefined)?.[key],
-      save: (key, value) => runtime.saveModelStep(job.id, key, value, this.deps.nowIso(), job),
-      remove: key => runtime.removeModelStep(job, key, this.deps.nowIso())
-    }, run));
+    return this.withJobLease(job, () => withCreditCheckpoints(
+      key => (this.deps.repos.runtime.getJob(job.id)?.payload.modelSteps as Record<string, unknown> | undefined)?.[key],
+      (key, value) => this.deps.repos.runtime.saveModelStep(job.id, key, value, this.deps.nowIso(), job),
+      run
+    ));
   }
 
   private async embedWithCreditCheckpoint(text: string, role: "document" | "query"): Promise<number[]> {
@@ -1235,8 +1228,8 @@ export class WorkerRunner {
     if (error instanceof JobLeaseLostError || !this.deps.repos.runtime.isJobLeaseHeld(job, this.deps.nowIso())) {
       return this.lostLeaseResult(job);
     }
-    if (error instanceof ModelExecutionInterruptedError || error instanceof InvalidCachedOutputError) {
-      return this.deferUncountedJob(job, error);
+    if (error instanceof ModelExecutionInterruptedError) {
+      return this.deferInterruptedWorkerJob(job, error);
     }
     if (error instanceof ObservationDependenciesPendingError) {
       const at = this.deps.nowIso();
@@ -1259,13 +1252,12 @@ export class WorkerRunner {
       return { succeeded: 0, failed: 0, ref: { ...jobToRef(deferred), status: "queued" } };
     }
     const classification = classifyProcessingError(error);
-    const throttled = error instanceof ModelRecoveryRateLimitError;
-    if (throttled || classification.code === "PAUSED_CREDIT" || classification.code === "CREDIT_BALANCE_RESERVED") {
+    if (classification.code === "PAUSED_CREDIT" || classification.code === "CREDIT_BALANCE_RESERVED") {
       const at = this.deps.nowIso();
       const paused = classification.code === "PAUSED_CREDIT";
       const queued = paused
         ? this.deps.repos.runtime.pauseForCredits(job.id, at, job)
-        : this.deps.repos.runtime.deferProcessingJob(job.id, new Date(Date.parse(at) + (throttled ? 60_000 : 30_000)).toISOString(), at, job);
+        : this.deps.repos.runtime.deferProcessingJob(job.id, new Date(Date.parse(at) + 30_000).toISOString(), at, job);
       if (!queued) return this.lostLeaseResult(job);
       const stage = processingStageForJob(job.jobType);
       if (job.jobType === "observation_extract" && job.targetMemoryId
@@ -1335,7 +1327,7 @@ export class WorkerRunner {
     };
   }
 
-  private deferUncountedJob(job: EvolutionJobRecord, error: ModelExecutionInterruptedError | InvalidCachedOutputError): WorkerJobRunResult {
+  private deferInterruptedWorkerJob(job: EvolutionJobRecord, error: ModelExecutionInterruptedError): WorkerJobRunResult {
     const queued = this.deps.repos.transaction(() => {
       const at = this.deps.nowIso();
       const runAfter = new Date(Date.parse(at) + MODEL_BACKGROUND_RECOVERY_MS).toISOString();
@@ -1354,7 +1346,7 @@ export class WorkerRunner {
       return deferred;
     });
     if (!queued) return this.lostLeaseResult(job);
-    workerLogger.info(error instanceof InvalidCachedOutputError ? "job.checkpoint_rejected" : "job.execution_interrupted", { ...workerJobLogFields(queued), ...memoryErrorFields(error) });
+    workerLogger.info("job.execution_interrupted", { ...workerJobLogFields(queued), ...memoryErrorFields(error) });
     this.observeWork({ queue: "main", job }, "finished", "released");
     return { succeeded: 0, failed: 0, ref: jobToRef(queued) };
   }
@@ -1554,12 +1546,11 @@ export class WorkerRunner {
       this.observeWork({ queue: "embedding_retry", retry }, "started");
       this.captureExecutionConfiguration(claim);
       const vector = await withJobLeaseGuard(retry, () => this.isEmbeddingRetryLeaseHeld(retry, claim), () =>
-        withCreditCheckpoints({
-          recovery: this.deps.repos.runtime.getEmbeddingRetryModelSteps(retry.id)?.modelStepsRecovery,
-          read: key => this.deps.repos.runtime.getEmbeddingRetryModelSteps(retry.id)?.[key],
-          save: (key, value) => this.deps.repos.runtime.saveEmbeddingRetryModelStep(retry.id, claim, key, value, this.nowMs()),
-          remove: key => this.deps.repos.runtime.removeEmbeddingRetryModelStep(retry.id, claim, key, this.nowMs())
-        }, () => this.embedWithCreditCheckpoint(retry.sourceText || "(empty)", retry.embedRole))
+        withCreditCheckpoints(
+          key => this.deps.repos.runtime.getEmbeddingRetryModelSteps(retry.id)?.[key],
+          (key, value) => this.deps.repos.runtime.saveEmbeddingRetryModelStep(retry.id, claim, key, value, this.nowMs()),
+          () => this.embedWithCreditCheckpoint(retry.sourceText || "(empty)", retry.embedRole)
+        )
       );
       return this.applyEmbeddingRetryVector(retry, claim, vector);
     } catch (error) {
@@ -1691,14 +1682,14 @@ export class WorkerRunner {
       }
       const settled: EmbeddingRetryResult[] = [];
       if (this.settleImportedSkillRetry(retry, claim, settled)) return settled[0]!;
-      if (error instanceof ModelExecutionInterruptedError || error instanceof InvalidCachedOutputError) {
+      if (error instanceof ModelExecutionInterruptedError) {
         const now = this.nowMs();
         const deferred = this.deps.repos.runtime.markEmbeddingRetryRetryClaimed(retry.id, {
           ...claim, now, nextAttemptAt: now + MODEL_BACKGROUND_RECOVERY_MS
         });
         if (deferred) {
           this.deps.appendEmbeddingRetryChange(deferred, "retry", retry);
-          workerLogger.info(error instanceof InvalidCachedOutputError ? "embedding_retry.checkpoint_rejected" : "embedding_retry.execution_interrupted", {
+          workerLogger.info("embedding_retry.execution_interrupted", {
             ...embeddingRetryLogFields(deferred), ...memoryErrorFields(error)
           });
         }
@@ -1707,13 +1698,11 @@ export class WorkerRunner {
       }
       const message = sanitizeProcessingError(error);
       const classification = classifyProcessingError(error);
-      const throttled = error instanceof ModelRecoveryRateLimitError;
-      if (throttled || classification.code === "PAUSED_CREDIT" || classification.code === "CREDIT_BALANCE_RESERVED") {
+      if (classification.code === "PAUSED_CREDIT" || classification.code === "CREDIT_BALANCE_RESERVED") {
         const now = this.nowMs();
         const deferred = this.deps.repos.runtime.markEmbeddingRetryRetryClaimed(retry.id, {
-          ...claim, attempts: retry.attempts, now, error: throttled ? "MODEL_STEP_RATE_LIMITED" : classification.code,
-          nextAttemptAt: classification.code === "PAUSED_CREDIT" ? 253402300799000 :
-            now + (throttled ? 60_000 : 30_000)
+          ...claim, attempts: retry.attempts, now, error: classification.code,
+          nextAttemptAt: classification.code === "PAUSED_CREDIT" ? 253402300799000 : now + 30_000
         });
         if (deferred) this.deps.appendEmbeddingRetryChange(deferred, "retry", retry);
         this.observeWork({ queue: "embedding_retry", retry }, "finished", deferred ? "released" : "fenced");
