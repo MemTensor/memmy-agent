@@ -14,6 +14,10 @@ const DUCKDUCKGO_USER_AGENT =
   "Mozilla/5.0 (Macintosh; Intel Mac OS X 14_7_2) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/17.6 Safari/605.1.15";
 const DUCKDUCKGO_HTML_ENDPOINT = "https://html.duckduckgo.com/html/";
 const DUCKDUCKGO_LITE_ENDPOINT = "https://lite.duckduckgo.com/lite/";
+const SEARCH_CONNECTION_ERRORS = new Set([
+  "ENOTFOUND", "EAI_AGAIN", "ETIMEDOUT", "ECONNRESET", "ECONNREFUSED",
+  "EHOSTUNREACH", "ENETUNREACH", "UND_ERR_CONNECT_TIMEOUT",
+]);
 const MAX_REDIRECTS = 5;
 const UNTRUSTED_BANNER = EXTERNAL_CONTENT_BANNER;
 const TURNDOWN = new TurndownService({ headingStyle: "atx", codeBlockStyle: "fenced" });
@@ -499,9 +503,12 @@ export class WebSearchTool extends Tool {
     try {
       return await withWebDeadline(config.timeout, context?.abortSignal, async (signal) => {
         const failures: string[] = [];
-        for (const provider of providers) {
+        // Keep one overall deadline. A stalled primary must leave time for configured fallbacks.
+        const budget = config.timeout / providers.length;
+        for (const [index, provider] of providers.entries()) {
           signal.throwIfAborted();
           const worker = new WebSearchTool({ config: new WebSearchConfig({ ...config, provider,
+            timeout: budget,
             apiKey: provider === primary ? config.apiKey : "",
             baseUrl: provider === primary ? config.baseUrl : "",
           }), userAgent: this.userAgent, proxy: this.proxy });
@@ -518,7 +525,9 @@ export class WebSearchTool extends Tool {
             if (provider !== "duckduckgo" && !(provider === "searxng" ? worker.config.baseUrl.trim() : worker.config.apiKey)) {
               throw new WebFailure("configuration", "Missing search credentials or endpoint", "configuration");
             }
-            return await this.health.run(key, signal, () => methods[provider].call(worker, query, n, signal));
+            const search = (attempt: AbortSignal) => methods[provider].call(worker, query, n, attempt);
+            return await this.health.run(key, signal, () => index < providers.length - 1
+              ? withWebDeadline(budget, signal, search) : search(signal));
           } catch (error) {
             if (signal.aborted) throw signal.reason;
             failures.push(formatWebFailure(provider, error));
@@ -535,14 +544,13 @@ export class WebSearchTool extends Tool {
   }
 
   async duckduckgoText(query: string, n: number, signal?: AbortSignal): Promise<Array<Record<string, string>>> {
-    const endpoints = [DUCKDUCKGO_HTML_ENDPOINT, DUCKDUCKGO_LITE_ENDPOINT];
-    for (const [index, endpoint] of endpoints.entries()) {
-      signal?.throwIfAborted();
+    const request = async (endpoint: string, attempt?: AbortSignal) => {
+      attempt?.throwIfAborted();
       const url = new URL(endpoint);
       url.searchParams.set("q", query);
       url.searchParams.set("kp", "-1");
       const response = await webRequest(url.toString(), {
-        signal, method: "GET",
+        signal: attempt, method: "GET",
         headers: {
           Accept: "text/html,application/xhtml+xml",
           "User-Agent": this.userAgent === DEFAULT_USER_AGENT ? DUCKDUCKGO_USER_AGENT : this.userAgent,
@@ -551,22 +559,28 @@ export class WebSearchTool extends Tool {
       try {
         if (response.status === 202) throw new WebFailure("challenge", "Search blocked by bot-detection challenge", "response", "HTTP_202");
         checkWebStatus(response);
-        const html = await readWebBody<string>(response, "text", signal);
+        const html = await readWebBody<string>(response, "text", attempt);
         if (isDuckDuckGoBotChallenge(html)) throw new WebFailure("challenge", "Search blocked by bot-detection challenge", "parse");
         const items = parseDuckDuckGoHtml(html).slice(0, n);
         if (!items.length && !/class=["'][^"']*no-results|no results (?:found|for)|no more results/i.test(html)) {
           throw new WebFailure("parse", "Unrecognized search response; cannot determine whether results are empty", "parse");
         }
         return items;
-      } catch (error) {
-        if (signal?.aborted) throw signal.reason;
-        const failure = webFailure(error);
-        // Only an endpoint-specific challenge/format issue warrants a Lite attempt.
-        if (index === 0 && ["challenge", "parse"].includes(failure.category)) continue;
-        throw failure;
       } finally { await response.body?.cancel().catch(() => {}); }
+    };
+    try {
+      // Reserve a third for Lite only when both attempts have at least a second.
+      return this.config.timeout >= 3
+        ? await withWebDeadline(this.config.timeout * 2 / 3, signal, attempt => request(DUCKDUCKGO_HTML_ENDPOINT, attempt))
+        : await request(DUCKDUCKGO_HTML_ENDPOINT, signal);
+    } catch (error) {
+      signal?.throwIfAborted();
+      const failure = webFailure(error);
+      const connectionFailed = failure.category === "network" && failure.phase !== "tls"
+        && failure.code?.split(",").some(code => SEARCH_CONNECTION_ERRORS.has(code));
+      if (!connectionFailed && !["challenge", "parse", "timeout"].includes(failure.category)) throw failure;
+      return request(DUCKDUCKGO_LITE_ENDPOINT, signal);
     }
-    throw new WebFailure("parse", "No usable search response", "parse");
   }
 
   async searchBrave(query: string, n: number, signal?: AbortSignal): Promise<string> {

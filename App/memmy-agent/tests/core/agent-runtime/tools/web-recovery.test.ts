@@ -5,6 +5,57 @@ import { WebSearchConfig } from "../../../../src/config/schema.js";
 const search = (init: Record<string, unknown> = {}) => new WebSearchTool(new WebSearchConfig({ provider: "duckduckgo", ...init }));
 afterEach(() => { vi.unstubAllGlobals(); vi.useRealTimers(); });
 describe("web search failure recovery", () => {
+  it("reserves time for Lite when the HTML endpoint stalls and aborts the first request", async () => {
+    vi.useFakeTimers();
+    let first!: AbortSignal;
+    const fetch = vi.fn().mockImplementationOnce((_url: string, init: RequestInit) => {
+      first = init.signal!;
+      return new Promise<Response>((_, reject) => first.addEventListener("abort", () => reject(first.reason)));
+    }).mockResolvedValueOnce(new Response("No results found"));
+    vi.stubGlobal("fetch", fetch);
+    const result = search({ timeout: 30 }).execute({ query: "one" });
+    await vi.advanceTimersByTimeAsync(20_000);
+    expect(first.aborted).toBe(true);
+    expect(fetch.mock.calls[1][0]).toContain("lite.duckduckgo.com");
+    expect(await result).toContain("No results");
+    expect(vi.getTimerCount()).toBe(0);
+  });
+
+  it("switches endpoints on a DNS failure without switching services", async () => {
+    const fetch = vi.fn().mockRejectedValueOnce(Object.assign(new Error("DNS"), { code: "ENOTFOUND" }))
+      .mockResolvedValueOnce(new Response("No results found"));
+    vi.stubGlobal("fetch", fetch);
+    expect(await search().execute({ query: "one" })).toContain("No results");
+    expect(fetch.mock.calls.map(([url]) => new URL(url).hostname)).toEqual(["html.duckduckgo.com", "lite.duckduckgo.com"]);
+  });
+
+  it("cancels the fallback at the original deadline without extending the search", async () => {
+    vi.useFakeTimers();
+    const fetch = vi.fn((_url: string, init: RequestInit) => new Promise<Response>((_, reject) =>
+      init.signal!.addEventListener("abort", () => reject(init.signal!.reason))));
+    vi.stubGlobal("fetch", fetch);
+    const result = search({ timeout: 30 }).execute({ query: "one" });
+    await vi.advanceTimersByTimeAsync(30_000);
+    expect(await result).toContain("timeout");
+    expect(fetch).toHaveBeenCalledTimes(2);
+    expect(fetch.mock.calls.every(([, init]) => init.signal?.aborted)).toBe(true);
+    expect(vi.getTimerCount()).toBe(0);
+  });
+
+  it("lets an explicit fallback run within the original deadline when the primary stalls", async () => {
+    vi.useFakeTimers();
+    const fetch = vi.fn().mockImplementationOnce((_url: string, init: RequestInit) =>
+      new Promise<Response>((_, reject) => init.signal!.addEventListener("abort", () => reject(init.signal!.reason))))
+      .mockResolvedValueOnce(new Response("No results found"));
+    vi.stubGlobal("fetch", fetch);
+    const result = search({ provider: "brave", apiKey: "synthetic", fallbackProviders: ["duckduckgo"], timeout: 4 })
+      .execute({ query: "one" });
+    await vi.advanceTimersByTimeAsync(2_000);
+    expect(await result).toContain("No results");
+    expect(fetch.mock.calls[1][0]).toContain("html.duckduckgo.com");
+    expect(vi.getTimerCount()).toBe(0);
+  });
+
   it("preserves a nested network error code and phase", async () => {
     vi.stubGlobal("fetch", vi.fn().mockRejectedValue(new TypeError("fetch failed", { cause: Object.assign(new Error("lookup failed"), { code: "ENOTFOUND" }) })));
     const result = await search().execute({ query: "one" });
