@@ -126,6 +126,7 @@ describe("stop preserves context", () => {
         estimatePromptTokens: () => [10_000, "test"],
       } as any,
       sessionManager: {
+        root: tempRoot(),
         get: () => session,
         getOrCreate: () => session,
         save: () => {
@@ -159,6 +160,7 @@ describe("stop preserves context", () => {
         estimatePromptTokens: () => [10_000, "test"],
       } as any,
       sessionManager: {
+        root: tempRoot(),
         get: () => session,
         getOrCreate: () => session,
         save: () => {
