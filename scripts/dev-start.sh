@@ -517,10 +517,7 @@ build_and_install_memory_cli() {
   require_command node
   require_command npm
 
-  log "building memmy-memory CLI"
   cd "$ROOT_DIR"
-  npm run memory:build
-
   ensure_memmy_bin_on_path
 
   log "initializing memmy-memory config at $MEMMY_CONFIG_PATH"
@@ -543,13 +540,27 @@ build_and_install_memory_cli() {
   log "memmy-memory command is ready in $MEMMY_BIN_DIR"
 }
 
+# Use this checkout's service-stop implementation before migrations. A port
+# kill leaves the installed service manager free to restart its own build.
+prepare_dev_memory() {
+  cd "$ROOT_DIR"
+  log "building Memory from current source"
+  npm run memory:build || return 1
+  MEMMY_DEV_REQUIRE_FRESH_MEMORY="$(
+    "$MEMMY_RUNTIME_NODE_PATH" scripts/internal/shared/stop-dev-memory.mjs "$MEMMY_CONFIG_PATH" "$MEMMY_MEMORY_ENDPOINT"
+  )" || return 1
+  if [[ "$MEMMY_DEV_REQUIRE_FRESH_MEMORY" != 1 && "$MEMMY_DEV_REQUIRE_FRESH_MEMORY" != 0 ]]; then
+    printf '[dev-start] could not determine Memory startup mode\n' >&2
+    return 1
+  fi
+  export MEMMY_DEV_REQUIRE_FRESH_MEMORY
+}
+
 stop_existing_stack() {
-  local pids
+  local pids pid command_line
   pids="$(
     {
       lsof -tiTCP:19000 -sTCP:LISTEN || true
-      lsof -tiTCP:18960 -sTCP:LISTEN || true
-      lsof -tiTCP:"$MEMMY_MEMORY_PORT_VALUE" -sTCP:LISTEN || true
       lsof -tiTCP:18970 -sTCP:LISTEN || true
       lsof -tiTCP:18980 -sTCP:LISTEN || true
       lsof -tiTCP:18990 -sTCP:LISTEN || true
@@ -557,16 +568,19 @@ stop_existing_stack() {
       lsof -tiTCP:18999 -sTCP:LISTEN || true
       pgrep -f "electron dist/main/main.js" || true
       pgrep -f "Electron.app/Contents/MacOS/Electron dist/main/main.js" || true
-      pgrep -f "/Memmy.app/Contents/MacOS/Memmy" || true
+      # Both the installed Memory launcher and its child can run via Memmy.
+      pgrep -f "/Memmy.app/Contents/MacOS/Memmy" | while read -r pid; do
+        command_line="$(ps -ww -p "$pid" -o command=)" || continue
+        if [[ -n "$command_line" && "$command_line" != *"/dist/src/server/index.js"* &&
+              "$command_line" != *"/memmy-memory-service.cjs"* ]]; then
+          printf '%s\n' "$pid"
+        fi
+      done || true
       pgrep -f "concurrently -k -n renderer,desktop" || true
       pgrep -f "npm run dev:desktop" || true
       pgrep -f "npm run dev -w @memmy/frontend-desktop" || true
       pgrep -f "npm run dev -w @memmy/desktop" || true
       pgrep -f "node_modules/vite/bin/vite.js --host 127.0.0.1" || true
-      pgrep -f "Memory/src/server/index.ts" || true
-      pgrep -f "$ROOT_DIR/Memory/dist/src/server/index.js" || true
-      pgrep -f "$ROOT_DIR/Memory/dist/src/cli/index.js.*serve" || true
-      pgrep -f "$ROOT_DIR/Memory/src/cli/index.ts.*serve" || true
       pgrep -f "node .*dist/main.js serve" || true
       pgrep -f "node .*dist/main.js gateway" || true
     } 2>/dev/null | sort -u
@@ -585,8 +599,6 @@ stop_existing_stack() {
   still_running="$(
     {
       lsof -tiTCP:19000 -sTCP:LISTEN || true
-      lsof -tiTCP:18960 -sTCP:LISTEN || true
-      lsof -tiTCP:"$MEMMY_MEMORY_PORT_VALUE" -sTCP:LISTEN || true
       lsof -tiTCP:18970 -sTCP:LISTEN || true
       lsof -tiTCP:18980 -sTCP:LISTEN || true
       lsof -tiTCP:18990 -sTCP:LISTEN || true
@@ -710,6 +722,7 @@ run_main() {
   fi
 
   stop_existing_stack
+  prepare_dev_memory
 
   log "building memmy-agent from current source"
   ensure_memmy_agent_dependencies

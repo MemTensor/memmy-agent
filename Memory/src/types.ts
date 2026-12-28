@@ -394,6 +394,8 @@ export interface TurnStartRequest extends RequestEnvelope {
 }
 
 export interface TurnCompleteRequest extends RequestEnvelope {
+  /** Inline user images for the desktop project write only. Excluded from local memory. */
+  projectImages?: string[];
   /** False when automatic recall was not delivered to the model (for example, a host timeout). */
   recallApplied?: boolean;
   sessionId: string;
@@ -537,6 +539,8 @@ export interface SubagentCompleteRequest extends RequestEnvelope {
 
 export interface MemorySearchRequest extends RequestEnvelope {
   query: string;
+  /** Absolute working directory for local CLI searches outside an active turn. */
+  workspacePath?: string;
   sessionId?: string;
   episodeId?: string;
   turnId?: string;

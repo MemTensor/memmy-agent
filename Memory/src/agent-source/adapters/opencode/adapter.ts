@@ -60,7 +60,7 @@ export function createOpencodeSourceAdapter(deps: CreateOpencodeSourceAdapterDep
 
         for await (const rawMessage of streamConversationWindow(
           options.fullHistory
-            ? streamOpencodeDatabase(target.databasePath, options.signal)
+            ? streamOpencodeDatabase(target.databasePath, options.signal, options.conversationIds)
             : readOpencodeDatabase(target.databasePath, options.signal),
           options.since,
           options.signal,

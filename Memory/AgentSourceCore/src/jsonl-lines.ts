@@ -1,5 +1,24 @@
 /** Jsonl lines module. */
 import { createReadStream } from "node:fs";
+import type { FileHandle } from "node:fs/promises";
+
+export interface JsonlWindow {
+  file: FileHandle;
+  offset: number;
+  end: number;
+}
+
+// A stream iterator destroys its descriptor on early return. The caller still
+// needs this handle to verify the boundary and commit a checkpoint.
+async function* readWindow(window: JsonlWindow): AsyncGenerator<Buffer> {
+  const buffer = Buffer.allocUnsafe(64 * 1024);
+  for (let pos = window.offset; pos < window.end;) {
+    const { bytesRead } = await window.file.read(buffer, 0, Math.min(buffer.length, window.end - pos), pos);
+    if (!bytesRead) throw new Error("Codex transcript truncated during read");
+    pos += bytesRead;
+    yield Buffer.from(buffer.subarray(0, bytesRead));
+  }
+}
 
 export type JsonPrimitive = string | number | boolean | null;
 export type JsonValue = JsonPrimitive | JsonObject | JsonValue[];
@@ -13,8 +32,9 @@ export type JsonObject = { readonly [key: string]: JsonValue };
  * @param signal Optional abort signal.
  * @returns The JSON objects parsed line by line.
  */
-export async function* readJsonlObjects(filePath: string, signal?: AbortSignal, onInvalidRecord?: (reason: string) => void): AsyncIterable<JsonObject> {
-  const stream = createReadStream(filePath);
+export async function* readJsonlObjects(filePath: string, signal?: AbortSignal, onInvalidRecord?: (reason: string) => void, window?: JsonlWindow): AsyncIterable<JsonObject> {
+  if (window && window.offset >= window.end) return;
+  const stream = window ? undefined : createReadStream(filePath);
   const maxRecordBytes = 64 * 1024 * 1024;
   let segments: Buffer[] = [];
   let recordBytes = 0;
@@ -54,9 +74,10 @@ export async function* readJsonlObjects(filePath: string, signal?: AbortSignal, 
   };
 
   try {
-    for await (const chunk of stream) {
+    for await (const chunk of stream ?? readWindow(window!)) {
       throwIfAborted(signal, filePath);
       const buffer = chunk as Buffer;
+      const base = window?.offset ?? 0;
       let start = 0;
       while (start <= buffer.length) {
         const newline = buffer.indexOf(0x0a, start);
@@ -65,16 +86,20 @@ export async function* readJsonlObjects(filePath: string, signal?: AbortSignal, 
           break;
         }
         append(buffer.subarray(start, newline));
+        if (window) window.offset = base + newline + 1;
         const parsed = parseSegments();
         reset();
         if (parsed) yield parsed;
         start = newline + 1;
       }
+      if (window) window.offset = base + buffer.length;
     }
+    // Tailing a live file must not consume an unfinished line.
+    if (window) return;
     const parsed = parseSegments();
     if (parsed) yield parsed;
   } finally {
-    stream.destroy();
+    stream?.destroy();
   }
 }
 

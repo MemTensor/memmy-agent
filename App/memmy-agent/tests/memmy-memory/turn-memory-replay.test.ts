@@ -138,6 +138,25 @@ describe("memory follows its owning user turn", () => {
     }
   });
 
+  it("scopes a targeted follow-up to the active turn and keeps the original packet stable", async () => {
+    const query = "Current expiration policy for export links";
+    const f = setup(true, (_args, call) => call === 1 ? new LLMResponse({
+      content: "", toolCalls: [
+        new ToolCallRequest({ id: "lookup", name: "memmy_memory_search", arguments: { query, limit: 3 } })
+      ]
+    }) : new LLMResponse({ content: "done" }));
+    f.client.startTurn.mockImplementation(async turnId => mixed(turnId));
+    await f.send("active");
+    expect(f.client.startTurn).toHaveBeenCalledTimes(1);
+    expect(f.client.search).toHaveBeenCalledTimes(1);
+    expect(f.client.search).toHaveBeenCalledWith(expect.objectContaining({
+      sessionId: "memory-session", turnId: "active", query, limit: 3
+    }));
+    const user = (messages: any[]) => messages.find(m => m.role === "user");
+    expect(user(f.requests[1])).toEqual(withoutRuntimeSuffix(user(f.requests[0])));
+    expect(JSON.stringify(f.requests[1]).match(/TOOL_SEARCH_MEMORY/g)).toHaveLength(1);
+  });
+
   it("fails closed if permission cannot be checked during a tool chain", async () => {
     const f = setup(true, (_args, call) => call === 1 ? new LLMResponse({
       content: "checking", toolCalls: [new ToolCallRequest({ id: "get", name: "memmy_memory_get", arguments: { id: "trace/test" } })]

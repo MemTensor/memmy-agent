@@ -25,14 +25,19 @@ export async function discoverWorkbuddySessions(
       : left.path.localeCompare(right.path))
     .slice(0, options.maxSessions ?? files.length);
 
-  return Promise.all(selected.map(async (file) => {
-    const workspacePath = await readWorkspacePath(file.path);
-    return {
-      sessionFilePath: file.path,
-      workspacePath,
-      gitRoot: workspacePath ? findGitRoot(workspacePath) : null
-    };
-  }));
+  // Linked sync may cover the complete store. Keep the number of open sidecars and log files bounded.
+  const sessions: WorkbuddySessionFile[] = [];
+  for (let i = 0; i < selected.length; i += 32) {
+    sessions.push(...await Promise.all(selected.slice(i, i + 32).map(async (file) => {
+      const workspacePath = await readWorkspacePath(file.path);
+      return {
+        sessionFilePath: file.path,
+        workspacePath,
+        gitRoot: workspacePath ? findGitRoot(workspacePath) : null
+      };
+    })));
+  }
+  return sessions;
 }
 
 async function listJsonlFiles(root: string): Promise<Array<{ path: string; mtimeMs: number }>> {

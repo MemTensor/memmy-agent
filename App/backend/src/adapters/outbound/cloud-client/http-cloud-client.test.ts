@@ -332,6 +332,16 @@ it("reports unconfigured improvement rewards without fetching account info or re
   expect(fetchImpl).toHaveBeenCalledTimes(1);
 });
 
+it.each([[40305, "input_token_limit_exceeded"], [413, "invalid_argument"]] as const)(
+  "distinguishes project memory token overflow from upload size on HTTP 413 (code %i)", async (code, error) => {
+    const client = createHttpCloudClient({
+      baseUrl: "https://cloud.test",
+      fetchImpl: async () => Response.json({ code, message: "Too large" }, { status: 413 })
+    });
+    await expect(client.projectMemory!("member", "POST", "add", {})).rejects.toMatchObject({ code: error });
+  }
+);
+
 it("allows the normal cloud timeout for topic reads without delaying recall or status checks", async () => {
   const timeout = vi.spyOn(AbortSignal, "timeout");
   const client = createHttpCloudClient({

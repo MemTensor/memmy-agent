@@ -35,7 +35,7 @@ import {
   type MemoryLifecycleEventKey,
 } from "../analytics/memory-lifecycle-analytics.js";
 import type { MemmyMemoryClient } from "./client.js";
-import { renderL3WorldModelContext } from "@memmy/local-api-contracts";
+import { normalizeProjectImageUrl, prepareTurnQuery, PROJECT_MEMORY_MAX_REQUEST_BYTES, renderL3WorldModelContext } from "@memmy/local-api-contracts";
 import {
   normalizeWorkspaceRoot,
   workspaceHostIdFromInstallationId,
@@ -80,6 +80,7 @@ type SessionGeneration = {
 };
 
 type InteractiveTurn = MemmyMemoryTurnState & {
+  projectImages?: string[];
   generation: SessionGeneration;
   deadline: number;
   controller: AbortController;
@@ -292,7 +293,11 @@ export class MemmyMemoryHook extends AgentHook implements MemmyMemoryToolRuntime
     const turn = this.interactiveTurn(ctx, sessionKey);
     // DAG compaction may have consumed the earlier prompt budget.
     turn.deadline = performance.now() + INTERACTIVE_MEMORY_TIMEOUT_MS;
-    turn.userText = isGoalContinuation ? internalObjective : lastUserText(messages);
+    const userText = isGoalContinuation ? internalObjective : lastUserText(messages);
+    // Strip the bytes before turn.start. Only an opted-in project can receive
+    // them on completion, under the same budget as explicit image attachments.
+    const query = prepareTurnQuery(userText);
+    turn.userText = query.text;
     turn.messageStartIndex = messages.length;
     const memoryTurnContext: MemmyMemoryTurnContext = { turnId: turn.turnId };
     if (ctx.spec) ctx.spec.memoryTurnContext = memoryTurnContext;
@@ -326,6 +331,10 @@ export class MemmyMemoryHook extends AgentHook implements MemmyMemoryToolRuntime
           const response = await this.client.startTurn(turnId, startRequest, { signal, timeoutMs: INTERACTIVE_RECALL_TIMEOUT_MS });
           signal.throwIfAborted();
           this.assertCurrentTurn(turn);
+          // Only take images from this request, before recall packets are injected.
+          if (response.projectImagesEnabled === true && !internalTurnContext) {
+            turn.projectImages = query.images.length ? query.images : undefined;
+          }
           this.prepareProjectRecall(ctx, messages, turn, sessionKey, sessionId, memoryTurnContext, response.projectMemory);
           turn.recallApplied = this.injectMemoryContext(messages, response?.injectedContext, memoryTurnContext);
           turn.episodeId = stringOrUndefined(response?.episodeId);
@@ -416,7 +425,14 @@ export class MemmyMemoryHook extends AgentHook implements MemmyMemoryToolRuntime
         metadata: { ...ctx.metadata },
       });
       this.forgetTurn(turn);
-      this.writes.enqueue(turn.generation, Buffer.byteLength(JSON.stringify(capture)) + Buffer.byteLength(turn.userText), async (signal) => {
+      let bytes = Buffer.byteLength(JSON.stringify(capture)) + Buffer.byteLength(turn.userText);
+      if (turn.projectImages) {
+        // Reserve space for the envelope and per-message metadata. Keep text if attachments cannot fit.
+        const total = bytes + turn.projectImages.reduce((n, url) => n + url.length + 64, 0);
+        if (total <= Math.min(this.writes.remainingBytes, PROJECT_MEMORY_MAX_REQUEST_BYTES - 64 * 1024)) bytes = total;
+        else turn.projectImages = undefined;
+      }
+      this.writes.enqueue(turn.generation, bytes, async (signal) => {
         turn.sessionId = await this.ensureSession(captureContext, sessionKey, turn.generation);
         signal.throwIfAborted();
         await this.captureTurn(turn, captureContext, capture, signal);
@@ -451,6 +467,7 @@ export class MemmyMemoryHook extends AgentHook implements MemmyMemoryToolRuntime
         sessionId: turn.sessionId,
         episodeId: turn.episodeId,
         query: turn.userText, answer, reasoningSummary, toolCalls, toolResults,
+        projectImages: turn.projectImages,
         sourceMemoryIds: turn.sourceMemoryIds ?? [],
         recallApplied: turn.recallApplied,
         usage, status,
@@ -1079,11 +1096,15 @@ function arrayOfStrings(value: any): string[] | undefined {
   return items.length ? items : undefined;
 }
 
-function messageContentText(content: any): string {
+function messageContentText(content: any, includeInlineImages = false): string {
   if (typeof content === "string") return content;
   if (Array.isArray(content)) {
     return content.map((item) => {
       if (item?.type === "image_url") {
+        // For the current user only, let the shared extractor number text and
+        // attachment images together in their original order.
+        const url = includeInlineImages && normalizeProjectImageUrl(item.image_url?.url);
+        if (url) return url;
         const mediaPath = typeof item.meta?.path === "string" ? item.meta.path : "";
         return imagePlaceholderText(mediaPath);
       }
@@ -1138,7 +1159,8 @@ function lastUserText(messages: JsonRecord[]): string {
     const message = messages[index];
     if (message?.role !== "user") continue;
     if (message.internal_context) continue;
-    return extractCurrentUserRequestText(stripRuntimeContext(messageContentText(message.content))).trim();
+    const text = messageContentText(message.content, index === messages.length - 1);
+    return extractCurrentUserRequestText(stripRuntimeContext(text)).trim();
   }
   return "";
 }

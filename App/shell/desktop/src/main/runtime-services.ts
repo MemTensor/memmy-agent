@@ -338,6 +338,12 @@ export async function startManagedRuntimeServices(
           });
         }
       });
+    // dev-start has already stopped the previous owner. If a service manager
+    // raced us, do not continue with a healthy but unrelated Memory build.
+    if (options.runtimeEntries && !options.offlineMemoryRuntimeDirectory &&
+        process.env.MEMMY_DEV_REQUIRE_FRESH_MEMORY === "1" && !runtimeConfig.externalMemoryOrigin) {
+      await verifyDevelopmentMemory(memoryReady, entries.memoryEntry, runtimeConfig, children);
+    }
     if (!options.deferAgentGatewayStartup) await startAgentGateway();
 
     return {
@@ -409,6 +415,26 @@ export async function startManagedRuntimeServices(
     await stopManagedChildren(children);
     throw error;
   }
+}
+
+export async function verifyDevelopmentMemory(
+  ready: Promise<void>,
+  entry: string,
+  config: Pick<PackagedRuntimeConfig, "configPath" | "memoryBaseUrl">,
+  children: ManagedChild[]
+): Promise<void> {
+  await ready;
+  const child = children.find(item => item.name === "memory")?.process;
+  if (!child?.pid || child.spawnargs[1] !== entry || child.exitCode !== null || child.signalCode !== null) {
+    throw new Error("[dev-start] Expected a fresh Memory child from this checkout. Check for a restarted background service.");
+  }
+  const file = join(dirname(config.configPath), "memory-service", "runtime.json");
+  const state: unknown = JSON.parse(await readFile(file, "utf8"));
+  if (!isRecord(state) || state.pid !== child.pid || state.status !== "ready" ||
+      typeof state.endpoint !== "string" || !sameHttpOrigin(state.endpoint, config.memoryBaseUrl)) {
+    throw new Error("[dev-start] Running Memory does not match the development process. Check the Memory listener and retry.");
+  }
+  console.info(`[dev-start] Verified Memory pid ${child.pid} from ${entry}`);
 }
 
 export async function startPackagedRuntimeServices(

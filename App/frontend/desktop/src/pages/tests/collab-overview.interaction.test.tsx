@@ -766,6 +766,42 @@ describe("the project overview", () => {
     expect(card()?.textContent).toContain(updatedTopic.topic_summary);
   });
 
+  it("shows cached topics while refreshing, keeps them on failure, and replaces them on success", async () => {
+    const topic = makeTopic();
+    const responses: Array<(response: Response) => void> = [];
+    vi.spyOn(globalThis, "fetch").mockImplementation(async (input) => {
+      const url = new URL(String(input));
+      if (url.pathname.endsWith(`/topics/${topic.id}`)) return Response.json(topic);
+      if (url.searchParams.get("view") === "versions") return Response.json({ topics: [topic], total: 1 });
+      return new Promise<Response>((resolve) => responses.push(resolve));
+    });
+    const settle = async (response: Response) => {
+      expect(responses).toHaveLength(1);
+      await act(async () => { responses.shift()!(response); });
+    };
+    const card = () => host.querySelector("button[class*=topicCard]");
+
+    await render();
+    await click("全部 1 个事项");
+    expect(card()).toBeNull();
+    await settle(Response.json({ topics: [topic], total: 1 }));
+    await click(topic.topic_name);
+    await click("全部事项");
+    const cachedCard = card();
+    expect(cachedCard?.textContent).toContain(topic.topic_summary);
+    expect(host.textContent).not.toContain("加载中");
+    await settle(Response.json({}, { status: 503 }));
+    expect(card()).toBe(cachedCard);
+    expect(host.querySelector("[role='alert']")).toBeNull();
+
+    await click("概览");
+    await click("全部 1 个事项");
+    expect(card()?.textContent).toContain(topic.topic_summary);
+    const updatedTopic = { ...topic, topic_summary: "发布验证已更新。" };
+    await settle(Response.json({ topics: [updatedTopic], total: 1 }));
+    expect(card()?.textContent).toContain(updatedTopic.topic_summary);
+  });
+
   it("filters all topic pages by title or member name and keeps the query when returning from a topic", async () => {
     const base = makeTopic();
     const target = { ...base, topic_name: "API 发布", sources: [{ user_id: "u1", source_title: "来源任务" }] };

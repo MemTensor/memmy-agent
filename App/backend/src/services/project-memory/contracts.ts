@@ -1,5 +1,6 @@
 import { z } from "zod";
 import { isAbsolute } from "node:path";
+import { normalizeProjectImageUrl } from "@memmy/agent-source-core/project-image";
 import { id, message } from "../../shared/project-memory-message.js";
 
 export { id };
@@ -10,8 +11,14 @@ export const conversationRead = project.extend({ conversation_id: id }).strict()
 export const bindings = project.extend({ workspace_ids: z.array(id), folder_paths: z.array(folder) }).strict();
 export const session = z.object({
   source: id, conversation_id: id, workspace_id: id.optional(), cwd: folder.optional(),
+  native_conversation_id: id.optional(),
   workspace_roots: z.array(folder).optional()
 });
+export const codexHookSession = z.strictObject({
+  conversation_id: id.refine(value => value !== "default" && !isAbsolute(value) && !value.includes("\0")),
+  cwd: folder.optional()
+});
+export const codexHookPrompt = codexHookSession.extend({ turn_id: id, query: z.string().trim().min(1).max(8000) });
 export const index = session.extend({ size: z.number().int().min(1).max(50).default(8) });
 export const validateRecall = session.extend({ turn_ids: z.array(id).min(1).max(128) }).strict();
 export const search = session.extend({
@@ -19,9 +26,22 @@ export const search = session.extend({
   limit: z.number().int().min(1).max(30).default(10),
   include_index: z.boolean().optional()
 }).strict();
-const validMessage = (m: z.infer<typeof message>) => m.role === "tool"
-  ? !!m.tool_call_id && !m.tool_calls
-  : !m.tool_call_id && (m.role === "assistant" && m.tool_calls ? true : !!m.content.trim() && !m.tool_calls);
+const imageUrl = z.string().transform((value, ctx) => {
+  const url = normalizeProjectImageUrl(value);
+  if (url) return url;
+  ctx.addIssue({ code: "custom", message: "Expected an inline PNG, JPEG, GIF or WebP image" });
+  return z.NEVER;
+});
+const userParts = z.array(z.discriminatedUnion("type", [
+  z.strictObject({ type: z.literal("text"), text: z.string() }),
+  z.strictObject({ type: z.literal("image_url"), image_url: z.strictObject({ url: imageUrl }) })
+])).nonempty().refine(parts => parts.some(part => part.type === "image_url" || part.text.trim()));
+const addMessage = message.extend({ content: z.union([z.string(), userParts]) });
+const validMessage = (m: z.infer<typeof addMessage>) => {
+  if (Array.isArray(m.content)) return m.role === "user" && !m.tool_call_id && !m.tool_calls;
+  if (m.role === "tool") return !!m.tool_call_id && !m.tool_calls;
+  return !m.tool_call_id && (m.role === "assistant" && m.tool_calls ? true : !!m.content.trim() && !m.tool_calls);
+};
 export const sourceRead = z.object({
   message_id: id, source_path: z.string().regex(/^\/(?:content|tool_calls\/(?:0|[1-9]\d{0,7})\/function\/arguments)$/),
   start: z.number().int().min(0).default(0), limit: z.number().int().min(1).max(8192).default(1024)
@@ -37,12 +57,15 @@ export const workspaceRead = z.object({
   memory_id: id, project_id: id.optional()
 }).strict();
 export type WorkspaceRead = z.infer<typeof workspaceRead>;
+export const workspaceSearch = workspaceRead.pick({ source: true, conversation_id: true, cwd: true })
+  .extend({ query: search.shape.query, limit: search.shape.limit }).strict();
+export type WorkspaceSearch = z.infer<typeof workspaceSearch>;
 export const add = session.extend({
-  turn_id: id, submission_id: id, messages: z.array(message.refine(validMessage, "Invalid project message")).nonempty(), domains: z.array(id).nonempty().optional()
+  turn_id: id, submission_id: id, messages: z.array(addMessage.refine(validMessage, "Invalid project message")).nonempty(), domains: z.array(id).nonempty().optional()
 }).strict();
 export const manualAdd = z.object({
   source: id, conversation_id: id.optional(), cwd: folder, memory_id: id,
-  chat_time: z.iso.datetime({ offset: true }), content: z.string().trim().min(1)
+  chat_time: z.iso.datetime({ offset: true }), content: z.union([z.string().trim().min(1), userParts])
 }).strict();
 export const historyImport = session.extend({
   confirmed: z.literal(true), submission_id: id, project_ids: z.array(id).nonempty(),

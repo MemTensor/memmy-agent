@@ -122,7 +122,8 @@ function toConversationMessage(
     role: rawMessage.role,
     content: redactSecrets(rawMessage.content),
     createdAt: rawMessage.createdAt,
-    workspacePath: rawMessage.workspacePath ?? discoveredWorkspacePath,
+    // The session's .meta.json can move independently of the cwd recorded in its earlier turns.
+    workspacePath: discoveredWorkspacePath ?? rawMessage.workspacePath,
     gitRoot,
     ...(sessionTitle ? { sessionTitle } : {}),
     rawMeta: Object.freeze({ eventType: rawMessage.eventType, ...(rawMessage.toolName ? { toolName: rawMessage.toolName } : {}) })

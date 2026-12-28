@@ -24,6 +24,8 @@ export interface SessionBuilder {
   inheritedTurns?: LocalSessionTurn[];
   /** The title the agent generated; the last one seen wins, since an agent may retitle as the work changes. */
   nativeTitle: string;
+  /** A full-store index only needs the title and activity, never accumulated replies or tools. */
+  summaryOnly?: boolean;
   captureProjectMemory?: boolean;
   memoryTarget?: LocalSessionTurn;
   memorySourceTurnId?: unknown;
@@ -62,9 +64,14 @@ export function appendMessage(builder: SessionBuilder, message: ConversationMess
         ] };
       }
     }
+    if (builder.summaryOnly) {
+      if (!question) return;
+      if (builder.turns.length > 1) builder.turns.pop();
+    }
     builder.turns.push(turn);
     return;
   }
+  if (builder.summaryOnly) return;
   let turn = builder.turns.at(-1);
   // Codex puts the completed turn on a synthetic system marker. Read its metadata
   // before discarding the marker, without displaying it or creating an empty turn.

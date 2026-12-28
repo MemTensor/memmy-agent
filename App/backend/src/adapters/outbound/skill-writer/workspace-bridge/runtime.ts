@@ -14,7 +14,9 @@ import {
   createOpencodeDatabaseSource,
   type SourceTurn
 } from "@memmy/agent-source-core";
+import { withProjectImages } from "@memmy/agent-source-core/project-image";
 export {
+  prepareTurnQuery,
   antigravityConversationId, antigravityUserText, findAntigravityTranscript, readAntigravityHookTurn,
   readClaudeCodeSourceTurn, readCodexSourceTurn
 } from "@memmy/agent-source-core";
@@ -294,7 +296,7 @@ export async function completeSourceTurn(input: {
   const config = await readRuntimeConfig(input.configUrl, true);
   const client = new RuntimeHttpClient(config);
   const profileId = input.turn.profileId || input.profileId || "default";
-  return objectValue(await client.post("/api/v1/source-turns/complete", compact({
+  const request = compact({
     ...buildSourceTurnRequest(input.turn, "hook", profileId),
     namespace: {
       source: input.turn.source,
@@ -306,7 +308,9 @@ export async function completeSourceTurn(input: {
     recallTurnId: input.recallTurnId,
     sourceMemoryIds: input.sourceMemoryIds,
     adapterId: input.adapterId || `memmy-${input.turn.source}-hook`,
-  })));
+  });
+  const images = input.turn.source === "codex" && input.sessionId ? input.turn.projectImages : undefined;
+  return objectValue(await client.post("/api/v1/source-turns/complete", withProjectImages(request, images)));
 }
 
 type NodeSqliteDatabase = Pick<import("node:sqlite").DatabaseSync, "prepare" | "close">;

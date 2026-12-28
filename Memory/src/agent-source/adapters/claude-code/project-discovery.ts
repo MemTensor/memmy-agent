@@ -17,6 +17,8 @@ export interface DiscoverClaudeCodeSessionsOptions {
   root: string;
   order?: "path_asc" | "recent_first";
   maxSessions?: number;
+  /** Resolve a selection by its owning filename, including older files outside the recent picker. */
+  conversationIds?: readonly string[];
 }
 
 /** Handles discover claude code sessions. */
@@ -24,6 +26,7 @@ export async function discoverClaudeCodeSessions(
   options: DiscoverClaudeCodeSessionsOptions
 ): Promise<ClaudeCodeSessionFile[]> {
   const projectEntries = await readDirectoryIfExists(options.root);
+  const wanted = options.conversationIds && new Set(options.conversationIds.map(id => id + ".jsonl"));
   const sessionFiles: Array<{ projectName: string; sessionFilePath: string; mtimeMs: number }> = [];
 
   for (const projectEntry of projectEntries) {
@@ -34,6 +37,7 @@ export async function discoverClaudeCodeSessions(
     const projectPath = join(options.root, projectEntry.name);
     const files = await readDirectoryIfExists(projectPath);
     for (const file of files) {
+      if (wanted && !wanted.has(file.name)) continue;
       if (!file.isFile() || !file.name.endsWith(".jsonl") || /\.jsonl\.bak-/u.test(file.name)) {
         continue;
       }

@@ -1,14 +1,16 @@
-import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { mkdirSync, mkdtempSync, readFileSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { DatabaseSync } from "node:sqlite";
 import { afterEach, beforeEach, expect, it, vi } from "vitest";
 import { projectMemoryTestApp } from "../../../tests/project-memory-app.js";
 import { readCollaborationWorkspaces } from "../collaboration-workspaces.js";
+import { LinkedProjectMemory } from "../linked-sessions.js";
 import { ProjectMemoryService } from "../service.js";
 
 const schema = ["0031-project-memory.sql", "0032-project-memory-workspace-roots.sql", "0033-project-memory-references.sql",
-  "0034-project-memory-linked-submissions.sql"]
+  "0034-project-memory-linked-submissions.sql", "0035-project-memory-linked-projects.sql", "0038-project-memory-native-sessions.sql",
+  "0039-project-memory-activity.sql"]
   .map(name => readFileSync(new URL("../../../infrastructure/app-state-store/migrations/" + name, import.meta.url), "utf8"))
   .join("\n");
 const origin = { source: "codex", conversation_id: "s", cwd: "/work/repo/src" };
@@ -37,6 +39,118 @@ afterEach(async () => { await app.close(); db.close(); });
 const post = (path: string, body: object) => app.inject({ method: "POST", url: "/api/project-memory/" + path, headers: { "x-memmy-local-token": "local" }, payload: body });
 const bind = (id: string, paths = ["/work/repo"], workspaces: string[] = []) => svc.scope.replace(account!, id, workspaces, paths);
 
+const imagePart = (url: string) => ({ type: "image_url", image_url: { url } });
+const png = imagePart("data:image/png;base64,iVBORw0KGgo=");
+
+it("forwards ordered user image parts, strips injected text and includes the images in retry identity", async () => {
+  bind("A");
+  await post("search", query);
+  gateway.mockClear();
+  const jpeg = imagePart("data:image/jpeg;base64,/9j/AAAA");
+  const content = [
+    png, { type: "text", text: "Compare <memmy_project_quote>private</memmy_project_quote>images" },
+    jpeg, { type: "text", text: "<memmy_memory_context>hidden" },
+    imagePart("data:image/gif;base64,R0lGODlh"), { type: "text", text: "private</memmy_memory_context>" }
+  ];
+  const body = { ...add, messages: [{ role: "user", message_id: "u", content }, add.messages[1]] };
+  const response = await post("add", body);
+  expect(response.statusCode).toBe(200);
+  expect(response.json().submissions[0].task_id).toBe("task-A");
+  expect(gateway.mock.calls[0]![3].messages).toMatchObject([
+    { id: "u", role: "user", content: [png, { type: "text", text: "Compare images" }, jpeg] },
+    { role: "assistant", content: "Fixed" }
+  ]);
+  expect(db.prepare("SELECT request FROM project_memory_submissions").get()?.request).toBeNull();
+  expect((await post("add", body)).json()).toEqual(response.json());
+  content[0] = jpeg;
+  expect((await post("add", body)).statusCode).toBe(409);
+  expect(gateway).toHaveBeenCalledTimes(1);
+});
+
+it("sends the same extracted image for linked, live and imported queries without charging Base64 as text", async () => {
+  bind("A");
+  await post("search", query);
+  gateway.mockClear();
+  const raw = "iVBORw0KGgoa" + "aB3d9xQz".repeat(32_000);
+  const url = "data:image/png;base64," + raw;
+  const text = `前${raw}中${url}后`;
+  const messages = [{ role: "user" as const, content: text }, { role: "assistant" as const, content: "Done" }];
+  svc.setLinkedSessionAccess(async () => "linked");
+  await svc.queueLinkedTurns("A", "bearer-alice", origin, [{ id: "big-image", messages }], null);
+  await svc.retryPending();
+  const live = { ...add, messages };
+  expect((await post("add", live)).statusCode).toBe(200);
+  expect((await post("add", live)).statusCode).toBe(200);
+  const history = { ...origin, submission_id: "image-history", project_ids: ["A"], confirmed: true,
+    messages: messages.map((message, index) => ({ ...message, message_id: "m" + index, chat_time: "2026-11-01T00:00:00Z" })) };
+  expect((await post("import", history)).statusCode).toBe(200);
+  expect(gateway).toHaveBeenCalledTimes(3);
+  for (const call of gateway.mock.calls) {
+    expect(call[3].messages[0].content).toEqual([{ type: "text", text: "前[image 1]中[image 1]后" }, imagePart(url)]);
+    expect(call[3].messages[1].content).toBe("Done");
+  }
+});
+
+it("extracts only visible user images from multimodal text without duplicating explicit parts", async () => {
+  bind("A");
+  await post("search", query);
+  gateway.mockClear();
+  const hidden = "data:image/jpeg;base64,/9j/AAAA";
+  const content = [
+    { type: "text", text: `Look ${png.image_url.url} here <memmy_project_quote>${hidden}` },
+    { type: "text", text: `${hidden}</memmy_project_quote>Done` }, png
+  ];
+  const body = { ...add, messages: [{ role: "user", content }, { role: "assistant", content: hidden }] };
+  expect((await post("add", body)).statusCode).toBe(200);
+  expect(gateway.mock.lastCall![3].messages.map(m => m.content)).toEqual([
+    [{ type: "text", text: "Look [image 1] here" }, png, { type: "text", text: "Done" }], hidden
+  ]);
+});
+
+it("numbers images across text and image parts, starting over in each user message", async () => {
+  bind("A");
+  await post("search", query);
+  gateway.mockClear();
+  const jpeg = imagePart("data:image/jpeg;base64,/9j/AAAA");
+  const content = [
+    png, { type: "text", text: `Compare with ${jpeg.image_url.url}` },
+    { type: "text", text: `再检查${png.image_url.url}` }
+  ];
+  const body = { ...add, messages: [{ role: "user", content }, { role: "user", content: jpeg.image_url.url }] };
+  expect((await post("add", body)).statusCode).toBe(200);
+  expect(gateway.mock.lastCall![3].messages.map(m => m.content)).toEqual([
+    [png, { type: "text", text: "Compare with [image 2]" }, jpeg, { type: "text", text: "再检查[image 1]" }],
+    [{ type: "text", text: "[image 1]" }, jpeg]
+  ]);
+});
+
+it("accepts image-only manual project adds above the default Fastify body limit", async () => {
+  bind("A");
+  const content = [imagePart("data:image/webp;base64,UklGRgAA" + "A".repeat(1024 * 1024))];
+  const response = await post("add", { ...origin, memory_id: "picture", chat_time: "2026-12-01T00:00:00Z", content });
+  expect(response.statusCode).toBe(200);
+  expect(gateway.mock.calls[0]![3].messages[0]).toMatchObject({ role: "user", content });
+});
+
+it("rejects unsupported project images and non-user arrays before submission", async () => {
+  bind("A");
+  await post("search", query);
+  gateway.mockClear();
+  const invalid = [
+    ...["assistant", "system", "tool"].map(role => ({ role, content: [png] })),
+    ...["https://example.com/a.png", "file:///tmp/a.png", "data:image/svg+xml;base64,YQ==",
+      "data:image/png;base64,", "data:image/png;base64,%%%", "data:image/png;base64,a==", "data:image/png;base64,a"]
+      .map(url => ({ role: "user", content: [imagePart(url)] })),
+    { role: "user", content: [] }, { role: "user", content: [{ type: "text", text: " " }] },
+    { role: "user", content: [{ type: "file", file_data: "private" }] },
+    { role: "user", content: [png], tool_call_id: "t" }
+  ];
+  for (const message of invalid) {
+    expect((await post("add", { ...add, messages: [message] })).statusCode).toBe(400);
+  }
+  expect(gateway).not.toHaveBeenCalled();
+});
+
 it("checks native task sharing before writes and again before retrying a queued turn", async () => {
   bind("A");
   const session = { ...origin, source: "memmy-agent", conversation_id: "session_1" };
@@ -45,11 +159,12 @@ it("checks native task sharing before writes and again before retrying a queued 
   svc.setTaskAccess(access);
   await post("search", { ...query, ...session });
   gateway.mockClear();
-  expect((await post("add", { ...add, ...session })).json()).toEqual({ submissions: [] });
+  const imageTurn = { ...add, ...session, messages: [{ role: "user", content: [png] }] };
+  expect((await post("add", imageTurn)).json()).toEqual({ submissions: [] });
   expect(gateway).not.toHaveBeenCalled();
   included = true;
   gateway.mockRejectedValueOnce(new Error("offline"));
-  await post("add", { ...add, ...session });
+  await post("add", imageTurn);
   expect(gateway).toHaveBeenCalledWith("bearer-alice", "POST", "add", expect.objectContaining({
     source: "memmy-agent", conversation_id: "memmy-agent:session_1"
   }));
@@ -106,7 +221,7 @@ it("uses the joined project's registered workspace for new turns and drops it wh
     writeLink("joined", "member", "local-project");
     expect(svc.scope.bindings(account!, "joined").workspace_ids).toEqual(["local-project"]);
     expect(bind("joined", []).workspace_ids).toEqual(["local-project"]);
-    expect(svc.scope.workspaceProjects(account!, workspace)).toEqual(["joined"]);
+    expect(await svc.scope.workspaceProjects(account!, workspace)).toEqual(["joined"]);
     expect((await finish("before-binding")).json().submissions).toEqual([]);
 
     expect((await start("after-binding")).json().project_mem.topics).toEqual([expect.objectContaining({ id: "joined" })]);
@@ -426,6 +541,69 @@ it("deletes one topic through the owner-only gateway endpoint", async () => {
   expect((await app.inject({ method: "DELETE", url: "/api/project-memory/topics/topic_1?project_id=A" })).statusCode).toBe(401);
 });
 
+it("uses the same directory boundaries for standalone project search, add and get", async () => {
+  const root = mkdtempSync(join(tmpdir(), "memmy-cli-project-"));
+  try {
+    const parent = join(root, "parent");
+    const child = join(parent, "child", "nested");
+    const sibling = join(root, "parent-old");
+    mkdirSync(child, { recursive: true });
+    mkdirSync(sibling);
+    const outsideLink = join(parent, "outside");
+    symlinkSync(sibling, outsideLink, "junction");
+    bind("A", [parent]);
+    const item = { project_id: "A", memory_id: "d", kind: "decision", content: "Review before release" };
+    const cases = [[parent, true], [child, true], [sibling, false], [outsideLink, false]] as const;
+    for (const [i, [cwd, bound]] of cases.entries()) {
+      const request = { source: "codex", cwd };
+      gateway.mockClear();
+      const result = await post("search/workspace", { ...request, query: "release", limit: 3 });
+      expect(result.statusCode).toBe(200);
+      expect(result.json().project_mem.topics).toEqual(bound ? [{ project_id: "A", id: "A" }] : []);
+      if (bound) {
+        expect(gateway.mock.lastCall?.[3]).toEqual({
+          project_ids: ["A"], query: "release", limit: 3, conversation_id: expect.stringMatching(/^codex:/)
+        });
+        gateway.mockResolvedValueOnce(item);
+      }
+      const detail = await post("read/workspace", { ...request, memory_id: item.memory_id });
+      expect(detail.statusCode).toBe(bound ? 200 : 404);
+      const saved = await post("add", { ...request, memory_id: "note-" + i,
+        chat_time: "2026-12-01T00:00:00Z", content: "Review before release" });
+      expect(saved.json().submissions).toHaveLength(bound ? 1 : 0);
+      expect(gateway.mock.calls.map(call => call[2])).toEqual(bound ? ["search", "items/d?project_id=A", "add"] : []);
+      expect(JSON.stringify(gateway.mock.calls)).not.toContain(root);
+    }
+  } finally {
+    rmSync(root, { recursive: true, force: true });
+  }
+});
+
+it("rechecks bindings after workspace search and does not create a conversation or turn", async () => {
+  bind("A");
+  const input = { source: "claude_code", cwd: "/work/repo/src", query: "release" };
+  expect((await post("search/workspace", { ...input, cwd: "relative" })).statusCode).toBe(400);
+  expect((await post("search/workspace", { ...input, project_ids: ["other"] })).statusCode).toBe(400);
+  expect(gateway).not.toHaveBeenCalled();
+  gateway.mockImplementationOnce(async () => {
+    bind("A", []);
+    return projectMemory([{ project_id: "A", id: "private" }]);
+  });
+  expect((await post("search/workspace", input)).json().project_mem.topics).toEqual([]);
+  expect(gateway).toHaveBeenCalledTimes(1);
+  expect(db.prepare("SELECT count(*) AS n FROM project_memory_sessions").get()?.n).toBe(0);
+  expect(db.prepare("SELECT count(*) AS n FROM project_memory_turns").get()?.n).toBe(0);
+});
+
+it("keeps the opened workspace when an explicit session searches from another directory", async () => {
+  bind("A");
+  bind("B", ["/other"]);
+  await post("sessions/open", origin);
+  const result = await post("search/workspace", { ...origin, cwd: "/other", query: "release" });
+  expect(result.json().project_mem.topics).toEqual([{ project_id: "A", id: "A" }]);
+  expect(gateway.mock.lastCall?.[3]).toMatchObject({ project_ids: ["A"], conversation_id: "codex:s" });
+});
+
 it("reads exact IDs from the bound workspace without creating a session or widening the existing turn scope", async () => {
   bind("A");
   bind("B", ["/other"]);
@@ -545,7 +723,7 @@ it("counts only explicit unknown receipts from old gateways and never resends an
   expect(gateway.mock.calls.map(call => call[1])).toEqual(["POST", "GET", "GET", "GET", "GET", "POST"]);
 });
 
-it.each(["invalid_argument", "conflict"])("releases a rejected turn (%s) and skips it on rescan", async code => {
+it.each(["invalid_argument", "conflict", "input_token_limit_exceeded"])("releases a rejected turn (%s) and skips it on rescan", async code => {
   await stageLinked("failed");
   gateway.mockRejectedValueOnce(Object.assign(new Error(code), { code }));
   await svc.retryPending();
@@ -554,6 +732,190 @@ it.each(["invalid_argument", "conflict"])("releases a rejected turn (%s) and ski
   await stageLinked("failed");
   await dueNow();
   expect(gateway).toHaveBeenCalledTimes(2);
+});
+
+function migrateRejections() {
+  db.exec(readFileSync(new URL("../../../infrastructure/app-state-store/migrations/0037-project-memory-recheck-rejections.sql", import.meta.url), "utf8"));
+}
+
+const rejected = () => Object.assign(new Error("rejected"), { code: "invalid_argument" });
+
+it("stops a legacy 503 retry loop on the first explicit token-limit response and drains the next turn", async () => {
+  await stageLinked("token-budget");
+  gateway.mockRejectedValueOnce(new Error("old gateway returned 503"))
+    .mockResolvedValueOnce({ status: "not_accepted" })
+    .mockRejectedValueOnce(Object.assign(new Error("40305"), { code: "input_token_limit_exceeded" }));
+  await svc.retryPending();
+  await dueNow();
+  migrateRejections();
+  await stageLinked("token-budget");
+  await dueNow();
+  expect(gateway.mock.calls.map(call => call[1])).toEqual(["POST", "GET", "POST", "POST"]);
+  expect(linkedResults()[0]).toMatchObject({ status: "failed", error: "input_token_limit_exceeded" });
+  expect(linkedResults()[1].task_id).toBeTruthy();
+  expect(db.prepare("SELECT count(*) n FROM project_memory_submissions WHERE request IS NOT NULL").get()?.n).toBe(0);
+});
+
+it("discards stale queued bodies alongside accepted or protected receipts and never retries a conflict", async () => {
+  await stageLinked("stale", 6);
+  db.exec(`UPDATE project_memory_submissions SET result='{"status":"completed","memory_ids":[]}' WHERE rowid=1;
+    UPDATE project_memory_submissions SET result='{"status":"failed","task_id":"accepted","error":"invalid_argument"}' WHERE rowid=2;
+    UPDATE project_memory_submissions SET result='{"status":"acceptance_unknown","requires_review":true}' WHERE rowid=3;
+    UPDATE project_memory_submissions SET result='{"status":"failed","error":"conflict"}', request=NULL,retry_at=NULL WHERE rowid=4;
+    UPDATE project_memory_submissions SET result='{"status":"failed","error":"invalid_argument","task_id":"sent"}',request=NULL,retry_at=NULL WHERE rowid=5;
+    UPDATE project_memory_submissions SET result='{"status":"failed","error":"invalid_argument","requires_review":true}',request=NULL,retry_at=NULL WHERE rowid=6`);
+  migrateRejections();
+  await dueNow();
+  await stageLinked("stale", 6);
+  await dueNow();
+  expect(gateway).not.toHaveBeenCalled();
+  expect(linkedResults().some(row => row.retry_rejected)).toBe(false);
+  expect(db.prepare("SELECT count(*) n FROM project_memory_submissions WHERE request IS NOT NULL").get()?.n).toBe(0);
+});
+
+it("recovers a rejected image from an unchanged, still-linked session once without replaying its successful siblings", async () => {
+  const sessions = ["image", "other"].map(conversationId => ({
+    sourceId: "codex", conversationId, updatedAt: "2026-12-23T03:35:00Z", group: null
+  }));
+  let linked = true;
+  const turn = (id: string, images?: string[]) => ({ projectMemory: { id, images, messages: [
+    { role: "user", content: "Question " + id }, { role: "assistant", content: "Done" }
+  ] } });
+  const turns = [turn("1", [png.image_url.url]), turn("2")];
+  const readMany = vi.fn().mockImplementation(async ({ conversationIds }) => ({
+    sessions: sessions.filter(s => conversationIds.includes(s.conversationId)).map(s => ({
+      ...s, turns: s.conversationId === "image" ? turns : [turn("3")]
+    }))
+  }));
+  const sync = new LinkedProjectMemory({
+    db, memory: svc, reader: { available: vi.fn(), read: vi.fn(), readMany },
+    collab: { listLocalSessions: vi.fn().mockResolvedValue({ sessions }),
+      getLinks: async () => ({ groups: [], sessions: linked ? sessions : [] }) },
+    getCollabAccount: () => ({ accountId: "alice", credential: "bearer-alice" }),
+    agentAccess: async () => ({ granted: true, disabledAgents: [] })
+  });
+  await sync.save("A");
+  await sync.sync();
+  gateway.mockImplementation(async (_auth, _method, _path, body) => {
+    if (body.conversation_id === "codex:other") return { task_id: "other" };
+    if (JSON.stringify(body.messages).includes(png.image_url.url)) throw rejected();
+    return { status: "completed", task_id: "already-done", memory_views: { project: { memory_ids: [] } } };
+  });
+  await svc.retryPending();
+  const original = gateway.mock.calls[0]![3];
+  expect(original.messages[0].content).toContainEqual(png);
+  expect(linkedResults()[0].error).toBe("invalid_argument");
+  expect(db.prepare("SELECT count(*) n FROM project_memory_submissions WHERE request IS NOT NULL").get()?.n).toBe(0);
+  migrateRejections();
+  gateway.mockClear();
+  readMany.mockClear();
+  linked = false;
+  await sync.sync();
+  expect(readMany).not.toHaveBeenCalled();
+  linked = true;
+  turns.push(turn("unseen"));
+  await sync.sync();
+  expect(readMany).toHaveBeenCalledWith(expect.objectContaining({ conversationIds: ["image"] }));
+  gateway.mockResolvedValueOnce({ project_id: "A", submission_id: original.submission_id, status: "not_accepted" })
+    .mockResolvedValueOnce({ task_id: "image-recovered", status: "running" });
+  await Promise.all([svc.retryPending(), svc.retryPending()]);
+  await sync.sync();
+  await dueNow();
+  expect(readMany).toHaveBeenCalledTimes(1);
+  expect(gateway.mock.calls.map(call => call[2])).toEqual([`submissions/${original.submission_id}?project_id=A`, "add"]);
+  expect(gateway.mock.calls[1]![3]).toEqual(original);
+  expect(linkedResults().map(row => row.task_id)).toEqual(["image-recovered", "already-done", "other"]);
+});
+
+it("only restores the exact rejected part of a split turn and consumes the marker even on another rejection", async () => {
+  svc.setLinkedSessionAccess(async () => "linked");
+  const stage = () => svc.queueLinkedTurns("A", "bearer-alice", origin, [{ id: "split", messages: [
+    { role: "user", content: "question" }, { role: "assistant", content: " word".repeat(45_000) }
+  ] }], null);
+  await stage();
+  gateway.mockResolvedValueOnce({ task_id: "accepted-but-failed", status: "failed" }).mockRejectedValueOnce(rejected());
+  await svc.retryPending();
+  expect(gateway.mock.calls.length).toBeGreaterThan(2);
+  const original = gateway.mock.calls[1]![3];
+  migrateRejections();
+  gateway.mockClear().mockResolvedValueOnce({ project_id: "A", submission_id: original.submission_id, status: "not_accepted" })
+    .mockRejectedValueOnce(rejected());
+  await stage();
+  await dueNow();
+  await stage();
+  await dueNow();
+  expect(gateway.mock.calls.map(call => call[1])).toEqual(["GET", "POST"]);
+  expect(gateway.mock.calls[1]![3]).toEqual(original);
+  expect(linkedResults()[0].task_id).toBe("accepted-but-failed");
+  expect(linkedResults()[1]).toMatchObject({ status: "failed", error: "invalid_argument" });
+});
+
+it("reconciles historical receipts after a restart, including a lost reply, without a second Add", async () => {
+  await stageLinked("restart");
+  gateway.mockRejectedValueOnce(rejected()).mockRejectedValueOnce(rejected());
+  await svc.retryPending();
+  const [first, second] = linkedResults();
+  migrateRejections();
+  await stageLinked("restart");
+  const reboot = () => {
+    svc = new ProjectMemoryService(db, () => ({ id: "alice", credential: "bearer-alice" }), { projectMemory: gateway });
+    svc.setLinkedSessionAccess(async () => "linked");
+  };
+  reboot();
+  gateway.mockClear().mockRejectedValueOnce(new Error("offline"))
+    .mockResolvedValueOnce({ ...first, task_id: "existing", status: "completed" })
+    .mockResolvedValueOnce({ ...second, status: "not_accepted" })
+    .mockRejectedValueOnce(new Error("lost Add response"))
+    .mockResolvedValueOnce({ ...second, task_id: "recovered", status: "running" });
+  await dueNow();
+  expect(gateway.mock.calls.map(call => call[1])).toEqual(["GET"]);
+  await dueNow();
+  reboot();
+  await dueNow();
+  await stageLinked("restart");
+  await dueNow();
+  expect(gateway.mock.calls.map(call => call[1])).toEqual(["GET", "GET", "GET", "POST", "GET"]);
+  expect(gateway.mock.calls[3]![3].submission_id).toBe(second.submission_id);
+  expect(linkedResults().map(row => row.task_id)).toEqual(["existing", "recovered"]);
+});
+
+it("rechecks permission between recovery lookup and Add, and reconciles again after relinking", async () => {
+  await stageLinked("permission", 1);
+  gateway.mockRejectedValueOnce(rejected());
+  await svc.retryPending();
+  const { project_id, submission_id } = linkedResults()[0];
+  migrateRejections();
+  await stageLinked("permission", 1);
+  gateway.mockClear().mockImplementationOnce(async () => {
+    svc.setLinkedSessionAccess(async () => "unlinked");
+    return { project_id, submission_id, status: "not_accepted" };
+  });
+  await dueNow();
+  expect(db.prepare("SELECT request FROM project_memory_submissions").get()?.request).toBeNull();
+  gateway.mockResolvedValueOnce({ project_id, submission_id, status: "running", task_id: "already-accepted" });
+  await stageLinked("permission", 1);
+  await dueNow();
+  expect(gateway.mock.calls.map(call => call[1])).toEqual(["GET", "GET"]);
+  expect(linkedResults()[0].task_id).toBe("already-accepted");
+});
+
+it("never posts mismatched, ambiguous, retired or changed historical submissions", async () => {
+  await stageLinked("uncertain", 5);
+  for (let i = 0; i < 5; i++) gateway.mockRejectedValueOnce(rejected());
+  await svc.retryPending();
+  const [, second] = linkedResults();
+  migrateRejections();
+  db.exec("UPDATE project_memory_submissions SET digest='different' WHERE rowid=5");
+  gateway.mockClear().mockResolvedValueOnce({ ...second, status: "not_accepted" })
+    .mockResolvedValueOnce({ ...second, status: "acceptance_unknown", in_flight: false })
+    .mockRejectedValueOnce(Object.assign(new Error("retired"), { code: "not_found" }))
+    .mockResolvedValueOnce({ status: "not_accepted" });
+  await stageLinked("uncertain", 5);
+  await dueNow();
+  await stageLinked("uncertain", 5);
+  await dueNow();
+  expect(gateway.mock.calls.map(call => call[1])).toEqual(["GET", "GET", "GET", "GET"]);
+  expect(linkedResults().every(row => row.requires_review)).toBe(true);
 });
 
 it("backs off a rate-limited turn and retries it in place even after not_accepted", async () => {
@@ -743,6 +1105,23 @@ it("moves inline images into multimodal content and never copies a named file bo
   ]);
 });
 
+it("keeps a numbered image marker whole at a split boundary and sends each image once", async () => {
+  svc.setLinkedSessionAccess(async () => "linked");
+  const side = " word".repeat(23_000);
+  const jpeg = "data:image/jpeg;base64,/9j/AAAA";
+  const content = `${png.image_url.url}${side} ${jpeg} ${side}123456789`;
+  await svc.queueLinkedTurns("A", "bearer-alice", origin, [{ id: "images", messages: [
+    { role: "user", content }, { role: "assistant", content: "Done" }
+  ] }], null);
+  await svc.retryPending();
+  const messages = gateway.mock.calls.flatMap(call => call[3].messages).filter(m => m.role === "user");
+  const texts = messages.map(m => typeof m.content === "string" ? m.content : m.content[0].text);
+  expect(texts.length).toBeGreaterThan(1);
+  expect(texts.flatMap(value => value.match(/\[image \d+\]/g) ?? [])).toEqual(["[image 1]", "[image 2]"]);
+  expect(texts.join("")).toBe(`[image 1]${side} [image 2] ${side}123456789`);
+  expect(messages.flatMap(m => Array.isArray(m.content) ? m.content.slice(1) : [])).toEqual([png, imagePart(jpeg)]);
+});
+
 it("separates raw image data from a long user request and splits a large tool argument without duplicating the image", async () => {
   svc.setLinkedSessionAccess(async () => "linked");
   const query = " analyze".repeat(45_000);
@@ -759,7 +1138,7 @@ it("separates raw image data from a long user request and splits a large tool ar
   const messages = sent.flatMap(body => body.messages);
   expect(JSON.stringify(sent).split(url)).toHaveLength(2);
   expect(messages.filter(m => m.role === "user").map(m => typeof m.content === "string" ? m.content : m.content[0].text)
-    .join("")).toBe("[图片]" + query);
+    .join("")).toBe("[image 1]" + query);
   expect(messages.flatMap(m => m.tool_calls ?? []).map(c => c.function.arguments).join("")).toBe(args);
   expect(messages.at(-1)).toMatchObject({ content: "done" });
   expect(sent.length).toBeGreaterThanOrEqual(5);

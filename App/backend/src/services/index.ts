@@ -68,6 +68,7 @@ import {
 } from "./onboarding-insight-service.js";
 import { createOnboardingFirstReportMemoryWriter } from "./onboarding-first-report-memory-writer.js";
 import { createPanelService, type PanelService } from "./panel-service.js";
+import { ProjectActivity } from "./project-memory/activity.js";
 import { createProgressBus, type ProgressBus } from "./progress-bus.js";
 import { createSearchService, type SearchService } from "./search-service.js";
 import { createSessionService, type SessionService } from "./session-service.js";
@@ -461,6 +462,8 @@ export function createBackendServices(options: CreateBackendServicesOptions): Ba
       memoryClient: options.memoryClient
     }),
     panel: createPanelService({
+      projectActivity: new ProjectActivity(options.appStateStore.db, () =>
+        options.appStateStore.repositories.accountSession.getCloudUuid() ? getActiveAccountUuid(options.appStateStore.db) : null),
       memoryClient: options.memoryClient,
       getUserId: resolveMemoryUserId
     }),

@@ -151,6 +151,8 @@ const BUNDLE_TABLES = [
 ] as const;
 const CLEAR_MEMORY_TABLES = [
   ...BUNDLE_TABLES,
+  "codex_stop_jobs",
+  "codex_rollout_cursors",
   "memories_fts",
   "user_memories_fts",
   "memories_fts_ids",

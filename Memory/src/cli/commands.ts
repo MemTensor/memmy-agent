@@ -209,6 +209,16 @@ async function turnsRequest(action: string | undefined, args: string[], parsed: 
   }
 }
 
+function commandWorkspace(parsed: ParsedArgs, body?: JsonObject): string {
+  const explicit = hasOption(parsed.options, "workspace-path");
+  if (!explicit && body?.workspacePath === undefined) return process.cwd();
+  const path = explicit ? optionString(parsed.options, "workspace-path") : body?.workspacePath;
+  if (typeof path !== "string" || !path.trim() || path.includes("\0")) {
+    throw new Error("--workspace-path requires a directory path");
+  }
+  return resolve(path);
+}
+
 async function buildMemorySearchRequest(args: string[], parsed: ParsedArgs): Promise<CliRequest> {
   const query = optionString(parsed.options, "query") ?? args[0];
   return {
@@ -217,15 +227,16 @@ async function buildMemorySearchRequest(args: string[], parsed: ParsedArgs): Pro
     body: await requestBody(parsed, {
       query: requireValue("query", query),
       sessionId: optionString(parsed.options, "session-id"),
+      turnId: optionString(parsed.options, "turn-id"),
+      limit: positiveIntegerOption(parsed, "limit"),
       layers: stringArrayOption(parsed, "layers"),
       verbose: optionBoolean(parsed.options, "verbose")
-    })
+    }, body => { body.workspacePath = commandWorkspace(parsed, body); })
   };
 }
 
 async function addMemoryRequest(args: string[], parsed: ParsedArgs): Promise<CliRequest> {
   const content = optionString(parsed.options, "content") ?? args[0];
-  const workspace = optionString(parsed.options, "workspace-path");
   return {
     method: "POST",
     path: "/memory/add",
@@ -236,20 +247,18 @@ async function addMemoryRequest(args: string[], parsed: ParsedArgs): Promise<Cli
       tags: stringArrayOption(parsed, "tags"),
       source: optionString(parsed.options, "source"),
       sessionId: optionString(parsed.options, "session-id"),
-      turnId: optionString(parsed.options, "turn-id"),
-      workspacePath: workspace ? resolve(workspace) : undefined
-    }, body => { body.workspacePath ??= process.cwd(); })
+      turnId: optionString(parsed.options, "turn-id")
+    }, body => { body.workspacePath = commandWorkspace(parsed, body); })
   };
 }
 
 function getMemoryRequest(args: string[], parsed: ParsedArgs): CliRequest {
   const id = optionString(parsed.options, "id") ?? args[0];
-  const workspace = optionString(parsed.options, "workspace-path");
   return {
     method: "GET",
     path: `/memory/${encodeURIComponent(requireValue("id", id))}`,
     query: {
-      workspacePath: workspace ? resolve(workspace) : process.cwd(),
+      workspacePath: commandWorkspace(parsed),
       sessionId: optionString(parsed.options, "session-id"),
       turnId: optionString(parsed.options, "turn-id"),
       projectSource: optionString(parsed.options, "source")
@@ -631,11 +640,14 @@ function helpText(): string {
     "  session close <sessionId>    Close a session",
     "  turn start                   Start a memory-aware turn",
     "  turn complete <turnId>       Complete a turn and persist the result",
-    "  search <query>               Search memories",
+    "  search <query> [--limit N]   Search memories",
     "  add <content>                Add a memory manually",
     "  get <id>                     Read one memory by id",
     "  delete <id>                  Delete one memory by id",
     "  raw <method> <path>          Call an exposed Memory API route directly",
+    "",
+    "  add, get and search use the current directory and its parent project bindings.",
+    "  Use --workspace-path <path> to select a different directory.",
     "",
     "Setup examples:",
     `  ${CLI_NAME} init`,

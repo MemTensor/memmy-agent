@@ -2,9 +2,10 @@
 import { createHash } from "node:crypto";
 import { pathToFileURL } from "node:url";
 import Fastify from "fastify";
+import { PROJECT_MEMORY_MAX_REQUEST_BYTES } from "@memmy/agent-source-core/project-image";
 
 export function createMockProjectGateway() {
-  const app = Fastify();
+  const app = Fastify({ bodyLimit: PROJECT_MEMORY_MAX_REQUEST_BYTES });
   const accounts = new Map();
   app.all("/api/memmy/project-memory/*", async (req, res) => {
     const bearer = req.headers.authorization;
@@ -20,9 +21,13 @@ export function createMockProjectGateway() {
     switch (operation) {
       case "add": {
         const existing = state.submissions.get(b.submission_id);
-        if (existing && existing.body !== JSON.stringify(b)) return res.code(409).send({ code: 409 });
+        const digest = createHash("sha256").update(JSON.stringify(b)).digest("hex");
+        if (existing && existing.digest !== digest) return res.code(409).send({ code: 409 });
         if (existing) { data = existing.data; break; }
-        const first = b.messages[0], last = b.messages.at(-1);
+        // Raw evidence and search results expose only the text portions of image messages.
+        const messages = b.messages.map(m => Array.isArray(m.content)
+          ? { ...m, content: m.content.filter(part => part.type === "text").map(part => part.text).join("\n") } : m);
+        const first = messages[0], last = messages.at(-1);
         const topic = {
           project_id: projects[0], space_id: "space_" + projects[0],
           id: "topic_" + b.submission_id, topic_name: Array.from(first.content).slice(0, 20).join(""),
@@ -30,15 +35,15 @@ export function createMockProjectGateway() {
           decisions: [], experiences: [], timeline: [], create_time: first.chat_time, update_time: last.chat_time,
           sources: [{
             conversation_id: b.conversation_id ?? null,
-            user_id: [...new Set(b.messages.filter(m => m.role === "user" && m.role_id).map(m => m.role_id))],
+            user_id: [...new Set(messages.filter(m => m.role === "user" && m.role_id).map(m => m.role_id))],
             agent_id: b.agent_id ?? null,
           }],
         };
         data = { task_id: "task_" + b.submission_id, status: "running" };
         state.topics.unshift(topic);
-        state.messages.push(...b.messages.map(m => ({ ...m, project_id: projects[0], conversation_key: b.conversation_id })));
-        const toolCalls = new Map(b.messages.flatMap(m => (m.tool_calls ?? []).map((call, index) => [call.id, { call, index, id: m.id }])));
-        for (const m of b.messages) {
+        state.messages.push(...messages.map(m => ({ ...m, project_id: projects[0], conversation_key: b.conversation_id })));
+        const toolCalls = new Map(messages.flatMap(m => (m.tool_calls ?? []).map((call, index) => [call.id, { call, index, id: m.id }])));
+        for (const m of messages) {
           if (!m.content || m.role === "system") continue;
           const tool = toolCalls.get(m.tool_call_id);
           state.windows.push({ project_id: projects[0], window_key: "w-" + m.id, conversation_key: b.conversation_id,
@@ -54,7 +59,7 @@ export function createMockProjectGateway() {
           status: "completed",
           memory_views: { added: 0, updated: 1, deleted: 0, project: { memory_ids: [topic.id], open_episode_messages: 0 } },
         });
-        state.submissions.set(b.submission_id, { body: JSON.stringify(b), data });
+        state.submissions.set(b.submission_id, { digest, data });
         break;
       }
       case "submissions": data = state.submissions.get(id)?.data ?? { status: "not_accepted" }; break;

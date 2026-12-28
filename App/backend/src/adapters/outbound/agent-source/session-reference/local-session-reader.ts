@@ -4,13 +4,15 @@
  * the backend's own agent adapters, so online projects do not depend on the Memory service.
  */
 import { statSync } from "node:fs";
-import { dirname } from "node:path";
+import { dirname, join } from "node:path";
 import { DatabaseSync } from "node:sqlite";
 import { readCodexProjectState } from "../../../../shared/codex-projects.js";
 import type { SourceRegistry } from "@memmy/agent-source-readers/adapters/source-registry";
 import type { SourceAdapter } from "@memmy/agent-source-readers/adapters/types";
+import { codexMetadataVersion, codexSessionFileFor, listCodexIndexSessions } from "./session-metadata/codex-index.js";
+import { FROM_TRANSCRIPT, indexedGroup } from "./session-metadata/membership.js";
 import { rankLocalSessions } from "./local-session-rank.js";
-import { canReadArchive, readArchivedSession } from "./archived-rollout.js";
+import { canReadArchive, readArchivedSession, readIndexedRollout } from "./archived-rollout.js";
 import { CLAUDE_CODE_SOURCE_ID, discoverClaudeSessionFiles } from "./claude-session-file.js";
 import { readClaudeSessionFile } from "./claude-transcript.js";
 import { readRecentSessionsFromMetadata } from "./session-metadata/index.js";
@@ -116,18 +118,45 @@ export interface LocalSessionAvailableInput {
 
 /** Contract for local session reader. */
 export interface LocalSessionReader {
+  /** Complete candidate index for authorized linked sources, independent of the picker and cloud board quota. */
+  linkedSessions?(sourceIds: readonly string[]): Promise<LocalSessionCandidate[]>;
+  /** Full Codex index for group sync and delivery checks, independent of the recent picker page. */
+  indexedCodexSessions?(): Promise<ReadonlyMap<string, LocalSessionCandidate> | null>;
   /** Check queued group links without reopening a transcript. Older Codex versions only have directory metadata. */
   codexAssignment?(conversationId: string): { groupId: string | null } | "legacy" | "unavailable";
+  /** Current host membership. Null is ungrouped, undefined means it could not be verified. */
+  groupForSession?(sourceId: string, conversationId: string, legacyCwd?: string | null): Promise<string | null | undefined>;
   /** The agents' sessions, most relevant first; answers from the last scan while a newer one runs. */
   available(input: LocalSessionAvailableInput): Promise<LocalSessionListing>;
   /** Rereads one session so an upload carries its latest turns. */
-  read(input: { sourceId: string; conversationId: string; projectMemory?: boolean }): Promise<LocalSession>;
+  read(input: { sourceId: string; conversationId: string; projectMemory?: boolean; linked?: boolean }): Promise<LocalSession>;
   /**
    * Rereads several sessions of one agent with one pass over its store. Reading them one by one costs a pass each,
    * since a store is only read whole; `missing` lists the requested sessions it no longer has, and `unreadable` the
    * ones the agent has compressed into an archive the store cannot read back.
    */
-  readMany(input: { sourceId: string; conversationIds: readonly string[]; projectMemory?: boolean }): Promise<LocalSessionBatch>;
+  readMany(input: { sourceId: string; conversationIds: readonly string[]; projectMemory?: boolean; linked?: boolean }): Promise<LocalSessionBatch>;
+}
+
+/** Never use the last uploaded group or the picker snapshot as proof of current membership. */
+export async function currentSessionGroup(
+  reader: LocalSessionReader, { sourceId, conversationId }: { sourceId: string; conversationId: string },
+  legacyCwd?: string | null
+): Promise<string | null | undefined> {
+  if (sourceId === "codex") {
+    const assignment = reader.codexAssignment?.(conversationId);
+    if (assignment === "unavailable") return undefined;
+    if (assignment && assignment !== "legacy") return assignment.groupId;
+    const index = await reader.indexedCodexSessions?.();
+    const session = index?.get(conversationId);
+    if (session) return session.group?.id ?? null;
+    if (index && !legacyCwd) return undefined;
+  }
+  // A file can disappear between discovery and stat while a session is being moved.
+  if (reader.groupForSession) return reader.groupForSession(sourceId, conversationId, legacyCwd).catch(() => undefined);
+  const batch = await reader.readMany({ sourceId, conversationIds: [conversationId] });
+  const session = batch.sessions.find(s => s.sourceId === sourceId && s.conversationId === conversationId);
+  return session?.group === undefined ? undefined : session.group?.id ?? null;
 }
 
 /** What one batch read found: the sessions, the ones gone, and the ones only an archive still holds. */
@@ -212,8 +241,8 @@ export interface LocalSessionScanRequest {
   sourceId: string;
   /** The store this source was seen at; a reader that only has the source id must refuse a store it does not own. */
   dataPath: string;
-  /** How many of that source's most recent sessions to read. */
-  limit: number;
+  /** Null requests a complete index for linked sync, with no transcript bodies in the reply. */
+  limit: number | null;
 }
 
 /**
@@ -262,7 +291,8 @@ export function createLocalSessionReader(deps: CreateLocalSessionReaderDeps): Lo
   const perSource = new Map<string, { digest: string | null; sessions: LocalSession[] }>();
   /** Which agents the snapshot holds; it changes when permissions change. */
   let snapshotSources = "";
-  let codexAdapter: SourceAdapter | undefined;
+  let codexIndex: { root: string; version: string; loadedAt: number; sessions: Map<string, LocalSessionCandidate> } | undefined;
+  const sidebarAdapters = new Map<string, SourceAdapter>();
   let snapshot: { loadedAt: number; sessions: LocalSession[] } | null = null;
   let loading: Promise<LocalSession[]> | null = null;
 
@@ -306,7 +336,7 @@ export function createLocalSessionReader(deps: CreateLocalSessionReaderDeps): Lo
    * <p>A source the offload did not answer for must not be treated as "read, but with no sessions": the former still
    * has to be read here, the latter is simply an empty list.</p>
    */
-  async function readStores(list: readonly SourceAdapter[]): Promise<ReadonlyMap<string, readonly LocalSession[]>> {
+  async function readStores(list: readonly SourceAdapter[], limit: number | null = sessionsPerSource): Promise<ReadonlyMap<string, readonly LocalSession[]>> {
     if (!list.length || !deps.offloadScan) {
       return new Map();
     }
@@ -314,7 +344,7 @@ export function createLocalSessionReader(deps: CreateLocalSessionReaderDeps): Lo
       return await deps.offloadScan(list.map((adapter) => ({
         sourceId: adapter.descriptor.sourceId,
         dataPath: adapter.descriptor.dataPath,
-        limit: sessionsPerSource
+        limit
       })));
     } catch {
       // The whole offload broke: everything stays on this thread, same result, just as slow as before.
@@ -349,7 +379,12 @@ export function createLocalSessionReader(deps: CreateLocalSessionReaderDeps): Lo
       const sessions = list.flatMap((adapter) => perSource.get(adapter.descriptor.sourceId)?.sessions ?? []);
       snapshot = { loadedAt: now(), sessions };
       snapshotSources = sourceKey(list);
-      codexAdapter = list.find(item => item.descriptor.sourceId === "codex");
+      sidebarAdapters.clear();
+      for (const adapter of list) {
+        const id = adapter.descriptor.sourceId;
+        if (id === "codex" || id === "cursor") sidebarAdapters.set(id, adapter);
+      }
+      if (!sidebarAdapters.has("codex")) codexIndex = undefined;
       return sessions;
     })().finally(() => {
       loading = null;
@@ -365,7 +400,7 @@ export function createLocalSessionReader(deps: CreateLocalSessionReaderDeps): Lo
    * snapshot counts as just verified and no disk is read at all.
    */
   async function allSessions(fresh: boolean): Promise<{ sessions: LocalSession[]; refreshing: boolean }> {
-    if (snapshot && now() - snapshot.loadedAt < snapshotTtlMs) {
+    if (snapshot && !fresh && now() - snapshot.loadedAt < snapshotTtlMs) {
       return { sessions: snapshot.sessions, refreshing: false };
     }
     const list = await adapters();
@@ -384,17 +419,124 @@ export function createLocalSessionReader(deps: CreateLocalSessionReaderDeps): Lo
   /** This source's own file lookup; without it the answer is "unknown" and the caller relies on the scan result. */
   async function locateOne(adapter: SourceAdapter, conversationId: string): Promise<LocatedSessionFile | BlockedSession | null> {
     const locate = deps.locateSessionFile;
-    if (!locate) return null;
+    if (!locate) return adapter.descriptor.sourceId === "codex" ? codexSessionFileFor(adapter, conversationId) : null;
     return locate(adapter.descriptor.sourceId, conversationId).catch(() => null);
   }
 
+  async function indexedCodexSessions() {
+    const adapter = (await adapters()).find(item => item.descriptor.sourceId === "codex");
+    if (!adapter) return null;
+    const root = adapter.descriptor.dataPath;
+    const version = codexMetadataVersion(root);
+    if (codexIndex?.root === root && codexIndex.version === version && now() - codexIndex.loadedAt < snapshotTtlMs) {
+      return codexIndex.sessions;
+    }
+    const indexed = await listCodexIndexSessions(adapter);
+    if (!indexed) return null;
+    const sessions = new Map(indexed.map(session => [session.conversationId, toCandidate(session)]));
+    if (version !== null) codexIndex = { root, version, loadedAt: now(), sessions };
+    return sessions;
+  }
+
+  // Keep the picker small. Only a source requested by a saved link gets a separate full index.
+  // Both upload channels share one scan, and never cache messages, attachments or tool output here.
+  type Index = Map<string, LocalSessionCandidate>;
+  const indexes = new Map<string, { digest: string; sessions: Index }>();
+  const indexing = new Map<string, Promise<Index>>();
+
+  async function indexVersion(adapter: SourceAdapter): Promise<string | null> {
+    const { sourceId, dataPath } = adapter.descriptor;
+    if (sourceId === "codex") return null;
+    // A move can touch only Cursor's global headers or only DeepSeek's desktop store.
+    const paths = sourceId === "cursor" ? [dataPath, join(dirname(dataPath), "globalStorage", "state.vscdb")]
+      : adapter.historyPaths ?? [dataPath];
+    const versions: string[] = [];
+    for (const path of paths) {
+      const digest = await storeDigest(path);
+      if (digest === null) return null;
+      versions.push(digest);
+    }
+    return versions.every(v => v === "absent") ? null : JSON.stringify([paths, versions]);
+  }
+
+  async function loadIndex(adapter: SourceAdapter): Promise<Index> {
+    const { sourceId } = adapter.descriptor;
+    if (sourceId === "codex") {
+      const codex = await indexedCodexSessions();
+      if (codex) return codex;
+    }
+    const digest = await indexVersion(adapter);
+    const cached = indexes.get(sourceId);
+    if (cached && cached.digest === digest) return cached.sessions;
+    const offloaded = await readStores([adapter], null);
+    const sessions = offloaded.get(sourceId) ?? await readRecentSessions(adapter, null);
+    const index: Index = new Map();
+    for (const session of sessions) {
+      if (session.sourceId === sourceId) index.set(session.conversationId, toCandidate(session));
+    }
+    if (digest !== null && index.size) indexes.set(sourceId, { digest, sessions: index });
+    else indexes.delete(sourceId);
+    return index;
+  }
+
   return {
+    indexedCodexSessions,
+
+    async linkedSessions(sourceIds) {
+      const requested = new Set(sourceIds);
+      const active = await adapters();
+      for (const id of indexes.keys()) {
+        if (!active.some(a => a.descriptor.sourceId === id)) indexes.delete(id);
+      }
+      const sessions: LocalSessionCandidate[] = [];
+      for (const adapter of active) {
+        const id = adapter.descriptor.sourceId;
+        if (!requested.has(id)) continue;
+        let pending = indexing.get(id);
+        if (!pending) {
+          pending = loadIndex(adapter).finally(() => indexing.delete(id));
+          indexing.set(id, pending);
+        }
+        const index = await pending;
+        // Sidebar assignments and git worktree ownership can change independently of the conversation store.
+        const group = createSessionGrouper(adapter);
+        for (const session of index.values()) sessions.push({ ...session, group: group(session) });
+      }
+      return sessions;
+    },
+
+    async groupForSession(sourceId, conversationId, legacyCwd) {
+      const adapter = (await adapters()).find(item => item.descriptor.sourceId === sourceId);
+      if (!adapter) return undefined;
+      const indexed = indexedGroup(adapter, conversationId);
+      if (indexed !== FROM_TRANSCRIPT) return indexed;
+      if (sourceId === "codex" && legacyCwd) {
+        return createSessionGrouper(adapter)({ conversationId, workspacePath: legacyCwd })?.id ?? null;
+      }
+      // JSONL-only stores can reuse the last scan only after checking the files again, even inside the picker TTL.
+      if (["claude_code", "workbuddy", "pi", "qwenwork", "deepseek_harness"].includes(sourceId)) {
+        const cached = indexes.get(sourceId);
+        const session = cached?.sessions.get(conversationId);
+        if (session && await indexVersion(adapter) === cached?.digest) {
+          return createSessionGrouper(adapter)(session)?.id ?? null;
+        }
+      }
+      if (sourceId === CLAUDE_CODE_SOURCE_ID) {
+        // Claude writes its cwd before the first completed turn. The file name, not a copied row, owns the id.
+        const file = (await discoverClaudeSessionFiles(adapter.descriptor.dataPath, undefined, [conversationId])).get(conversationId);
+        return file ? createSessionGrouper(adapter)({ conversationId, workspacePath: file.workspacePath })?.id ?? null : undefined;
+      }
+      const { sessions } = await readSessions(adapter, [conversationId], null);
+      const current = sessions.find(s => s.sourceId === sourceId && s.conversationId === conversationId);
+      return current ? current.group?.id ?? null : undefined;
+    },
+
     codexAssignment(conversationId) {
       const adapter = deps.registry.get("codex");
       if (!adapter) return "unavailable";
       const state = readCodexProjectState(dirname(adapter.descriptor.dataPath), DatabaseSync);
       if (state?.unavailable) return "unavailable";
-      if (!state?.assignments) return "legacy";
+      if (!state || (state.inferFromRoots && !state.assignments.has(conversationId))) return "legacy";
       return { groupId: state.assignments.get(conversationId)?.id ?? null };
     },
 
@@ -407,9 +549,10 @@ export function createLocalSessionReader(deps: CreateLocalSessionReaderDeps): Lo
         .slice(0, limit)
         .map(toCandidate);
       // Moving a thread or renaming a project changes only sidebar settings, not the cached transcripts.
-      if (codexAdapter && candidates.some(session => session.sourceId === "codex")) {
-        const group = createSessionGrouper(codexAdapter);
-        for (const session of candidates) if (session.sourceId === "codex") session.group = group(session);
+      for (const [sourceId, adapter] of sidebarAdapters) {
+        if (!candidates.some(s => s.sourceId === sourceId)) continue;
+        const group = createSessionGrouper(adapter);
+        for (const session of candidates) if (session.sourceId === sourceId) session.group = group(session);
       }
       return { sessions: candidates, refreshing };
     },
@@ -431,7 +574,8 @@ export function createLocalSessionReader(deps: CreateLocalSessionReaderDeps): Lo
         if (archived) return archived;
         throw new LocalSessionReadError("toolkit_unsupported", ARCHIVED_SESSION_TEXT);
       }
-      const [session] = (await readSessions(adapter, [input.conversationId], sessionsPerSource, input.projectMemory)).sessions;
+      const [session] = (await readSessions(adapter, [input.conversationId],
+        input.projectMemory || input.linked ? null : sessionsPerSource, input.projectMemory)).sessions;
       if (!session) {
         throw new LocalSessionReadError("not_found", `Session not found: ${input.sourceId}/${input.conversationId}`);
       }
@@ -447,12 +591,13 @@ export function createLocalSessionReader(deps: CreateLocalSessionReaderDeps): Lo
       if (wanted.length > MAX_READ_MANY) {
         throw new LocalSessionReadError("invalid_argument", `At most ${MAX_READ_MANY} sessions per read`);
       }
-      // Sessions the index reports as archive-only need no scan (a scan never reads them); each is decompressed on
-      // demand, and only the ones that cannot be opened are listed separately as unreadable.
+      // Read indexed Codex history directly for project memory. The recent scan can
+      // miss older linked rollouts and never sees compressed files.
       const unreadable: string[] = [];
       const blocked: string[] = [];
       const readable: string[] = [];
-      const decompressed: LocalSession[] = [];
+      const indexed: LocalSession[] = [];
+      let grouper: SessionGrouper | undefined;
       for (const conversationId of wanted) {
         const located = await locateOne(adapter, conversationId);
         if (located && isBlockedSession(located)) {
@@ -460,17 +605,26 @@ export function createLocalSessionReader(deps: CreateLocalSessionReaderDeps): Lo
           blocked.push(conversationId);
           continue;
         }
+        if (located && !located.compressed && input.sourceId === "codex" && (input.projectMemory || input.linked)) {
+          grouper ??= createSessionGrouper(adapter);
+          try {
+            indexed.push(await readIndexedRollout(adapter, grouper, conversationId, located.path, located.workspacePath ?? null, input.projectMemory));
+            continue;
+          } catch {
+            // A stale index can point at the old path. Try the ordinary adapter scan.
+          }
+        }
         if (!located || !stillCompressed(located)) {
           readable.push(conversationId);
           continue;
         }
         const session = await readArchive(adapter, conversationId, located, input.projectMemory);
-        if (session) decompressed.push(session);
+        if (session) indexed.push(session);
         else unreadable.push(conversationId);
       }
-      const outcome = await readSessions(adapter, readable, sessionsPerSource, input.projectMemory);
+      const outcome = await readSessions(adapter, readable, input.projectMemory || input.linked ? null : sessionsPerSource, input.projectMemory);
       return {
-        sessions: [...outcome.sessions, ...decompressed],
+        sessions: [...outcome.sessions, ...indexed],
         missing: [...outcome.missing, ...blocked],
         unreadable
       };
@@ -509,32 +663,30 @@ export interface ReadRecentSessionsOptions {
   preferMetadata?: boolean;
 }
 
-/** Reads the most recent sessions of one source; a broken or missing source yields none. */
+/** A numeric limit is the recent picker. Null builds the complete, metadata-only linked index. */
 export async function readRecentSessions(
   adapter: SourceAdapter,
-  limit: number,
+  limit: number | null,
   options: ReadRecentSessionsOptions = {}
 ): Promise<LocalSession[]> {
   try {
     if (!(await adapter.detect())) {
       return [];
     }
+    const window = limit === null ? undefined : recentScanWindow(limit);
     if (options.preferMetadata !== false) {
-      const listed = await readRecentSessionsFromMetadata(adapter, { limit, window: recentScanWindow(limit) });
-      if (listed) {
-        return listed;
-      }
+      const listed = await readRecentSessionsFromMetadata(adapter, { limit: limit ?? undefined, window });
+      if (listed) return limit === null ? listed.map(session => ({ ...session, turns: [] })) : listed;
     }
     const grouper = createSessionGrouper(adapter);
-    const window = recentScanWindow(limit);
     if (adapter.descriptor.sourceId === CLAUDE_CODE_SOURCE_ID) {
       // Do not fall back to the shared scan: it can make a fork containing only inherited rows look like its parent.
       const files = await discoverClaudeSessionFiles(adapter.descriptor.dataPath, window);
       const sessions: LocalSession[] = [];
       for (const file of files.values()) {
         const session = await readClaudeSessionFile(adapter, grouper, file.sessionFilePath, file.workspacePath);
-        if (session) sessions.push(session);
-        if (sessions.length >= limit) break;
+        if (session) sessions.push(limit === null ? { ...session, turns: [] } : session);
+        if (limit !== null && sessions.length >= limit) break;
       }
       return sessions;
     }
@@ -542,7 +694,7 @@ export async function readRecentSessions(
     for await (const message of adapter.scan({ order: "recent_first", maxScanTargets: window, maxConversations: window, fullHistory: true })) {
       let builder = builders.get(message.conversationId);
       if (!builder) {
-        builder = { workspacePath: null, updatedAt: "", turns: [], nativeTitle: "" };
+        builder = { workspacePath: null, updatedAt: "", turns: [], nativeTitle: "", summaryOnly: limit === null };
         builders.set(message.conversationId, builder);
       }
       appendMessage(builder, message);
@@ -551,7 +703,7 @@ export async function readRecentSessions(
       .map(([conversationId, builder]) => finishSession(adapter, grouper, conversationId, builder))
       .filter((session): session is LocalSession => session !== null);
     // The scan returns most recent first, so whatever exceeds the limit is an older task.
-    return sessions.slice(0, limit);
+    return limit === null ? sessions.map(session => ({ ...session, turns: [] })) : sessions.slice(0, limit);
   } catch {
     return [];
   }
@@ -571,11 +723,11 @@ function recentScanWindow(limit: number): number {
   return Math.min(WIDE_SESSIONS_PER_SOURCE, limit * RECENT_SCAN_FACTORS[RECENT_SCAN_FACTORS.length - 1]!);
 }
 
-/** Reads only the requested conversations, by file for Claude and by scanning the recent window for other agents. */
+/** Linked reads have exact ids, independent of activity rank. Ordinary recent reads keep their fast path. */
 async function readSessions(
   adapter: SourceAdapter,
   conversationIds: readonly string[],
-  recentLimit: number,
+  recentLimit: number | null,
   captureProjectMemory?: boolean
 ): Promise<LocalSessionBatch> {
   try {
@@ -585,7 +737,7 @@ async function readSessions(
     const grouper = createSessionGrouper(adapter);
     if (adapter.descriptor.sourceId === CLAUDE_CODE_SOURCE_ID) {
       // Choose the owner file before parsing its contents; the shared scan can conflate rows from multiple files.
-      const byId = await discoverClaudeSessionFiles(adapter.descriptor.dataPath, WIDE_SESSIONS_PER_SOURCE);
+      const byId = await discoverClaudeSessionFiles(adapter.descriptor.dataPath, undefined, conversationIds);
       const sessions: LocalSession[] = [];
       const missing: string[] = [];
       for (const id of conversationIds) {
@@ -599,10 +751,12 @@ async function readSessions(
     }
     const found: LocalSession[] = [];
     let remaining = new Set(conversationIds);
-    for (const limit of [recentLimit, WIDE_SESSIONS_PER_SOURCE]) {
+    const windows = recentLimit === null ? [undefined] : [recentLimit, WIDE_SESSIONS_PER_SOURCE];
+    for (const limit of windows) {
       if (!remaining.size) break;
       const builders = new Map<string, SessionBuilder>();
       for await (const message of adapter.scan({ order: "recent_first", maxScanTargets: limit, maxConversations: limit, fullHistory: true,
+        conversationIds: remaining,
         ...(captureProjectMemory ? { projectMemoryConversationIds: remaining } : {}) })) {
         if (!remaining.has(message.conversationId)) {
           continue;

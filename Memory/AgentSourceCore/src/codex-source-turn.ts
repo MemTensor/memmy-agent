@@ -1,5 +1,5 @@
 import { basename } from "node:path";
-import { readJsonlObjects } from "./jsonl-lines.js";
+import { readJsonlObjects, type JsonlWindow } from "./jsonl-lines.js";
 import {
   compact,
   isRecord,
@@ -33,22 +33,36 @@ const INTERNAL_CODEX_MODELS = new Set(["codex-auto-review"]);
 /** The one content kind that carries what the person actually typed. */
 const USER_CONTENT_ITEM_KIND = "user.text";
 
+export interface CodexPosition {
+  offset: number;
+  line: number;
+  conversationId: string;
+  workspacePath?: string;
+}
+
+export interface CodexReadWindow extends JsonlWindow {
+  previous?: CodexPosition;
+  targetTurnId: string;
+  completed?: CodexPosition;
+}
+
 /** Read one native turn at a time; neither assistant text alone nor EOF proves completion. */
 export async function* readCodexRollout(
   filePath: string,
   signal?: AbortSignal,
   stopEvidence?: { conversationId?: string; turnId: string },
-  projectMemoryConversationIds?: ReadonlySet<string>
+  projectMemoryConversationIds?: ReadonlySet<string>,
+  window?: CodexReadWindow
 ): AsyncIterable<RawCodexMessage> {
   const fileId = rolloutFileId(filePath);
-  let conversationId = "";
-  let workspacePath: string | undefined;
+  let conversationId = window?.previous?.conversationId ?? "";
+  let workspacePath: string | undefined = window?.previous?.workspacePath;
   let current: RawCodexMessage[] = [];
   let projectImages: string[] = [];
   let turnId = "";
   let startedAt = "";
   let sequence = 0;
-  let lineNumber = 0;
+  let lineNumber = window?.previous?.line ?? 0;
   let invalidReason = "";
   let turnModel = "";
   let toolCalls: SourceToolCall[] = [];
@@ -90,7 +104,7 @@ export async function* readCodexRollout(
     const turn: SourceTurn | undefined = reason ? undefined : {
       source: "codex", conversationId, turnId, startedAt, completedAt: canonicalCompletedAt, sequence,
       completionEvidence, query: redactSecrets(query), answer: redactSecrets(answer), status,
-      ...(projectImages.length ? { projectImages } : {}),
+      ...(projectImages.length && projectMemoryConversationIds?.has(conversationId) ? { projectImages } : {}),
       toolCalls: pairSourceToolCalls(toolCalls, toolResults).map(redactCall), toolResults: toolResults.map(redactResult), workspacePath
     };
     const output = stageSourceTurnMessages(current, { turnId, reason, turn });
@@ -99,7 +113,7 @@ export async function* readCodexRollout(
     return output;
   }
 
-  for await (const record of readJsonlObjects(filePath, signal, reason => { invalidReason = reason; })) {
+  for await (const record of readJsonlObjects(filePath, signal, reason => { invalidReason = reason; }, window)) {
     lineNumber += 1;
     const payload = isRecord(record.payload) ? record.payload : {};
     const timestamp = iso(record.timestamp);
@@ -129,7 +143,11 @@ export async function* readCodexRollout(
     if (record.type === "event_msg" && payload.type === "task_complete") {
       const completeId = text(payload.turn_id);
       if (completeId !== turnId) invalidReason = "identity_conflict";
+      if (payload.status === "cancelled" || payload.status === "interrupted" || payload.status === "aborted") invalidReason = "turn_cancelled";
+      const matched = window && completeId === window.targetTurnId && completeId === turnId;
+      if (matched) window.completed = { offset: window.offset, line: lineNumber, conversationId, workspacePath };
       yield* finish(timestamp, completeId, payload.status === "failed" ? "failed" : "succeeded");
+      if (matched) return;
       turnId = ""; startedAt = "";
       continue;
     }
@@ -148,13 +166,12 @@ export async function* readCodexRollout(
       // plugin lists - which Codex labels per content item. Only the person's own
       // text belongs in the turn; an unlabelled item is kept for older rollouts.
       const parts = Array.isArray(payload.content) ? payload.content : [];
-      if (rawRole === "user" && projectMemoryConversationIds?.has(conversationId || fileId)) {
+      // Hook and scan must hash the same question, even if the scan wins the race.
+      // Number images before redaction, but expose their bytes only on project reads.
+      if (rawRole === "user") {
         content = codexProjectQuestion(payload, projectImages);
       } else {
-        const kinds = rawRole === "user" ? contentItemKinds(payload) : undefined;
-        content = parts.map((item, index) => isRecord(item) && keepsUserContentItem(kinds, index) ? text(item.text) : "")
-          .filter(Boolean).join("\n");
-        if (rawRole === "user" && !content) content = codexProjectQuestion(payload);
+        content = parts.map(item => isRecord(item) ? text(item.text) : "").filter(Boolean).join("\n");
       }
     } else {
       role = "tool";
@@ -189,11 +206,14 @@ export async function* readCodexRollout(
 }
 
 /** Hook uses the exact same streaming parser as the scan adapter. */
-export async function readCodexSourceTurn(filePath: string, expected: { conversationId?: string; turnId?: string; stop?: boolean } = {}): Promise<{ turn: SourceTurn | null; reason?: string }> {
+export async function readCodexSourceTurn(filePath: string, expected: {
+  conversationId?: string; turnId?: string; stop?: boolean; projectImagesEnabled?: boolean;
+} = {}): Promise<{ turn: SourceTurn | null; reason?: string }> {
   const stopEvidence = expected.stop && expected.turnId
     ? { conversationId: expected.conversationId, turnId: expected.turnId }
     : undefined;
-  return selectSourceTurn(readCodexRollout(filePath, undefined, stopEvidence), expected);
+  const projects = expected.projectImagesEnabled && expected.conversationId ? new Set([expected.conversationId]) : undefined;
+  return selectSourceTurn(readCodexRollout(filePath, undefined, stopEvidence, projects), expected);
 }
 
 /** The metadata picker and linked reads must agree even for an image-only question. */

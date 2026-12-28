@@ -10,7 +10,9 @@ import { createCollabService } from "../../App/backend/src/services/collab-servi
 import { registerProjectMemoryRoutes } from "../../App/backend/src/adapters/inbound/local-api/routes/project-memory.js";
 import { createAppStateStore } from "../../App/backend/src/infrastructure/app-state-store/index.js";
 import { ProjectMemoryService } from "../../App/backend/src/services/project-memory/service.js";
-import { openRuntimeSession } from "../../Memory/src/agent-source/integration/workspace-bridge/runtime.js";
+import { LinkedProjectMemory } from "../../App/backend/src/services/project-memory/linked-sessions.js";
+import { projectMemoryTestApp } from "../../App/backend/src/tests/project-memory-app.js";
+import { completeSourceTurn, openRuntimeSession, startRuntimeTurn } from "../../Memory/src/agent-source/integration/workspace-bridge/runtime.js";
 import { listenMemoryHttpServer, closeMemoryHttpServer } from "../../Memory/src/server/http.js";
 import { DesktopProjectMemory } from "../../Memory/src/server/project-memory.js";
 import { runCommand } from "../../Memory/src/cli/commands.js";
@@ -234,9 +236,11 @@ it("writes evaluation messages locally and to the configured project without a d
   const gateway = createMockProjectGateway();
   const submissions: Array<{ project_ids: string[]; submission_id: string; messages: Array<{ role: string; content: string }> }> = [];
   let dropFirstReceipt = true;
-  gateway.addHook("preHandler", async request => {
+  let overTokenLimit = false;
+  gateway.addHook("preHandler", async (request, reply) => {
     expect(request.headers.authorization).toBe("Bearer evaluation-token");
     submissions.push(request.body as typeof submissions[number]);
+    if (overTokenLimit) return reply.code(413).send({ code: 40305, message: "Input token limit exceeded" });
   });
   gateway.addHook("onSend", async (_request, reply, payload) => {
     if (!dropFirstReceipt) return payload;
@@ -306,11 +310,89 @@ it("writes evaluation messages locally and to the configured project without a d
     expect(nativeResult.status).toBe("stored");
     expect(nativeResult.projectMemory.submissions[0].project_id).toBe("evaluation-project");
     expect(submissions).toHaveLength(5);
+
+    const embedded = "data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAwMCAO+ip1sAAAAASUVORK5CYII=";
+    const picture = await post("turns/embedded/complete", {
+      ...turn, query: `Check ${embedded} here`, projectImages: ["data:image/jpeg;base64,/9j/AAAA"]
+    });
+    expect(picture.status).toBe(200);
+    expect(submissions[5]!.messages[0]!.content).toEqual([
+      { type: "text", text: "Check [image 1] here" }, { type: "image_url", image_url: { url: embedded } }
+    ]);
+
+    overTokenLimit = true;
+    const rejected = await post("turns/too-long/complete", turn);
+    expect(rejected.status).toBe(413);
+    expect((await rejected.json()).error).toMatchObject({ code: "invalid_argument", message: expect.stringContaining("40305") });
+    expect(submissions).toHaveLength(7);
   } finally {
     await closeMemoryHttpServer(server);
     await gateway.close();
   }
 });
+
+it("keeps a Codex hook's native identity through Memory v2, including exclusions and subsequent linked scans", async () => {
+  const { service, root } = fixture.createTestService({ config: LEGACY_TEST_CONFIG });
+  const state = createAppStateStore({ databasePath: join(root, "desktop.db") });
+  const gateway = vi.fn(async (_token, _method, path, body) => {
+    if (path === "add") return { task_id: "received" };
+    if (path === "index") return { projects: [{ project_id: "space", topics: [] }] };
+    return { project_mem: { topics: [{ project_id: "space", id: "topic_linked", topic_summary: "HTTP 409" }] } };
+  });
+  const memory = new ProjectMemoryService(state.db, () => ({ id: "test", credential: "test-only" }), { projectMemory: gateway });
+  const linked = new LinkedProjectMemory({
+    db: state.db, memory, getCollabAccount: () => ({ accountId: "test", credential: "test-only" }),
+    agentAccess: async () => ({ granted: true, disabledAgents: [] }),
+    reader: { codexAssignment: () => ({ groupId: "B" }), available: vi.fn(), read: vi.fn(), readMany: vi.fn() },
+    collab: { getLinks: async () => ({ groups: [{ sourceId: "codex", groupId: "B", excluded: ["private"] }], sessions: [] }),
+      listLocalSessions: vi.fn() }
+  });
+  const desktop = projectMemoryTestApp(memory);
+  const baseUrl = await desktop.listen({ host: "127.0.0.1", port: 0 });
+  const config = join(root, "desktop-runtime.json");
+  writeFileSync(config, JSON.stringify({ baseUrl, localToken: "local" }));
+  vi.stubEnv("MEMMY_RUNTIME_CONFIG_PATH", config);
+  const { url, server } = await listenMemoryHttpServer({ service, apiKey: "memory-test", port: 0, startAgentSourceAutomation: false });
+  try {
+    const workspaceRoot = join(root, "Local_Cloud_Co");
+    mkdirSync(workspaceRoot);
+    memory.scope.replace("test", "space", [], [join(root, "memos项目协作")]);
+    await linked.save("space");
+    const configUrl = pathToFileURL(join(root, "hook-config.json"));
+    writeFileSync(configUrl, JSON.stringify({ memmy_config_path: join(root, "missing.yaml"), endpoint: url,
+      token: "memory-test", workspaceHostId: "a".repeat(64) }));
+    for (const conversationId of ["private", "new"]) {
+      const session = await openRuntimeSession({ configUrl, source: "codex", adapterId: "memmy-codex-hook",
+        sessionKey: "codex-memory-" + conversationId, workspaceRoot, transition: "allow_legacy_rollover" });
+      expect(session?.protocol).toBe("v2");
+      const query = "HTTP 409", answer = "Check status before retry.";
+      const turnId = "native-" + conversationId;
+      const start = await startRuntimeTurn(session!, "recall-" + conversationId, query);
+      const result = await completeSourceTurn({ configUrl, sessionId: session!.sessionId, recallTurnId: String(start.turnId),
+        turn: { source: "codex", profileId: "default", conversationId, turnId, query, answer, status: "succeeded",
+          toolCalls: [], toolResults: [], startedAt: "2099-01-01T10:00:00.000Z", completedAt: "2099-01-01T10:01:00.000Z",
+          sequence: 1, completionEvidence: "final_answer:" + turnId } });
+      if (conversationId === "private") {
+        expect(gateway).not.toHaveBeenCalled();
+        continue;
+      }
+      expect(start.projectMemory).toMatchObject({ selectedIds: expect.arrayContaining(["topic_linked"]) });
+      expect(result.projectMemory).toMatchObject({ submissions: [{ task_id: "received" }] });
+      await memory.queueLinkedTurns("space", "test-only", { source: "codex", conversation_id: conversationId },
+        [{ id: turnId, messages: [{ role: "user", content: query }, { role: "assistant", content: answer }] }], "B");
+      await memory.retryPending();
+      for (const path of ["search", "add"]) {
+        const requests = gateway.mock.calls.filter(call => call[2] === path);
+        expect(requests).toHaveLength(1);
+        expect(requests[0]![3]).toMatchObject({ conversation_id: "codex:new", project_ids: ["space"] });
+      }
+    }
+  } finally {
+    await closeMemoryHttpServer(server);
+    await desktop.close();
+    state.close();
+  }
+}, 30000);
 
 it("captures a Memmy turn, recalls it from Codex, and routes a native completion to both projects", async () => {
   const { service, root } = fixture.createTestService({
@@ -319,6 +401,12 @@ it("captures a Memmy turn, recalls it from Codex, and routes a native completion
   });
   const state = createAppStateStore({ databasePath: join(root, "desktop.db") });
   const mock = createMockProjectGateway();
+  const writes: unknown[] = [];
+  const searches: unknown[] = [];
+  mock.addHook("preHandler", async request => {
+    if (request.url === "/api/memmy/project-memory/add") writes.push(request.body);
+    if (request.url === "/api/memmy/project-memory/search") searches.push(request.body);
+  });
   const gateway = await mock.listen({ host: "127.0.0.1", port: 0 });
   vi.stubEnv("MEMMY_PROJECT_MEMORY_GATEWAY_URL", gateway);
   const desktop = Fastify();
@@ -356,9 +444,16 @@ it("captures a Memmy turn, recalls it from Codex, and routes a native completion
     const source = "memmy-agent", query = "Which response means duplicate share?", answer = "HTTP 409";
     const memmy = await post("sessions/open", { source, sessionId: "memmy-1", workspaceId: "workspace-1" });
     const turn = { source, sessionId: memmy.sessionId, turnId: "turn-1", query };
-    await post("turns/start", turn);
-    const stored = await post("turns/turn-1/complete", { ...turn, answer, toolCalls: [{ id: "call-1", name: "rollback", input: { version: "v1" } }], toolResults: [{ toolCallId: "call-1", output: "restored-v1" }] });
+    expect((await post("turns/start", turn)).projectImagesEnabled).toBe(true);
+    const image = "data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAwMCAO+ip1sAAAAASUVORK5CYII=";
+    const stored = await post("turns/turn-1/complete", { ...turn, answer, projectImages: [image],
+      toolCalls: [{ id: "call-1", name: "rollback", input: { version: "v1" } }], toolResults: [{ toolCallId: "call-1", output: "restored-v1" }] });
     expect(stored.projectMemory.submissions.map(x => x.project_id)).toEqual(["A","B"]);
+    expect(writes).toHaveLength(2);
+    for (const write of writes) expect(write).toMatchObject({ messages: expect.arrayContaining([
+      expect.objectContaining({ role: "user", content: [{ type: "text", text: query }, { type: "image_url", image_url: { url: image } }] })
+    ]) });
+    expect(JSON.stringify(service.storedTurnForProjectMemory(stored.rawTurnId))).not.toContain("data:image");
     const taskId = stored.projectMemory.submissions[0].task_id;
     const status = await fetch(desktopUrl + "/api/project-memory/status/" + encodeURIComponent(taskId), {
       headers: { "x-memmy-local-token": "local-test" },
@@ -441,6 +536,7 @@ it("captures a Memmy turn, recalls it from Codex, and routes a native completion
         sessionId: opened!.sessionId, turnId: "turn-" + sessionId, query: "409",
         contextHints: sessionId === "first-prompt" ? { workspaceDir: bound } : undefined };
       const recalled = await post("turns/start", start);
+      expect(!!recalled.projectImagesEnabled).toBe(boundProjects.length > 0);
       const selected: string[] = recalled.projectMemory?.selectedIds ?? [];
       const projectForTopic = state.db.prepare("SELECT project FROM project_memory_references WHERE account=? AND source=? AND conversation=? AND turn=? AND memory=?");
       expect([...new Set(selected.filter(id => id.startsWith("topic_")).map(id =>
@@ -448,6 +544,24 @@ it("captures a Memmy turn, recalls it from Codex, and routes a native completion
       const completed = await post("turns/" + start.turnId + "/complete", { ...start, answer: "Recorded " + sessionId });
       expect(completed.projectMemory.submissions.map(s => s.project_id)).toEqual(boundProjects);
     }
+    const raw = image.split(",")[1]!;
+    const other = "data:image/webp;base64,UklGRh4AAABXRUJQVlA4TBEAAAAvAAAAAAfQ//73v/+BiOh/AAA=";
+    const embedded = { ...turn, turnId: "inline-image",
+      query: `<memmy_project_quote>data:image/jpeg;base64,/9j/AAAA</memmy_project_quote>比较${image}和${other}，再看${raw}` };
+    const cleanQuery = "比较[image 1]和[image 2]，再看[image 1]";
+    writes.length = 0;
+    searches.length = 0;
+    expect((await post("turns/start", embedded)).projectImagesEnabled).toBe(true);
+    expect(searches[0]).toMatchObject({ query: cleanQuery });
+    const completed = await post("turns/inline-image/complete", { ...embedded, answer, projectImages: [other, image] });
+    expect(service.storedTurnForProjectMemory(completed.rawTurnId).userText).toBe(cleanQuery);
+    expect(writes).toHaveLength(2);
+    for (const write of writes) expect(write).toMatchObject({ messages: expect.arrayContaining([
+      expect.objectContaining({ role: "user", content: [
+        { type: "text", text: cleanQuery }, { type: "image_url", image_url: { url: image } },
+        { type: "image_url", image_url: { url: other } }
+      ] })
+    ]) });
     const readOnly = { ...turn, turnId: "readonly" };
     await post("turns/start", readOnly);
     service.reloadConfig({ restartFailedProcessing: false });

@@ -1,4 +1,4 @@
-import { mkdir, mkdtemp, rm, utimes, writeFile } from "node:fs/promises";
+import { mkdir, mkdtemp, rename, rm, utimes, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { afterEach, describe, expect, it } from "vitest";
@@ -69,9 +69,21 @@ describe("store digest", () => {
     const file = join(root, "opencode.db");
 
     const before = await digest(file);
-    expect(before).toMatch(/^file:\d+:3$/u);
+    expect(before).toMatch(/^file:.*:3$/u);
     await writeFile(file, "one and more");
     expect(await digest(file)).not.toBe(before);
+  });
+
+  it("detects a move with unchanged size and mtime and a workspace edit only in SQLite WAL", async () => {
+    const digest = createStoreDigest();
+    const root = await store({ "a/thread.jsonl": "{}", "b/other.jsonl": "{}", "opencode.db": "db" });
+    const before = await digest(root);
+    await rename(join(root, "a/thread.jsonl"), join(root, "b/thread.jsonl"));
+    expect(await digest(root)).not.toBe(before);
+    const db = join(root, "opencode.db");
+    const original = await digest(db);
+    await writeFile(db + "-wal", "moved");
+    expect(await digest(db)).not.toBe(original);
   });
 
   it("reports nothing to read when the store is not there", async () => {
