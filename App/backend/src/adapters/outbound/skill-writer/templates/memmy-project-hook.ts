@@ -134,20 +134,10 @@ async function collabProjectContextFor(payload) {
       directory: workspacePath(payload) || null,
       conversationId: sessionStateKey(payload)
     });
-    return collabProjectContext(hit);
+    return normalizeText(hit?.context);
   } catch {
     return "";
   }
-}
-
-/**
- * 协作项目段唯一的输出处。入参是 readCollabProjectInstructions 的结果 { projectId, context }：
- * context 已由契约里的 renderCollabProjectContext 渲染成完整的 <collab_project> 段，
- * 文字只在契约里维护一份，Memmy 自己的任务用的也是它。空串表示这一段没有内容。
- */
-function collabProjectContext(hit) {
-  if (!hit) return "";
-  return normalizeText(hit.context);
 }
 
 /**

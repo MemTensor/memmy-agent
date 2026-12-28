@@ -3,6 +3,7 @@ import { join } from "node:path";
 import type { DatabaseSync } from "node:sqlite";
 import { z } from "zod";
 import { projectQuestionText, redactSecrets } from "@memmy/agent-source-core";
+import { interleaveProjectHits } from "../../shared/project-search.js";
 import { currentSessionGroup, MAX_READ_MANY, type LocalSessionReader } from "../../adapters/outbound/agent-source/session-reference/local-session-reader.js";
 import { linkedSourceIds, sessionKey, type CollabLinks, type CollabService, type LinkCandidate } from "../collab-service.js";
 import { id, type Session } from "./contracts.js";
@@ -147,17 +148,14 @@ export class LinkedProjectMemory {
       ...session, native_conversation_id: session.conversation_id, turn_id: "project:" + input.turn_id, query, limit: 5
     }, true);
     // Only textual evidence may cross the hook boundary. No tool traces, attachments or raw gateway response.
-    const evidence: string[] = [];
-    for (const group of Object.values(result.project_mem)) {
-      for (const item of group) {
-        if (item.role === "tool") continue;
-        const text = [item.topic_name, item.content || item.topic_summary, item.task_intent]
-          .filter((v): v is string => typeof v === "string" && !!v.trim()).join(" ").trim();
-        if (text && !evidence.includes(text.slice(0, 1200))) evidence.push(text.slice(0, 1200));
-        if (evidence.length === 5) return evidence;
-      }
-    }
-    return evidence;
+    // A space with only message hits must still get a turn before topics fill the hook's budget.
+    const hits = Object.values(result.project_mem).flat().flatMap(item => {
+      if (item.role === "tool") return [];
+      const text = [item.topic_name, item.content || item.topic_summary, item.task_intent]
+        .filter((v): v is string => typeof v === "string" && !!v.trim()).join(" ").trim();
+      return text ? [{ project_id: item.project_id, text: text.slice(0, 1200) }] : [];
+    });
+    return [...new Set(interleaveProjectHits(hits).map(hit => hit.text))].slice(0, 5);
   }
 
   /** Stop is only a wakeup. Read completed native turns from the verified local transcript, never from stdin. */

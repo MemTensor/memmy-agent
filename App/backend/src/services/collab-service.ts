@@ -10,6 +10,7 @@ import type { Stats } from "node:fs";
 import { mkdir, readdir, readFile, rename, rm, stat, writeFile } from "node:fs/promises";
 import { homedir } from "node:os";
 import { dirname, join, posix, win32 } from "node:path";
+import { interleave } from "../shared/project-search.js";
 import { loadCollabAgents, submittedConversationId } from "./collab-added-agents.js";
 import { locateRecordFile, readCoversSubmitted, readRecordFile, type RecordBinding, type RecordedTurn } from "./collab-record-file.js";
 import type { ApiErrorCode } from "./error-envelope.js";
@@ -793,10 +794,13 @@ export interface CollabService {
   removeSession(projectId: string, sessionId: string): Promise<{ ok: true }>;
   removeSessions(projectId: string, sessionIds: readonly string[]): Promise<CollabSessionDeletion>;
   /**
-   * Sessions of every project the person is in that match an agent's keywords. A session shared to several
+   * Search the session's projects, or all memberships when unbound. A session shared to several
    * projects is listed once with all their names; `sinceMs` keeps the ones active within that window.
    */
-  searchSessions(input: SessionSearchInput): Promise<{ sessions: SessionSearchHit[] }>;
+  searchSessions(input: SessionSearchInput): Promise<{
+    sessions: SessionSearchHit[];
+    projects?: Array<{ id: string; name: string; failed: boolean }>;
+  }>;
   /** Reads a referenced session from the cloud; a `view` picks the turns to print. Nothing is saved locally. */
   readSession(reference: string, view?: SessionView): Promise<CollabSessionReference>;
   /**
@@ -862,6 +866,7 @@ export interface CollabService {
 }
 
 export interface SessionSearchInput {
+  session?: { sourceId: string; conversationId: string };
   query?: string;
   member?: string;
   project?: string;
@@ -1972,7 +1977,7 @@ export function createCollabService(options: CollabServiceOptions): CollabServic
   async function updateInstructionScopes(projectId: string, stored: StoredLinks): Promise<void> {
     if (!options.collabInstructions) return;
     const scopes = instructionScopes(stored);
-    if (!scopes.length) return;
+    if (!scopes.length) return forgetInstructions(projectId);
     try {
       await options.collabInstructions.updateScopes(projectId, scopes);
     } catch (error) {
@@ -2220,6 +2225,26 @@ export function createCollabService(options: CollabServiceOptions): CollabServic
     if (preloaded.group !== undefined) return toGroup(preloaded.group)?.id ?? null;
     const listing = await reader.available({ sourceIds: [sourceId], limit: MAX_LOCAL_SESSIONS, fresh: true });
     return listing.sessions.find(s => sessionKey(s) === sessionKey(session))?.group?.id ?? null;
+  }
+
+  // null means an unbound conversation can use the usual account-wide task search.
+  // An empty list means its project access was disabled or explicitly excluded.
+  async function sessionProjectScope(
+    sourceId: string, conversationId: string, purpose: "tasks" | "knowledge"
+  ): Promise<CollabProject[] | null> {
+    const account = requireAccount();
+    const ownTask = purpose === "tasks" && sourceId === MEMMY_SOURCE_ID;
+    if (!ownTask && (await requireAgentAccess()).disabledAgents.includes(sourceId)) return [];
+    const projects = list((await cloud("/projects")).projects).map(toProject);
+    const records = await Promise.all(projects.map(async project => ({ project, links: await readLinks(project.id, account.accountId) })));
+    // A previous upload cannot establish current ownership after a sidebar move.
+    const needsGroup = records.some(({ links }) => links.groups.some(group => group.sourceId === sourceId));
+    const groupId = needsGroup ? await currentAgentGroup({ sourceId, conversationId }) : null;
+    const linked = records.filter(({ links }) => sessionInProject(links, { sourceId, conversationId, groupId }));
+    if (linked.length) return linked.map(({ project }) => project);
+    const excluded = records.some(({ links }) => links.groups.some(group => group.sourceId === sourceId
+      && group.groupId === groupId && group.excluded.includes(conversationId)));
+    return excluded ? [] : null;
   }
 
   /**
@@ -2637,16 +2662,7 @@ export function createCollabService(options: CollabServiceOptions): CollabServic
     },
 
     async projectsForAgentSession(sourceId, conversationId) {
-      const account = requireAccount();
-      // A command started by an agent checks the authorization first: without it the components are usually not even
-      // installed, but those installed before an upgrade still call in.
-      if ((await requireAgentAccess()).disabledAgents.includes(sourceId)) return [];
-      const projects = list((await cloud("/projects")).projects).map(toProject);
-      const records = await Promise.all(projects.map(async (project) => ({ project, links: await readLinks(project.id, account.accountId) })));
-      // A previous successful upload says nothing about the current location of a moved or ungrouped session.
-      const needsGroup = records.some(({ links }) => links.groups.some((group) => group.sourceId === sourceId));
-      const groupId = needsGroup ? await currentAgentGroup({ sourceId, conversationId }) : null;
-      return records.filter(({ links }) => sessionInProject(links, { sourceId, conversationId, groupId })).map(({ project }) => project);
+      return await sessionProjectScope(sourceId, conversationId, "knowledge") ?? [];
     },
 
     listSessions,
@@ -3114,15 +3130,32 @@ export function createCollabService(options: CollabServiceOptions): CollabServic
       // parameter, the local filter below still applies, and both sides can ship independently.
       if (input.since) query.set("since", input.since);
       query.set("limit", String(CLOUD_SEARCH_LIMIT));
-      const data = await cloud(`/sessions/search?${query.toString()}`);
-      const found = list(data.sessions)
-        .map((raw) => withSearchHits(withLink(raw), raw))
-        .filter((session) => !mineOnly || session.mine);
       const cutoff = input.sinceMs === undefined ? null : now().getTime() - input.sinceMs;
-      const recent = cutoff === null
-        ? found
-        : found.filter((session) => session.lastActiveAt !== null && Date.parse(session.lastActiveAt) >= cutoff);
-      return { sessions: mergeShared(recent).slice(0, input.limit ?? DEFAULT_SEARCH_RESULTS) };
+      const search = async (projectId?: string) => {
+        const params = new URLSearchParams(query);
+        if (projectId) params.set("projectId", projectId);
+        const data = await cloud(`/sessions/search?${params.toString()}`);
+        return list(data.sessions)
+          .map((raw) => withSearchHits(withLink(raw), raw))
+          .filter(session => !projectId || session.projectId === projectId)
+          .filter(session => !mineOnly || session.mine)
+          .filter(session => cutoff === null || (session.lastActiveAt !== null && Date.parse(session.lastActiveAt) >= cutoff));
+      };
+      const limit = input.limit ?? DEFAULT_SEARCH_RESULTS;
+      const linked = input.session && !input.project
+        ? await sessionProjectScope(input.session.sourceId, input.session.conversationId, "tasks")
+        : null;
+      if (linked === null) return { sessions: mergeShared(await search()).slice(0, limit) };
+      if (!linked.length) return { sessions: [] };
+
+      // Apply the cloud page limit separately so a busy space cannot hide another one's hits.
+      const results = await Promise.allSettled(linked.map(project => search(project.id)));
+      const lists = results.flatMap(result => result.status === "fulfilled" ? [result.value] : []);
+      if (!lists.length && results[0]?.status === "rejected") throw results[0].reason;
+      return {
+        projects: linked.map(({ id, name }, i) => ({ id, name, failed: results[i]?.status === "rejected" })),
+        sessions: mergeShared(interleave(lists)).slice(0, limit)
+      };
     },
 
     async readSession(reference, view) {
