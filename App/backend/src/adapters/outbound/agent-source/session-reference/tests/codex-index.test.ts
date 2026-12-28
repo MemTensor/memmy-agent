@@ -90,7 +90,7 @@ describe("codex index listing", () => {
     expect(sessions?.find(s => s.conversationId === "ambiguous")?.group).toBeNull();
   });
 
-  it("keeps saved group IDs across desktop ID migration without reviving missing sidebar memberships", async () => {
+  it("uses the sidebar ID for both the picker and live recall even when an app-server ID exists", async () => {
     const { adapter, root } = setup({
       threads: ["picked", "outside"].map(id => thread({ id, name: id, cwd: "/repo" })),
       projectRoots: [["server", "Old name", "/repo"]]
@@ -104,8 +104,8 @@ describe("codex index listing", () => {
       save.run("thread-project-assignments", JSON.stringify({ picked: { projectKind: "local", projectId: "desktop" } }));
       const reader = createLocalSessionReader({ registry: createSourceRegistry([adapter]) });
       const index = await reader.indexedCodexSessions!();
-      expect(index?.get("picked")?.group).toEqual({ id: "server", label: "Renamed", path: null });
-      expect(reader.codexAssignment!("picked")).toEqual({ groupId: "server" });
+      expect(index?.get("picked")?.group).toEqual({ id: "desktop", label: "Renamed", path: null });
+      expect(reader.codexAssignment!("picked")).toEqual({ groupId: "desktop" });
       expect(index?.get("outside")?.group).toBeNull();
       expect(reader.codexAssignment!("outside")).toEqual({ groupId: null });
       db.exec("UPDATE settings SET value='broken' WHERE key='thread-project-assignments'");

@@ -233,19 +233,59 @@ export class ProjectMemoryService {
     };
   }
 
+  // A topic summary can omit the decision and its conflicting versions. Read at
+  // most one matching topic, within the same membership snapshot as the search.
+  private async topicDecisions(a: Account, ids: string[], query: string, topics: Data[], index: Data[] | undefined) {
+    const terms = new Set(query.toLowerCase().match(/[a-z][a-z0-9_-]{2,}|[\p{Script=Han}]{2,}/gu));
+    if (!terms.size) return [];
+    const match = (topic: Data) => {
+      const title = String(topic.topic_name ?? "").toLowerCase();
+      return [...terms].filter(term => title.includes(term)).length;
+    };
+    const best = (items: Data[]) => items.filter(t => ids.includes(String(t.project_id)) && match(t))
+      .sort((a, b) => match(b) - match(a))[0];
+    let topic = best(topics);
+    if (!topic) {
+      const projects = index ?? (await this.readBatches(a, ids, "index", { size: 8 }, ["projects"])).lists.projects!;
+      topic = best(projects.flatMap(p => rows(p.topics).map(t => ({ ...t, project_id: p.project_id }))));
+    }
+    const id = topic?.id ?? topic?.topic_id;
+    if (!topic || typeof id !== "string" || typeof topic.project_id !== "string") return [];
+    const detail = await this.detail(a, "topics", id, topic.project_id);
+    return rows(detail.decisions).flatMap(d => {
+      if (typeof d.id !== "string" || typeof d.content !== "string" || (d.project_id && d.project_id !== topic.project_id)
+          || (d.topic_id && d.topic_id !== id) || (d.space_id && d.space_id !== detail.space_id)) return [];
+      return [{ ...d, project_id: topic.project_id, topic_id: id }];
+    });
+  }
+
   async search(a: Account, s: ProjectSearch, linkedOnly = false) {
     const started = Date.now();
     this.scope.open(a.id, s, true);
     const scope = await this.scope.resolve(a.id, s);
     const ids = scope.projects(s.turn_id, true, linkedOnly);
     const wantIndex = s.include_index && this.scope.needsIndex(a.id, s);
+    const canReadTopic = (linkedOnly || s.include_index) && ids.length > 0;
+    // Overlap the small topic index with a named-product lookup. A slow
+    // search must not consume the entire prompt budget before the index read.
+    const readIndex = wantIndex || (canReadTopic && /[a-z][a-z0-9_-]{2,}/i.test(s.query));
     // Search and index share one snapshot and a single current membership
     // check after both reads. Never rescan the agent's stores for each hit.
     const [found, index] = await Promise.all([
       this.readBatches(a, ids, "search", { conversation_id: conversationId(ids.some(id => scope.links.has(id)) ? scope.native : s),
         query: s.query, limit: s.limit }, PROJECT_GROUPS),
-      wantIndex ? this.readBatches(a, ids, "index", { size: 8 }, ["projects"]) : { lists: { projects: [] }, degraded: [] }
+      readIndex ? this.readBatches(a, ids, "index", { size: 8 }, ["projects"]) : { lists: { projects: [] }, degraded: [] }
     ]);
+    const canExpand = found.degraded.every(item => record.safeParse(item).data?.code === "memory_layer_unavailable");
+    if (canReadTopic && canExpand && !found.lists.decisions!.length) {
+      try {
+        found.lists.decisions = await this.topicDecisions(a, ids, s.query, found.lists.topics!,
+          readIndex ? index.lists.projects : undefined);
+      } catch (cause) {
+        // A failed detail read must leave the original search hits usable.
+        found.degraded.push({ code: codeOf(cause) });
+      }
+    }
     const current = ids.length ? (await this.scope.projects(a.id, s, s.turn_id)).filter(id => ids.includes(id)) : [];
     if (wantIndex && current.length && !index.degraded.length) this.scope.markIndex(a.id, s, false);
     const visible = (list: Data[]) => list.filter(item => this.current()?.id === a.id && current.includes(String(item.project_id)));

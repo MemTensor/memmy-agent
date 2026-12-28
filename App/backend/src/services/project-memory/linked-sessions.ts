@@ -163,10 +163,13 @@ export class LinkedProjectMemory {
     }, true);
     // Only textual evidence may cross the hook boundary. No tool traces, attachments or raw gateway response.
     const evidence: string[] = [];
-    for (const group of Object.values(result.project_mem)) {
+    const { decisions, ...other } = result.project_mem;
+    for (const group of [decisions ?? [], ...Object.values(other)]) {
       for (const item of group) {
         if (item.role === "tool") continue;
-        const text = [item.topic_name, item.content || item.topic_summary, item.task_intent]
+        const conflicts = Array.isArray(item.conflicts) ? item.conflicts.flatMap(version =>
+          typeof version?.content === "string" && version.content.trim() ? ["Conflicting decision: " + version.content] : []) : [];
+        const text = [item.topic_name, item.content || item.topic_summary, item.task_intent, ...conflicts]
           .filter((v): v is string => typeof v === "string" && !!v.trim()).join(" ").trim();
         if (text && !evidence.includes(text.slice(0, 1200))) evidence.push(text.slice(0, 1200));
         if (evidence.length === 5) return evidence;

@@ -19,7 +19,7 @@ import { ProjectActivity } from "../activity.js";
 const pick = (conversationId: string) => ({ sourceId: "codex", conversationId });
 const group = (groupId: string, ...excluded: string[]) => ({ sourceId: "codex", groupId, excluded });
 
-function fixture() {
+function fixture(withDecisions = false) {
   const root = mkdtempSync(join(tmpdir(), "memmy-linked-live-"));
   vi.stubEnv("MEMMY_AGENT_DATA_DIR", root);
   const sessionsRoot = join(root, "sessions"), projects = join(root, "projects");
@@ -37,6 +37,7 @@ function fixture() {
   function sidebar() {
     writeFileSync(join(root, ".codex-global-state.json"), JSON.stringify({
       "local-projects": { A: { name: "dir-A", rootPaths: [A] }, B: { name: "项目记忆研发", rootPaths: [B, A] } },
+      "app-server-project-id-by-legacy-project-id-by-host": { local: { B: "server-B" } },
       "thread-project-assignments": assignments
     }));
   }
@@ -63,11 +64,20 @@ function fixture() {
   const writes: string[] = [], searches: string[][] = [];
   const memory = new ProjectMemoryService(store.db, () => ({ id: "local", credential: "test" }), {
     async projectMemory(_credential, _method, path, body) {
-      const ids = body!.project_ids as string[];
+      const ids = body?.project_ids as string[];
       if (path === "search") {
         searches.push(ids);
-        return { project_mem: { topics: ids.map(project_id => ({ project_id, id: "topic-" + project_id, topic_summary: "Only for this space" })) } };
+        return { project_mem: { topics: withDecisions ? [] : ids.map(project_id => ({ project_id, id: "topic-" + project_id, topic_summary: "Only for this space" })) } };
       }
+      if (withDecisions && path === "topics/target?project_id=space") return {
+        id: "target", project_id: "space", decisions: [
+          { id: "decision", content: "Use explicit binding", conflicts: [{ content: "Bind on startup" }] },
+          { id: "other", project_id: "unrelated", content: "Private" }
+        ]
+      };
+      if (withDecisions && path === "index") return { projects: [
+        { project_id: "space", topics: [{ id: "target", topic_name: "Viewer CLI" }] }
+      ] };
       if (path === "index") return { projects: ids.map(project_id => ({ project_id, topics: [] })) };
       if (path !== "add") throw new Error(path);
       writes.push(ids[0] + "/" + body!.conversation_id);
@@ -115,6 +125,22 @@ function fixture() {
     }
   };
 }
+
+it("recalls a named topic's decision and conflict within the linked project", async () => {
+  const f = fixture(true);
+  try {
+    f.selections.space = { groups: [group("B")], sessions: [] };
+    await f.linked.save("space");
+    f.write("linked", "B");
+    const query = "How does Viewer CLI bind?";
+    const result = await f.post("search", { ...f.session("linked"), native_conversation_id: "linked",
+      turn_id: "first", query, include_index: true });
+    expect(result.project_mem.decisions).toEqual([expect.objectContaining({ id: "decision" })]);
+    expect(result.project_mem.decisions[0].conflicts).toEqual([{ content: "Bind on startup" }]);
+    expect(await f.linked.codexPrompt({ conversation_id: "linked", turn_id: "next", query }))
+      .toEqual(["Use explicit binding Conflicting decision: Bind on startup"]);
+  } finally { await f.close(); }
+});
 
 it("restores a sibling Codex project, keeps unchecked history private and shares receipts in either arrival order", async () => {
   const f = fixture();
