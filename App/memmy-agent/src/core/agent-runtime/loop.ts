@@ -1178,6 +1178,7 @@ export class AgentLoop {
       get maxConcurrentSubagents() {
         return manager.maxConcurrentSubagents;
       },
+      inbox: manager.inbox,
       listTasks: (key: string) => manager.listTasks(key),
       getRunningCount: () => manager.getRunningCount(),
       getRunningCountBySession: (key: string) => manager.getRunningCountBySession(key),
