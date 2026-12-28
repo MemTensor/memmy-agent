@@ -547,6 +547,8 @@ describe("Linux one-line installer transaction", () => {
     expect(memoryUnit).toContain("ExecStart=");
     expect(memoryUnit).toContain("/current/Memory/dist/src/server/index.js");
     expect(memoryUnit).toContain("Restart=on-failure");
+    expect(memoryUnit).toContain("StartLimitIntervalSec=60s");
+    expect(memoryUnit).toContain("StartLimitBurst=5");
     expect(memoryUnit).toContain("UMask=0077");
     expect(memoryUnit).toContain("WantedBy=default.target");
     const gatewayUnit = readFileSync(
