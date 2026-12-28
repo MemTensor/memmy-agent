@@ -384,6 +384,7 @@ async function requestJson(url: string, init: RequestInit = {}): Promise<any> {
 }
 
 export class WebSearchTool extends Tool {
+  static scopes = new Set(["core", "subagent"]);
   static configKey = "web";
   private health = new SearchHealth();
   config: WebSearchConfig;
@@ -679,6 +680,7 @@ export class WebSearchTool extends Tool {
 }
 
 export class WebFetchTool extends Tool {
+  static scopes = new Set(["core", "subagent"]);
   static configKey = "web";
   config: WebFetchConfig;
   proxy?: string | null;

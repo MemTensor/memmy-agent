@@ -7,6 +7,8 @@ import { SubagentManager, SubagentStatus } from "../../../../src/core/agent-runt
 import { SpawnTool } from "../../../../src/core/agent-runtime/tools/spawn.js";
 import { AsyncQueue, InboundMessage, MessageBus } from "../../../../src/core/runtime-messages/index.js";
 import { AgentDefaults, ToolsConfig } from "../../../../src/config/schema.js";
+import { LLMResponse, ToolCallRequest } from "../../../../src/providers/base.js";
+import { definitionName } from "../../../../src/core/agent-runtime/tool-discovery.js";
 import { Session } from "../../../../src/core/session/manager.js";
 
 const roots: string[] = [];
@@ -34,6 +36,41 @@ afterEach(() => {
 });
 
 describe("subagent tools", () => {
+  it("discovers web tools in the child model request and runs the configured search", async () => {
+    const requests: string[][] = [];
+    const responses = [
+      new ToolCallRequest({ id: "find-search", name: "tool_search", arguments: { query: "web_search" } }),
+      new ToolCallRequest({ id: "find-fetch", name: "tool_search", arguments: { query: "web_fetch" } }),
+      new ToolCallRequest({ id: "search", name: "web_search", arguments: { query: "example" } }),
+    ];
+    const fetch = vi.fn(async () => Response.json({ results: [{ title: "fixture", url: "https://example.org", content: "evidence" }] }));
+    vi.stubGlobal("fetch", fetch);
+    try {
+      const manager = new SubagentManager({
+        workspace: tempRoot(),
+        toolsConfig: new ToolsConfig({ web: { search: { provider: "tavily", apiKey: "synthetic" } } }),
+        provider: { ...provider(), chat: async ({ tools, messages }: { tools: Record<string, unknown>[]; messages: { content: string }[] }) => {
+          requests.push(tools.map(definitionName));
+          const call = responses.shift();
+          return call ? new LLMResponse({ content: "", toolCalls: [call] }) : new LLMResponse({ content: messages.at(-1)!.content });
+        } },
+      });
+      await manager.spawn({ task: "check the web", sessionKey: "parent" });
+      await Promise.all(manager.runningTasks.values());
+      expect(requests[0]).not.toContain("web_search");
+      expect(requests[2]).toEqual(expect.arrayContaining(["web_search", "web_fetch"]));
+      expect(fetch).toHaveBeenCalledOnce();
+      expect(manager.pendingResults("parent")[0]).toMatchObject({ state: "complete", report: expect.stringContaining("evidence") });
+    } finally { vi.unstubAllGlobals(); }
+  });
+
+  it("keeps web access disabled in child registries when disabled by the parent", () => {
+    const manager = new SubagentManager({ workspace: tempRoot(), toolsConfig: new ToolsConfig({ web: { enable: false } }) });
+    const registry = manager.buildTools();
+    expect(registry.has("web_search")).toBe(false);
+    expect(registry.has("web_fetch")).toBe(false);
+  });
+
   it("reserves five slots per parent before asynchronous startup", async () => {
     const manager = new SubagentManager({ workspace: tempRoot() });
     let release!: () => void;
