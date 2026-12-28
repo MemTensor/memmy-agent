@@ -3,6 +3,7 @@ import { existsSync } from "node:fs";
 import { readFile, rename, unlink, writeFile } from "node:fs/promises";
 import { join } from "node:path";
 import { setTimeout as delay } from "node:timers/promises";
+import { createUpdateWindowSession } from "./update-window-session.js";
 
 const tokenArgument = "--memmy-update-ready-token";
 const uuid = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/u;
@@ -28,22 +29,23 @@ export async function waitForMacUpdateHelper(helper: ChildProcess, lock: string,
   throw new Error("Memmy update helper handoff timed out");
 }
 
-/** Atomically claim the helper's reopen offer before it commits to a silent exit. */
-export async function requestMacUpdateReopen(lock: string): Promise<boolean> {
-  if (!existsSync(lock)) return false;
+/** Claim the reopen offer and identify the same live installer to the progress window. */
+export async function requestMacUpdateReopen(lock: string): Promise<number | null> {
+  if (!existsSync(lock)) return null;
+  let owner: number;
   try {
     // A dead helper may have left an offer behind. Never exit the desktop for that offer.
-    const owner = Number(await readFile(join(lock, "owner"), "utf8"));
-    if (!Number.isSafeInteger(owner) || owner <= 0) return false;
+    owner = Number(await readFile(join(lock, "owner"), "utf8"));
+    if (!Number.isSafeInteger(owner) || owner <= 0) return null;
     process.kill(owner, 0);
   } catch {
-    return false;
+    return null;
   }
   try {
     await rename(join(lock, "accept-reopen"), join(lock, "reopen-requested"));
-    return true;
+    return owner;
   } catch {
-    return existsSync(join(lock, "reopen-requested"));
+    return existsSync(join(lock, "reopen-requested")) ? owner : null;
   }
 }
 
@@ -53,13 +55,6 @@ export function macUpdateFailed(marker: string, file: string): Promise<boolean> 
 
 export async function consumeMacUpdateWarning(marker: string): Promise<boolean> {
   return unlink(`${marker}.notify`).then(() => true, () => false);
-}
-
-interface UpdateWindow {
-  isDestroyed(): boolean;
-  isVisible(): boolean;
-  isMinimized(): boolean;
-  webContents: { id: number; isDestroyed(): boolean };
 }
 
 /** The helper owns the session directory. Never take a filesystem path from argv. */
@@ -76,12 +71,5 @@ export async function beginMacUpdateSession(argv: string[], lock: string, versio
   }
   // Boot can start data migrations. From this point the helper cannot safely downgrade.
   await writeFile(join(session, "data-started"), token, { flag: "wx" });
-  let sent = false;
-  return async (window: UpdateWindow, ready: ReadonlySet<number>): Promise<boolean> => {
-    if (sent || window.isDestroyed() || !window.isVisible() || window.isMinimized()
-        || window.webContents.isDestroyed() || !ready.has(window.webContents.id)) return false;
-    sent = true;
-    await writeFile(join(session, "app-ready"), token, { flag: "wx" });
-    return true;
-  };
+  return createUpdateWindowSession(() => writeFile(join(session, "app-ready"), token, { flag: "wx" }));
 }

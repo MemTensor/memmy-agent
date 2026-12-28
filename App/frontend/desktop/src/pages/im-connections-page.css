@@ -80,6 +80,7 @@
 }
 
 .im-connection-card-logo[data-channel="feishu"],
+.im-connection-card-logo[data-channel="wecom"],
 .im-connection-card-logo[data-channel="wechat"] {
   --im-card-logo-size: 42px;
 }
@@ -112,6 +113,11 @@
 .im-connection-card-logo :is(.channel-integration-icon-badge, .generic-integration-icon-badge) svg {
   width: 36px;
   height: 36px;
+}
+
+.im-connection-card-logo .channel-integration-icon-imessage svg {
+  width: 30px;
+  height: 30px;
 }
 
 .im-connection-card-info {

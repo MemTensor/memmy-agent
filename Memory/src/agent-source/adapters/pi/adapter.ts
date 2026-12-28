@@ -30,6 +30,7 @@ export function createPiSourceAdapter(deps: CreatePiSourceAdapterDeps = {}): Sou
 
   return {
     descriptor,
+    scanDirectories: [sessionsRoot],
     async detect() {
       try {
         await access(rootDirectory);

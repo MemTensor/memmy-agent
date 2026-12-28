@@ -32,6 +32,7 @@ export function createWorkbuddySourceAdapter(deps: CreateWorkbuddySourceAdapterD
 
   return {
     descriptor,
+    scanDirectories: [projectsRoot],
 
     async detect() {
       try {

@@ -32,6 +32,7 @@ export function createClaudeCodeSourceAdapter(deps: CreateClaudeCodeSourceAdapte
 
   return {
     descriptor,
+    scanDirectories: [projectsRoot],
 
     async detect() {
       try {

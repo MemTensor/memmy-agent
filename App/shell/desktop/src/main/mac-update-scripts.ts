@@ -118,6 +118,7 @@ echo "[$(/bin/date -u +%Y-%m-%dT%H:%M:%SZ)] starting Memmy background update"
 cleanup() {
   set +e
   local failed=0
+  local failure_shown=0
   if [[ "$LOCK_ACQUIRED" == "1" && "$INSTALL_SUCCEEDED" != "1" ]]; then
     failed=1
     echo "Memmy background update failed"
@@ -149,6 +150,17 @@ cleanup() {
     /bin/rmdir "$MOUNT_POINT" 2>/dev/null || true
   fi
   if [[ "$LOCK_ACQUIRED" == "1" && -n "$LOCK_DIR" && -d "$LOCK_DIR" ]]; then
+    # The progress window can claim this session's warning by renaming it.
+    # Never wait for user input or for a window that failed to launch.
+    if [[ "$failed" == "1" && "$REOPEN_AFTER_INSTALL" == "1" && -n "$SESSION_DIR" && -d "$SESSION_DIR" ]]; then
+      : > "$SESSION_DIR/show-failure"
+      for _ in {1..20}; do
+        [[ -f "$SESSION_DIR/show-failure" ]] || break
+        /bin/sleep 0.05
+      done
+      /bin/rm -f "$SESSION_DIR/show-failure"
+      if [[ -f "$SESSION_DIR/failure-shown" ]]; then failure_shown=1; fi
+    fi
     if [[ -n "$SESSION_DIR" ]]; then /bin/rm -rf "$SESSION_DIR"; fi
     /bin/rm -f "$LOCK_DIR/accept-reopen" "$LOCK_DIR/reopen-requested" "$LOCK_DIR/owner"
     /bin/rmdir "$LOCK_DIR" 2>/dev/null || true
@@ -158,7 +170,9 @@ cleanup() {
     if [[ "$RESTORED" == "1" ]]; then
       /usr/bin/open -n "$DEST_APP_PATH" || echo "could not reopen restored Memmy"
     fi
-    if [[ "$LANGUAGE_CODE" == "zh-CN" ]]; then
+    if [[ "$failure_shown" == "1" ]]; then
+      echo "update window displayed failure"
+    elif [[ "$LANGUAGE_CODE" == "zh-CN" ]]; then
       /usr/bin/osascript -e 'display alert "Memmy 更新未完成" message "请重新打开 Memmy。若仍无法打开，请联系支持并提供 mac-update-install.log。" as warning'
     else
       /usr/bin/osascript -e 'display alert "Memmy update incomplete" message "Reopen Memmy. If it cannot open, contact support with mac-update-install.log." as warning'

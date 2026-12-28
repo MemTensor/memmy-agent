@@ -6,6 +6,8 @@ import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import type { AppClients } from "../../../api/client-types.js";
 import { AppProviders, useApiClients } from "../../../app/providers.js";
 import { AgentSourceScanReconciler } from "../../../app/agent-source-scan-reconciler.js";
+import { useScanCompletions } from "../../../app/use-scan-completions.js";
+import { useTranslation } from "../../../i18n/use-translation.js";
 import { useAgentSourceListSync } from "../../../app/use-agent-source-sync.js";
 import { useAppState } from "../../../state/app-state.js";
 import { appActions } from "../../../state/app-actions.js";
@@ -48,9 +50,9 @@ describe("SourcesSubPage memory service recovery", () => {
     vi.restoreAllMocks();
   });
 
-  async function render(clients: AppClients, showPage = true) {
+  async function render(clients: AppClients, options: { showPage?: boolean; handleCompletions?: boolean } = {}) {
     await act(async () => {
-      root.render(<AppProviders><ClientsHarness clients={clients} showPage={showPage} /></AppProviders>);
+      root.render(<AppProviders><ClientsHarness clients={clients} {...options} /></AppProviders>);
     });
   }
 
@@ -141,7 +143,7 @@ describe("SourcesSubPage memory service recovery", () => {
 
     await act(async () => { restartButton().click(); });
     expect(stateApi.state.agentSources.scanStateSyncRequired).toBe(true);
-    await render(clients, false);
+    await render(clients, { showPage: false });
     expect(container.querySelector("button")).toBeNull();
 
     await act(async () => {
@@ -248,6 +250,231 @@ describe("SourcesSubPage memory service recovery", () => {
     expect(container.textContent).not.toContain("memory layer network error");
   });
 
+  it.each(["summary", "embedding", "skill"])("keeps a ready local store available after %s errors", async (model) => {
+    await render(createClients(async () => ({ ...healthy, ok: false, [model]: { error: "offline" } })));
+    expect(container.textContent).toContain("运行中");
+    expect(container.textContent).not.toContain("暂不可用");
+  });
+
+  it.each(["summary", "embedding", "skill"].flatMap(model => [true, false].map(paused => ({ model, paused }))))(
+    "unlocks a fresh post-restart state when $model fails (paused=$paused)", async ({ model, paused }) => {
+      let ready = false;
+      const clients = createClients(async () => ({ ok: false, storage: { ready }, [model]: { error: "offline" } }));
+      const version = { generation: 2, sequence: 1 };
+      clients.agentSources.startScan = vi.fn();
+      clients.agentSources.getScanStatus = vi.fn(async () => ({
+        active: false, version, status: paused ? "paused" as const : "idle" as const,
+        progress: paused ? { jobId: "recovered", sourceId: "codex", phase: "stopped" as const, pausedPhase: "skills" as const,
+          current: 328, total: 420, version } : null
+      }));
+      await render(clients);
+      await act(async () => restartButton().click());
+      expect(stateApi.state.agentSources.scanStateSyncRequired).toBe(true);
+      expect(clients.agentSources.getScanStatus).not.toHaveBeenCalled();
+      ready = true;
+      await advance(1_000);
+      expect(clients.agentSources.getScanStatus).toHaveBeenCalledOnce();
+      expect(stateApi.state.agentSources.scanStateSyncRequired).toBe(false);
+      expect(container.textContent).toContain("运行中");
+      expect(clients.agentSources.startScan).not.toHaveBeenCalled();
+      if (paused) {
+        expect(container.textContent).toContain("同步已暂停");
+        for (const label of ["继续", "停止"]) {
+          expect(container.querySelector<HTMLButtonElement>(`button[aria-label="${label}"]`)?.disabled).toBe(false);
+        }
+      } else {
+        expect([...container.querySelectorAll("button")].find(button => button.textContent === "同步新增")?.disabled).toBe(false);
+      }
+    }
+  );
+
+  it.each([[9, 120], [10, 119], [10, 120]])("requires both thresholds after %i failures over %i seconds", async (count, seconds) => {
+    await render(createClients(async () => healthy));
+    const version = { generation: 1, sequence: 5 };
+    const progress = { jobId: "job", sourceId: "codex", phase: "skills" as const, current: 328, total: 420, version };
+    await act(async () => stateApi.dispatch(appActions.agentSourceScanProgressReceived(progress)));
+    const fail = () => act(async () => stateApi.dispatch(appActions.backgroundScanStatus({
+      active: false, progress: null, unavailable: { code: "memory_layer_unavailable", message: "timeout" }
+    }, 0, 0)));
+    for (let n = 1; n < count; n++) await fail();
+    await advance(seconds * 1000);
+    expect(container.textContent).not.toContain("后台持续处理中");
+    await fail();
+    const delayed = count >= 10 && seconds >= 120;
+    const progressText = () => container.querySelector('[role="progressbar"]')?.getAttribute("aria-valuetext");
+    expect(progressText()).toBe("Codex · 已处理 328/420 个技能" + (delayed ? " · 后台持续处理中" : ""));
+    expect(container.querySelector('[role="progressbar"]')?.getAttribute("aria-valuenow")).toBe("78");
+    expect(container.querySelector<HTMLButtonElement>('button[aria-label="暂停"]')?.disabled).toBe(true);
+    expect(container.textContent).toContain("运行中");
+    await act(async () => stateApi.dispatch(appActions.backgroundScanStatus({ active: true, progress, version }, 0, 0)));
+    expect(container.textContent).not.toContain("后台持续处理中");
+    expect(container.querySelector<HTMLButtonElement>('button[aria-label="暂停"]')?.disabled).toBe(false);
+    await fail();
+    expect(stateApi.state.agentSources.scanQueryFailures?.count).toBe(1);
+    await act(async () => stateApi.dispatch(appActions.agentSourceScanProgressReceived({
+      ...progress, current: 410, version: { generation: 1, sequence: 6 }
+    })));
+    expect(progressText()).toBe("Codex · 已处理 410/420 个技能");
+    expect(container.querySelector('[role="progressbar"]')?.getAttribute("aria-valuenow")).toBe("97");
+  });
+
+  it("keeps health and progress failure windows independent and hides stale feedback on a service failure", async () => {
+    const warn = vi.spyOn(console, "warn").mockImplementation(() => {});
+    const health = vi.fn().mockResolvedValueOnce(healthy).mockRejectedValue(new Error("timeout"));
+    await render(createClients(health));
+    const progress = { jobId: "job", sourceId: "codex", phase: "skills" as const, current: 328, total: 420,
+      version: { generation: 1, sequence: 2 } };
+    await act(async () => stateApi.dispatch(appActions.agentSourceScanProgressReceived(progress)));
+    const fail = () => act(async () => stateApi.dispatch(appActions.backgroundScanStatus(null, 0, 0)));
+    await fail();
+    await advance(125_000);
+    expect(warn).toHaveBeenCalledWith("[Memory] health checks delayed", expect.objectContaining({ count: 25 }));
+    expect(container.textContent).not.toContain("后台持续处理中");
+    for (let n = 0; n < 9; n++) await fail();
+    expect(container.textContent).toContain("后台持续处理中");
+    health.mockResolvedValueOnce(healthy);
+    await advance(5_000);
+    expect(container.textContent).toContain("后台持续处理中");
+    await act(async () => stateApi.dispatch(appActions.backgroundScanStatus({
+      active: true, progress, version: { generation: 1, sequence: 1 }
+    }, 0, 0)));
+    expect(container.textContent).toContain("后台持续处理中");
+    health.mockRejectedValueOnce(new Error("connection refused"));
+    await advance(5_000);
+    expect(container.textContent).toContain("暂不可用");
+    expect(container.textContent).not.toContain("后台持续处理中");
+    await act(async () => stateApi.dispatch(appActions.agentSourceRestartStarted(1)));
+    expect(stateApi.state.agentSources.scanQueryFailures).toBeUndefined();
+  });
+
+  it("preserves counts during status timeouts and when paused, restoring the correct phase", async () => {
+    await render(createClients(async () => healthy));
+    const progress = { jobId: "skill-task", sourceId: "codex", phase: "skills" as const, current: 328, total: 420 };
+    await act(async () => stateApi.dispatch(appActions.agentSourceScanProgressReceived(progress)));
+    const bar = () => container.querySelector('[role="progressbar"]');
+    expect(bar()?.getAttribute("aria-valuenow")).toBe("78");
+    expect(container.textContent).toContain("正在同步技能（第 3/4 步）");
+    expect(container.textContent).toContain("Codex · 已处理 328/420 个技能");
+    await act(async () => stateApi.dispatch(appActions.agentSourceScanAvailability({ code: "memory_layer_unavailable", message: "timeout" })));
+    await advance(25_000);
+    expect(bar()?.getAttribute("aria-valuenow")).toBe("78");
+    expect(container.textContent).not.toMatch(/暂时无法连接|重新连接/);
+    await act(async () => {
+      stateApi.dispatch(appActions.agentSourceScanAvailability(null));
+      stateApi.dispatch(appActions.agentSourceScanProgressReceived({ ...progress, current: 400, phase: "stopped", pausedPhase: "skills" }));
+    });
+    expect(container.textContent).toContain("同步已暂停（第 3/4 步）");
+    expect(bar()?.getAttribute("aria-valuenow")).toBe("95");
+    expect(container.querySelector('button[aria-label="继续"]')).not.toBeNull();
+  });
+
+  it("prioritizes red conversation errors per Agent without dismissing hidden skill issues", async () => {
+    await render(createClients(async () => healthy), { handleCompletions: true });
+    const result = (sourceId: string, conversationErrorCount: number) => ({
+      sourceId, discoveredConversations: 1, emittedMessages: 0, skipped: 0, errors: [],
+      conversationErrorCount, errorCount: conversationErrorCount + 1,
+      skills: { checked: 1, imported: 0, created: 0, updated: 0, unchanged: 0, skipped: 0, format: 0,
+        restricted: 0, unknown: 0, failed: 1, reason: "read" as const }
+    });
+    const red = () => container.querySelector(".banner-danger .banner__body")?.textContent;
+    const orange = () => container.querySelector(".skill-sync-warning .banner__body")?.textContent;
+    const scan = { jobId: "mixed", sourceId: "all", succeeded: false, version: { generation: 1, sequence: 1 },
+      results: [result("codex", 1), result("cursor", 0)] };
+    await act(async () => stateApi.dispatch(appActions.agentSourceScanCompleted(scan)));
+    expect(red()).toBe("扫描 Codex 失败，请稍后重试。");
+    expect(orange()).toBe("Cursor 的部分技能文件访问异常，未能同步。");
+    expect(container.querySelectorAll(".banner-warning")).toHaveLength(1);
+    await act(async () => container.querySelector<HTMLButtonElement>(".skill-sync-warning .banner__dismiss")!.click());
+    await act(async () => stateApi.dispatch(appActions.agentSourceScanCompleted(scan)));
+    expect(orange()).toBeUndefined();
+    expect(red()).toBe("扫描 Codex 失败，请稍后重试。");
+    await act(async () => stateApi.dispatch(appActions.agentSourceScanCompleted({
+      ...scan, jobId: "path", sourceId: "codex", version: { generation: 1, sequence: 2 },
+      results: [{ ...result("codex", 1), skills: undefined, errors: [{ conversationId: "scan", reason: "ENOENT: open '/sessions'" }] }]
+    })));
+    expect(red()).toBe("找不到路径：/sessions");
+    expect(orange()).toBeUndefined();
+    await act(async () => stateApi.dispatch(appActions.agentSourceScanCompleted({
+      ...scan, jobId: "recovered", sourceId: "codex", version: { generation: 1, sequence: 3 },
+      succeeded: true, results: [{ ...result("codex", 0), skills: undefined, errorCount: 0 }]
+    })));
+    expect(red()).toBeUndefined();
+    expect(orange()).toBe("Codex 的部分技能文件访问异常，未能同步。");
+    await act(async () => stateApi.dispatch(appActions.agentSourceScanCompleted(scan)));
+    expect(red()).toBeUndefined();
+    expect(orange()).toBe("Codex 的部分技能文件访问异常，未能同步。");
+  });
+
+  it("keeps skill-only sources out of the list across global rescans and dismisses only the visible warning", async () => {
+    const clients = createClients(async () => healthy);
+    const sources = ["Codex", "Cursor", "DeepSeek Harness", "WorkBuddy"].map((displayName, index) => ({
+      builtin: true, sourceId: displayName.toLowerCase().replace(" ", "_"), displayName, available: index >= 2,
+      dataPath: "/fixture", status: "not_connected" as const, messageCount: 0, lastScannedAt: index === 3 ? "2026-10-21" : null
+    }));
+    clients.agentSources.listSources = vi.fn(async () => sources);
+    clients.config.updateOnboarding = vi.fn(async () => ({} as never));
+    const start = vi.fn(async () => ({ jobId: "next" }));
+    clients.agentSources.startScan = start;
+    await render(clients, { handleCompletions: true });
+    const result = (sourceId: string, failed: number) => ({
+      sourceId, discoveredConversations: 0, emittedMessages: 0, skipped: 0, errors: [], errorCount: failed,
+      skills: { checked: 0, imported: 0, created: 0, updated: 0, unchanged: 0, skipped: 0, format: 0, restricted: 0,
+        unknown: 0, failed, reason: "read" as const }
+    });
+    const finish = async (jobId: string, codex: number, cursor: number) => {
+      await act(async () => stateApi.dispatch(appActions.agentSourceScanCompleted({
+        jobId, sourceId: "all", succeeded: !(codex || cursor), results: [result("codex", codex), result("cursor", cursor)]
+      })));
+      const rows = [...container.querySelectorAll("article")];
+      expect(rows).toHaveLength(2);
+      expect(rows[0]?.textContent).toContain("DeepSeek Harness");
+      expect(rows[0]?.textContent).toContain("首次扫描");
+      expect(rows[1]?.textContent).toContain("WorkBuddy");
+      expect(rows[1]?.textContent).toContain("同步新增");
+      expect([...container.querySelectorAll("button")].some(button => button.textContent === "重试")).toBe(false);
+    };
+    const alert = () => container.querySelector(".skill-sync-warning .banner__body")?.textContent;
+    await finish("initial", 1, 1);
+    expect(container.querySelector(".banner-danger")).toBeNull();
+    await act(async () => stateApi.dispatch(appActions.agentSourceScanCompletionExpired("initial")));
+    expect(alert()).toBe("对话已同步。Codex 和 Cursor 的部分技能文件访问异常，未能同步。");
+    const global = () => [...container.querySelectorAll("button")].find(button => button.textContent?.trim() === "同步新增")!;
+    await act(async () => global().click());
+    expect(start).toHaveBeenCalledWith(expect.objectContaining({ sourceId: "all" }));
+    expect(alert()).toBe("Codex 和 Cursor 的部分技能文件访问异常，未能同步。");
+    await finish("next", 0, 1);
+    expect(alert()).toBe("对话已同步。Cursor 的部分技能文件访问异常，未能同步。");
+    await act(async () => container.querySelector<HTMLButtonElement>(".skill-sync-warning .banner__dismiss")!.click());
+    await finish("next", 0, 1);
+    expect(alert()).toBeUndefined();
+    expect(container.querySelector(".banner-success")).toBeNull();
+    await finish("new-failure", 0, 2);
+    expect(alert()).toContain("Cursor");
+    await finish("recovered", 0, 0);
+    expect(alert()).toBeUndefined();
+    expect(container.querySelector(".banner-success")).not.toBeNull();
+  });
+
+  it("keeps unavailable installed sources removable and scan-disabled even with skill errors", async () => {
+    const clients = createClients(async () => healthy);
+    clients.agentSources.listSources = vi.fn(async () => [{
+      builtin: true, sourceId: "codex", displayName: "Codex", available: false, dataPath: "/fixture",
+      status: "plugin_installed" as const, messageCount: 0, lastScannedAt: null
+    }]);
+    await render(clients);
+    await act(async () => stateApi.dispatch(appActions.agentSourceScanCompleted({
+      jobId: "failed", sourceId: "codex", succeeded: false, results: [{
+        sourceId: "codex", discoveredConversations: 0, emittedMessages: 0, skipped: 0, errors: [], errorCount: 1,
+        skills: { checked: 0, imported: 0, created: 0, updated: 0, unchanged: 0, skipped: 0, format: 0, restricted: 0,
+          unknown: 0, failed: 1, reason: "busy" }
+      }]
+    })));
+    const buttons = [...container.querySelectorAll<HTMLButtonElement>("article button")];
+    expect(buttons.find(button => button.textContent?.includes("移除 Hook"))?.disabled).toBe(false);
+    expect(buttons.find(button => button.textContent?.includes("首次扫描"))?.disabled).toBe(true);
+    expect(container.querySelector("article")?.textContent).toContain("未检测到");
+  });
+
   it("does not overlap probes while a health request is still pending", async () => {
     const pending = deferred<typeof healthy>();
     const health = vi.fn().mockResolvedValueOnce(healthy).mockReturnValueOnce(pending.promise).mockResolvedValue(healthy);
@@ -276,7 +503,8 @@ describe("SourcesSubPage memory service recovery", () => {
     expect(health).toHaveBeenCalledTimes(1);
     await advance(1);
     expect(firstSignal?.aborted).toBe(true);
-    expect(container.textContent).toContain("记忆服务连接超时");
+    expect(container.textContent).not.toContain("记忆服务连接超时");
+    expect(container.textContent).not.toContain("暂不可用");
     await advance(5_000);
     expect(health).toHaveBeenCalledTimes(2);
 
@@ -500,7 +728,7 @@ describe("SourcesSubPage memory service recovery", () => {
     expect(stateApi.state.agentSources.memoryDataClearing).toBe(true);
     expect(stateApi.state.agentSources.scanStateSyncRequired).toBe(true);
 
-    if (leavePage) await render(clients, false);
+    if (leavePage) await render(clients, { showPage: false });
     cleared = true;
     await act(async () => {
       clearPending.resolve({} as Awaited<ReturnType<AppClients["localData"]["clear"]>>);
@@ -595,9 +823,10 @@ describe("SourcesSubPage memory service recovery", () => {
   });
 });
 
-function ClientsHarness(props: { clients: AppClients; showPage?: boolean }) {
+function ClientsHarness(props: { clients: AppClients; showPage?: boolean; handleCompletions?: boolean }) {
   const { clients, setClients } = useApiClients();
   stateApi = useAppState();
+  useScanCompletions(Boolean(props.handleCompletions && clients?.agentSources), stateApi.state.agentSources, stateApi.dispatch, useTranslation().t);
   // These cases script scan snapshots for the restart/clear reconciler.
   // Mount the independent list owner without consuming an extra status snapshot.
   useAgentSourceListSync(stateApi.state.agentSources.sourcesStatus === "idle" ? null : clients?.agentSources ?? null);

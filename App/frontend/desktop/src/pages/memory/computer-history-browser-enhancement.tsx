@@ -7,8 +7,9 @@ import { BrowserExtensionSetup } from "../browser-extension-setup.js";
 export function ComputerHistoryBrowserEnhancement({ client, captureState }: { client: MemmyAgentClient | null; captureState?: "recording" | "paused" | "inactive" }) {
   const { t } = useTranslation();
   const [expanded, setExpanded] = useState(false);
-  return <section className="ch__browser-enhancement">
-    <button type="button" className="ch__browser-enhancement-heading"
+  const inactive = captureState === "inactive";
+  return <section className="ch__browser-enhancement" inert={inactive}>
+    <button type="button" disabled={inactive} className="ch__browser-enhancement-heading"
       aria-expanded={expanded} aria-controls="computer-history-browser-extension"
       onClick={() => setExpanded(value => !value)}>
       <span>

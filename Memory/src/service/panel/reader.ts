@@ -1,3 +1,4 @@
+import { panelReaderTiming } from "./skill-timing.js";
 import { Worker } from "node:worker_threads";
 import { MemoryServiceError } from "../../utils/error.js";
 type Result<T> = { safety: string; data: T; bytes?:number };
@@ -8,6 +9,7 @@ interface Pending {
   resolve: (value: Result<unknown>) => void;
   reject: (error: Error) => void;
   priority: number;
+  timing?: ReturnType<typeof panelReaderTiming>;
   detach: () => void;
 }
 
@@ -62,6 +64,7 @@ export class PanelReader {
         resolve,
         reject,
         priority,
+        timing: panelReaderTiming(),
         detach: () => { clearTimeout(timeout); signal?.removeEventListener("abort", abort); }
       };
       signal?.addEventListener("abort", abort, { once: true });
@@ -114,6 +117,7 @@ export class PanelReader {
           }, this.backgroundBusy() ? 10 : 0);
           return;
         }
+        active.timing?.receive(message.stages);
         active.detach();
         this.active = undefined;
         if (message.error) active.reject(new MemoryServiceError(message.error.code, message.error.message));
@@ -131,7 +135,8 @@ export class PanelReader {
     }
     this.worker.ref();
     this.active = this.pending.shift()!;
-    this.worker.postMessage({ id: this.active.id, method: this.active.method, args: this.active.args });
+    this.active.timing?.dispatch();
+    this.worker.postMessage({ timed: !!this.active.timing, id: this.active.id, method: this.active.method, args: this.active.args });
   }
   private retire(worker: Worker): Promise<number> {
     return new Promise(resolve => {

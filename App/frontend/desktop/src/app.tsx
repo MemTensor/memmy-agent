@@ -279,6 +279,7 @@ function RuntimeApp() {
             email: accountSession.profile.email ?? "",
             phoneNumber: accountSession.profile.phoneNumber,
             nickname: accountSession.profile.nickname,
+            hasCloudNickname: accountSession.profile.hasCloudNickname,
             registeredAt: accountSession.profile.registeredAt
           }));
         } else if (effectiveBootstrap.app.userMode === "byok") {

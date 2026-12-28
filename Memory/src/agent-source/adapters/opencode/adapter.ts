@@ -28,6 +28,7 @@ export function createOpencodeSourceAdapter(deps: CreateOpencodeSourceAdapterDep
 
   return {
     descriptor,
+    scanDirectories: [],
 
     async detect() {
       return pathExists(databasePath);

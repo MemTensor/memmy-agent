@@ -1,5 +1,6 @@
 import { installSourceChanges } from "./source-changes.js";
 import { installFtsMappings, writeFts } from "./fts-maintenance.js";
+import { installSkillSchema } from "./skill-schema.js";
 import { installPanelSafetyTriggers } from "./panel-security.js";
 import type Database from "better-sqlite3";
 import { installQueueSchedulingSchema } from "./queue-scheduling-schema.js";
@@ -911,7 +912,25 @@ export function migrate(db: Database.Database): void {
       }
       // l3_items created by an earlier build of the new L3 lacks this column.
       addColumnIfMissing(db, "l3_items", "removed_evidence_at", "TEXT");
+      installSkillSchema(db);
+      addColumnIfMissing(db, "skill_display", "rule_version", "INTEGER NOT NULL DEFAULT 0");
+      addColumnIfMissing(db, "skill_display", "repair_pending", "INTEGER NOT NULL DEFAULT 0");
+      addColumnIfMissing(db, "skill_display", "fallback_label", "TEXT");
+      addColumnIfMissing(db, "skill_display", "work_rule", "INTEGER NOT NULL DEFAULT 0");
+      addColumnIfMissing(db, "skill_display", "issues_json", "TEXT");
+      addColumnIfMissing(db, "skill_display", "generation_json", "TEXT");
+      addColumnIfMissing(db, "skill_display", "failure_id", "TEXT");
+      db.exec('CREATE TRIGGER IF NOT EXISTS skill_panel_learning AFTER UPDATE OF work_rule,failure_id ON skill_display ' +
+        'WHEN OLD.work_rule IS NOT NEW.work_rule OR OLD.failure_id IS NOT NEW.failure_id ' +
+        "BEGIN INSERT INTO skill_panel_changes(instance_id,kind) VALUES(NEW.instance_id,'card') " +
+        'ON CONFLICT(instance_id,kind) DO UPDATE SET seq=excluded.seq; END;');
+      db.exec('CREATE TRIGGER IF NOT EXISTS skill_panel_rules AFTER UPDATE OF rule_version,fallback_label ON skill_display ' +
+        'WHEN OLD.rule_version IS NOT NEW.rule_version OR OLD.fallback_label IS NOT NEW.fallback_label ' +
+        "BEGIN INSERT INTO skill_panel_changes(instance_id,kind) VALUES(NEW.instance_id,'card') " +
+        'ON CONFLICT(instance_id,kind) DO UPDATE SET seq=excluded.seq; END;');
       installPanelSafetyTriggers(db);
+      addColumnIfMissing(db, "skill_instances", "content_revision", "INTEGER NOT NULL DEFAULT 1");
+      addColumnIfMissing(db, "skill_instances", "permission_revision", "INTEGER NOT NULL DEFAULT 1");
       // Remove derived data from the business file before installing the change journal.
       for (const row of db.prepare("SELECT name FROM sqlite_master WHERE type='trigger' AND name GLOB 'panel_cache_*'").all() as Array<{name:string}>)
         db.exec(`DROP TRIGGER "${row.name.replaceAll('"', '""')}"`);

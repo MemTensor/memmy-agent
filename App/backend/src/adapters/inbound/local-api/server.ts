@@ -18,7 +18,7 @@ import { registerCollabAssistRoutes } from "./routes/collab-assist.js";
 import { registerTokenQuotaRoutes } from "./routes/token-quota.js";
 import { registerAppConfigRoutes } from "./routes/app-config.js";
 import { registerAgentSourceRoutes } from "./routes/agent-sources.js";
-import { registerAgentRuntimeRoutes } from "./routes/agent-runtime/index.js";
+import { registerAgentRuntimeRoutes, type AgentRuntimeRouteDeps } from "./routes/agent-runtime/index.js";
 import { registerAsrRoutes } from "./routes/asr.js";
 import { registerByokTokenUsageRoutes } from "./routes/byok-token-usage.js";
 import { registerChannelRoutes } from "./routes/channels.js";
@@ -35,12 +35,13 @@ const DEFAULT_HEARTBEAT_INTERVAL_MS = 15_000;
 const LOCAL_API_SERVICE_NAME = "memmy-local-api";
 const RUNTIME_TOKEN_HEADER = "x-memmy-local-token";
 const CORS_ALLOWED_METHODS = "GET,POST,PUT,PATCH,DELETE,OPTIONS";
-const CORS_ALLOWED_HEADERS = `content-type,${RUNTIME_TOKEN_HEADER},x-memmy-time-zone,${RETRIEVAL_BUDGET_HEADER}`;
+const CORS_ALLOWED_HEADERS = `content-type,${RUNTIME_TOKEN_HEADER},x-memmy-time-zone,x-memmy-skill-trace,${RETRIEVAL_BUDGET_HEADER}`;
 const DEFAULT_ALLOWED_LOCAL_HOSTS = new Set(["127.0.0.1", "localhost", "::1", "[::1]"]);
 const OPAQUE_ORIGIN = "null";
 const FILE_ORIGIN = "file://";
 
 export interface CreateLocalApiServerOptions {
+  onSkillPageTiming?: AgentRuntimeRouteDeps["onSkillPageTiming"];
   knowledge?: ManagedKnowledgeOptions;
   /** Online projects; absent in tests that do not exercise them. */
   collab?: CollabService;
@@ -234,6 +235,7 @@ export function createLocalApiServer(options: CreateLocalApiServerOptions): Fast
     refreshAgentTools: options.pluginCapabilitiesChanged
   });
   registerAgentRuntimeRoutes(app, {
+    onSkillPageTiming: options.onSkillPageTiming,
     services: options.services,
     timeZone: options.timeZone,
     authenticateRuntimeToken

@@ -43,6 +43,7 @@ export function createCursorSourceAdapter(deps: CreateCursorSourceAdapterDeps = 
 
   return {
     descriptor,
+    scanDirectories: [storageRoot],
 
     async detect() {
       return await pathExists(storageRoot) || await optionalPathExists(globalStateDbPath);

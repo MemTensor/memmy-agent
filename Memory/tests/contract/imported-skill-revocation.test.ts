@@ -57,10 +57,21 @@ function gate() {
   const released = new Promise<void>(resolve => { release = resolve; });
   return { entered, released, enter: () => enter(), release: () => release() };
 }
-async function harness() {
-  const llm = { ...createFailingLlm(), isConfigured: () => false };
-  const h = fixture.createTestService({ config: structuredClone(config), llm, embedder: createCapturingEmbedder([]) });
-  const configPath = join(h.root, "config.json"); writeFileSync(configPath, JSON.stringify({ memmyMemory: config }));
+async function harness(pending?: ReturnType<typeof gate>, skillInjectionMode: "summary" | "full" = "full") {
+  const llm = createFailingLlm();
+  if (pending) {
+    vi.spyOn(llm, "completeJson").mockImplementation(async (_, options) => {
+      if (options.operation.includes("filter")) {
+        pending.enter();
+        await pending.released;
+        return { selected: [1] };
+      }
+      return { queryVecText: "synthetic workflow marker", keywords: ["synthetic", "workflow", "marker"] };
+    });
+  } else llm.isConfigured = () => false;
+  const settings = { ...config, algorithm: { ...config.algorithm, retrieval: { ...config.algorithm.retrieval, skillInjectionMode } } };
+  const h = fixture.createTestService({ config: structuredClone(settings), llm, embedder: createCapturingEmbedder([]) });
+  const configPath = join(h.root, "config.json"); writeFileSync(configPath, JSON.stringify({ memmyMemory: settings }));
   const executor = createAgentSourceExecutor({ service: h.service, configPath, statePath: join(h.root, "sources.json"), scanStoreDirectory: join(h.root, "scans"), resolveAgentSkillRoot: () => null, sourceRegistry: createSourceRegistry([]), integrationRegistry: createSkillTargetRegistry([]) });
   const server = createMemoryHttpServer({ service: h.service, configPath, agentSourceExecutor: executor, startAgentSourceAutomation: false, workerStartupFallbackMs: 60_000, workerIdlePollMs: 60_000,
     pluginRuntimeAnalytics: { track() {}, async trackAwait() {}, async flush() {} }, memoryAddAnalytics: { trackAddStarted() {}, trackAddSucceeded() {}, trackAddFailed() {} }, auth: { localServiceToken: "fixture-token", allowAnonymous: false } });
@@ -78,6 +89,46 @@ async function harness() {
   return { ...h, post, get };
 }
 describe("imported Skill asynchronous recall and response copies", () => {
+  it.each(["memory.search", "turn.start"].flatMap(operation =>
+    (["summary", "debug", "full"] as const).flatMap(mode =>
+      ["policy", "disconnect", "same-body"].map(transition => ({ operation, mode, transition }))
+    )
+  ))("drops the old selection across $transition and regrant during $operation ($mode)", async ({ operation, mode, transition }) => {
+    const pending = gate();
+    const h = await harness(pending, mode === "full" ? "full" : "summary");
+    const id = imported(h.service);
+    const session = await h.post("/api/v1/sessions/open", { namespace });
+    const path = operation === "memory.search" ? "/api/v1/memory/search" : "/api/v1/turns/start";
+    const request = { namespace, sessionId: session.sessionId, adapterId: "fixture", requestId: operation,
+      query: "synthetic workflow marker", layers: ["Skill"], verbose: mode === "debug", includeInjectedContext: true };
+    const replace = (body: string, allowed: boolean) => {
+      const content = observation().content.replace(marker, body);
+      return h.service.reconcileAgentSkills({ namespace, sourceAgentId: "codex", complete: true, skills: [{
+        ...observation(), content, contentHash: importedSkillContentHash(content), allowImplicitInvocation: allowed
+      }] }).skills[0]!.memoryId!;
+    };
+    const response = h.post(path, request);
+    await pending.entered;
+    let current: string;
+    try {
+      if (transition === "disconnect") {
+        revoke(h.service, id, "disconnect");
+        h.service.reconcileAgentSkills({ namespace, sourceAgentId: "codex", complete: false, connectionState: "connected", skills: [] });
+      } else replace(transition === "same-body" ? marker : "INTERMEDIATE-BODY", false);
+      current = replace(transition === "same-body" ? marker : "REPLACEMENT-BODY", true);
+    } finally {
+      pending.release();
+    }
+    const result = JSON.stringify(await response);
+    for (const value of [id, current, marker, "REPLACEMENT-BODY"]) expect(result).not.toContain(value);
+    for (const [table, column] of [["api_logs", "output_json"], ["recall_events", "request_json"], ["idempotency_keys", "response_json"]]) {
+      expect(h.db.db.prepare(`SELECT count(*) FROM ${table} WHERE ${column} LIKE ?`).pluck().get(`%${marker}%`)).toBe(0);
+    }
+    const next = await h.post(path, { ...request, requestId: operation + "-next", verbose: true });
+    expect(JSON.stringify(next)).toContain(current);
+    if (current !== id) expect(JSON.stringify(next)).not.toContain(marker);
+  });
+
   it.each(["extract", "filter"].flatMap(stage =>
     ["delete", "disconnect", "archive", "policy", "installed", "superseded"].map(transition => ({ stage, transition }))
   ))("applies $transition at the right boundary during $stage", async ({ stage, transition }) => {

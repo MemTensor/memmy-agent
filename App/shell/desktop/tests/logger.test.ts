@@ -9,6 +9,7 @@ vi.mock("electron-log/main", () => ({
   default: {
     initialize: vi.fn(),
     error: vi.fn(),
+    info: vi.fn(),
     transports: { file: { level: "info" }, console: { level: "info" } }
   }
 }));
@@ -32,6 +33,15 @@ async function setup() {
 }
 
 describe("desktop console pipe failures", () => {
+  it("keeps skill page timings in the local log when the launcher has no console", async () => {
+    const context = await setup();
+    context.stdout.emit("error", Object.assign(new Error("write EPIPE"), { code: "EPIPE" }));
+    const fields = { operationId: "1111111111111111", status: 200, durationMs: 5 };
+    context.writeSkillPageTiming("skill.page.desktop", fields);
+    expect(context.log.info).toHaveBeenCalledWith("skill.page.desktop", fields);
+    expect(context.log.transports.console.level).toBe(false);
+  });
+
   it("writes process diagnostics through electron-log after the console pipe closes", async () => {
     const context = await setup();
     context.stdout.emit("error", Object.assign(new Error("write EPIPE"), { code: "EPIPE" }));

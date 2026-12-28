@@ -11,6 +11,7 @@ export interface RequestJsonInput<T> {
   path: string;
   schema: ParsableSchema<T>;
   init?: RequestInit;
+  received?: (response: Response) => void;
   body?: unknown;
 }
 
@@ -58,6 +59,7 @@ export async function requestJson<T>(input: RequestJsonInput<T>): Promise<T> {
     body: input.body === undefined ? undefined : JSON.stringify(input.body)
   });
 
+  try { input.received?.(response); } catch { /* Local timing is optional. */ }
   if (!response.ok) {
     const error = await toApiRequestError(response, input.path);
     if (error.code === "CREDIT_INSUFFICIENT") requestCreditsExhaustedPrompt();

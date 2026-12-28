@@ -14,14 +14,14 @@ export interface HermesSessionFile {
 
 /** Contract for discover hermes sessions options. */
 export interface DiscoverHermesSessionsOptions {
-  root: string;
+  sessionsRoot: string;
   order?: "path_asc" | "recent_first";
   maxSessions?: number;
 }
 
 /** Handles discover hermes sessions. */
 export async function discoverHermesSessions(options: DiscoverHermesSessionsOptions): Promise<HermesSessionFile[]> {
-  const sessionsRoot = join(options.root, "sessions");
+  const { sessionsRoot } = options;
   const files = await listJsonlFiles(sessionsRoot, options.order ?? "path_asc", options.maxSessions);
   const sessions: HermesSessionFile[] = [];
 

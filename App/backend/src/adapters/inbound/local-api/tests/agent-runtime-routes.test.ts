@@ -110,6 +110,28 @@ describe("agent runtime local api routes", () => {
     expect(receivedContext).toMatchObject({ adapterId: "runtime", timeZone: "+00:00" });
   });
 
+  it("forwards one authenticated learning action and its read-only receipt query to the dedicated endpoint", async () => {
+    const calls: unknown[] = [];
+    app = createServer({
+      memoryClient: {
+        async retrySkillLearning(input: unknown) {
+          calls.push(input);
+          return { status: "accepted" };
+        }
+      }
+    });
+    const input = { instance: "fixture", version: "a".repeat(64), operationId: crypto.randomUUID() };
+    const route = { method: "POST" as const, url: "/api/v1/skills/learning/retry" };
+    expect((await app.inject({ ...route, payload: input })).statusCode).toBe(401);
+    const check = { ...input, checkOnly: true };
+    for (const payload of [input, check]) {
+      const response = await app.inject({ ...route, headers: { "x-memmy-local-token": "test-token" }, payload });
+      expect(response.statusCode).toBe(200);
+      expect(response.json()).toEqual({ status: "accepted" });
+    }
+    expect(calls).toEqual([input, check]);
+  });
+
   it("reloads the latest model config before retrying one failed memory", async () => {
     const calls: unknown[] = [];
     app = createServer({

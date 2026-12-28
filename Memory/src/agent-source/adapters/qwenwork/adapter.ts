@@ -30,6 +30,7 @@ export function createQwenworkSourceAdapter(deps: CreateQwenworkSourceAdapterDep
 
   return {
     descriptor,
+    scanDirectories: [projectsRoot],
     async detect() {
       try {
         await access(rootDirectory);

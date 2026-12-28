@@ -1,3 +1,4 @@
+import type { SkillPageTiming } from "../utils/skill-page-timing.js";
 /** Runtime context module. */
 import type { FastifyReply, FastifyRequest } from "fastify";
 import { RETRIEVAL_BUDGET_HEADER, retrievalDeadlineAt } from "../utils/retrieval-budget.js";
@@ -5,6 +6,7 @@ import { normalizeTimeZoneOffset } from "../utils/time-zone.js";
 
 /** Contract for runtime context. */
 export interface RuntimeContext {
+  skillTiming?: SkillPageTiming;
   adapterId: string;
   requestId?: string;
   signal?: AbortSignal;

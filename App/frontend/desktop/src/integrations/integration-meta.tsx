@@ -174,6 +174,7 @@ export function IntegrationLogoBadge(props: { slug: string; name: string; surfac
       <span className="integration-logo-badge">
         <img
           src={composioLogoUrl(props.slug)}
+          data-channel={props.surface === "channel" ? props.slug : undefined}
           alt={`${props.name} logo`}
           className="integration-logo-image"
           loading="lazy"

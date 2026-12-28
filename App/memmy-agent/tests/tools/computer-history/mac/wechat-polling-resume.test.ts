@@ -163,6 +163,14 @@ describe.each(["darwin", "win32"] as const)("%s WeChat checkpoint resume", (plat
       messageId: "fixture-after-pause", senderId: null, direction: "unknown", chatKind: "unknown",
       chatName: null, senderName: null, fromSelf: null, createdAt: "2026-10-10T04:01:00Z",
       kind: "text", text: "pending while stopped", database: "message_0.db", localId: 9 }];
+    await vi.advanceTimersByTimeAsync(120_000);
+    expect(events()).toEqual([]);
+    expect(position()).toBe(8);
+    const read = vi.mocked(WeChatMessageBatchReader.prototype.read);
+    if (action === "stop") {
+      // The real reader filters out rows from the stopped interval and advances the cursor.
+      read.mockResolvedValueOnce({ ...batch(), messages: [] });
+    }
     if (action === "pause") service.resumeObservation();
     else service.startObservation();
     await settle();
@@ -170,10 +178,86 @@ describe.each(["darwin", "win32"] as const)("%s WeChat checkpoint resume", (plat
       expect(events()).toHaveLength(1);
       expect(position()).toBe(9);
     } else {
+      expect(read.mock.contexts.at(-1)).toMatchObject({ options: { captureSince: Math.ceil(Date.now() / 1000) } });
       expect(events()).toEqual([]);
-      expect(position()).toBe(8);
-      expect(service.snapshot().wechat).toMatchObject({ enabled: false, connection: "disabled" });
+      expect(position()).toBe(9);
+      expect(service.snapshot().wechat).toMatchObject({ enabled: true, connection: "connected" });
+      rows.push({ ...rows[0]!, createdAt: new Date().toISOString(), messageId: "after-restart", localId: 10 });
+      await vi.advanceTimersByTimeAsync(15_000);
+      expect(events().map(event => event.details.messageId)).toEqual(["after-restart"]);
     }
+  });
+
+  it("keeps the manual restart boundary across app relaunch without advancing it", async () => {
+    const read = vi.mocked(WeChatMessageBatchReader.prototype.read);
+    rows = [];
+    await vi.advanceTimersByTimeAsync(60_000);
+    expect(read).not.toHaveBeenCalled();
+    service.startObservation();
+    await settle();
+    await service.stopObservation();
+    await vi.advanceTimersByTimeAsync(30_000);
+    expect(read).toHaveBeenCalledOnce();
+    const captureSince = Math.ceil(Date.now() / 1000);
+    await service.startObservationWithPermissions();
+    await settle();
+    expect(read.mock.contexts.at(-1)).toMatchObject({ options: { captureSince } });
+    await service.shutdown();
+    await vi.advanceTimersByTimeAsync(60_000);
+    service = makeService();
+    await service.restoreObservationOnLaunch();
+    await settle();
+    expect(service.snapshot().observation.state).toBe("running");
+    expect(read).toHaveBeenCalledTimes(3);
+    expect(read.mock.contexts.at(-1)).toMatchObject({ options: { captureSince } });
+  });
+
+  it.each(["needed", "error"] as const)("isolates a %s disk check from History and keeps consent", async (issue) => {
+    checkpoint(8);
+    const consent = fs.readFileSync(consentFile, "utf8");
+    const result = await service.startObservationWithPermissions(false, issue);
+    expect(result.observation.state).toBe("running");
+    if (platform === "win32") {
+      expect(result.wechat?.connection).toBe("connected");
+      expect(WeChatMessageBatchReader.prototype.read).toHaveBeenCalledOnce();
+      return;
+    }
+    expect(result.wechat).toMatchObject({ enabled: true, connection: "error",
+      error: issue === "needed" ? "wechat_read_access_denied" : "wechat_disk_check_failed" });
+    await vi.advanceTimersByTimeAsync(30_000);
+    expect(WeChatMessageBatchReader.prototype.read).not.toHaveBeenCalled();
+    expect(position()).toBe(8);
+    await service.pauseObservation();
+    const resumed = await service.startObservationWithPermissions(true);
+    expect(resumed.wechat?.connection).toBe("connected");
+    await settle();
+    expect(WeChatMessageBatchReader.prototype.read).toHaveBeenCalledOnce();
+    expect(fs.readFileSync(consentFile, "utf8")).toBe(consent);
+  });
+
+  it("reports a reader access denial separately from a generic failure on macOS", async () => {
+    checkpoint(8);
+    const read = vi.mocked(WeChatMessageBatchReader.prototype.read)
+      .mockRejectedValueOnce(new WeChatReaderError("wechat_data_access_required"));
+    service.startObservation();
+    await settle();
+    expect(service.snapshot().observation.state).toBe("running");
+    expect(service.snapshot().wechat?.error).toBe(platform === "darwin" ? "wechat_read_access_denied" : null);
+    await vi.advanceTimersByTimeAsync(15_000);
+    expect(read).toHaveBeenCalledTimes(platform === "darwin" ? 1 : 2);
+  });
+
+  it("does not resume polling if the user revoked WeChat while History was stopped", async () => {
+    rows = [];
+    service.startObservation();
+    await settle();
+    await service.stopObservation();
+    service.setWeChatChatAccess(false);
+    await service.startObservationWithPermissions();
+    await vi.advanceTimersByTimeAsync(30_000);
+    expect(service.snapshot().observation.state).toBe("running");
+    expect(service.snapshot().wechat).toMatchObject({ enabled: false, connection: "disabled" });
+    expect(WeChatMessageBatchReader.prototype.read).toHaveBeenCalledOnce();
   });
 
   it("retries after a restart without duplicating rows already written before a failed acknowledgement", async () => {
@@ -249,9 +333,14 @@ describe.each(["darwin", "win32"] as const)("%s WeChat checkpoint resume", (plat
     expect(position()).toBe(8);
     await vi.advanceTimersByTimeAsync(30_000);
     expect(read).toHaveBeenCalledOnce();
-    expect(service.snapshot().wechat).toMatchObject({ enabled: false, connection: "disabled" });
+    expect(service.snapshot().wechat).toMatchObject({ enabled: true, connection: "connected" });
     await service.shutdown();
     service = makeService();
+    await service.restoreObservationOnLaunch();
+    expect(service.snapshot().observation.state).toBe("stopped");
+    expect(service.snapshot().wechat).toMatchObject({ enabled: true, connection: "connected" });
+    expect(read).toHaveBeenCalledOnce();
+    service.setWeChatChatAccess(false);
     expect(service.snapshot().wechat).toMatchObject({ enabled: false, connection: "disabled" });
   });
 

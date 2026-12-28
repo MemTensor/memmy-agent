@@ -1,3 +1,4 @@
+import { contentInstruction, displayInstruction, validPresentation, type Presentation } from "../../algorithm/skill-presentation.js";
 import { isCreditModelError } from "../../model/http.js";
 import { initialSkillEtaContributions } from "./skill-eta-contributions.js";
 import { revisionInputHash, episodeRewardInputVersion } from "./episode-revision.js";
@@ -45,7 +46,7 @@ import { kindFromMemory, type EpisodeRecord, type EvolutionJobRecord, type Repos
 import type { MemoryRow } from "../../types.js";
 import { isRecord } from "../../utils/json.js";
 import { newId, stableHash } from "../../utils/id.js";
-import { generatedSkillTitle } from "../../algorithm/skill-display.js";
+import { generatedSkillTitle, savedSkillLanguage } from "../../algorithm/skill-display.js";
 import { nowIso } from "../../utils/time.js";
 import { elapsedApiLogMs, recordApiLog } from "../model-audit/model-call-audit.js";
 import { profileIdFromMemory } from "../namespace/namespace-scope.js";
@@ -306,6 +307,7 @@ export class SkillClusterPipeline {
       const draft = await this.generateProcedure({
         cluster,
         batch,
+        language: savedSkillLanguage(existingSkill?.memory),
         existing: replaceProcedure ? null : skillBefore,
         rebuildScope: replaceProcedure ? undefined : branch.action === "rebuild" ? branch.rebuildScope ?? "retrieval" : undefined
       });
@@ -352,6 +354,7 @@ export class SkillClusterPipeline {
           cluster,
           episode: this.anchorEpisode(batch, job),
           name,
+          presentation: draft.presentation,
           displayTitle: draft.displayTitle,
           draftName: draft.name,
           outputLanguage: draft.outputLanguage,
@@ -596,12 +599,13 @@ export class SkillClusterPipeline {
   private async generateProcedure(input: {
     cluster: SkillClusterRecord;
     batch: PackedEpisodeEvidence[];
+    language?: "zh" | "en";
     existing: DirectSkillProcedureJson | null;
     rebuildScope?: DirectSkillRebuildScope;
-  }): Promise<{ name: string; outputLanguage: string; displayTitle?: string; procedure: DirectSkillProcedureJson; changedSections: string[] }> {
+  }): Promise<{ name: string; outputLanguage: string; presentation: Presentation; displayTitle?: string; procedure: DirectSkillProcedureJson; changedSections: string[] }> {
     const languageSamples = input.batch.flatMap((item) => item.turns.flatMap((turn) => [turn.user, turn.assistant]));
     const steeredLanguage = steeredPromptLanguage(this.deps.config.language, languageSamples);
-    const outputLanguage = skillOutputLanguageFor(this.deps.config.algorithm.skill.outputLanguageMode, steeredLanguage);
+    const outputLanguage = input.language ?? skillOutputLanguageFor(this.deps.config.algorithm.skill.outputLanguageMode, steeredLanguage);
     const success = input.batch.filter((item) => item.outcome === "success");
     const failure = input.batch.filter((item) => item.outcome === "failure");
     const result = await this.deps.skillLlm.completeJson<Record<string, unknown>>([
@@ -617,7 +621,7 @@ export class SkillClusterPipeline {
       },
       {
         role: "system",
-        content: "Return display_title as a separate readable localized title in the requested output language. Keep name as the stable snake_case invocation identifier."
+        content: contentInstruction + " " + displayInstruction + " Return display_title as a separate readable localized title in the requested output language. Keep name as the stable snake_case invocation identifier."
       },
       {
         role: "user",
@@ -650,6 +654,7 @@ export class SkillClusterPipeline {
     return {
       name: coerceDirectSkillName(result.name, "direct_skill"),
       outputLanguage,
+      presentation: validPresentation(result),
       displayTitle: typeof result.display_title === "string" ? result.display_title.trim() || undefined
         : typeof result.displayTitle === "string" ? result.displayTitle.trim() || undefined : undefined,
       procedure,
@@ -662,6 +667,7 @@ export class SkillClusterPipeline {
     cluster: SkillClusterRecord;
     episode?: EpisodeRecord;
     name: string;
+    presentation: Presentation;
     displayTitle?: string;
     draftName: string;
     outputLanguage: string;
@@ -673,8 +679,8 @@ export class SkillClusterPipeline {
     at: string;
   }): { memory: MemoryRow; created: boolean; previous?: MemoryRow } {
     const title = generatedSkillTitle(input.outputLanguage, [input.name, input.draftName],
-      input.displayTitle, input.existing?.info.title, input.procedure.summary);
-    const invocationGuide = renderDirectSkillGuide(title, input.procedure);
+      input.presentation.displayTitle[input.outputLanguage.startsWith("zh") ? "zh-CN" : "en-US"], input.displayTitle, input.existing?.info.title);
+    const invocationGuide = renderDirectSkillGuide(title, input.procedure, input.outputLanguage);
     const evidenceAnchorIds = uniqSorted([
       ...((!input.replaceEvidence && input.existing ? skillMetaFromMemory(input.existing)?.evidenceAnchorIds : []) ?? []),
       ...input.successEpisodeIds
@@ -708,6 +714,7 @@ export class SkillClusterPipeline {
       tags: uniqSorted(["skill", "direct-trace", ...input.procedure.tags, ...input.procedure.tools]),
       info: {
         ...input.existing?.info,
+        ...input.presentation,
         ...bodyFields,
         name: input.name,
         title,
@@ -718,6 +725,7 @@ export class SkillClusterPipeline {
       internal: {
         ...existingInternal,
         ...bodyFields,
+        contentLanguage: input.outputLanguage, displaySchemaVersion: 1,
         source: DIRECT_SKILL_SOURCE,
         plugin_algorithm: DIRECT_SKILL_PLUGIN,
         read_only: false,

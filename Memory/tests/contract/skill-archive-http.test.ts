@@ -49,6 +49,18 @@ describe("skill archive over the service API", () => {
     expect(missingId.status).toBe(400);
   });
 
+  it("requires local authentication and the exact retry receipt fields", async () => {
+    const { baseUrl } = await startServer("skill-token");
+    const path = "/api/v1/skills/learning/retry";
+    const input = { instance:"missing",version:"b".repeat(64),operationId:crypto.randomUUID() };
+    expect((await post(baseUrl,path,input)).status).toBe(401);
+    expect((await post(baseUrl,path,{...input,allowed:true},"skill-token")).status).toBe(400);
+    expect((await post(baseUrl,path,{...input,version:""},"skill-token")).status).toBe(400);
+    const response = await post(baseUrl,path,input,"skill-token");
+    expect(response.status).toBe(200);
+    expect(await response.json()).toEqual({status:"declined"});
+  });
+
   it("passes unknown invocation metadata and explicit connection events to reconciliation", async () => {
     const { baseUrl, service } = await startServer("skill-token");
     const reconcile = vi.spyOn(service, "reconcileAgentSkills");

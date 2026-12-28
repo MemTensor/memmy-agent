@@ -18,6 +18,7 @@ files:
   - "!**/node_modules/koffi/**"
   - "!dist/runtime/memory/**"
   - "!dist/native/sqlcipher/**"
+  - "!dist/native/MemmyUpdateWindow"
   # Plugins load from extraResources; exclude the duplicate ASAR copy.
   - "!dist/bundled-plugins{,/**}"
   - "!dist/runtime/memmy-agent/dist/skills/docx{,/**}"
@@ -58,6 +59,10 @@ asarUnpack:
   - "dist/renderer/**"
 
 extraResources:
+  - from: dist/native/MemmyUpdateWindow
+    to: native/MemmyUpdateWindow
+  - from: build/update-window-artwork.png
+    to: native/update-window-artwork.png
   - from: extensions/memmy-browser
     to: browser-extension
     filter:

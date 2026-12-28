@@ -7,7 +7,7 @@ import { isRecord, parseJson } from "../utils/json.js";
 export const RAW_SOURCE_SQL = `coalesce(nullif(json_extract(m.properties_json,'$.internal_info.source_raw_turn_id'),''),
   nullif(json_extract(m.properties_json,'$.internal_info.raw_turn_id'),''),
   nullif(json_extract(m.properties_json,'$.internal_info.trace.raw_turn_id'),''),json_extract(m.info_json,'$.raw_turn_id'))`;
-const EPISODE_SOURCE_SQL = `coalesce(json_extract(m.properties_json,'$.internal_info.trace.episode_id'),json_extract(m.info_json,'$.episode_id'))`;
+export const EPISODE_SOURCE_SQL = `coalesce(json_extract(m.properties_json,'$.internal_info.trace.episode_id'),json_extract(m.info_json,'$.episode_id'))`;
 const POLICY_SOURCES_SQL = `coalesce(json_extract(m.properties_json,'$.internal_info.policy.source_trace_ids'),json_extract(m.properties_json,'$.internal_info.source_trace_ids'))`;
 
 interface TurnSource { id: string; sessionId: string; episodeId?: string }

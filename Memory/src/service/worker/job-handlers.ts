@@ -92,6 +92,7 @@ export interface WorkerJobProcessors {
     extract(job: EvolutionJobRecord): MaybePromise<void>;
     flushIdle(job: EvolutionJobRecord): MaybePromise<void>;
   };
+  skillMaintenance?: (job: EvolutionJobRecord) => Promise<void>;
   episodeTitle: {
     generate(job: EvolutionJobRecord): MaybePromise<void>;
   };
@@ -306,6 +307,11 @@ export async function processJob(
       return;
     case "reflection":
       await deps.processors.feedback.reflectTrace(job);
+      return;
+    case "skill_display":
+    case "skill_guide_upgrade":
+      if (!deps.processors.skillMaintenance) throw new Error("Skill maintenance processor is unavailable");
+      await deps.processors.skillMaintenance(job);
       return;
     case "skill_trial_resolve":
       await deps.processors.feedback.resolveSkillTrial(job);

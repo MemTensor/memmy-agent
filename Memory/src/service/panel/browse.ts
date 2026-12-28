@@ -1,7 +1,9 @@
+import { timePanelStage } from "./skill-timing.js";
 import type { PanelMemoryBudget } from "./memory-budget.js";
 import { randomUUID } from "node:crypto";
 import { MemoryServiceError } from "../../utils/error.js";
 import type { PanelReadModel } from "../read-model/panel-read.js";
+import type { skillPanelDelta } from "../read-model/skill-panel.js";
 type Input = Parameters<PanelReadModel["panelMembers"]>[0];
 type PageData = ReturnType<PanelReadModel["panelPageByIds"]>;
 interface PageRead {
@@ -22,6 +24,7 @@ interface View {
   bytes: number;
   pages: Map<number, PageData>;
   building: Map<number, PageRead>;
+  skills?: { revision: number; base: number; pages: Map<number, number>; rebuild: boolean };
 }
 export class PanelBrowse {
   readonly instanceId = randomUUID();
@@ -31,8 +34,10 @@ export class PanelBrowse {
       read: <T>(method: string, args: unknown[], signal?: AbortSignal) => Promise<{ safety: string; data: T }>;
       safety: () => string;
       change: () => string | number;
+      skillRevision?: () => number;
+      skillDelta?: (since: number, input: Input, ids: string[]) => ReturnType<typeof skillPanelDelta>;
       budget?: number;
-      memory?:PanelMemoryBudget;
+      memory?: PanelMemoryBudget;
       idleMs?: number;
     }
   ) {}
@@ -40,21 +45,54 @@ export class PanelBrowse {
     return JSON.stringify(input.namespace ?? {});
   }
   private get(id: string, input: Input): View {
+    return timePanelStage("view", () => this.checkedView(id, input));
+  }
+  private checkedView(id: string, input: Input): View {
     const view = this.views.get(id);
     if (!view || view.scope !== this.scope(input))
-      throw new MemoryServiceError("conflict", "Panel view expired; refresh");
-    if (view.safety !== this.deps.safety() || Date.now() - view.touched > (this.deps.idleMs ?? 30 * 60_000)) {
-      const error = new MemoryServiceError("conflict", "Panel view expired; refresh");
+      throw new MemoryServiceError(
+        "conflict",
+        input.layer === "Skill" ? "Panel view expired; scope unknown" : "Panel view expired; refresh"
+      );
+    const unsafe = view.safety !== this.deps.safety();
+    if (unsafe || Date.now() - view.touched > (this.deps.idleMs ?? 30 * 60_000)) {
+      const error = new MemoryServiceError(
+        "conflict",
+        unsafe && view.skills ? "Panel view expired; visibility changed" : "Panel view expired; refresh"
+      );
       this.dispose(view, error);
       throw error;
     }
     view.touched = Date.now();
     this.deps.memory?.touch(view);
+    const state = view.skills;
+    if (state) {
+      const delta = this.deps.skillDelta?.(state.revision, view.input, view.ids);
+      if (delta) {
+        state.revision = delta.revision;
+        if (delta.rebuild) {
+          state.rebuild = true;
+          state.base = delta.revision;
+          state.pages.clear();
+          view.pages.clear();
+          view.bytes = Buffer.byteLength(JSON.stringify(view.ids));
+        } else {
+          for (const page of delta.pages) {
+            state.pages.set(page, delta.revision);
+            const cached = view.pages.get(page);
+            if (cached) view.bytes -= Buffer.byteLength(JSON.stringify(cached));
+            view.pages.delete(page);
+          }
+        }
+        this.limit(view);
+      }
+    }
     return view;
   }
   async create(input: Input, signal?: AbortSignal) {
     if (signal?.aborted) throw cancellation(signal);
     const change = String(this.deps.change());
+    const revision = input.layer === "Skill" ? this.deps.skillRevision?.() : undefined;
     const result = await this.deps.read<string[]>("members", [input], signal);
     if (signal?.aborted) throw new DOMException("Panel view cancelled", "AbortError");
     if (result.safety !== this.deps.safety())
@@ -66,6 +104,7 @@ export class PanelBrowse {
       ids: result.data,
       safety: result.safety,
       change,
+      skills: revision === undefined ? undefined : { revision, base: revision, pages: new Map(), rebuild: false },
       createdAt: new Date().toISOString(),
       touched: Date.now(),
       bytes: Buffer.byteLength(JSON.stringify(result.data)),
@@ -83,58 +122,89 @@ export class PanelBrowse {
       throw error;
     }
   }
-  async page(id: string, page: number, input: Input, signal?: AbortSignal) {
-    if (signal?.aborted) throw cancellation(signal);
-    const view = this.get(id, input);
-    const total = view.ids.length;
-    const totalPages = Math.max(1, Math.ceil(total / 20));
-    if (!Number.isSafeInteger(page) || page < 1 || page > totalPages)
-      throw new MemoryServiceError("invalid_argument", "Invalid panel page");
-    let data = view.pages.get(page);
-    if (!data) {
-      const building = view.building.get(page) ?? this.readPage(view, page, input);
-      data = await this.subscribe(view, page, building, signal);
+  async page(id: string, requested: number, input: Input, signal?: AbortSignal) {
+    for (;;) {
+      if (signal?.aborted) throw cancellation(signal);
+      const view = this.get(id, input);
+      if (view.skills?.rebuild) {
+        const revision = view.skills.revision;
+        const result = await this.deps.read<string[]>("members", [view.input], signal);
+        if (signal?.aborted) throw cancellation(signal);
+        this.get(id, input);
+        if (result.safety !== view.safety)
+          throw new MemoryServiceError("conflict", "Panel view expired; visibility changed");
+        if (revision !== view.skills.revision) continue;
+        if (view.skills.rebuild) {
+          view.ids = result.data;
+          view.bytes = Buffer.byteLength(JSON.stringify(view.ids));
+          this.limit(view);
+          view.skills.rebuild = false;
+        }
+      }
+      const total = view.ids.length;
+      const totalPages = Math.max(1, Math.ceil(total / 20));
+      const page = view.skills ? Math.min(requested, totalPages) : requested;
+      if (!Number.isSafeInteger(page) || page < 1 || page > totalPages)
+        throw new MemoryServiceError("invalid_argument", "Invalid panel page");
+      let data = view.pages.get(page);
+      if (!data) {
+        const building = view.building.get(page) ?? this.readPage(view, page, input);
+        data = await this.subscribe(view, page, building, signal);
+      }
+      if (signal?.aborted) throw cancellation(signal);
+      this.get(id, input);
+      // A concurrent write can retire this read before its subscribers resume.
+      if (view.skills && (view.skills.rebuild || view.pages.get(page) !== data)) continue;
+      return {
+        viewId: id,
+        instanceId: this.instanceId,
+        safety: view.safety,
+        ...(view.skills && { pageRevision: view.skills.pages.get(page) ?? view.skills.base }),
+        createdAt: view.createdAt,
+        page,
+        pageSize: 20 as const,
+        total,
+        totalPages,
+        hasNext: page < totalPages,
+        hasPrev: page > 1,
+        ...data,
+        serverTime: new Date().toISOString()
+      };
     }
-    if (signal?.aborted) throw cancellation(signal);
-    this.get(id, input);
-    return {
-      viewId: id,
-      instanceId: this.instanceId,
-      safety: view.safety,
-      createdAt: view.createdAt,
-      page,
-      pageSize: 20 as const,
-      total,
-      totalPages,
-      hasNext: page < totalPages,
-      hasPrev: page > 1,
-      ...data,
-      serverTime: new Date().toISOString()
-    };
   }
   private readPage(view: View, page: number, input: Input): PageRead {
+    const revision = view.skills?.pages.get(page) ?? view.skills?.base;
     const controller = new AbortController();
     let building: PageRead;
-    const promise = Promise.resolve().then(async () => {
-      if (controller.signal.aborted) throw cancellation(controller.signal);
-      const result = await this.deps.read<PageData>("page", [
-        view.ids.slice((page - 1) * 20, page * 20), view.input
-      ], controller.signal);
-      if (controller.signal.aborted) throw cancellation(controller.signal);
-      this.get(view.id, input);
-      if (result.safety !== view.safety) {
-        const error = new MemoryServiceError("conflict", "Panel view expired; refresh");
-        this.dispose(view, error);
-        throw error;
-      }
-      view.bytes += Buffer.byteLength(JSON.stringify(result.data));
-      this.limit(view);
-      view.pages.set(page, result.data);
-      return result.data;
-    }).finally(() => {
-      building.settled = true;
-      if (view.building.get(page) === building) view.building.delete(page);
-    });
+    const promise = Promise.resolve()
+      .then(async () => {
+        if (controller.signal.aborted) throw cancellation(controller.signal);
+        const result = await this.deps.read<PageData>(
+          "page",
+          [view.ids.slice((page - 1) * 20, page * 20), view.input],
+          controller.signal
+        );
+        if (controller.signal.aborted) throw cancellation(controller.signal);
+        this.get(view.id, input);
+        if (result.safety !== view.safety) {
+          const error = new MemoryServiceError(
+            "conflict",
+            view.skills ? "Panel view expired; visibility changed" : "Panel view expired; refresh"
+          );
+          this.dispose(view, error);
+          throw error;
+        }
+        if (view.skills && (view.skills.rebuild || revision !== (view.skills.pages.get(page) ?? view.skills.base)))
+          return result.data;
+        view.bytes += Buffer.byteLength(JSON.stringify(result.data));
+        this.limit(view);
+        view.pages.set(page, result.data);
+        return result.data;
+      })
+      .finally(() => {
+        building.settled = true;
+        if (view.building.get(page) === building) view.building.delete(page);
+      });
     building = { controller, subscribers: new Set(), promise, settled: false };
     view.building.set(page, building);
     return building;
@@ -161,7 +231,14 @@ export class PanelBrowse {
       };
       building.subscribers.add(subscriber);
       combined.addEventListener("abort", abort, { once: true });
-      building.promise.then(value => { if (finish()) resolve(value); }, error => { if (finish()) reject(error); });
+      building.promise.then(
+        (value) => {
+          if (finish()) resolve(value);
+        },
+        (error) => {
+          if (finish()) reject(error);
+        }
+      );
       if (combined.aborted) abort();
     });
   }
@@ -172,13 +249,16 @@ export class PanelBrowse {
     view.building.clear();
     view.pages.clear();
   }
-  check(id: string, input: Input) {
+  check(id: string, input: Input, page = 1) {
     const view = this.get(id, input);
     return {
       viewId: id,
       instanceId: this.instanceId,
       safety: view.safety,
-      updated: view.change !== String(this.deps.change()),
+      ...(view.skills && { pageRevision: view.skills.pages.get(page) ?? view.skills.base }),
+      updated: view.skills
+        ? view.skills.rebuild || !view.pages.has(page)
+        : view.change !== String(this.deps.change()),
       serverTime: new Date().toISOString()
     };
   }
@@ -192,8 +272,14 @@ export class PanelBrowse {
       this.dispose(view, new MemoryServiceError("conflict", "Panel view expired; refresh"));
   }
   private limit(current: View) {
-    try {this.deps.memory?.reserve(current,current.bytes,()=>this.dispose(current,new MemoryServiceError("conflict","Panel view expired; refresh")));}
-    catch(error){this.dispose(current,error instanceof Error?error:new Error(String(error)));throw error;}
+    try {
+      this.deps.memory?.reserve(current, current.bytes, () =>
+        this.dispose(current, new MemoryServiceError("conflict", "Panel view expired; refresh"))
+      );
+    } catch (error) {
+      this.dispose(current, error instanceof Error ? error : new Error(String(error)));
+      throw error;
+    }
     const budget = this.deps.budget ?? 64 * 1024 * 1024;
     let total = [...this.views.values()].reduce((sum, view) => sum + view.bytes, 0);
     for (const view of [...this.views.values()].sort((a, b) => a.touched - b.touched)) {
@@ -211,5 +297,7 @@ export class PanelBrowse {
 }
 
 function cancellation(signal?: AbortSignal): Error {
-  return signal?.reason instanceof Error ? signal.reason : new DOMException("Panel request cancelled", "AbortError");
+  return signal?.reason instanceof Error
+    ? signal.reason
+    : new DOMException("Panel request cancelled", "AbortError");
 }

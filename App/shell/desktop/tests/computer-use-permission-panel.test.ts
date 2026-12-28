@@ -143,9 +143,9 @@ describe('permission panel native file drag', () => {
     expect(drag().returnValue).toBe(false);
     expect(viewState()?.dragError).toContain('复制程序路径');
   });
-  it('starts with logical dimensions and lower-right placement before measuring content', () => {
+  it('starts with logical dimensions and a clear footer before measuring content', () => {
     show();
-    expect(active().options).toMatchObject({ type: 'panel', width: 560, height: 200, x: 634, y: 693, acceptFirstMouse: true });
+    expect(active().options).toMatchObject({ type: 'panel', width: 560, height: 200, x: 634, y: 588, acceptFirstMouse: true });
     // The accessory must remain visible while macOS System Settings is the
     // active app.  A BrowserWindow parent would make AppKit treat it as a
     // Memmy child and hide it behind the Settings window.
@@ -166,11 +166,11 @@ describe('permission panel native file drag', () => {
       show();
       const onFrame = mocks.follow.mock.calls.at(-1)![1];
       onFrame({ x: 200, y: 100, width: 850, height: 650 });
-      expect(active().setBounds).toHaveBeenCalledExactlyOnceWith({ x: 484, y: 543, width: 560, height: 200 }, false);
+      expect(active().setBounds).toHaveBeenCalledExactlyOnceWith({ x: 484, y: 438, width: 560, height: 200 }, false);
       onFrame({ x: 200, y: 100, width: 850, height: 650 });
       expect(active().setBounds).toHaveBeenCalledTimes(1);
       onFrame({ x: 250, y: 130, width: 850, height: 650 });
-      expect(active().setBounds).toHaveBeenLastCalledWith({ x: 534, y: 573, width: 560, height: 200 }, false);
+      expect(active().setBounds).toHaveBeenLastCalledWith({ x: 534, y: 468, width: 560, height: 200 }, false);
       onFrame(null);
       expect(active().setBounds).toHaveBeenCalledTimes(2);
       panel.close();
@@ -187,7 +187,7 @@ describe('permission panel native file drag', () => {
     ipcMain.emit(`${channel}:resize`, event, 246);
     const onFrame = mocks.follow.mock.calls.at(-1)![1];
     onFrame({ x: 200, y: 100, width: 850, height: 650 });
-    expect(active().bounds).toEqual({ x: 484, y: 497, width: 560, height: 246 });
+    expect(active().bounds).toEqual({ x: 484, y: 392, width: 560, height: 246 });
     // Narrow work areas must reflow content, not scale the whole page.
     mocks.workArea = { x: 0, y: 0, width: 400, height: 600 };
     screen.emit('display-metrics-changed');

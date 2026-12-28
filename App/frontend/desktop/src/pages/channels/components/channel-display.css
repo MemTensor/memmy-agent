@@ -1,5 +1,5 @@
 .im-channel-title-icon {
-  --im-channel-title-icon-size: 18px;
+  --im-channel-title-icon-size: 16px;
   display: inline-flex;
   width: var(--im-channel-title-icon-size);
   height: var(--im-channel-title-icon-size);
@@ -8,7 +8,7 @@
   justify-content: center;
 }
 
-.im-channel-title-icon :is(.integration-logo-slot, .channel-integration-icon) {
+.im-channel-title-icon :is(.integration-logo-slot, .channel-integration-icon, .generic-integration-icon) {
   width: 100%;
   height: 100%;
 }
@@ -16,7 +16,8 @@
 .im-channel-title-icon :is(.integration-logo-badge, .channel-integration-icon-badge, .generic-integration-icon-badge) {
   width: 100%;
   height: 100%;
-  border-radius: 5px;
+  background: transparent;
+  border-radius: 0;
   box-shadow: none;
   outline: none;
 }
@@ -25,12 +26,37 @@
   padding: 0;
 }
 
-.im-channel-title-icon .channel-integration-icon-badge svg {
-  width: 100%;
-  height: 100%;
+/* Full-bleed marks need the same inset as the local channel artwork. */
+.im-channel-title-icon .integration-logo-image[data-channel="discord"] {
+  padding: calc(100% / 12);
+}
+
+.im-channel-title-icon .generic-integration-icon-badge svg {
+  width: 87.5%;
+  height: 87.5%;
+}
+
+/* The round iMessage bubble fills its viewBox more than the wider brand marks. */
+.im-channel-title-icon .channel-integration-icon-imessage svg {
+  width: 75%;
+  height: 75%;
+}
+
+/* The glyphs sit slightly below the center of the 21px sidebar line.
+   Center the 16px icon with a 1px top margin to land on the same pixel row. */
+.app-frame-task-row__title-row > .im-channel-title-icon {
+  margin-top: 1px;
 }
 
 .agent-conversation-title > .im-channel-title-icon {
-  --im-channel-title-icon-size: var(--codex-leading-base);
-  margin-left: 6px;
+  --im-channel-title-icon-size: 1em;
+  align-self: center;
+  margin-right: 6px;
+}
+
+/* One physical pixel of optical correction on Retina, without blurring 1x icons. */
+@media (min-resolution: 2dppx) {
+  .agent-conversation-title > .im-channel-title-icon {
+    translate: 0 0.5px;
+  }
 }

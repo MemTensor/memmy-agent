@@ -102,6 +102,21 @@ export function resolveOpenclawConfigPath(
   );
 }
 
+/** Only unconfigured Windows installations have a second default location. */
+export function resolveHermesHomeCandidates(options: ResolveAgentPathOptions = {}): [current: string, legacy?: string] {
+  const runtime = createAgentPathRuntime(options);
+  const configured = runtime.environment.HERMES_HOME;
+  if (configured?.trim()) return [resolveConfiguredDirectory(configured, configured, runtime)];
+  const legacy = runtime.pathApi.join(runtime.homeDirectory, ".hermes");
+  if ((options.platform ?? process.platform) !== "win32") return [legacy];
+  const current = runtime.pathApi.join(
+    runtime.environment.LOCALAPPDATA?.trim() ||
+      runtime.pathApi.join(runtime.homeDirectory, "AppData", "Local"),
+    "hermes"
+  );
+  return [current, legacy];
+}
+
 /**
  * Hermes' home directory.
  *
@@ -120,20 +135,11 @@ export function resolveOpenclawConfigPath(
 export function resolveHermesHomeDirectory(
   options: ResolveAgentPathOptions & { exists?: (path: string) => boolean } = {}
 ): string {
-  const runtime = createAgentPathRuntime(options);
-  const configured = runtime.environment.HERMES_HOME;
-  if (configured?.trim()) return resolveConfiguredDirectory(configured, configured, runtime);
-  const legacy = runtime.pathApi.join(runtime.homeDirectory, ".hermes");
-  if ((options.platform ?? process.platform) !== "win32") return legacy;
-  const current = runtime.pathApi.join(
-    runtime.environment.LOCALAPPDATA?.trim() ||
-      runtime.pathApi.join(runtime.homeDirectory, "AppData", "Local"),
-    "hermes"
-  );
+  const [current, legacy] = resolveHermesHomeCandidates(options);
   const exists = options.exists ?? existsSync;
   // New location absent, old one present: this machine installed Hermes components before the upgrade, so the old
   // location is kept.
-  if (!exists(current) && exists(legacy)) return legacy;
+  if (legacy && !exists(current) && exists(legacy)) return legacy;
   return current;
 }
 

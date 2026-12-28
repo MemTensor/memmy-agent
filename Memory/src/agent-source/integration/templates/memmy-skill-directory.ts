@@ -1,7 +1,8 @@
+import { connectionHeader, connectionSkills } from "@memmy/agent-source-core";
 import type { SkillManifest } from "../types.js";
 
-export const MEMMY_SKILL_DIRECTORY_NAME = "memmy-memory";
-export const MEMMY_RESUME_SKILL_DIRECTORY_NAME = "memmy-resume";
+export const MEMMY_SKILL_DIRECTORY_NAME = connectionSkills.memory;
+export const MEMMY_RESUME_SKILL_DIRECTORY_NAME = connectionSkills.resume;
 
 export interface RenderedSkillDirectoryFile {
   relativePath: string;
@@ -14,7 +15,7 @@ export function renderMemmySkillDirectoryFiles(manifest: SkillManifest): Rendere
       relativePath: "SKILL.md",
       content: [
         "---",
-        "name: memmy-memory",
+        connectionHeader(connectionSkills.memory),
         "description: Use shared Memmy memory when prior context may be relevant.",
         "---",
         "",
@@ -40,7 +41,7 @@ export function renderMemmySkillBootstrapManifest(manifest: SkillManifest): Skil
 export function renderMemmyResumeSkillFile(source: string): string {
   return [
     "---",
-    "name: memmy-resume",
+    connectionHeader(connectionSkills.resume),
     "description: Search Memmy L1 episodes and continue a selected prior task. Use when the user explicitly invokes /memmy-resume.",
     "disable-model-invocation: true",
     "---",

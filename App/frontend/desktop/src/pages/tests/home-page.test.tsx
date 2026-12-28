@@ -32,7 +32,6 @@ import {
   hydrateAgentThreadInBackground,
   isAgentConversationAtBottom,
   isComposingKeyboardEvent,
-  isSingleLineComposerInput,
   isSteerableCurrentTurn,
   parseStoredAgentRestartState,
   parseComposerCommandDraft,
@@ -347,7 +346,7 @@ describe("HomePage", () => {
     expect(source).toContain("topBar={hasConversationShell ? (");
     expect(source).toContain("<AgentThreadToolbar");
     expect(source).toContain("title={activeConversationTitleDisplay}");
-    expect(source).toContain("titleTrailing={activeImTitleDisplay ? <ImChannelTitleIcon");
+    expect(source).toContain("titleLeading={activeImTitleDisplay ? <ImChannelTitleIcon");
     expect(source).not.toContain("selectedDraftProject?.name");
     expect(source).toContain("topBarBorder={hasConversationShell}");
     expect(source).toContain("topBarInset={hasConversationShell ? false : undefined}");
@@ -696,7 +695,7 @@ describe("HomePage", () => {
     const source = readFileSync(homePageSourcePath, "utf8");
     const styles = readFileSync(stylesSourcePath, "utf8");
 
-    expect(source).toContain('${isComposerSingleLine ? "agent-composer-input--single " : ""}agent-composer-input--conversation block w-full pl-4 py-3 text-sm rounded-card-lg bg-background-paper');
+    expect(source).toContain('agent-composer-input--conversation block w-full pl-4 text-sm rounded-card-lg bg-background-paper');
     expect(source).not.toContain("agent-composer-input--command-selected");
     expect(styles).not.toContain("padding-left: 86px;");
     expect(source).toContain('className="relative agent-composer-shell agent-composer-shell--expanded rounded-card-lg"');
@@ -704,7 +703,7 @@ describe("HomePage", () => {
     expect(source).toContain('<div className="agent-conversation-content agent-conversation-content--composer agent-conversation-column">');
     expect(styles).toMatch(/\.agent-composer-toolbar\s*{[^}]*display:\s*flex;/s);
     expect(styles).toMatch(/\.agent-composer-toolbar \.composer-actions\s*{[^}]*margin-left:\s*auto;/s);
-    expect(source).toContain("COMPOSER_SINGLE_LINE_HEIGHT_PX = 76");
+    expect(source.match(/rows=\{3\}/g)).toHaveLength(2);
   });
 
   it("docks the thread side panel beside the conversation instead of the legacy environment popover", () => {
@@ -773,53 +772,37 @@ describe("HomePage", () => {
     expect(window.getComputedStyle(editor).paddingRight).toBe("16px");
   });
 
-  it("keeps the single-line conversation composer on a 76px field with the first line 12px from the top", () => {
+  it("sizes new and existing drafts by wrapped lines and scrolls only after the cap", () => {
+    const css = readFileSync(stylesSourcePath, "utf8");
+    const selector = ":is(.home-empty-input, .agent-conversation-composer) .composer-rich-input textarea";
+    const rule = css.split(selector)[1]?.split("}")[0];
+    expect(rule).toContain("field-sizing: content");
+    expect(rule).toContain("min-height: 3lh");
+    expect(rule).toContain("max-height: 6lh");
+    expect(rule).toContain("overflow-y: auto");
+    expect(css.split("@media (height < 640px)")[1]?.split("}")[0]).toContain(selector);
+    expect(css.split("@media (height < 640px)")[1]?.split("}")[0]).toContain("max-height: 4lh");
+  });
+
+  it("keeps the top inset outside scrolling conversation text and aligned with highlights", () => {
     const window = new Window();
     const style = window.document.createElement("style");
     style.textContent = readFileSync(stylesSourcePath, "utf8").replace(/^@import[^;]+;$/gm, "");
     window.document.head.append(style);
-
-    const composer = window.document.createElement("div");
-    composer.className = "agent-conversation-composer";
-    const shell = window.document.createElement("div");
-    shell.className = "agent-composer-shell agent-composer-shell--expanded";
-    const editor = window.document.createElement("textarea");
-    editor.className = "agent-composer-input--single agent-composer-input--conversation py-3 text-sm";
-    shell.append(editor);
-    composer.append(shell);
-    window.document.body.append(composer);
-
+    window.document.body.innerHTML = `
+      <div class="agent-conversation-composer"><div class="agent-composer-shell">
+        <div class="composer-rich-input">
+          <div class="composer-rich-input__backdrop"></div>
+          <textarea class="agent-composer-input--conversation" rows="3"></textarea>
+        </div>
+      </div></div>`;
+    const editor = window.document.querySelector("textarea")!;
     const computed = window.getComputedStyle(editor);
-    expect(computed.height).toBe("76px");
     expect(computed.fontSize).toBe("15px");
     expect(computed.lineHeight).toBe("26.25px");
-    expect(computed.paddingTop).toBe("12px");
-    expect(computed.paddingBottom).toBe("0px");
-    // Must stay scrollable if wrapped content briefly lags behind single-line detection.
     expect(computed.overflowY).toBe("auto");
-  });
-
-  it("resyncs composer height when the draft or conversation chrome changes", () => {
-    const source = readFileSync(homePageSourcePath, "utf8");
-    expect(source).toContain("useLayoutEffect(() => {\n    if (!inputRef.current) {\n      return;\n    }\n    resizeComposerInput(inputRef.current);\n  }, [input, hasActiveConversation]);");
-  });
-
-  it("applies the composer single-line treatment only while the input is one line", () => {
-    vi.stubGlobal("window", {
-      getComputedStyle: () => ({
-        lineHeight: "24px",
-        paddingTop: "12px",
-        paddingBottom: "12px"
-      })
-    });
-
-    const element = { clientHeight: 48, scrollHeight: 48 } as HTMLElement;
-    expect(isSingleLineComposerInput(element)).toBe(true);
-
-    Object.defineProperty(element, "scrollHeight", { value: 76 });
-    expect(isSingleLineComposerInput(element)).toBe(false);
-
-    vi.unstubAllGlobals();
+    expect(window.getComputedStyle(editor.parentElement!).paddingTop).toBe("12px");
+    expect(window.getComputedStyle(editor.previousElementSibling!).top).toBe("12px");
   });
 
   it("keeps auto-scroll pinned only while the conversation is near the bottom", () => {

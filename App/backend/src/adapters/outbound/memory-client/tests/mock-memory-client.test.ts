@@ -133,6 +133,7 @@ describe("createMockMemoryClient", () => {
     expect(Object.keys(client).sort()).toEqual([
       "addMemory",
       "approveObservedSkill",
+      "retrySkillLearning",
       "archiveSkill",
       "closeSession",
       "completeTurn",

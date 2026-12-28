@@ -16,6 +16,8 @@ export interface MemoryPageInfo {
 export interface MemoryPaginationProps {
   data: MemoryPageInfo;
   onPageChange: (page: number) => void;
+  /** Keep showing the committed page until the requested data is ready. */
+  deferPageChange?: boolean;
 }
 
 /** Handles memory pagination. */
@@ -31,7 +33,7 @@ export function MemoryPagination(props: MemoryPaginationProps) {
 
   function commitDraftPage() {
     const nextPage = clampPage(Number.parseInt(draftPage, 10), totalPages);
-    setDraftPage(String(nextPage));
+    setDraftPage(String(props.deferPageChange ? currentPage : nextPage));
     if (nextPage !== currentPage) {
       props.onPageChange(nextPage);
     }

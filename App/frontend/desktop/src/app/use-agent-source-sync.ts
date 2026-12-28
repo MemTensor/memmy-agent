@@ -8,7 +8,7 @@ const TIMEOUT_MS = 10_000;
 const RETRY_MS = 5_000;
 
 /** One cancellable read per resource. A client ignoring abort cannot publish a late result. */
-function backgroundRead(name: string, read: (signal: AbortSignal) => Promise<boolean>) {
+function backgroundRead(name: string, read: (signal: AbortSignal) => Promise<boolean>, onError?: () => void) {
   let pending: AbortController | undefined;
   let retry: ReturnType<typeof setTimeout> | undefined;
   let timeout: ReturnType<typeof setTimeout> | undefined;
@@ -19,11 +19,12 @@ function backgroundRead(name: string, read: (signal: AbortSignal) => Promise<boo
     const started = Date.now();
     const controller = new AbortController();
     pending = controller;
-    const finish = (success: boolean) => {
+    const finish = (success: boolean, failedRequest = false) => {
       if (stopped || pending !== controller) return;
       clearTimeout(timeout);
       pending = undefined;
       if (success) return;
+      if (failedRequest) onError?.();
       console.warn("[Memory] background read deferred", {
         name, elapsedMs: Date.now() - started, timeout: controller.signal.aborted
       });
@@ -34,9 +35,9 @@ function backgroundRead(name: string, read: (signal: AbortSignal) => Promise<boo
     };
     timeout = setTimeout(() => {
       controller.abort();
-      finish(false);
+      finish(false, true);
     }, TIMEOUT_MS);
-    void read(controller.signal).then(finish, () => finish(false));
+    void read(controller.signal).then(finish, () => finish(false, true));
   }
 
   run();
@@ -83,8 +84,10 @@ export function useAgentSourceSync(client: AgentSourceClient | null) {
 
   useEffect(() => {
     if (!enabled || !client) return;
+    let startedWith = latest.current;
     const scan = backgroundRead("scan-status", async signal => {
       const before = latest.current;
+      startedWith = before;
       const status = await client.getScanStatus({ signal });
       const current = latest.current;
       if (signal.aborted || current.scanStateSyncGeneration !== scanStateSyncGeneration) return true;
@@ -92,6 +95,10 @@ export function useAgentSourceSync(client: AgentSourceClient | null) {
       if (before.scanStamp !== current.scanStamp && (!status.version || status.unavailable)) return true;
       dispatch(appActions.backgroundScanStatus(status, scanStateSyncGeneration, before.scanRequestGeneration ?? 0));
       return !status.unavailable;
+    }, () => {
+      // A timeout and a subsequent rejection share the same finish guard.
+      if (startedWith.scanStamp !== latest.current.scanStamp) return;
+      dispatch(appActions.backgroundScanStatus(null, scanStateSyncGeneration, startedWith.scanRequestGeneration ?? 0));
     });
     scanRead.current = scan;
     return () => {

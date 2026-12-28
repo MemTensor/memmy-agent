@@ -225,3 +225,36 @@ it.each(["account", "restart", "clear"])("invalidates in-flight results across %
     expect(getScanStatus).toHaveBeenCalledOnce();
   }
 });
+
+it("counts timeout, rejection and unavailable once each, discarding late failures and resetting on equal version", async () => {
+  await mount();
+  const progress = { jobId: "current", sourceId: "codex", phase: "skills" as const, current: 328, total: 420,
+    version: { generation: 1, sequence: 1 } };
+  await act(async () => app.dispatch(actions.agentSourceScanProgressReceived(progress)));
+  let late!: (error: Error) => void;
+  getScanStatus.mockImplementationOnce(() => new Promise((_, reject) => { late = reject; }))
+    .mockRejectedValueOnce(new Error("offline"))
+    .mockResolvedValueOnce({ active: false, progress: null, unavailable: { code: "memory_layer_unavailable", message: "timeout" } })
+    .mockResolvedValueOnce({ active: true, progress, version: progress.version });
+  reconcile("heartbeat");
+  await advance(10_000);
+  expect(app.state.agentSources.scanQueryFailures?.count).toBe(1);
+  await advance(5_000);
+  await act(async () => late(new Error("late rejection")));
+  expect(app.state.agentSources.scanQueryFailures?.count).toBe(2);
+  expect(app.state.agentSources.scanUnavailable).toBeNull();
+  await advance(5_000);
+  expect(app.state.agentSources.scanQueryFailures?.count).toBe(3);
+  expect(app.state.agentSources.scanUnavailable).toBeTruthy();
+  await advance(5_000);
+  expect(app.state.agentSources.scanQueryFailures).toBeUndefined();
+  expect(app.state.agentSources.scanUnavailable).toBeNull();
+  expect(app.state.agentSources.scanProgress).toEqual(progress);
+  getScanStatus.mockImplementationOnce(() => new Promise(() => {}));
+  reconcile("heartbeat");
+  await act(async () => app.dispatch(actions.agentSourceScanProgressReceived({
+    ...progress, jobId: "new", version: { generation: 1, sequence: 2 }
+  })));
+  await advance(10_000);
+  expect(app.state.agentSources.scanQueryFailures).toBeUndefined();
+});

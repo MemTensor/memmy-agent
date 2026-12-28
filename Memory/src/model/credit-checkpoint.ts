@@ -64,7 +64,7 @@ export function creditCheckpoint(operation: string | undefined, body: unknown): 
   const occurrence = store.occurrences.get(hash) ?? 0;
   store.occurrences.set(hash, occurrence + 1);
   const key = `${hash}_${occurrence}`;
-  return { read: () => store.read(key), save: (value) => store.save(key, value) };
+  return { key, read: () => store.read(key), save: (value) => store.save(key, value) };
 }
 
 export async function accountHasCredits(config: { endpoint?: string; apiKey?: string; extraHeaders?: Record<string, string> }): Promise<boolean> {

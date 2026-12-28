@@ -177,6 +177,19 @@ describe("personal WeChat History messages", () => {
     expect(fixture.invocation()).toEqual({ mode: "poll", cursorArgument: fixture.cursorFile });
   });
 
+  it("skips the stopped interval on a Mac even with an existing cursor", async () => {
+    const fixture = createReadFixture();
+    fs.writeFileSync(fixture.cursorFile, JSON.stringify({ [CURSOR_KEY]: 8 }), { mode: 0o600 });
+    const reader = new WeChatMessageBatchReader({ ...fixture.options, captureSince: 1790510001 });
+    const skipped = await reader.read();
+    expect(skipped.messages).toEqual([]);
+    expect(skipped.nextCursor).toEqual({ [CURSOR_KEY]: 9 });
+    reader.acknowledge(skipped.nextCursor, skipped.consentId);
+    const config = JSON.parse(fs.readFileSync(fixture.options.keyFile, "utf8"));
+    fs.writeFileSync(fixture.options.keyFile, JSON.stringify({ ...config, createdAtSeconds: 1790510001 }));
+    expect((await reader.read()).messages).toHaveLength(1);
+  });
+
   it("does not persist out-of-order messages older than consent while advancing the cursor", async () => {
     const fixture = createReadFixture();
     const consentedAt = Date.parse(fixture.options.consent.read().consentedAt!);

@@ -34,6 +34,7 @@ export function createAntigravitySourceAdapter(dataPath = antigravityAppDirector
   const brain = join(dataPath, "brain");
   return {
     descriptor: { sourceId, displayName: "Antigravity", builtin: true, dataPath },
+    scanDirectories: [brain],
 
     async detect() {
       return (await stat(dataPath).catch(ignoreMissingPath))?.isDirectory() === true;

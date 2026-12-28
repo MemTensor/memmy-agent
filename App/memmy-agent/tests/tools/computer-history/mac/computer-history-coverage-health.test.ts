@@ -172,29 +172,26 @@ describe("live raw visibility and summary refresh", () => {
   });
 });
 
-describe("master switch cascades optional capture settings", () => {
+describe("master switch preserves optional capture settings", () => {
   function enableConsent() {
     fs.writeFileSync(path.join(root, "wechat-consent.json"), JSON.stringify({ version: 1, enabled: true,
-      consentId: "synthetic-consent", consentedAt: new Date().toISOString(), updatedAt: new Date().toISOString() }));
+      consentId: "synthetic-consent", consentedAt: new Date().toISOString(), updatedAt: new Date().toISOString() }), { mode: 0o600 });
     fs.writeFileSync(path.join(root, "keys.json"), "synthetic key state");
   }
-  it("revokes WeChat persistently, cancels setup, and disables browser capture across a stop/start", async () => {
+  it("keeps the saved WeChat connection and stops collection across a stop/start", async () => {
     active(); enableConsent();
     fs.writeFileSync(path.join(root, "settings.json"), JSON.stringify({ observation: {
       defaultApplicationBehavior: "observe", defaultURLBehavior: "observe", rules: [] } }));
     expect(service.getBrowserCaptureIntent().enabled).toBe(true);
-    const connection = new SyntheticRecorder();
-    const kill = vi.spyOn(connection, "kill");
-    (service as unknown as { weChatConnectionChild: SyntheticRecorder | null }).weChatConnectionChild = connection;
     const stopped = await service.stopObservation();
     expect(stopped.observation.state).toBe("stopped");
-    expect(JSON.parse(fs.readFileSync(path.join(root, "wechat-consent.json"), "utf8")).enabled).toBe(false);
-    expect(fs.existsSync(path.join(root, "keys.json"))).toBe(false);
-    expect(kill).toHaveBeenCalled();
+    expect(JSON.parse(fs.readFileSync(path.join(root, "wechat-consent.json"), "utf8")).enabled).toBe(true);
+    expect(fs.existsSync(path.join(root, "keys.json"))).toBe(true);
+    expect(Reflect.get(service, "weChatPollTimer")).toBeNull();
     expect(service.getBrowserCaptureIntent().enabled).toBe(false);
     service.startObservation();
-    expect(JSON.parse(fs.readFileSync(path.join(root, "wechat-consent.json"), "utf8")).enabled).toBe(false);
-    if (stopped.wechat) expect(service.snapshot().wechat).toMatchObject({ enabled: false, connection: "disabled" });
+    expect(Reflect.get(service, "weChatCaptureSince")).toBe(Math.ceil(Date.now() / 1000));
+    expect(JSON.parse(fs.readFileSync(path.join(root, "wechat-consent.json"), "utf8")).enabled).toBe(true);
   });
   it.each(["pause", "shutdown"])("preserves optional consent on %s rather than treating it as switching off", async (action) => {
     active(); enableConsent();

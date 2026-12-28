@@ -1,9 +1,10 @@
+import { skillHttpTiming } from "../service/panel/skill-timing.js";
 import { INTERACTIVE_RETRIEVAL_TIMEOUT_MS, RETRIEVAL_BUDGET_HEADER, RetrievalDeadlineError, withDirectInference, withInteractiveModelRequest } from "../model/request-scope.js";
 import { isImportedSkillObservation } from "../service/import/memory-import-pipeline.js";
 import type { AgentSkillReconcileRequest } from "../service/import/agent-skill-library.js";
 import {localPanelRequest} from "../service/panel/local-read.js";
 import { assertLocalAgentSourceRequest, isAgentSourceScanPath, routeAgentSourceScan } from "./agent-source-api.js";
-import {PanelLogsInputSchema} from "../contracts/memory-runtime.js";
+import {SkillLearningInputSchema, PanelLogsInputSchema} from "../contracts/memory-runtime.js";
 import { PanelBrowseInputSchema } from "../contracts/memory-runtime.js";
 import { PanelTaskDetailInputSchema, PanelTaskFieldInputSchema } from "../contracts/memory-runtime.js";
 import { createServer, type IncomingMessage, type Server, type ServerResponse } from "node:http";
@@ -105,6 +106,7 @@ export const API_ROUTES = [
   "PATCH /api/v1/evidence/skills/:id",
   "POST /api/v1/memory/processing/status",
   "POST /api/v1/memory/:id/processing/retry",
+  "POST /api/v1/skills/learning/retry",
   "GET /api/v1/memory/:id",
   "DELETE /api/v1/memory/:id",
   "POST /api/v1/worker/run",
@@ -211,6 +213,9 @@ export function createMemoryHttpServer(options: MemoryHttpServerOptions): Server
     activeRequests.add(handling);
     void handling.finally(() => activeRequests.delete(handling));
   });
+  // Correlate only local scan controls. No request bodies, user paths or model payloads.
+  let measuredAttempt: string | undefined;
+  let maxima: Record<string,number> = {};
   async function handleRequest(request: IncomingMessage, response: ServerResponse): Promise<void> {
     const startedAt = Date.now();
     const startedAtMonotonic = performance.now();
@@ -218,6 +223,28 @@ export function createMemoryHttpServer(options: MemoryHttpServerOptions): Server
     response.once("close",()=>controller.abort());
     const requestId = requestIdFromHeaders(request) ?? randomUUID();
     const requestPath = request.url?.split("?", 1)[0] ?? "<missing>";
+    if (/^\/(?:health|api\/v1\/(?:health|agent-sources\/scan(?:\/(?:status|stop|cancel))?))$/.test(requestPath)) {
+      response.once("finish", () => {
+        const scan = agentSources.scanIdentity?.();
+        if (!scan?.jobId) return;
+        if (scan.attemptId !== measuredAttempt) {
+          measuredAttempt = scan.attemptId;
+          maxima = {};
+        }
+        const op = requestPath.split("/").at(-1)!;
+        const durationMs = Date.now() - startedAt;
+        if ((maxima[op] ?? -1) >= durationMs) return;
+        maxima[op] = durationMs;
+        logger.info("scan.request_max", {
+          jobId: scan.jobId,
+          attemptId: scan.attemptId,
+          sourceId: scan.progress?.sourceId,
+          phase: scan.progress?.phase,
+          operation: op,
+          durationMs
+        });
+      });
+    }
     setSecurityHeaders(response);
 
     try {
@@ -315,6 +342,9 @@ export function createMemoryHttpServer(options: MemoryHttpServerOptions): Server
         requestId,
         controller.signal
       );
+      const timing = method === "POST" && url.pathname === "/api/v1/panel/browse"
+        ? skillHttpTiming(request.headers["x-memmy-skill-trace"], body, startedAtMonotonic) : undefined;
+      if (timing) response.once("close", () => timing.finish(response.writableFinished ? response.statusCode : "cancelled"));
       const recall = method === "POST" &&
         (url.pathname === "/api/v1/turns/start" || url.pathname === "/api/v1/memory/search");
       const budgetHeader = request.headers[RETRIEVAL_BUDGET_HEADER];
@@ -323,7 +353,8 @@ export function createMemoryHttpServer(options: MemoryHttpServerOptions): Server
       const result = await (recall ? withInteractiveModelRequest(route, {
         signal: controller.signal,
         timeoutMs: Math.min(callerBudget, INTERACTIVE_RETRIEVAL_TIMEOUT_MS) - (performance.now() - startedAtMonotonic)
-      }) : route());
+      }) : timing ? timing.run(route) : route());
+      if (timing) response.setHeader("x-memmy-panel-ms", (performance.now() - startedAtMonotonic).toFixed(2));
       if (request.method === "POST" && url.pathname === "/api/v1/admin/shutdown") {
         response.once("finish", () => options.onShutdownRequested?.());
       }
@@ -567,7 +598,7 @@ function createAutoWorkerDrain(
     if (!running) scheduleNextDueJob();
   });
 
-  // Capture failures still leave durable work, even when the HTTP response fails.
+  // Capture recovery and committed Skill batches share this wake-up, including non-HTTP producers.
   service.setCapturePendingListener(schedule);
 
   service.setPersistRecoveredListener(() => {
@@ -1037,7 +1068,7 @@ async function routeRequest(
   if (method === "POST" && path === "/api/v1/agent-skills/reconcile") {
     requireMemoryWrite(principal);
     const request = agentSkillReconcileRequest(requestWithPrincipal<RequestEnvelope & Record<string, unknown>>(body, "agent-skills.reconcile", principal));
-    const result = service.reconcileAgentSkills(request);
+    const result = await service.reconcileAgentSkills({ ...request,scanControl:{} });
     autoWorker.schedule();
     return result;
   }
@@ -1146,7 +1177,10 @@ async function routeRequest(
   const panelMemory=path.match(/^\/api\/v1\/panel\/memory\/([^/]+)$/u);
   if(method==="GET"&&panelMemory){
     requirePanelRead(principal);
-    return service.getPanelMemory(decodeURIComponent(panelMemory[1]!),ownerBoundRequest({namespace:principal.namespace,timeZone:principal.timeZone},principal),localPanel);
+    const id = decodeURIComponent(panelMemory[1]!);
+    const scope = localPanel && id.startsWith("skill-view:") ? panelEnvelope :
+      ownerBoundRequest({namespace:principal.namespace,timeZone:principal.timeZone},principal);
+    return service.getPanelMemory(id, scope, localPanel);
   }
 
   if (method === "GET" && path === "/api/v1/panel/analysis") {
@@ -1294,6 +1328,16 @@ async function routeRequest(
     const request = ownerBoundRequest(envelopeWithPrincipal(asObject(body, "panel.task.delete"), principal), principal) as MemoryGovernanceRequest;
     const id = decodeMatchSegment(panelTaskDelete, 1);
     return publicDeletePanelTaskResponse(service.deletePanelTask(id, request, localPanel));
+  }
+
+  if (method === "POST" && path === "/api/v1/skills/learning/retry") {
+    requireMemoryWrite(principal);
+    if (principal.kind !== "local") throw new MemoryServiceError("forbidden", "Local service token required");
+    const parsed = SkillLearningInputSchema.safeParse(body);
+    if (!parsed.success) throw new MemoryServiceError("invalid_argument", "Invalid skill learning request");
+    const result = await service.retrySkillLearning(parsed.data, { namespace: principal.namespace });
+    if (result.status === "accepted" && !parsed.data.checkOnly) autoWorker.schedule();
+    return result;
   }
 
   // The desktop App archives and reactivates skills with its service token,

@@ -101,6 +101,7 @@ type UserMemoryCaptureResult = {
 };
 
 export interface PreparedEmbeddingJob {
+  permission?: string;
   job: EvolutionJobRecord;
   memory: MemoryRow;
   text: string;
@@ -147,7 +148,7 @@ export interface ScheduleEmbeddingAfterTextUpdateInput {
 /** The host supplies cross-domain policy rather than this module reaching into MemoryService. */
 export interface EmbeddingJobProcessorDeps {
   localMemory?: boolean;
-  repos: Pick<Repositories, "isImportedSkillEligibleForEmbedding" | "transaction" | "memories" | "userMemories" | "processing" | "runtime">;
+  repos: Partial<Pick<Repositories, "skillRevision">> & Pick<Repositories, "isImportedSkillEligibleForEmbedding" | "transaction" | "memories" | "userMemories" | "processing" | "runtime">;
   embedder: Embedder;
   llm: LlmClient;
   capture: { embedAfterCapture: boolean };
@@ -304,6 +305,7 @@ export class EmbeddingJobProcessor {
 
     const text = embeddingTextForMemory(memory);
     const item: PreparedEmbeddingJob = {
+      permission: isImportedSkill(memory) ? this.deps.repos.skillRevision?.(memory.id) : undefined,
       job,
       memory,
       text,
@@ -327,6 +329,7 @@ export class EmbeddingJobProcessor {
   applyEmbeddingVector(item: PreparedEmbeddingJob, vector: number[]): void {
     this.deps.repos.transaction(() => {
       const current = this.deps.repos.memories.get(item.memory.id);
+      if (item.permission && this.deps.repos.skillRevision?.(item.memory.id) !== item.permission) return;
       if (isImportedSkill(item.memory) && (!current || !this.deps.repos.isImportedSkillEligibleForEmbedding(current))) {
         this.deps.repos.memories.deleteVector(item.memory.id, item.vectorField);
         this.deps.repos.runtime.deleteEmbeddingRetriesForMemory(item.memory.id);
@@ -400,6 +403,7 @@ export class EmbeddingJobProcessor {
       let memory = item.memory;
       let text = item.text;
       if (isImportedSkill(memory)) {
+        if (item.permission && this.deps.repos.skillRevision?.(memory.id) !== item.permission) return true;
         const current = this.deps.repos.memories.get(memory.id);
         if (!current || !this.deps.repos.isImportedSkillEligibleForEmbedding(current)) {
           this.deps.repos.memories.deleteVector(memory.id, item.vectorField);

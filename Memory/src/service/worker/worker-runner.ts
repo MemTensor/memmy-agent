@@ -77,7 +77,7 @@ export const SUMMARY_WORKER_CONCURRENCY = 4;
 export const EMBEDDING_RETRY_LEASE_MS = 5 * 60_000;
 export const WORKER_LEASE_SECONDS = 60;
 export const WORKER_HEARTBEAT_MS = 20_000;
-const SUMMARY_JOBS_REQUIRING_MODEL: readonly string[] = ["episode_assignment", "trace_summary", "import_summary", "observation_extract", "episode_title"];
+const SUMMARY_JOBS_REQUIRING_MODEL: readonly string[] = ["episode_assignment", "trace_summary", "import_summary", "observation_extract", "episode_title", "skill_display", "skill_guide_upgrade"];
 const WORKER_TURN_JOB_LIMIT = 32;
 
 const workerLogger = createMemoryLogger("worker");
@@ -151,7 +151,7 @@ type EmbeddingRetryResult = {
  * that the scheduler invokes.
  */
 export interface WorkerRunnerDeps {
-  repos: Pick<Repositories, "isImportedSkillEligibleForEmbedding" | "transaction" | "memories" | "processing" | "runtime"> & Partial<Pick<Repositories, "l3WorldModels">>;
+  repos: Partial<Pick<Repositories, "skillRevision">> & Pick<Repositories, "isImportedSkillEligibleForEmbedding" | "transaction" | "memories" | "processing" | "runtime"> & Partial<Pick<Repositories, "l3WorldModels">>;
   onJobSettled?: (job: EvolutionJobRecord, at: string) => void;
   recoverDependencies?: (at: string) => Generator<void>;
   reconcileObservation?: (job: EvolutionJobRecord, at: string) => void;
@@ -164,6 +164,7 @@ export interface WorkerRunnerDeps {
   memoryBudgetModelSources: () => Parameters<typeof allowedMemoryBudgetJobTypes>[0];
   memoryBudgetNextWakeAtMs: () => number;
   memoryBudgetNextReconcileAtMs?: () => number | undefined;
+  skillMaintenanceEnabled?: () => boolean;
   summaryModelConfigured: () => boolean;
   canResumeCredits?: (jobType: string) => Promise<boolean>;
   configurationFingerprint?: () => string;
@@ -1169,6 +1170,7 @@ export class WorkerRunner {
   private refreshImportedEmbeddingItem(item: PreparedEmbeddingJob): PreparedEmbeddingJob | null {
     if (!isImportedSkill(item.memory)) return item;
     return this.withJobLease(item.job, () => this.deps.repos.transaction(() => {
+      if (item.permission && this.deps.repos.skillRevision?.(item.memory.id) !== item.permission) return null;
       const current = this.deps.repos.memories.get(item.memory.id);
       if (!current || !this.deps.repos.isImportedSkillEligibleForEmbedding(current)) {
         this.deps.repos.memories.deleteVector(item.memory.id, item.vectorField);
@@ -1211,7 +1213,7 @@ export class WorkerRunner {
     if (!completed) return this.lostLeaseResult(job);
     try {
       this.deps.appendJobChange(completed, "succeeded", job);
-      if (job.payload.turnJudge === true) this.deps.onJobSettled?.(completed, this.deps.nowIso());
+      if (job.payload.turnJudge === true || job.jobType === "skill_guide_upgrade" || job.jobType === "skill_display") this.deps.onJobSettled?.(completed, this.deps.nowIso());
     } catch (error) {
       // The lease-fenced completion already committed. Retrying the job would replay a paid request.
       workerLogger.warn("job.success_notification_failed", { ...workerJobLogFields(completed), ...memoryErrorFields(error) });
@@ -1308,7 +1310,7 @@ export class WorkerRunner {
     const resumed = configurationBlocked && this.executionConfigurationChanged(job)
       ? this.resumeConfigurationBlockedMainJobs([job.id])[0]?.after
       : undefined;
-    if (failedJob.status === "dead_letter") this.deps.onJobSettled?.(failedJob, this.deps.nowIso());
+    if (failedJob.status === "dead_letter" || job.jobType === "skill_display") this.deps.onJobSettled?.(failedJob, this.deps.nowIso());
     workerLogger.error("job.failed", {
       ...workerJobLogFields(failedJob),
       terminal: failedJob.status === "dead_letter",
@@ -1759,6 +1761,7 @@ export class WorkerRunner {
   private excludedLeaseJobTypes(): readonly string[] | undefined {
     const held = [
       ...(this.summaryJobsHeld() ?? []),
+      ...(this.deps.skillMaintenanceEnabled?.() === false ? ["skill_display", "skill_guide_upgrade"] : []),
       ...(this.deps.evolutionModelConfigured?.() === false ? L3_RETRY_JOB_TYPES : [])
     ];
     // One L3 runs at a time; the other's jobs wait in the queue for the switch to turn back.

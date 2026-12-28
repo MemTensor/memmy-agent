@@ -1,4 +1,4 @@
-import { acceptsScanUpdate, type ScanControlInput, agentSourceScanExecutionKey } from "@memmy/local-api-contracts";
+import { acceptsScanUpdate, type ScanControlInput, agentSourceScanExecutionKey, conversationScanErrors, type ScanResult } from "@memmy/local-api-contracts";
 import type { AgentSourceScanInput, AgentSourceScanStatusResponse, MemoryAgentSourceScanState } from "@memmy/local-api-contracts";
 import type { AgentSourceScanClient } from "../adapters/outbound/memory-client/types.js";
 import { MemoryLayerError, memoryScanUnavailable } from "../adapters/outbound/memory-client/errors.js";
@@ -20,13 +20,41 @@ export function createAgentSourceScanBridge(client: AgentSourceScanClient | unde
     return { version: state.version, status: state.status, jobId: state.jobId!, ...(state.attemptId ? { attemptId: state.attemptId } : {}),
       ...(state.startedAt ? { attemptStartedAt: state.startedAt } : {}) };
   }
-  function desktopProgress(progress: NonNullable<MemoryAgentSourceScanState["progress"]>) {
-    const phase = ["discover", "read", "redact", "emit", "prepare"].includes(progress.phase)
-      ? "scan" as const : progress.phase as "scan" | "add" | "summarize" | "done" | "stopped";
-    return { ...progress, phase };
+  type Progress = NonNullable<MemoryAgentSourceScanState["progress"]>;
+  function desktopPhase(phase: Progress["phase"]) {
+    switch (phase) {
+      case "discover": case "read": case "redact": case "emit": case "prepare": return "scan";
+      default: return phase;
+    }
+  }
+  function desktopProgress({ phase, pausedPhase, ...progress }: Progress) {
+    return { ...progress, phase: desktopPhase(phase), ...(pausedPhase ? { pausedPhase: desktopPhase(pausedPhase) } : {}) };
   }
   function succeeded(state: MemoryAgentSourceScanState) {
-    return !state.error && (state.results ?? []).every((result) => (result.errorCount ?? result.errors.length) === 0 && result.errors.length === 0);
+    return !state.error && (state.results ?? []).every(result =>
+      !result.conversationErrorCount && !result.errorCount && !result.errors.length);
+  }
+  function completionResults(state: MemoryAgentSourceScanState): ScanResult[] {
+    const results = state.results?.length ? [...state.results] : [{
+      sourceId: state.sourceId!, discoveredConversations: 0, emittedMessages: 0, skipped: 0, errors: []
+    }];
+    if (state.error && results.length === 1 && results[0]?.sourceId === state.sourceId && !results[0].errors.length && !results[0].errorCount) {
+      results[0] = { ...results[0]!, errors: [{ conversationId: "scan", reason: state.error }] };
+    }
+    return results;
+  }
+  // Polling can win the race with the completion event. Keep enough detail for
+  // the same path errors, without copying memory IDs, conversation IDs or skill diagnostics.
+  function summaryResult(result: ScanResult): ScanResult {
+    const { memoryIds, errors, ...summary } = result;
+    const reasons = new Set(conversationScanErrors(result).map(({ reason }) =>
+      /ENOENT|not installed or its directory is unavailable/iu.test(reason) ? reason : "scan"));
+    return {
+      ...summary, errorCount: summary.errorCount ?? errors.length,
+      // Older scans may have only tagged skill errors and no separate counts.
+      ...(errors.length && !reasons.size && summary.conversationErrorCount === undefined ? { conversationErrorCount: 0 } : {}),
+      errors: Array.from(reasons, reason => ({ conversationId: "scan", reason }))
+    };
   }
   function publish(state: MemoryAgentSourceScanState) {
     if (stopped || !state.jobId || !state.sourceId) return;
@@ -40,17 +68,11 @@ export function createAgentSourceScanBridge(client: AgentSourceScanClient | unde
     }
     if (!state.running && state.completedAt && agentSourceScanExecutionKey(identity(state)) !== lastCompletion) {
       lastCompletion = agentSourceScanExecutionKey(identity(state));
-      const results = state.results?.length ? state.results : [{
-        sourceId: state.sourceId, discoveredConversations: 0, emittedMessages: 0, skipped: 0, errors: []
-      }];
-      if (state.error && !results.some((result) => result.errors.length)) {
-        results[0] = { ...results[0]!, errors: [{ conversationId: "scan", reason: state.error }] };
-      }
       bus.emit("agent_source.scan_completed", {
         ...identity(state),
         succeeded: succeeded(state),
         sourceId: state.sourceId,
-        results
+        results: completionResults(state)
       });
     }
   }
@@ -71,6 +93,7 @@ export function createAgentSourceScanBridge(client: AgentSourceScanClient | unde
     return polling;
   }
   function desktopState(state: MemoryAgentSourceScanState): AgentSourceScanStatusResponse {
+    const success = succeeded(state);
     return {
       version: state.version, status: state.status,
       ...(state.jobId ? { execution: { ...identity(state) } } : {}),
@@ -82,7 +105,10 @@ export function createAgentSourceScanBridge(client: AgentSourceScanClient | unde
         ...desktopProgress(state.progress ?? { sourceId: state.sourceId ?? "all", phase: "scan" as const, current: 0, total: 0 })
       } : null,
       ...(state.jobId && state.sourceId && state.completedAt ? { completion: {
-        ...identity(state), sourceId: state.sourceId, succeeded: succeeded(state), completedAt: state.completedAt
+        ...identity(state), sourceId: state.sourceId, succeeded: success, completedAt: state.completedAt,
+        ...(!success || state.results?.some(result => result.skills) ? {
+          results: completionResults(state).map(summaryResult)
+        } : {})
       } } : {})
     };
   }

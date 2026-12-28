@@ -404,6 +404,63 @@ it("does not hide unresolved errors when the failed source disappears before ret
   expect(scan.scanStatus().error).not.toBeNull();
 });
 
+it.each(["skills", "conversations"])("keeps conversation errors on a skill-only retry when %s recover first", async first => {
+  const directory = root();
+  mkdirSync(join(directory, "skills", "sample"), { recursive: true });
+  writeFileSync(join(directory, "skills", "sample", "SKILL.md"), "A sample skill.");
+  const source = adapter();
+  let skillsReady = false;
+  const memory = service({
+    addMemory: vi.fn().mockImplementationOnce(() => { throw new Error("conversation failed"); })
+      .mockReturnValue({ id: "memory-one", duplicate: false }),
+    agentSkillsDisconnected: () => false,
+    reconcileAgentSkills: () => ({ skills: [skillsReady
+      ? { sourceSkillId: "sample", outcome: "created", memoryId: "skill-one" }
+      : { sourceSkillId: "sample", outcome: "failed", error: "skill failed" }] })
+  });
+  const scan = executor(directory, source, memory, { resolveAgentSkillRoot: () => directory });
+  const run = async () => {
+    await scan.startScan({ sourceId: "all" });
+    return done(scan);
+  };
+  const initial = await run();
+  expect(initial.results?.[0]).toMatchObject({ conversationErrorCount: 1, errorCount: 2 });
+
+  source.detect = async () => false;
+  const retry = await run();
+  expect(retry.jobId).toBe(initial.jobId);
+  expect(retry.attemptId).not.toBe(initial.attemptId);
+  expect(retry.results?.[0]).toMatchObject({ conversationErrorCount: 1, errorCount: 2, skills: { failed: 1 } });
+
+  skillsReady = first === "skills";
+  source.detect = async () => first === "conversations";
+  const partial = await run();
+  expect(partial.results?.[0]).toMatchObject({
+    conversationErrorCount: skillsReady ? 1 : 0, errorCount: 1, skills: { failed: skillsReady ? 0 : 1 }
+  });
+  expect(partial.error).not.toBeNull();
+  skillsReady = true;
+  source.detect = async () => true;
+  expect(await run()).toMatchObject({ error: null, results: [{ conversationErrorCount: 0, errorCount: 0 }] });
+});
+
+it("counts an unresolved conversation in the task total even without a saved source phase", async () => {
+  const directory = root();
+  const jobId = "agent-scan-retry";
+  const store = await openMemoryAgentSourceScanStore(join(directory, "scans", jobId + ".sqlite"), {
+    jobId, sourceId: "all", mode: "incremental", phase: "failed", createdAt: "2026-10-20", updatedAt: "2026-10-20"
+  });
+  try {
+    store.saveResult({ sourceId: "fixture", conversationId: "one", error: "conversation failed" });
+  } finally { store.close(); }
+  const source = adapter([]);
+  source.detect = async () => false;
+  const memory = service({ reconcileAgentSkills: () => ({ skills: [] }), agentSkillsDisconnected: () => false });
+  const scan = executor(directory, source, memory, { resolveAgentSkillRoot: () => directory });
+  expect((await scan.startScan({ sourceId: "all" })).jobId).toBe(jobId);
+  expect(await done(scan)).toMatchObject({ status: "failed", error: expect.stringMatching(/with 1 import failure\b/) });
+});
+
 it("rolls back Skill capture if its embedding job cannot be created, then retries cleanly", async () => {
   const { service: memory, db } = fixture.createTestService();
   const directory = root();

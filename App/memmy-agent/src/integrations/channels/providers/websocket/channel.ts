@@ -1169,7 +1169,7 @@ export class WebSocketChannel extends BaseChannel {
       throw new ScheduleCatalogError("engine_unavailable", "The scheduled task's engine or Agent is no longer available.");
     }
     const manual = binding.modelMode === "manual";
-    const model = this.resolveMessageModel(manual ? binding.modelPresetId : null, null);
+    const model = this.resolveMessageModel(manual ? binding.modelPresetId : undefined, null);
     if (!model || (manual && (model.preset !== binding.modelPresetId || model.model !== binding.model))) {
       throw new ScheduleCatalogError("model_selection_unavailable", "The scheduled task's model is unavailable or its configuration has changed. Select the model again.");
     }
@@ -4392,13 +4392,16 @@ export class WebSocketChannel extends BaseChannel {
           });
           break;
         case "observation-start":
-          snapshot = await this.computerHistory.startObservationWithPermissions();
+        case "observation-resume": {
+          const issue = body.wechat_disk_issue;
+          if (issue !== undefined && issue !== "needed" && issue !== "error") {
+            throw new ComputerHistoryApiError(422, "Invalid WeChat disk access status");
+          }
+          snapshot = await this.computerHistory.startObservationWithPermissions(action === "observation-resume", issue);
           break;
+        }
         case "observation-pause":
           snapshot = await this.computerHistory.pauseObservation();
-          break;
-        case "observation-resume":
-          snapshot = await this.computerHistory.startObservationWithPermissions(true);
           break;
         case "observation-stop":
           snapshot = await this.computerHistory.stopObservation();

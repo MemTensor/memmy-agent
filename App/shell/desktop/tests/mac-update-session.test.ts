@@ -52,7 +52,8 @@ describe("macOS update handoff", () => {
 
   it.each([true, false])("requires both main window visibility and its own renderer (visible first = %s)", async visibleFirst => {
     const args = ["Memmy", argument, token, "--other"];
-    const acknowledge = await beginMacUpdateSession(args, lock, version);
+    const handoff = await beginMacUpdateSession(args, lock, version);
+    const acknowledge = handoff!.confirm;
     expect(args).toEqual(["Memmy", "--other"]);
     expect(existsSync(join(session, "data-started"))).toBe(true);
     await expect(beginMacUpdateSession([argument, token], lock, version)).rejects.toThrow();
@@ -63,14 +64,14 @@ describe("macOS update handoff", () => {
     };
     const ready = new Set([3]);
     if (!visibleFirst) ready.add(7);
-    await acknowledge!(window, ready);
+    await acknowledge(window, ready);
     expect(existsSync(receipt)).toBe(false);
     window.isVisible = () => true;
     ready.add(7);
-    await acknowledge!({ ...window, isDestroyed: () => true }, ready);
-    await acknowledge!({ ...window, isMinimized: () => true }, ready);
+    await acknowledge({ ...window, isDestroyed: () => true }, ready);
+    await acknowledge({ ...window, isMinimized: () => true }, ready);
     expect(existsSync(receipt)).toBe(false);
-    await Promise.all([acknowledge!(window, ready), acknowledge!(window, ready)]);
+    await Promise.all([acknowledge(window, ready), acknowledge(window, ready)]);
     expect(readFileSync(receipt, "utf8")).toBe(token);
   });
 
@@ -84,13 +85,13 @@ describe("macOS update handoff", () => {
   });
 
   it("hands repeated clicks to the same active helper", async () => {
-    expect(await requestMacUpdateReopen(lock)).toBe(false);
+    expect(await requestMacUpdateReopen(lock)).toBeNull();
     writeFileSync(join(lock, "accept-reopen"), token);
     writeFileSync(join(lock, "owner"), "99999999");
-    expect(await requestMacUpdateReopen(lock)).toBe(false);
+    expect(await requestMacUpdateReopen(lock)).toBeNull();
     writeFileSync(join(lock, "owner"), String(process.pid));
-    expect(await requestMacUpdateReopen(lock)).toBe(true);
-    expect(await requestMacUpdateReopen(lock)).toBe(true);
+    expect(await requestMacUpdateReopen(lock)).toBe(process.pid);
+    expect(await requestMacUpdateReopen(lock)).toBe(process.pid);
     expect(readFileSync(join(lock, "reopen-requested"), "utf8")).toBe(token);
   });
 
