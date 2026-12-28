@@ -110,6 +110,7 @@ describe("mcp presets api", () => {
       "brave-search",
       "postman",
       "supabase",
+      "health-vietnam",
     ]) {
       expect(names.has(name)).toBe(true);
     }
