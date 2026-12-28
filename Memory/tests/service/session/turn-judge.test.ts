@@ -1,6 +1,7 @@
 import { assignedEpisodeId } from "../../fixtures/memory-service-fixture.js";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { createMemoryServiceFixture } from "../../fixtures/memory-service-fixture.js";
+import { createLlmClient } from "../../../src/model/llm.js";
 import type { LlmCompletionOptions, LlmMessage } from "../../../src/model/types.js";
 import {
   captureJob,
@@ -197,6 +198,58 @@ describe("turn.judge.v2 capture (switch on)", () => {
       status: "accepted",
       unverified_answer: false
     });
+  });
+
+  it("retries a rejected HTTP judgment but reuses a valid one after a storage failure", async () => {
+    const { llm } = createTurnJudgeLlm();
+    const config = turnJudgeConfig();
+    const { service, db } = createTestService({ llm, config });
+    const { sessionId } = openSession(service, "turn-judge-checkpoint");
+    await service.completeTurn("t1", { sessionId, query: "Sort the beads", answer: "OK." });
+    await service.runWorkerOnce(20);
+
+    const record = vi.fn(() => "recorded" as const);
+    const client = createLlmClient({
+      ...config.summary, provider: "anthropic", endpoint: "https://fixture.invalid", apiKey: "test", model: "claude-haiku"
+    }, { modelRole: "memory_summary", usageRecorder: { record } });
+    const completeJson = llm.completeJson.bind(llm);
+    llm.completeJson = (messages, options) => options.operation === "capture.summarize"
+      ? client.completeJson(messages, options) : completeJson(messages, options);
+    const requests: string[] = [];
+    vi.stubGlobal("fetch", async (_url: unknown, init: RequestInit) => {
+      requests.push(String(init.body));
+      const judgment = requests.length === 1
+        ? { relation: null, feedback: null, reason: "Empty task", l1: null, user: null }
+        : { relation: "follow_up", feedback: "neutral", reason: "Same task", l1: null, user: null };
+      return Response.json({ content: [{ type: "text", text: JSON.stringify(judgment) }], stop_reason: "end_turn" });
+    });
+    try {
+      const turn = await service.completeTurn("t2", { sessionId, query: "By size please", answer: "OK." });
+      const job = db.db.prepare("SELECT available_at, last_error, status FROM evolution_jobs WHERE job_type='trace_summary' AND target_memory_id=?");
+      const run = async () => {
+        const row = job.get(turn.l1MemoryId) as { available_at: string | null };
+        if (row.available_at) vi.setSystemTime(Date.parse(row.available_at));
+        await service.runWorkerOnce(1, { targetMemoryIds: [turn.l1MemoryId] });
+        return job.get(turn.l1MemoryId);
+      };
+      vi.useFakeTimers({ toFake: ["Date"] });
+      expect(await run()).toMatchObject({ last_error: expect.stringContaining("turn judgment requires relation") });
+      expect(requests).toHaveLength(1);
+      db.db.exec(`CREATE TRIGGER fail_judgment BEFORE UPDATE ON raw_turns
+        WHEN json_extract(NEW.message_payload_json, '$.turn_judge.status') = 'judged'
+        BEGIN SELECT RAISE(ABORT, 'write failed'); END`);
+      const retry = await run();
+      expect(requests).toHaveLength(2);
+      expect(requests[1]).toBe(requests[0]);
+      expect(retry).toMatchObject({ last_error: expect.stringContaining("write failed") });
+      db.db.exec("DROP TRIGGER fail_judgment");
+      expect(await run()).toMatchObject({ status: "succeeded" });
+      expect(requests).toHaveLength(2);
+      expect(record).toHaveBeenCalledTimes(2);
+      expect(rawTurnPayload(db, turn.rawTurnId).turn_judge).toMatchObject({ status: "judged", relation: "follow_up" });
+    } finally {
+      vi.unstubAllGlobals();
+    }
   });
 
   it("rejects an invalid saved result range pointing to the argument on retry", async () => {
