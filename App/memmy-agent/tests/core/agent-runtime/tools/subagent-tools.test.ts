@@ -1,8 +1,10 @@
 import fs from "node:fs";
+import { randomUUID } from "node:crypto";
 import os from "node:os";
 import path from "node:path";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { AgentLoop } from "../../../../src/core/agent-runtime/loop.js";
+import { AgentRunResult } from "../../../../src/core/agent-runtime/runner.js";
 import { SubagentManager, SubagentStatus } from "../../../../src/core/agent-runtime/subagent.js";
 import { SpawnTool } from "../../../../src/core/agent-runtime/tools/spawn.js";
 import { AsyncQueue, InboundMessage, MessageBus } from "../../../../src/core/runtime-messages/index.js";
@@ -36,6 +38,100 @@ afterEach(() => {
 });
 
 describe("subagent tools", () => {
+  it("returns a failed write to the model and delivers only the corrected result to the parent", async () => {
+    const workspace = tempRoot();
+    const token = randomUUID();
+    fs.writeFileSync(path.join(workspace, "blocked"), "keep");
+    const write = (path: string) => new LLMResponse({ content: "", toolCalls: [
+      new ToolCallRequest({ id: path, name: "write_file", arguments: { path, content: token } }),
+    ] });
+    const chat = vi.fn()
+      .mockResolvedValueOnce(write("blocked/report.txt"))
+      .mockResolvedValueOnce(write("report.txt"))
+      .mockResolvedValueOnce(new LLMResponse({ content: "Saved report.txt" }));
+    const manager = new SubagentManager({ workspace, provider: { ...provider(), chat } });
+    await manager.spawn({ sessionKey: "parent", task: "write a report" });
+    await Promise.all(manager.runningTasks.values());
+    expect(chat).toHaveBeenCalledTimes(3);
+    expect(chat.mock.calls[1][0].messages).toContainEqual(expect.objectContaining({
+      role: "tool", tool_call_id: "blocked/report.txt", content: expect.stringContaining("Error"),
+    }));
+    expect(fs.readFileSync(path.join(workspace, "blocked"), "utf8")).toBe("keep");
+    expect(fs.readFileSync(path.join(workspace, "report.txt"), "utf8")).toBe(token);
+    expect(manager.pendingResults("parent")).toMatchObject([{ state: "complete", report: expect.stringContaining("Saved report.txt") }]);
+    expect(manager.bus.inbound.getNowait()?.content).toBe(manager.pendingResults("parent")[0].report);
+    expect(manager.bus.inbound.getNowait()).toBeFalsy();
+  });
+
+  it("bounds consecutive failed rounds, resets on progress and returns partial evidence", async () => {
+    const workspace = tempRoot();
+    const token = randomUUID();
+    fs.writeFileSync(path.join(workspace, "evidence.txt"), token);
+    let round = 0;
+    const chat = vi.fn(async () => {
+      round++;
+      const paths = round === 3 ? ["evidence.txt"] : ["missing-a", "missing-b"];
+      return new LLMResponse({ content: "", toolCalls: paths.map(path => new ToolCallRequest({
+        id: `${round}-${path}`, name: "read_file", arguments: { path },
+      })) });
+    });
+    const manager = new SubagentManager({ workspace, maxIterations: 8, provider: { ...provider(), chat } });
+    await manager.spawn({ sessionKey: "parent", task: "collect evidence" });
+    await Promise.all(manager.runningTasks.values());
+    expect(chat).toHaveBeenCalledTimes(6);
+    const [record] = manager.pendingResults("parent");
+    expect(record.state).toBe("failed");
+    expect(record.report).toContain(token);
+    expect(record.report).toContain("read_file failed for 3 consecutive rounds");
+    expect(record.report).toContain("Error reading file: not found");
+  });
+
+  it.each(["maxIterations", "emptyFinalResponse"])("does not announce %s as success", async stopReason => {
+    const manager = new SubagentManager({ workspace: tempRoot() });
+    manager.runner.run = async () => new AgentRunResult({ stopReason, finalContent: "partial evidence" });
+    await manager.spawn({ sessionKey: "parent", task: "investigate" });
+    await Promise.all(manager.runningTasks.values());
+    const [record] = manager.pendingResults("parent");
+    expect(record.state).toBe("failed");
+    if (stopReason === "maxIterations") expect(record.report).toContain("partial evidence");
+  });
+
+  it("keeps blocked fetches out of successful progress even after tool discovery", async () => {
+    const chat = vi.fn()
+      .mockResolvedValueOnce(new LLMResponse({ content: "", toolCalls: [
+        new ToolCallRequest({ id: "find", name: "tool_search", arguments: { query: "web_fetch" } }),
+      ] }))
+      .mockResolvedValueOnce(new LLMResponse({ content: "", toolCalls: [
+        new ToolCallRequest({ id: "fetch", name: "web_fetch", arguments: { url: "file:///example.txt" } }),
+      ] }))
+      .mockResolvedValueOnce(new LLMResponse({ content: "done" }));
+    const manager = new SubagentManager({ workspace: tempRoot(), provider: { ...provider(), chat } });
+    await manager.spawn({ sessionKey: "parent", task: "fetch" });
+    await Promise.all(manager.runningTasks.values());
+    expect(manager.pendingResults("parent")).toMatchObject([{ state: "failed", report: expect.stringContaining("URL validation failed") }]);
+  });
+
+  it("passes a search outage to the next step without replaying the tool or claiming success", async () => {
+    const fetch = vi.fn(async () => new Response("busy", { status: 429, headers: { "retry-after": "45" } }));
+    vi.stubGlobal("fetch", fetch);
+    try {
+      const chat = vi.fn()
+        .mockResolvedValueOnce(new LLMResponse({ content: "", toolCalls: [
+          new ToolCallRequest({ id: "search", name: "web_search", arguments: { query: "example" } }),
+        ] }))
+        .mockResolvedValueOnce(new LLMResponse({ content: "done" }));
+      const manager = new SubagentManager({ workspace: tempRoot(), provider: { ...provider(), chat } });
+      await manager.spawn({ sessionKey: "parent", task: "search" });
+      await Promise.all(manager.runningTasks.values());
+      expect(chat).toHaveBeenCalledTimes(2);
+      expect(chat.mock.calls[1][0].messages).toContainEqual(expect.objectContaining({
+        role: "tool", tool_call_id: "search", content: expect.stringContaining("Retry after 45s"),
+      }));
+      expect(fetch).toHaveBeenCalledOnce();
+      expect(manager.pendingResults("parent")).toMatchObject([{ state: "failed", report: expect.stringContaining("HTTP 429") }]);
+    } finally { vi.unstubAllGlobals(); }
+  });
+
   it("discovers web tools in the child model request and runs the configured search", async () => {
     const requests: string[][] = [];
     const responses = [

@@ -162,7 +162,8 @@ describe("SubagentManager", () => {
     );
     expect(seenSpec.maxIterationsFinalPrompt).toContain("produce a final report for the parent agent");
     expect(seenSpec.errorMessage).toBeNull();
-    expect(seenSpec.failOnToolError).toBe(true);
+    expect(seenSpec.failOnToolError).toBe(false);
+    expect(seenSpec.toolErrorRecovery).toEqual({ maxFailedRounds: 3 });
     expect(seenSpec.sessionKey).toBe("cli:direct");
     expect(seenSpec.llmTimeoutS).toBe(0);
     expect(seenSpec.abortSignal).toBeInstanceOf(AbortSignal);

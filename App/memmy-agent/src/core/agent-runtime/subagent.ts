@@ -496,7 +496,7 @@ export class SubagentManager {
         maxIterationsMessage: "The subagent reached its iteration limit before completing the task; its report may be incomplete.",
         maxIterationsFinalPrompt: readTemplate("agent/subagent-max-iterations-final-response.md").trim(),
         errorMessage: null,
-        failOnToolError: true,
+        toolErrorRecovery: { maxFailedRounds: 3 },
         checkpointCallback: async (payload: Record<string, any>) => {
           status.phase = String(payload.phase ?? status.phase);
           status.iteration = Number(payload.iteration ?? status.iteration);
@@ -511,24 +511,24 @@ export class SubagentManager {
         hook: new SubagentHook(taskId, status, requestContext, messages => this.store.update(taskId, {}, messages)),
         actualModelContext: origin.actualModelContext ?? null,
       }));
-      if (isCancelled()) {
+      if (isCancelled() || result.stopReason === "cancelled") {
         status.phase = SubagentStatus.CANCELLED;
         finalStatus = "cancelled";
         return;
       }
       status.phase = "done";
       status.stopReason = result.stopReason;
-      if (status.stopReason === "toolError") {
-        status.toolEvents = [...(result.toolEvents ?? [])];
+      // Discovering tools is not evidence that any requested action succeeded.
+      const actions = result.toolEvents.filter(event => event.name !== "tool_search");
+      const allFailed = result.toolEvents.some(event => event.status === "error") && !actions.some(event => event.status === "ok");
+      if (allFailed || ["toolError", "error", "maxIterations", "emptyFinalResponse"].includes(result.stopReason)) {
+        status.toolEvents = [...result.toolEvents];
         finalStatus = "error";
-        resultText = SubagentManager.formatPartialProgress(result);
+        stopError = result.error || (result.stopReason === "completed" ? "No tool action succeeded" : result.stopReason);
+        const progress = SubagentManager.formatPartialProgress({ toolEvents: actions.length ? actions : result.toolEvents, error: stopError });
+        resultText = result.stopReason === "maxIterations" && result.finalContent
+          ? `${progress}\n\nPartial report:\n${result.finalContent}` : progress;
         await this.announceResult(taskId, label, task, resultText, origin, "error", originMessageId);
-      } else if (status.stopReason === "error") {
-        finalStatus = "error";
-        const errorText = (result as any).error ?? "Error: subagent execution failed.";
-        resultText = errorText;
-        stopError = errorText;
-        await this.announceResult(taskId, label, task, errorText, origin, "error", originMessageId);
       } else {
         finalStatus = "ok";
         resultText = result.finalContent || "Task completed but no final response was generated.";
@@ -548,12 +548,13 @@ export class SubagentManager {
       await this.announceResult(taskId, label, task, resultText, origin, "error", originMessageId);
     } finally {
       releaseInterrupt?.();
-      boundary.close(isCancelled() ? 'aborted' : 'ended');
+      const cancelled = isCancelled() || finalStatus === "cancelled";
+      boundary.close(cancelled ? 'aborted' : 'ended');
       await closeNativeSurfacesForTurn(surfaceScope);
-      this.store.update(taskId, { state: isCancelled() ? "cancelled" : finalStatus === "ok" ? "complete" : "failed" });
+      this.store.update(taskId, { state: cancelled ? "cancelled" : finalStatus === "ok" ? "complete" : "failed" });
       this.publishState(sessKey);
       await this.emitSubagentStop(taskId, task, label, origin, status, {
-        reason: isCancelled() ? "cancelled" : "completed",
+        reason: cancelled ? "cancelled" : "completed",
         result: resultText,
         finalStatus,
         error: stopError,
@@ -656,18 +657,13 @@ export class SubagentManager {
       lines.push("Completed steps:");
       for (const event of completed.slice(-3)) lines.push(`- ${event.name}: ${event.detail}`);
     }
-    if (failure) {
+    if (failure || result.error) {
       if (lines.length) lines.push("");
       lines.push("Failure:");
-      lines.push(`- ${failure.name}: ${failure.detail}`);
+      if (failure) lines.push(`- ${failure.name}: ${failure.detail ?? "failed"}`);
+      if (result.error && result.error !== failure?.detail) lines.push(`- ${result.error}`);
     }
-    const error = result.error;
-    if (error && !failure) {
-      if (lines.length) lines.push("");
-      lines.push("Failure:");
-      lines.push(`- ${error}`);
-    }
-    return lines.join("\n") || error || "Error: subagent execution failed.";
+    return lines.join("\n") || "Error: subagent execution failed.";
   }
 
   buildSubagentPrompt(workspace: string = this.workspace): string {
