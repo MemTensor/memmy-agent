@@ -1,4 +1,4 @@
-import { CircleCheck, CirclePause, Clock3, Database, Info } from "lucide-react";
+import { CircleCheck, History, Info } from "lucide-react";
 import { useEffect, useId, useState } from "react";
 import type { MemmySideDiveBridge, SideDiveIndexProgress } from "@memmy/desktop-interface";
 import { useTranslation } from "../i18n/use-translation.js";
@@ -41,58 +41,43 @@ function useIndexProgress(bridge: MemmySideDiveBridge, active: boolean) {
 }
 
 export function SideDiveIndexCard({ bridge, active }: { bridge: MemmySideDiveBridge; active: boolean }) {
-  const { t } = useTranslation();
+  const { t, language } = useTranslation();
   const progress = useIndexProgress(bridge, active);
   const scopeId = useId();
   const [dismissed, dismiss] = useState(false);
   const { state, percent, remainingSeconds } = progress ?? { state: "loading", percent: 0 };
   if (state === "disabled") return null;
   const ready = state === "ready";
-  const paused = state === "paused";
-  const showBar = ready || paused || state === "building" || state === "retrying";
-  const time = paused ? t("sideDive.index.resuming")
+  const showProgress = state === "building" || state === "paused" || state === "retrying";
+  const time = state === "paused" ? t("sideDive.index.resuming")
+    : state !== "building" ? undefined
     : remainingSeconds === undefined ? t("sideDive.index.estimating")
     : remainingSeconds < 60 ? t("sideDive.index.underMinute")
     : t("sideDive.index.remaining", { minutes: Math.ceil(remainingSeconds / 60) });
   return (
-    <section className="sd-index mb-6" data-state={state} aria-label={t("sideDive.index.title")}>
-      <div className="sd-index-top">
-        <div className="sd-index-title">
-          <Database size={16} strokeWidth={1.9} aria-hidden />
-          <strong>{t("sideDive.index.title")}</strong>
-          <span className="sd-index-info" onMouseEnter={() => dismiss(false)}>
-            <button type="button" aria-label={t("sideDive.index.scopeLabel")} aria-describedby={scopeId}
-              onFocus={() => dismiss(false)} onKeyDown={e => { if (e.key === "Escape") dismiss(true); }}>
-              <Info size={14} strokeWidth={1.8} aria-hidden />
-            </button>
-            <span id={scopeId} role="tooltip" hidden={dismissed}>{t("sideDive.index.scope")}</span>
-          </span>
-          <span className="sd-index-model">{t("sideDive.index.model")}</span>
-        </div>
-        <span className="sd-index-state" role="status">
-          {ready ? <CircleCheck size={14} aria-hidden /> : paused ? <CirclePause size={14} aria-hidden />
-            : state === "building" && <i aria-hidden />}
-          {ready ? t("sideDive.index.done") + " 100%" : t(`sideDive.index.${state}`)}
+    <section className="sd-index mb-6" data-state={state} lang={language} aria-label={t("sideDive.index.title")}>
+      {ready ? <CircleCheck size={17} strokeWidth={2.2} aria-hidden /> : <History size={16} aria-hidden />}
+      <div className="sd-index-title">
+        <span role="status">{t(`sideDive.index.${state}`)}</span>
+        <span className="sd-index-info" onMouseEnter={() => dismiss(false)}>
+          <button type="button" aria-label={t("sideDive.index.scopeLabel")} aria-describedby={scopeId}
+            onFocus={() => dismiss(false)} onKeyDown={e => { if (e.key === "Escape") dismiss(true); }}>
+            <Info size={14} strokeWidth={1.8} aria-hidden />
+          </button>
+          <span id={scopeId} role="tooltip" hidden={dismissed}>{t("sideDive.index.scope")}</span>
         </span>
       </div>
-      {showBar && (
-        <div className="sd-index-track" role="progressbar" aria-label={t("sideDive.index.progress")}
-          aria-valuemin={0} aria-valuemax={100} aria-valuenow={percent}>
-          <div style={{ width: percent + "%" }} />
-        </div>
-      )}
-      {showBar && !ready && (
-        <div className="sd-index-bottom">
-          <span>{t("sideDive.index.done")} <b>{percent}%</b></span>
-          {state !== "retrying" && (
-            <span className={remainingSeconds === undefined ? "" : "sd-index-estimate"}>
-              {!paused && <Clock3 size={14} strokeWidth={1.9} aria-hidden />}{time}
-            </span>
-          )}
-        </div>
-      )}
-      {ready ? <p>{t("sideDive.index.ready")}</p> : showBar && (
-        <p><span>{t("sideDive.index.local")}</span> <span>{t("sideDive.index.usable")}</span></p>
+      {!ready && <strong className="sd-index-usable">{t("sideDive.index.usable")}</strong>}
+      {showProgress && (
+        <>
+          <span className="sd-index-progress">
+            {t("sideDive.index.done", { percent })}{time && ` · ${time}`}
+          </span>
+          <div className="sd-index-track" role="progressbar" aria-label={t("sideDive.index.progress")}
+            aria-valuemin={0} aria-valuemax={100} aria-valuenow={percent}>
+            <div style={{ width: percent + "%" }} />
+          </div>
+        </>
       )}
     </section>
   );

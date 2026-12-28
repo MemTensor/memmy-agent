@@ -153,46 +153,96 @@ afterEach(() => {
 describe("SideDive memory index", () => {
   afterEach(() => vi.useRealTimers());
 
-  it("polls the read-only status without opening SideDive and shrinks when complete", async () => {
+  const usable = "无需等待，现在就可以使用 SideDive";
+  const card = () => document.querySelector(".sd-index")!;
+  const title = () => card().querySelector('[role="status"]')?.textContent;
+  const progress = () => card().querySelector(".sd-index-progress")?.textContent;
+  const bar = () => card().querySelector('[role="progressbar"]');
+  const advance = (ms: number) => act(async () => { await vi.advanceTimersByTimeAsync(ms); });
+
+  it("shows availability before the first read settles and throughout the preparation phase", async () => {
+    vi.useFakeTimers();
+    let finish!: () => void;
+    bridge.indexStatus = vi.fn<NonNullable<MemmySideDiveBridge["indexStatus"]>>()
+      .mockImplementationOnce(() => new Promise(resolve => { finish = () => resolve({ state: "loading", percent: 0 }); }))
+      .mockResolvedValue({ state: "building", percent: 0 });
+    await renderSettings();
+    const hint = card().querySelector("strong");
+    expect(hint?.textContent).toBe(usable);
+    expect(title()).toBe("正在检查已有记忆");
+    expect(bar()).toBeNull();
+    expect(progress()).toBeUndefined();
+    expect(findButton("打开 SideDive")?.disabled).toBe(false);
+    await act(async () => finish());
+    expect(title()).toBe("正在检查已有记忆");
+    expect(card().querySelector("strong")).toBe(hint);
+    expect(bar()).toBeNull();
+    await advance(3000);
+    expect(progress()).toBe("已整理 0% · 正在估算时间");
+    expect(card().querySelector("strong")).toBe(hint);
+    expect(findButton("打开 SideDive")?.disabled).toBe(false);
+  });
+
+  it("shows live progress without opening SideDive and collapses to the ready title", async () => {
     vi.useFakeTimers();
     const status = vi.fn<NonNullable<MemmySideDiveBridge["indexStatus"]>>()
       .mockResolvedValueOnce({ state: "building", percent: 3 })
-      .mockResolvedValueOnce({ state: "building", percent: 64, remainingSeconds: 232 })
-      .mockResolvedValueOnce({ state: "paused", percent: 64 })
-      .mockResolvedValueOnce({ state: "building", percent: 94, remainingSeconds: 42 })
+      .mockResolvedValueOnce({ state: "building", percent: 38, remainingSeconds: 241 })
+      .mockResolvedValueOnce({ state: "paused", percent: 38, remainingSeconds: 241 })
+      .mockResolvedValueOnce({ state: "building", percent: 91, remainingSeconds: 60 })
+      .mockResolvedValueOnce({ state: "building", percent: 94, remainingSeconds: 59 })
+      .mockResolvedValueOnce({ state: "retrying", percent: 98, remainingSeconds: 15 })
       .mockResolvedValue({ state: "ready", percent: 100 });
     bridge.indexStatus = status;
     await renderSettings();
-    const next = () => act(async () => { await vi.advanceTimersByTimeAsync(1000); });
-    const bar = () => document.querySelector('[role="progressbar"]')?.getAttribute("aria-valuenow");
     expect(status).toHaveBeenCalledOnce();
-    expect(bar()).toBe("3");
-    expect(body()).toContain("正在估算剩余时间…");
-    expect(body()).toContain("本地 BGE · 512 维");
-    expect(body()).toContain("记忆索引在本地构建，不消耗模型 Token 额度。");
-    const tip = document.querySelector('[role="tooltip"]')!;
-    expect(tip.textContent).toBe("此索引仅供 SideDive 使用 Codex 时实时检索已处理的历史对话和电脑活动记录。其他模型使用 Memmy 的通用记忆检索。");
-    expect(document.querySelector('[aria-label="索引范围说明"]')?.getAttribute("aria-describedby")).toBe(tip.id);
-    await next();
-    expect(bar()).toBe("64");
-    expect(body()).toContain("预计剩余 4 分钟");
-    await next();
-    expect(bar()).toBe("64");
-    expect(body()).toContain("构建暂停");
-    expect(body()).toContain("正在检索，稍后自动恢复");
-    await next();
-    expect(body()).toContain("预计剩余不到 1 分钟");
-    await next();
-    expect(bar()).toBe("100");
-    expect(body()).toContain("已完成 100%");
-    expect(body()).toContain("记忆索引已就绪");
-    expect(body()).not.toContain("预计剩余");
-    expect(document.querySelector(".sd-index-bottom")).toBeNull();
+    function check(label: string, percent: number, detail: string) {
+      expect(title()).toBe(label);
+      expect(progress()).toBe(detail);
+      expect(bar()?.getAttribute("aria-valuenow")).toBe(String(percent));
+      expect(card().querySelector("strong")?.textContent).toBe(usable);
+      expect(card().textContent).not.toMatch(/向量|索引|BGE|512 维|Token/);
+    }
+    check("正在后台整理记忆", 3, "已整理 3% · 正在估算时间");
+    await advance(1000);
+    check("正在后台整理记忆", 38, "已整理 38% · 还需约 5 分钟");
+    await advance(1000);
+    check("记忆整理已暂停", 38, "已整理 38% · 稍后自动恢复");
+    await advance(1000);
+    check("正在后台整理记忆", 91, "已整理 91% · 还需约 1 分钟");
+    await advance(1000);
+    check("正在后台整理记忆", 94, "已整理 94% · 剩余不到 1 分钟");
+    await advance(1000);
+    check("正在等待重试", 98, "已整理 98%");
+    await advance(3000);
+    expect(title()).toBe("记忆已就绪");
+    expect(bar()).toBeNull();
+    expect(progress()).toBeUndefined();
+    expect(card().textContent).not.toMatch(/无需等待|100%|试着问/);
+    expect(card().querySelector('[aria-label="了解记忆整理"]')).not.toBeNull();
     expect(bridge.open).not.toHaveBeenCalled();
     expect(bridge.activate).not.toHaveBeenCalled();
     await render(<div />);
-    await act(async () => { await vi.advanceTimersByTimeAsync(5000); });
-    expect(status).toHaveBeenCalledTimes(5);
+    await advance(5000);
+    expect(status).toHaveBeenCalledTimes(7);
+  });
+
+  it("keeps processing and model details in a keyboard-accessible tooltip", async () => {
+    bridge.indexStatus = vi.fn().mockResolvedValue({ state: "loading", percent: 0 });
+    await renderSettings();
+    const tip = card().querySelector<HTMLElement>('[role="tooltip"]')!;
+    const info = card().querySelector<HTMLButtonElement>('[aria-label="了解记忆整理"]')!;
+    expect(info.getAttribute("aria-describedby")).toBe(tip.id);
+    expect(tip.textContent).toContain("本机整理已处理的历史对话和电脑活动记录，不消耗模型额度");
+    expect(tip.textContent).toContain("使用 Codex 时");
+    expect(tip.textContent).toContain("其他模型使用 Memmy 的通用记忆检索");
+    await act(async () => {
+      info.focus();
+      info.dispatchEvent(new KeyboardEvent("keydown", { key: "Escape", bubbles: true }));
+    });
+    expect(tip.hidden).toBe(true);
+    await act(async () => { info.blur(); info.focus(); });
+    expect(tip.hidden).toBe(false);
   });
 
   it("recovers from read errors, stops when hidden and never overlaps slow requests", async () => {
@@ -204,29 +254,49 @@ describe("SideDive memory index", () => {
       .mockResolvedValue({ state: "disabled", percent: 0 });
     bridge.indexStatus = status;
     await renderSettings();
-    expect(body()).toContain("状态暂不可用");
-    expect(document.querySelector('[role="progressbar"]')).toBeNull();
+    expect(title()).toBe("暂时无法查看记忆整理进度");
+    expect(card().querySelector("strong")?.textContent).toBe(usable);
+    expect(progress()).toBeUndefined();
+    expect(bar()).toBeNull();
+    expect(findButton("打开 SideDive")?.disabled).toBe(false);
     const hidden = vi.spyOn(document, "hidden", "get").mockReturnValue(true);
     try {
       document.dispatchEvent(new Event("visibilitychange"));
-      await act(async () => { await vi.advanceTimersByTimeAsync(5000); });
+      await advance(5000);
       expect(status).toHaveBeenCalledOnce();
       hidden.mockReturnValue(false);
       document.dispatchEvent(new Event("visibilitychange"));
-      await act(async () => { await vi.advanceTimersByTimeAsync(5000); });
+      await advance(5000);
       expect(status).toHaveBeenCalledTimes(2);
       await act(async () => finish());
-      expect(body()).toContain("已完成 100%");
-      await act(async () => { await vi.advanceTimersByTimeAsync(3000); });
-      expect(body()).not.toContain("记忆向量索引");
+      expect(title()).toBe("记忆已就绪");
+      await advance(3000);
+      expect(document.querySelector(".sd-index")).toBeNull();
     } finally { hidden.mockRestore(); }
+  });
+
+  it("localizes availability, progress and completion in English", async () => {
+    vi.useFakeTimers();
+    mockReadySetup();
+    bridge.indexStatus = vi.fn<NonNullable<MemmySideDiveBridge["indexStatus"]>>()
+      .mockResolvedValueOnce({ state: "building", percent: 38, remainingSeconds: 300 })
+      .mockResolvedValue({ state: "ready", percent: 100 });
+    await render(<SideDivePage bridge={bridge} />, "en-US");
+    expect(title()).toBe("Organizing memories in the background");
+    expect(progress()).toBe("38% organized · About 5 min left");
+    expect(card().querySelector("strong")?.textContent).toBe("No need to wait. You can use SideDive now.");
+    expect(card().textContent).not.toMatch(/index|vector|BGE|dimensions|tokens/i);
+    await advance(1000);
+    expect(title()).toBe("Memories are ready");
+    expect(card().querySelector("strong")).toBeNull();
+    expect(bar()).toBeNull();
   });
 
   it("skips the index on other routes", async () => {
     bridge.indexStatus = vi.fn();
     mockReadySetup("omni");
     await render(<SideDivePage bridge={bridge} />);
-    expect(body()).not.toContain("记忆向量索引");
+    expect(document.querySelector(".sd-index")).toBeNull();
     expect(bridge.indexStatus).not.toHaveBeenCalled();
   });
 });

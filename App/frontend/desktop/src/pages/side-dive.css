@@ -652,97 +652,90 @@
 /* Read-only progress for the local SideDive memory index. */
 .sd-index {
   container-type: inline-size;
-  display: flex;
-  flex-direction: column;
-  gap: 10px;
+  display: grid;
+  grid-template-columns: auto minmax(0, 1fr) auto;
+  column-gap: 7px;
   border-radius: 12px;
   background: #f1f9f6;
-  color: #526d65;
-  padding: 15px 18px 14px;
+  padding: 15px 18px;
   font: 400 12px/19px var(--font-sans);
-  font-variant-numeric: tabular-nums;
+  overflow-wrap: anywhere;
 }
-.sd-index-top, .sd-index-bottom, .sd-index-title, .sd-index-state, .sd-index-bottom span {
-  display: flex;
-  align-items: center;
-}
-.sd-index-top, .sd-index-bottom {
-  flex-wrap: wrap;
-  justify-content: space-between;
-  gap: 4px 9px;
+.sd-index > svg {
+  height: 21px;
+  color: #078572;
 }
 .sd-index-title {
-  gap: 7px;
-  color: #107b69;
-}
-.sd-index-title strong {
-  color: #163c35;
-  font-size: 14px;
-  font-weight: 600;
-}
-.sd-index-model {
-  color: #637e77;
-  margin-left: 3px;
-  line-height: 18px;
-}
-.sd-index-state {
+  position: relative;
+  justify-self: start;
+  display: flex;
+  align-items: center;
   gap: 6px;
-  color: #147862;
-  font-weight: 500;
+  min-width: 0;
 }
-.sd-index-state i {
-  width: 6px;
-  height: 6px;
-  border-radius: 50%;
-  background: #25b494;
+.sd-index[data-state="ready"] .sd-index-title {
+  grid-column: 2 / -1;
+}
+.sd-index-title [role="status"] {
+  color: #153c35;
+  font: 650 14px/21px var(--font-sans);
+}
+.sd-index-progress {
+  grid-area: 1 / 3;
+  align-self: center;
+  color: #4d6961;
+  font-weight: 500;
+  font-variant-numeric: tabular-nums;
+}
+.sd-index-usable {
+  grid-column: 2 / -1;
+  margin-top: 6px;
+  color: #0a715d;
+  font: 700 13px/20px var(--font-sans);
+}
+/* Keep the availability message next to the title when the estimate needs its own row. */
+@container (max-width: 560px) {
+  .sd-index-progress:lang(en) {
+    grid-area: 3 / 2 / auto / -1;
+    margin-top: 4px;
+  }
+}
+@container (max-width: 360px) {
+  .sd-index-progress {
+    grid-area: 3 / 2 / auto / -1;
+    margin-top: 4px;
+  }
 }
 .sd-index-track {
-  height: 6px;
+  grid-column: 1 / -1;
+  margin-top: 10px;
+  height: 4px;
   border-radius: 6px;
   background: #dcece7;
   overflow: hidden;
 }
 .sd-index-track div {
   height: 100%;
-  background: #32b699;
+  background: #27b195;
   border-radius: inherit;
   transition: width .45s cubic-bezier(.2,.64,.36,1);
 }
 .sd-index[data-state="paused"] .sd-index-track div {
-  background: #76baa9;
-}
-.sd-index[data-state="paused"] .sd-index-state, .sd-index-bottom {
-  color: #536f68;
-}
-.sd-index-bottom {
-  line-height: 18px;
-}
-.sd-index-bottom span {
-  gap: 5px;
-}
-.sd-index-bottom b {
-  color: #12765f;
-  font-size: 13px;
-  font-weight: 650;
-}
-.sd-index-estimate {
-  color: #157762;
+  background: #78b8a8;
 }
 .sd-index-info {
-  position: relative;
   display: flex;
-  margin-left: -3px;
 }
 .sd-index-info button {
   display: grid;
   place-content: center;
   padding: 0;
   border: 0;
-  width: 17px;
+  width: 16px;
   height: 19px;
   border-radius: 4px;
   background: none;
-  color: #6a8a80;
+  color: #638f85;
   cursor: help;
 }
 .sd-index-info button:focus-visible {
@@ -756,9 +749,9 @@
   pointer-events: none;
   z-index: 12;
   display: none;
-  width: min(252px, calc(100cqw - 4px));
-  bottom: calc(100% + 8px);
-  left: -104px;
+  width: min(320px, calc(100cqw - 24px));
+  top: calc(100% + 8px);
+  left: 0;
   text-wrap: pretty;
   color: #fff;
   background: #193b34;
@@ -766,28 +759,8 @@
   box-shadow: 0 4px 15px #0e302329;
   padding: 10px 12px;
 }
-.sd-index-info [role="tooltip"]::after {
-  content: "";
-  position: absolute;
-  top: 100%;
-  left: 107px;
-  border: 5px solid transparent;
-  border-top-color: #193b34;
-}
 .sd-index-info:is(:hover,:focus-within) [role="tooltip"]:not([hidden]) {
   display: block;
-}
-@container (min-width: 391px) {
-  .sd-index p span { display: block; }
-}
-@container (max-width: 390px) {
-  .sd-index-model, .sd-index-bottom { font-size: 11px; }
-  .sd-index-title { gap: 5px; }
-}
-@container (max-width: 340px) {
-  .sd-index-model { display: none; }
-  .sd-index-bottom span { gap: 3px; }
-  .sd-index-bottom b { font-size: 12px; }
 }
 @media (prefers-reduced-motion: reduce) {
   .sd-index-track div { transition: none; }
