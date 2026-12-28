@@ -457,6 +457,29 @@ describe.runIf(process.platform === "win32")("Windows data migration helper", ()
     expect(existsSync(fixture.lockPath)).toBe(true);
   });
 
+  it("counts nested database sidecars and excludes only top-level update artifacts from verification", async () => {
+    const fixture = await createFixture();
+    const account = join(fixture.sourceDataPath, "Memmy");
+    await mkdir(join(account, "nested", "updates"), { recursive: true });
+    await mkdir(join(account, "updates"), { recursive: true });
+    await Promise.all([
+      writeFile(join(account, "app.sqlite"), "account"),
+      writeFile(join(account, "app.sqlite-wal"), "wal"),
+      writeFile(join(account, "nested", "items.db"), "db"),
+      writeFile(join(account, "nested", "items.db-shm"), "shm"),
+      writeFile(join(account, "nested", "updates", "note.txt"), "keep"),
+      writeFile(join(account, "updates", "old.exe"), "ignored")
+    ]);
+
+    const prepared = runMigration("Prepare", fixture);
+    expect(prepared.status, prepared.stderr || prepared.stdout).toBe(0);
+    const log = await readFile(fixture.logPath, "utf8");
+    expect(log).toMatch(/stage=account-lock .* handles=4/u);
+    expect(log).toMatch(/stage=account-source-scan .* files=5 bytes=4108/u);
+    expect(existsSync(join(fixture.targetUserDataPath, "updates"))).toBe(false);
+    expect(await readFile(join(fixture.targetUserDataPath, "nested", "updates", "note.txt"), "utf8")).toBe("keep");
+  });
+
   it("refuses to copy a SQLite database that is still open for writing", async () => {
     const fixture = await createFixture();
     const sourceUserDataPath = join(fixture.sourceDataPath, "Memmy");

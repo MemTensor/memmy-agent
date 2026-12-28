@@ -594,24 +594,24 @@ function Open-CriticalFilesForMigration {
     return @()
   }
 
-  $streams = @()
+  $streams = [Collections.Generic.List[IO.FileStream]]::new()
   $criticalFiles = Get-ChildItem -LiteralPath $RootPath -Recurse -Force -File -ErrorAction Stop |
     Where-Object { $_.Name -match '(?i)(\.sqlite(?:-wal|-shm)?|\.db(?:-wal|-shm)?)$' }
   try {
     foreach ($file in $criticalFiles) {
       try {
-        $streams += [System.IO.File]::Open(
+        $streams.Add([System.IO.File]::Open(
           $file.FullName,
           [System.IO.FileMode]::Open,
           [System.IO.FileAccess]::Read,
           [System.IO.FileShare]::Read
-        )
+        ))
       }
       catch {
         throw "Data file is still in use: $($file.FullName)"
       }
     }
-    return @($streams)
+    return $streams.ToArray()
   }
   catch {
     foreach ($stream in $streams) { $stream.Dispose() }
@@ -625,22 +625,24 @@ function Get-DirectoryFingerprint {
     [string[]]$ExcludeTopLevelNames = @()
   )
 
-  $files = @()
-  foreach ($item in @(Get-ChildItem -LiteralPath $Path -Force -ErrorAction Stop)) {
-    if ($ExcludeTopLevelNames -contains $item.Name) { continue }
-    if ($item.PSIsContainer) {
-      $files += @(Get-ChildItem -LiteralPath $item.FullName -Recurse -Force -File -ErrorAction Stop)
-    }
-    else {
-      $files += $item
-    }
-  }
+  # Keep the independent post-copy scans. Accumulate counts per subtree
+  # without rebuilding an array of all preceding files on Windows PowerShell.
+  $fileCount = [Int64]0
   $totalBytes = [Int64]0
-  foreach ($file in $files) {
-    $totalBytes += $file.Length
+  foreach ($item in (Get-ChildItem -LiteralPath $Path -Force -ErrorAction Stop)) {
+    if ($ExcludeTopLevelNames -contains $item.Name) { continue }
+    if (-not $item.PSIsContainer) {
+      $fileCount++
+      $totalBytes += $item.Length
+      continue
+    }
+    foreach ($file in (Get-ChildItem -LiteralPath $item.FullName -Recurse -Force -File -ErrorAction Stop)) {
+      $fileCount++
+      $totalBytes += $file.Length
+    }
   }
   return [PSCustomObject]@{
-    FileCount = $files.Count
+    FileCount = $fileCount
     TotalBytes = $totalBytes
   }
 }
@@ -970,18 +972,19 @@ function Invoke-TransactionalDirectoryCopy {
   $category = if ($RuntimeTargetHomePath) { "runtime" } else { "account" }
   $timer = [Diagnostics.Stopwatch]::StartNew()
   $criticalFileStreams = @(Open-CriticalFilesForMigration -RootPath $Source)
-  Write-MigrationTiming $timer "$category-lock" -Details "handles=$($criticalFileStreams.Count)"
-  $destinationParent = Split-Path -Parent $Destination
-  if (-not (Test-Path -LiteralPath $destinationParent -PathType Container)) {
-    New-Item -ItemType Directory -Path $destinationParent -Force | Out-Null
-  }
-  Assert-NoReparsePath -Path $Destination -Description 'migration destination'
-
-  $token = [Guid]::NewGuid().ToString("N")
-  $stagingPath = "$Destination.migrating-$token"
+  $stagingPath = $null
   $backupPath = $null
   $journalUpdated = $false
   try {
+    Write-MigrationTiming $timer "$category-lock" -Details "handles=$($criticalFileStreams.Count)"
+    $destinationParent = Split-Path -Parent $Destination
+    if (-not (Test-Path -LiteralPath $destinationParent -PathType Container)) {
+      New-Item -ItemType Directory -Path $destinationParent -Force | Out-Null
+    }
+    Assert-NoReparsePath -Path $Destination -Description 'migration destination'
+
+    $token = [Guid]::NewGuid().ToString("N")
+    $stagingPath = "$Destination.migrating-$token"
     Copy-DirectoryContents -Source $Source -Destination $stagingPath -ExcludeTopLevelNames $ExcludeTopLevelNames
     Write-MigrationTiming $timer "$category-copy"
     Assert-NoReparsePath -Path $Destination -Description 'migration destination'
@@ -1033,7 +1036,7 @@ function Invoke-TransactionalDirectoryCopy {
   catch {
     $copyFailure = $_
     try {
-      if (Test-Path -LiteralPath $stagingPath) {
+      if ($stagingPath -and (Test-Path -LiteralPath $stagingPath)) {
         Remove-Item -LiteralPath $stagingPath -Recurse -Force -ErrorAction Stop
       }
       if ($backupPath -and (Test-Path -LiteralPath $backupPath)) {
