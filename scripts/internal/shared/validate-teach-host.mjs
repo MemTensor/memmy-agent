@@ -73,7 +73,7 @@ try {
     "src/core/agent-runtime/task-activity.ts", "src/core/agent-runtime/plugin-update-lease.ts",
     "src/core/agent-runtime/loop.ts", "src/core/agent-runtime/subagent.ts",
     "tests/core/agent-runtime/task-activity.test.ts", "tests/core/agent-runtime/plugin-update-lease.test.ts",
-    "src/core/session/terminal-session-control.ts", "src/integrations/channels/websocket.ts",
+    "src/core/session/terminal-session-control.ts", "src/integrations/channels/providers/websocket/**/*.ts",
     "tests/integrations/channels/websocket-http-routes.test.ts",
     "tests/core/agent-runtime/tools/mcp-tool.test.ts", "tests/core/agent-runtime/tools/mcp-probe.test.ts",
     "tests/providers/extra-body-config.test.ts"]);
