@@ -1154,9 +1154,10 @@ export class AgentLoop {
   private publishSubagentState(parentKey: string, records: readonly SubagentRecord[]): void {
     const parent = this.sessions.get(parentKey);
     if (!parent) return;
-    const tasks = records.map(({ taskId, parentTurnId, label, state, startedAt, updatedAt, report, consumed, resultTurnId }) => ({
+    const tasks = records.map(({ taskId, parentTurnId, label, state, startedAt, updatedAt, report, consumed, resultTurnId, pausedByTurnId }) => ({
       taskId, parentTurnId, label, state, startedAt, updatedAt,
-      pendingResult: report !== null && !consumed,
+      pendingResult: report !== null && !consumed && !pausedByTurnId,
+      ...(pausedByTurnId ? { pausedByTurnId } : {}),
       resultTurnId: resultTurnId ?? null,
     }));
     this.sessions.saveSubagentSnapshot(parent, tasks);
@@ -1897,8 +1898,9 @@ export class AgentLoop {
       || message.metadata?.injectedEvent !== "subagentResult") return false;
     const record = this.subagents.store.get(message.metadata.subagentTaskId);
     if (!record || record.parentSessionKey !== sessionKey) return false;
-    if (record.consumed) return true;
+    if (this.subagents.shouldSkipResult(message)) return true;
     return this.queueMutationLockFor(sessionKey).runExclusive(async () => {
+      if (this.subagents.shouldSkipResult(message)) return true;
       const slots = this.turnSlots.get(sessionKey) ?? [];
       const activeSlot = slots.find(slot => slot.state === "running" && slot.acceptingSteer);
       const pending = activeSlot?.pendingSteer
@@ -2853,14 +2855,27 @@ export class AgentLoop {
       (candidate.state === "running" || candidate.state === "settling")
       && (!expectedTurnId || candidate.turnId === expectedTurnId)
     ));
-    if (!slot) return 0;
+    const parentTurnId = expectedTurnId ?? slot?.turnId;
+    if (!parentTurnId) return 0;
+    const summaries = (this.turnSlots.get(sessionKey) ?? []).filter(candidate => {
+      if (candidate.root.senderId !== "subagent" || !candidate.dispatchTask) return false;
+      const record = this.subagents.store.get(candidate.root.metadata?.subagentTaskId);
+      return record?.parentTurnId === parentTurnId || record?.resultTurnId === parentTurnId;
+    });
+    // A closed parent may still be waiting for children. Never reopen a fully settled delegation.
+    if (!slot && !summaries.length && !this.subagents.listTasks(sessionKey).some(record =>
+      record.parentTurnId === parentTurnId && !record.pausedByTurnId
+      && (record.state === "running" || (record.report && !record.consumed)))) return 0;
+    const children = this.subagents.pauseTurn(sessionKey, parentTurnId);
+    for (const summary of summaries) summary.dispatchTask?.cancel();
     let stopped = 0;
     const cancelCurrent = async (): Promise<number> => {
+      if (!slot) return 0;
       const source = sharedTurnSource(slot.root)?.kind ?? null;
       stopped = await this.stopExpectedTurn(sessionKey, slot.turnId, source) === "stopped" ? 1 : 0;
       return stopped;
     };
-    const goal = this.goalRuntime.get(sessionKey);
+    const goal = slot ? this.goalRuntime.get(sessionKey) : null;
     if (goal?.status === "active") {
       await this.goalRuntime.pauseAndCancel(sessionKey, goal.goalId, { cancelActiveTasks: cancelCurrent });
       await this.goalRuntime.flushEffects(sessionKey);
@@ -2868,12 +2883,15 @@ export class AgentLoop {
     } else {
       await cancelCurrent();
     }
-    return stopped;
+    const [held] = await Promise.all([
+      children, Promise.allSettled(summaries.map(summary => summary.dispatchTask)),
+    ]);
+    return stopped || (held > 0 ? 1 : 0);
   }
 
   private pendingUserMessage(msg: InboundMessage): Record<string, any> | null {
     const taskId = msg.metadata?.subagentTaskId;
-    if (msg.senderId === "subagent" && taskId && this.subagents.store.get(taskId)?.consumed) return null;
+    if (msg.senderId === "subagent" && taskId && this.subagents.shouldSkipResult(msg)) return null;
     const content = msg.content;
     const media = msg.media ?? [];
     const hasText = typeof content === "string" && content.trim().length > 0;
@@ -2937,9 +2955,10 @@ export class AgentLoop {
     return true;
   }
 
-  private async waitForPendingMessage(queue: AsyncQueue<InboundMessage>, timeoutMs: number): Promise<InboundMessage | null> {
+  private async waitForPendingMessage(queue: AsyncQueue<InboundMessage>, timeoutMs: number, signal?: AbortSignal | null): Promise<InboundMessage | null> {
     const deadline = Date.now() + timeoutMs;
     while (Date.now() < deadline) {
+      if (signal?.aborted) throw createTaskCancelledError();
       const item = queue.getNowait();
       if (item) return item;
       await sleep(Math.min(50, Math.max(1, deadline - Date.now())));
@@ -2948,7 +2967,8 @@ export class AgentLoop {
   }
 
   private async drainPendingQueue(queue?: AsyncQueue<InboundMessage> | null, limit = 3, sessionKey?: string | null,
-    onUserMessage?: (message: InboundMessage) => void): Promise<Record<string, any>[]> {
+    onUserMessage?: (message: InboundMessage) => void, signal?: AbortSignal | null): Promise<Record<string, any>[]> {
+    if (signal?.aborted) throw createTaskCancelledError();
     if (!queue) return [];
     const injections: Record<string, any>[] = [];
     const appendPendingMessage = async (msg: InboundMessage): Promise<boolean> => {
@@ -2975,7 +2995,7 @@ export class AgentLoop {
     }
     if (!injections.length && sessionKey && this.subagents?.getRunningCountBySession?.(sessionKey) > 0) {
       const timeoutMs = Number(this.subagentPendingWaitMs ?? 300_000);
-      const msg = await this.waitForPendingMessage(queue, Number.isFinite(timeoutMs) && timeoutMs > 0 ? timeoutMs : 300_000);
+      const msg = await this.waitForPendingMessage(queue, Number.isFinite(timeoutMs) && timeoutMs > 0 ? timeoutMs : 300_000, signal);
       if (msg && !await appendPendingMessage(msg)) return injections;
       while (injections.length < limit) {
         const next = queue.getNowait();
@@ -3089,6 +3109,7 @@ export class AgentLoop {
     const turn = billingScope.getStore()?.turn;
     const metadataExtra = {
       ...(turn && turn.query === msg.content ? { billing_query_id: turn.id } : {}),
+      ...(msg.metadata?.webui_continue_turn_id ? { webui_continue_turn_id: msg.metadata.webui_continue_turn_id } : {}),
       ...(mediaPaths.length ? { media: [...mediaPaths] } : {}),
       ...mcpSessionExtra(msg.metadata),
       ...(typeof msg.metadata?.client_request_id === "string"
@@ -3373,7 +3394,7 @@ export class AgentLoop {
   ): Record<string, any>[] {
     return this.context.buildMessages({
       history,
-      currentMessage: imageGenerationPrompt(msg.content, msg.metadata),
+      currentMessage: msg.metadata?.webui_continuation_prompt ?? imageGenerationPrompt(msg.content, msg.metadata),
       media: msg.media.length ? msg.media : null,
       channel: msg.channel,
       chatId: this.runtimeChatId(msg),
@@ -4077,7 +4098,7 @@ export class AgentLoop {
             if (!msg.internal && msg.channel !== "system" && msg.senderId !== "subagent" && msg.role === "user") {
               loopHook.updateRequestContext(msg.channel, msg.chatId, request.messageId, request.metadata, activeSessionKey);
             }
-          });
+          }, abortSignal);
           for (const record of activeSessionKey ? this.subagents.pendingResults(activeSessionKey) : []) {
             if (injected.some(message => typeof message.content === "string" && message.content.includes(record.report!))) stagedReports.add(record.taskId);
           }
@@ -4408,6 +4429,8 @@ export class AgentLoop {
       }
     }
     if (ctx.userPersistedEarly && !internalGoal) {
+      const continued = ctx.msg.metadata?.webui_continue_turn_id;
+      if (continued && !ctx.abortSignal?.aborted) this.subagents.continueTurn(ctx.sessionKey, continued, ctx.turnId);
       if (ctx.mirrorTurn) {
         this.guiTranscriptMirror?.user(
           ctx.mirrorTurn,
@@ -4515,7 +4538,7 @@ export class AgentLoop {
       ctx.modelSelection,
       (history, summary, currentSession) => this.context.buildMessages({
         history,
-        currentMessage: imageGenerationPrompt(ctx.msg.content, ctx.msg.metadata),
+        currentMessage: ctx.msg.metadata?.webui_continuation_prompt ?? imageGenerationPrompt(ctx.msg.content, ctx.msg.metadata),
         media: ctx.msg.media.length ? ctx.msg.media : null,
         channel: ctx.msg.channel,
         chatId: this.runtimeChatId(ctx.msg),
@@ -5129,7 +5152,7 @@ export class AgentLoop {
     if (message.channel === "system") {
       let owner;
       if (message.senderId === "subagent" && message.metadata?.injectedEvent === "subagentResult") {
-        if (this.subagents.store.get(message.metadata.subagentTaskId)?.consumed) return null;
+        if (this.subagents.shouldSkipResult(message)) return null;
         owner = message.subagentBillingTurn ?? findSavedBillingTurn(
           this.sessions.get(sessionKey ?? this.effectiveSessionKey(message))?.messages, message.metadata.subagentBillingTurnId);
       }
@@ -5906,6 +5929,13 @@ export class AgentLoop {
       const raw = msg.content.trim();
       const effectiveKey = this.effectiveSessionKey(msg);
       const deletionQueue = this.sessionDeletionQueues.get(effectiveKey);
+      // A continuation belongs to the paused turn only. Never queue it behind a new request.
+      if (msg.metadata?.webui_continuation_prompt && (deletionQueue || this.isSessionBusy(effectiveKey)
+        || this.goalRuntime.hasGoalLease(effectiveKey) || this.goalRuntime.hasWorkReservation(effectiveKey)
+        || this.scheduledGoalSessions.has(effectiveKey))) {
+        await this.publishWebuiMessageRejected(msg, "turn_not_continuable");
+        continue;
+      }
       if (deletionQueue) {
         const deferred = this.cloneInboundMessage(msg, {
           turnAdmission: "queue",

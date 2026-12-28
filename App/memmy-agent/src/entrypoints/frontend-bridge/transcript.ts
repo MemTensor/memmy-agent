@@ -31,7 +31,16 @@ export interface ReplayTranscriptOptions {
   runningTurn?: { turnId: string | null } | null;
 }
 
-export interface BuildWebuiThreadResponseOptions extends ReplayTranscriptOptions {}
+export interface BuildWebuiThreadResponseOptions extends ReplayTranscriptOptions {
+  subagentTasks?: readonly {
+    taskId?: string;
+    label?: string;
+    parentTurnId: string | null;
+    state: string;
+    resultTurnId?: string | null;
+    pausedByTurnId?: string | null;
+  }[];
+}
 
 function surfaceAwareTranscriptLines(
   lines: Dict[],
@@ -1681,6 +1690,28 @@ export function lastTranscriptTurnState(lines: Dict[]): Dict {
   };
 }
 
+/** A parent can have ended its own turn while still waiting for a delegated task. */
+export function pausedTranscriptTurn(
+  lines: Dict[],
+  tasks: BuildWebuiThreadResponseOptions["subagentTasks"],
+  turn = lastTranscriptTurnState(lines),
+) {
+  const turnId = stringValue(turn.last_turn_id);
+  if (!turnId) return null;
+  const user = lines.findLast(line => line.event === "user");
+  if (!user) return null;
+  const request = lines.findLast(line => line.event === "user" || line.continue_turn_id)!;
+  const parentId = stringValue(request.turn_id) ?? stringValue(request.turnId) ?? turnId;
+  const children = Array.isArray(tasks) ? tasks.filter(task => task?.parentTurnId === parentId) : [];
+  const held = children.some(task => task.pausedByTurnId === turnId);
+  const manual = held || lines.some(line => line.event === "stop_result" && line.turn_id === turnId
+    && line.paused === true && line.stopped > 0);
+  const delegated = held || (children.some(task => task.state === "interrupted")
+    && (parentId === turnId || children.some(task => task.resultTurnId === turnId)));
+  if (!manual && !delegated && turn.last_turn_closed !== false) return null;
+  return { turnId, manual, delegated, children, originalTask: stringValue(user.text) };
+}
+
 function lastTranscriptGoalOutcome(lines: Dict[], lastTurnId: string | null): Dict {
   let lastTurnEnd: Dict | null = null;
   for (const rec of lines) {
@@ -1785,6 +1816,9 @@ export function buildWebuiThreadResponse(sessionKey: string, messagesOrOptions: 
   const lines = surfaceAwareTranscriptLines(allLines, surface);
   const turnState = lastTranscriptTurnState(lines);
   const lastTurnId = stringValue(turnState.last_turn_id);
+  const pause = options.runningTurn === null
+    ? pausedTranscriptTurn(lines, surface === "gui" ? options.subagentTasks : undefined, turnState)
+    : null;
   const messages = replayTranscriptToUiMessages(lines, {
     ...options,
     sessionMessages: surface === "tui"
@@ -1798,8 +1832,11 @@ export function buildWebuiThreadResponse(sessionKey: string, messagesOrOptions: 
     sessionKey,
     ...turnState,
     ...(options.runningTurn !== undefined
-      ? { last_turn_interrupted: turnState.last_turn_closed === false && options.runningTurn === null
-        && lines.some((line) => line.event === "user") }
+      ? {
+          last_turn_interrupted: Boolean(pause),
+          ...(pause?.manual ? { paused_by_user: true } : {}),
+          ...(pause?.delegated ? { delegation_interrupted: true } : {}),
+        }
       : {}),
     ...lastTranscriptGoalOutcome(lines, lastTurnId),
     messages: surface === "gui"

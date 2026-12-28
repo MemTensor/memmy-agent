@@ -138,6 +138,7 @@ import { deleteWebuiThread } from "../../../../entrypoints/frontend-bridge/threa
 import {
   appendTranscriptObject,
   buildWebuiThreadResponse,
+  pausedTranscriptTurn,
   readTranscriptLines,
   rewriteLocalMarkdownImages,
 } from "../../../../entrypoints/frontend-bridge/transcript.js";
@@ -296,6 +297,7 @@ export type WebuiMessageDigestInput = {
   thinkingEnabled?: boolean;
   thinkingLevel?: string | null;
   interruptPendingTurnId?: string | null;
+  continueTurnId?: string;
 };
 
 export function computeWebuiMessageDigest(input: WebuiMessageDigestInput): string {
@@ -311,6 +313,7 @@ export function computeWebuiMessageDigest(input: WebuiMessageDigestInput): strin
     expected_turn_id: input.expectedTurnId,
     thinking_enabled: input.thinkingEnabled ?? null,
     thinking_level: input.thinkingLevel ?? null,
+    ...(input.continueTurnId ? { continue_turn_id: input.continueTurnId } : {}),
     ...(input.interruptPendingTurnId ? { interrupt_pending_turn_id: input.interruptPendingTurnId } : {}),
   })).digest("hex");
 }
@@ -1449,7 +1452,7 @@ export class WebSocketChannel extends BaseChannel {
     chatId: string,
     clientRequestId: string,
     canonicalSessionKey: string | null = null,
-  ): void {
+  ): Record<string, any> | undefined {
     const guiSessionKey = `websocket:${chatId}`;
     const sessionKey = canonicalSessionKey ?? this.canonicalSessionKeyForChatId(chatId);
     if (!sessionKey) return;
@@ -1459,13 +1462,18 @@ export class WebSocketChannel extends BaseChannel {
     const turnId = firstNonemptyString(message.turn_id, message.turnId);
     if (readTranscriptLines(guiSessionKey).some(
       (line) => (
-        line?.event === "user"
+        (line?.event === "user" || line?.continue_turn_id)
         && line?.client_request_id === clientRequestId
         && (!turnId || firstNonemptyString(line.turn_id, line.turnId) === turnId)
       ),
     )) return;
     const wire: Record<string, any> = {
-      event: "user",
+      ...(message.webui_continue_turn_id ? {
+        event: "context_compaction",
+        compaction_id: "continuation:" + clientRequestId,
+        continue_turn_id: message.webui_continue_turn_id,
+        status: "done",
+      } : { event: "user" }),
       chat_id: chatId,
       text: typeof message.content === "string" ? visibleWebuiUserContent(message.content) : "",
       client_request_id: clientRequestId,
@@ -1481,6 +1489,7 @@ export class WebSocketChannel extends BaseChannel {
       wire.mcp_presets = structuredClone(message.mcp_presets);
     }
     this.tryAppendWebuiTranscript(chatId, wire);
+    return wire;
   }
 
   private async sendWebuiRequestError(
@@ -2924,7 +2933,8 @@ export class WebSocketChannel extends BaseChannel {
     if (decodedKey == null) return invalidGuiSessionKeyResponse(key);
     const resolved = this.resolveGuiSessionResponse(decodedKey);
     if ("status" in resolved) return resolved;
-    const rawSessionMessages = this.readSessionFile(resolved.canonicalSessionKey)?.messages;
+    const savedSession = this.readSessionFile(resolved.canonicalSessionKey);
+    const rawSessionMessages = savedSession?.messages;
     const sessionMessages = Array.isArray(rawSessionMessages)
       ? rawSessionMessages.filter(
           (message: Record<string, any>) => message?.internal_context !== "goal_continuation",
@@ -2947,6 +2957,7 @@ export class WebSocketChannel extends BaseChannel {
     const running = websocketTurnWallStartedAt(resolved.guiChatId) != null || terminalRun != null;
     const data = buildWebuiThreadResponse(resolved.guiSessionKey, {
       surface,
+      subagentTasks: savedSession?.metadata?.subagentTasks,
       runningTurn: running
         ? { turnId: this.activeTurnIdByChatId.get(resolved.guiChatId) ?? terminalRun?.turnId ?? null }
         : null,
@@ -4787,8 +4798,21 @@ export class WebSocketChannel extends BaseChannel {
       });
       return;
     }
+    const continueTurnId = envelope.continue_turn_id;
+    if (continueTurnId !== undefined && (
+      typeof continueTurnId !== "string" || !continueTurnId.trim() || continueTurnId.length > 128
+      || !clientRequestId || !existing || content || mediaPaths.length || turnAdmission !== "queue"
+      || expectedTurnId || interruptPendingTurnId || envelope.target != null || envelope.image_generation
+      || envelope.mcp_presets || this.connectionSurface.get(connection) === "tui"
+    )) {
+      await this.sendWebuiRequestError(connection, {
+        chatId, clientRequestId, detail: "message_request_rejected", reason: "invalid_continuation",
+      });
+      return;
+    }
     const digest = clientRequestId
       ? this.webuiMessageDigest({
+          continueTurnId,
           chatId,
           content,
           mediaPaths,
@@ -4877,6 +4901,31 @@ export class WebSocketChannel extends BaseChannel {
       }
     }
 
+    // Check after request deduplication. A retry of an accepted request must still receive its receipt.
+    let continuationPrompt: string | undefined;
+    if (continueTurnId) {
+      const busy = websocketTurnWallStartedAt(chatId) != null || this.terminalRunStateForChatId(chatId)
+        || this.activeTurnIdByChatId.has(chatId)
+        || [...this.inflightWebuiMessageRequests.keys()].some(key => key.startsWith(`${sessionKey}\0`));
+      const pause = busy ? null : pausedTranscriptTurn(
+        readTranscriptLines(`websocket:${chatId}`), existing!.metadata?.subagentTasks,
+      );
+      if (!pause || pause.turnId !== continueTurnId) {
+        await this.sendWebuiRequestError(connection, {
+          chatId, clientRequestId, detail: "message_request_rejected", reason: "turn_not_continuable",
+        });
+        return;
+      }
+      content = language === "en-US" ? "Continue" : "继续";
+      const children = pause.children.map(({ taskId, label, state }) => ({ taskId, label, state }));
+      continuationPrompt = pause.delegated
+        ? "上次委派的任务已暂停。先核查已有子任务结果和工作目录中的实际产物，复用已完成的工作。"
+          + "必要且用户允许时才用 list_subagents 补查。子任务清单：" + JSON.stringify(children) + "\n"
+          + "只补齐缺失部分，先核查结果未知的操作，必要时用 spawn(resume_task_id) 续接对应的中断子任务。不要把未完成的委派当成已完成，也不要仅承诺稍后提交。"
+          + (pause.originalTask ? `\n\n原任务：${pause.originalTask}` : "")
+        : "请从上一轮中断的地方继续，已完成的步骤和已输出的内容不要重复。对于结果未知的操作，先检查当前状态再决定是否重试。";
+    }
+
     let createdReservation = false;
     try {
       const resolved = this.resolveWebuiMessageBinding(sessionKey, envelope.target);
@@ -4916,6 +4965,10 @@ export class WebSocketChannel extends BaseChannel {
       metadata.client_request_id = clientRequestId;
       metadata.webui_request_digest = digest;
     }
+    if (continuationPrompt) {
+      metadata.webui_continue_turn_id = continueTurnId;
+      metadata.webui_continuation_prompt = continuationPrompt;
+    }
     if (queueSurface) metadata.webui_queue_surface = queueSurface;
     if (interruptPendingTurnId && queueSurface && this.connectionSurface.get(connection) !== "tui") {
       metadata.webui_interrupt_pending_turn_id = interruptPendingTurnId;
@@ -4933,7 +4986,7 @@ export class WebSocketChannel extends BaseChannel {
       };
     }
     try {
-      if (!externalProjection) {
+      if (!externalProjection && !continueTurnId) {
         this.webuiTitleService?.trackUserMessage({
           chatId,
           sessionKey,
@@ -5542,7 +5595,12 @@ export class WebSocketChannel extends BaseChannel {
         return;
       }
       this.attachConnection(connection, chatId);
-      const turnId = this.activeTurnIdByChatId.get(chatId) ?? null;
+      const session = this.sessionManager?.get?.(sessionKey) as Session | null;
+      const tasks = session?.metadata?.subagentTasks;
+      const waiting = Array.isArray(tasks) && tasks.findLast(task => task.state === "running" || task.pendingResult);
+      const turnId = this.activeTurnIdByChatId.get(chatId) ?? (waiting?.parentTurnId || null);
+      const canPause = Boolean(session && turnId && this.stopCurrentTurn
+        && goalStateWsBlob(session.metadata).status !== "active");
       let stopped = 0;
       try {
         if (this.stopCurrentTurn) {
@@ -5566,6 +5624,7 @@ export class WebSocketChannel extends BaseChannel {
         event: "stop_result",
         chat_id: chatId,
         stopped,
+        ...(canPause && stopped > 0 ? { paused: true } : {}),
         ...(turnId ? { turn_id: turnId } : {}),
       });
       if (isExternalGuiChatId(chatId)) {
@@ -5591,7 +5650,9 @@ export class WebSocketChannel extends BaseChannel {
         }
         mediaPaths = resolved;
       }
-      if (!content.trim() && !mediaPaths.length) return this.sendEvent(connection, "error", { chat_id: chatId, detail: "missing content" });
+      if (!content.trim() && !mediaPaths.length && !(envelope.webui === true && envelope.continue_turn_id !== undefined)) {
+        return this.sendEvent(connection, "error", { chat_id: chatId, detail: "missing content" });
+      }
       this.attachConnection(connection, chatId);
       await this.hydrateAfterSubscribe(chatId);
       await this.dispatchWebuiMessage(
@@ -5954,7 +6015,10 @@ export class WebSocketChannel extends BaseChannel {
         ? message.metadata.webuiRequestSessionKey
         : this.canonicalSessionKeyForChatId(message.chatId);
       if (!requestSessionKey) return;
-      this.ensureAcceptedTranscript(message.chatId, clientRequestId, requestSessionKey);
+      const appended = this.ensureAcceptedTranscript(message.chatId, clientRequestId, requestSessionKey);
+      if (appended?.continue_turn_id) {
+        await this.sendTurnPayload(message.chatId, appended, { appendTranscript: false });
+      }
       const key = this.webuiRequestKey(requestSessionKey, clientRequestId);
       const inflight = this.inflightWebuiMessageRequests.get(key);
       this.inflightWebuiMessageRequests.delete(key);

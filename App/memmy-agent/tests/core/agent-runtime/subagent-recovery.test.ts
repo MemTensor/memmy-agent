@@ -139,3 +139,47 @@ it("replays saved reports into the parent model request after restart, without r
   recovered.subagents.store.deleteByParent(session.key);
   expect(new AgentLoop(args).subagents.listTasks(session.key)).toEqual([]);
 });
+
+it("holds saved reports for an interrupted sibling until the user continues the parent", async () => {
+  const init = setup();
+  const first = new SubagentManager(init);
+  const parent = { sessionKey: "websocket:parent", parentTurnId: "parent-turn" };
+  first.runner.run = async () => new AgentRunResult({ finalContent: "saved work", stopReason: "completed" });
+  await first.spawn({ task: "finished", ...parent });
+  await Promise.all(first.runningTasks.values());
+  first.runSubagent = async () => new Promise(() => {});
+  await first.spawn({ task: "unfinished", ...parent });
+  const recovered = new SubagentManager(init);
+  await recovered.replayPendingResults(() => true);
+  expect(recovered.bus.inboundSize).toBe(0);
+  expect(recovered.pendingResults(parent.sessionKey)[0].report).toContain("saved work");
+  const interrupted = recovered.listTasks(parent.sessionKey).find(task => task.state === "interrupted")!;
+  recovered.runSubagent = async () => new Promise(() => {});
+  await recovered.spawn({ task: interrupted.task, sessionKey: parent.sessionKey,
+    parentTurnId: "continued-turn", resumeTaskId: interrupted.taskId });
+  expect(new SubagentManager(init).store.get(interrupted.taskId)).toMatchObject({
+    state: "interrupted", parentTurnId: "continued-turn",
+  });
+});
+
+it("retains a finished sibling across restart without injecting or replaying it before Continue", async () => {
+  const init = setup();
+  const parent = { sessionKey: "websocket:zebra", parentTurnId: "turn-a" };
+  const first = new SubagentManager(init);
+  first.runner.run = async () => new AgentRunResult({ finalContent: "saved report", stopReason: "completed" });
+  await first.spawn({ task: "finished", ...parent });
+  await Promise.all(first.runningTasks.values());
+  const queued = first.bus.inbound.getNowait()!;
+  await first.pauseTurn(parent.sessionKey, parent.parentTurnId);
+  const restarted = new SubagentManager(init);
+  await restarted.replayPendingResults(() => true);
+  expect(restarted.bus.inboundSize).toBe(0);
+  expect(restarted.shouldSkipResult(queued)).toBe(true);
+  expect(restarted.pendingResults(parent.sessionKey)).toEqual([]);
+  restarted.continueTurn(parent.sessionKey, "other", "turn-b");
+  expect(restarted.pendingResults(parent.sessionKey)).toEqual([]);
+  restarted.continueTurn(parent.sessionKey, "turn-a", "turn-c");
+  expect(restarted.shouldSkipResult(queued)).toBe(true);
+  expect(restarted.pendingResults(parent.sessionKey)[0].report).toContain("saved report");
+  expect(restarted.getRunningCount()).toBe(0);
+});
