@@ -21,6 +21,8 @@ export interface SubagentRecord {
   report: string | null;
   consumed: boolean;
   resultTurnId?: string | null;
+  /** Reports from a paused delegation stay on disk until its parent explicitly continues. */
+  pausedByTurnId?: string | null;
   billingTurnId?: string;
 }
 

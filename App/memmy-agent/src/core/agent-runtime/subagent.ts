@@ -300,6 +300,10 @@ export class SubagentManager {
       return `Cannot spawn subagent: concurrency limit reached (${this.maxConcurrentSubagents}/${this.maxConcurrentSubagents} running). Wait for a running subagent to complete before spawning a new one.`;
     }
     const previous = args.resumeTaskId ? this.store.get(args.resumeTaskId) : undefined;
+    if (previous?.pausedByTurnId || (args.parentTurnId && this.store.list(parentKey)
+      .some(record => record.pausedByTurnId === args.parentTurnId))) {
+      return "Error: this delegation is paused. Wait for the user to continue the parent task.";
+    }
     if (args.resumeTaskId && (!previous || previous.parentSessionKey !== parentKey || previous.state !== "interrupted")) {
       return "Error: only an interrupted subagent belonging to this parent can be continued.";
     }
@@ -343,7 +347,10 @@ export class SubagentManager {
     siblings.add(taskId);
     this.sessionTasks.set(parentKey, siblings);
     try {
-      if (previous) this.store.update(taskId, { state: "running", report: null, consumed: false, resultTurnId: null });
+      if (previous) this.store.update(taskId, {
+        parentTurnId: args.parentTurnId ?? previous.parentTurnId,
+        state: "running", report: null, consumed: false, resultTurnId: null,
+      });
       else this.store.create({
         taskId, parentSessionKey: parentKey, parentTurnId: args.parentTurnId ?? null,
         task, label: displayLabel, state: "running", channel: origin.channel, chatId: origin.chatId,
@@ -364,7 +371,9 @@ export class SubagentManager {
       this.startingTasks.delete(taskId);
       siblings.delete(taskId);
       if (siblings.size === 0) this.sessionTasks.delete(parentKey);
-      this.store.update(taskId, { state: controller.signal.aborted ? "cancelled" : "interrupted" });
+      if (!this.store.get(taskId)?.pausedByTurnId) {
+        this.store.update(taskId, { state: controller.signal.aborted ? "cancelled" : "interrupted" });
+      }
       this.publishState(parentKey);
       if (controller.signal.aborted) {
         status.phase = SubagentStatus.CANCELLED;
@@ -550,7 +559,10 @@ export class SubagentManager {
       releaseInterrupt?.();
       boundary.close(isCancelled() ? 'aborted' : 'ended');
       await closeNativeSurfacesForTurn(surfaceScope);
-      this.store.update(taskId, { state: isCancelled() ? "cancelled" : finalStatus === "ok" ? "complete" : "failed" });
+      // A pause has already recorded the checkpoint. Unwinding the aborted runner must not cancel it.
+      if (!this.store.get(taskId)?.pausedByTurnId) {
+        this.store.update(taskId, { state: isCancelled() ? "cancelled" : finalStatus === "ok" ? "complete" : "failed" });
+      }
       this.publishState(sessKey);
       await this.emitSubagentStop(taskId, task, label, origin, status, {
         reason: isCancelled() ? "cancelled" : "completed",
@@ -571,6 +583,8 @@ export class SubagentManager {
     originMessageId: string | null = null,
   ): Promise<void> {
     const statusText = status === "ok" ? "completed successfully" : "failed";
+    const record = this.store.get(taskId);
+    if (record?.pausedByTurnId) return;
     const template = readTemplate("agent/subagent-announce.md");
     const content = renderInlineTemplate(template, {
       label,
@@ -585,6 +599,7 @@ export class SubagentManager {
       ...(owner ? { subagentBillingTurnId: owner.id } : {}),
       injectedEvent: "subagentResult",
       subagentTaskId: taskId,
+      subagentParentTurnId: record?.parentTurnId,
       ...(origin.modelPreset
         ? {
             model_preset: origin.modelPreset,
@@ -615,19 +630,66 @@ export class SubagentManager {
     return this.store.list(parentSessionKey);
   }
 
+  /** Mark the whole group before yielding. Even reports already on the bus must stay held. */
+  async pauseTurn(sessionKey: string, turnId: string): Promise<number> {
+    const records = this.store.list(sessionKey);
+    const parents = new Set([turnId]);
+    for (const record of records) {
+      if (record.resultTurnId === turnId && record.parentTurnId) parents.add(record.parentTurnId);
+    }
+    const group = records.filter(record => record.parentTurnId && parents.has(record.parentTurnId)
+      && !record.pausedByTurnId && record.state !== "cancelled");
+    if (!group.length) return 0;
+    const running: string[] = [];
+    for (const record of group) {
+      if (record.state === "running") running.push(record.taskId);
+      this.store.update(record.taskId, {
+        pausedByTurnId: turnId,
+        ...(record.state === "running" ? { state: "interrupted" } : {}),
+      });
+    }
+    const cancellations = running.map(taskId => this.cancelTask(taskId, sessionKey));
+    this.publishState(sessionKey);
+    await Promise.all(cancellations);
+    return group.length;
+  }
+
+  continueTurn(sessionKey: string, pausedTurnId: string, turnId: string): void {
+    let changed = false;
+    for (const record of this.store.list(sessionKey)) {
+      if (record.pausedByTurnId !== pausedTurnId) continue;
+      this.store.update(record.taskId, { pausedByTurnId: null, parentTurnId: turnId });
+      changed = true;
+    }
+    if (changed) this.publishState(sessionKey);
+  }
+
+  shouldSkipResult(message: InboundMessage): boolean {
+    const record = this.store.get(message.metadata?.subagentTaskId);
+    const parent = message.metadata?.subagentParentTurnId;
+    return Boolean(record && (record.consumed || record.pausedByTurnId
+      || (parent && parent !== record.parentTurnId)));
+  }
+
   pendingResults(parentSessionKey: string): SubagentRecord[] {
-    return this.store.list(parentSessionKey).filter(record => record.report !== null && !record.consumed);
+    return this.store.list(parentSessionKey).filter(record => record.report !== null && !record.consumed && !record.pausedByTurnId);
   }
 
   async replayPendingResults(parentExists: (key: string) => boolean): Promise<void> {
+    const records = this.store.list();
+    // Keep completed siblings available for the explicit continuation, without starting a result turn.
+    const paused = new Set(records.filter(record => record.state === "interrupted" && record.parentTurnId
+      && record.parentSessionKey.startsWith("websocket:"))
+      .map(record => record.parentSessionKey + "\0" + record.parentTurnId));
     const scheduled = new Set<string>();
-    for (const record of this.store.list()) {
-      if (!record.report || record.consumed || scheduled.has(record.parentSessionKey) || !parentExists(record.parentSessionKey)) continue;
+    for (const record of records) {
+      if (paused.has(record.parentSessionKey + "\0" + record.parentTurnId)) continue;
+      if (record.pausedByTurnId || !record.report || record.consumed || scheduled.has(record.parentSessionKey) || !parentExists(record.parentSessionKey)) continue;
       scheduled.add(record.parentSessionKey);
       await this.bus.publishInbound(new InboundMessage({
         channel: "system", senderId: "subagent", chatId: `${record.channel}:${record.chatId}`,
         content: record.report, sessionKeyOverride: record.parentSessionKey,
-        metadata: { injectedEvent: "subagentResult", subagentTaskId: record.taskId,
+        metadata: { injectedEvent: "subagentResult", subagentTaskId: record.taskId, subagentParentTurnId: record.parentTurnId,
           subagentBillingTurnId: record.billingTurnId, originMessageId: record.originMessageId },
       }));
     }

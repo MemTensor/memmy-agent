@@ -7,6 +7,7 @@ import {
 } from "../../contracts/index.js";
 import { languageSteeringLine, steeredPromptLanguage, type PromptLanguage } from "../../algorithm/plugin-algorithms.js";
 import type { MemoryLanguage } from "../../config/index.js";
+import { validatedModelStep } from "../../model/credit-checkpoint.js";
 import type { Embedder, LlmClient } from "../../model/types.js";
 import { splitL3TracesByRawTurn } from "../../storage/repositories.js";
 import type {
@@ -294,9 +295,7 @@ export class WorkMemoryPipeline {
     if (qa.length === 0 || !this.deps.llm.isConfigured()) return;
 
     const language = steeredPromptLanguage(this.deps.language, qa.map((pair) => pair.user));
-    const extraction = await this.deps.llm.completeJson<{
-      work_memories?: unknown;
-    }>([
+    const candidates = await validatedModelStep(() => this.deps.llm.completeJson<{ work_memories?: unknown }>([
       { role: "system", content: EXTRACTION_SYSTEM_PROMPT },
       { role: "system", content: languageSteeringLine(language) },
       { role: "user", content: renderQaPrompt(qa) }
@@ -306,8 +305,7 @@ export class WorkMemoryPipeline {
       temperature: 0,
       maxTokens: 2_048,
       jsonMode: true
-    });
-    const candidates = validateExtractionOutput(extraction, qa);
+    }), extraction => validateExtractionOutput(extraction, qa));
     if (candidates.length === 0) return;
 
     const filter: MemoryFilter = {
@@ -513,7 +511,7 @@ export class WorkMemoryPipeline {
         candidate_refs: candidate.candidate_refs
       })}`)
     ].join("\n");
-    const result = await this.deps.llm.completeJson<{ decisions?: unknown }>([
+    return validatedModelStep(() => this.deps.llm.completeJson<{ decisions?: unknown }>([
       { role: "system", content: MERGE_SYSTEM_PROMPT },
       { role: "system", content: languageSteeringLine(language) },
       { role: "user", content: mergePrompt }
@@ -523,8 +521,7 @@ export class WorkMemoryPipeline {
       temperature: 0,
       maxTokens: 4_096,
       jsonMode: true
-    });
-    return validateDecisionOutput(result, candidates, input.candidates, existing);
+    }), result => validateDecisionOutput(result, candidates, input.candidates, existing));
   }
 
   private persistDecisions(
@@ -738,7 +735,8 @@ export function normalizeWorkTopic(value: string): string {
 }
 
 function parseJobPayload(job: EvolutionJobRecord): { trajectoryHash: string; qa: WorkMemoryQaPair[] } {
-  if (Object.keys(job.payload).sort().join(",") !== "qa,trajectoryHash") {
+  const keys = Object.keys(job.payload).filter(key => key !== "modelSteps" && key !== "runAfter");
+  if (keys.sort().join(",") !== "qa,trajectoryHash") {
     throw new Error(`invalid work memory job payload: ${job.id}`);
   }
   const trajectoryHash = job.payload.trajectoryHash;

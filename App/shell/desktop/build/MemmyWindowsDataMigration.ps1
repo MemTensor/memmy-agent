@@ -61,6 +61,7 @@ param(
 
 $ErrorActionPreference = "Stop"
 Set-StrictMode -Version 2.0
+$migrationTimer = [Diagnostics.Stopwatch]::StartNew()
 $lockAcquiredHere = $false
 $ownershipDenied = $false
 $effectiveSourceDataPath = $SourceDataPath
@@ -110,6 +111,12 @@ function Write-MigrationLog {
     Add-Content -LiteralPath $LogPath -Value $line -Encoding UTF8
   }
   catch {}
+}
+
+# Log only phase metadata. A failed log write must never change transaction output.
+function Write-MigrationTiming([Diagnostics.Stopwatch]$Timer, [string]$Stage, [string]$Result = "ok", [string]$Details = "") {
+  Write-MigrationLog -Message "timing pid=$PID owner=$Owner mode=$Mode stage=$Stage result=$Result elapsedMs=$($Timer.ElapsedMilliseconds) $Details"
+  $Timer.Restart()
 }
 
 function Get-NormalizedPath {
@@ -587,24 +594,24 @@ function Open-CriticalFilesForMigration {
     return @()
   }
 
-  $streams = @()
+  $streams = [Collections.Generic.List[IO.FileStream]]::new()
   $criticalFiles = Get-ChildItem -LiteralPath $RootPath -Recurse -Force -File -ErrorAction Stop |
     Where-Object { $_.Name -match '(?i)(\.sqlite(?:-wal|-shm)?|\.db(?:-wal|-shm)?)$' }
   try {
     foreach ($file in $criticalFiles) {
       try {
-        $streams += [System.IO.File]::Open(
+        $streams.Add([System.IO.File]::Open(
           $file.FullName,
           [System.IO.FileMode]::Open,
           [System.IO.FileAccess]::Read,
           [System.IO.FileShare]::Read
-        )
+        ))
       }
       catch {
         throw "Data file is still in use: $($file.FullName)"
       }
     }
-    return @($streams)
+    return $streams.ToArray()
   }
   catch {
     foreach ($stream in $streams) { $stream.Dispose() }
@@ -618,22 +625,24 @@ function Get-DirectoryFingerprint {
     [string[]]$ExcludeTopLevelNames = @()
   )
 
-  $files = @()
-  foreach ($item in @(Get-ChildItem -LiteralPath $Path -Force -ErrorAction Stop)) {
-    if ($ExcludeTopLevelNames -contains $item.Name) { continue }
-    if ($item.PSIsContainer) {
-      $files += @(Get-ChildItem -LiteralPath $item.FullName -Recurse -Force -File -ErrorAction Stop)
-    }
-    else {
-      $files += $item
-    }
-  }
+  # Keep the independent post-copy scans. Accumulate counts per subtree
+  # without rebuilding an array of all preceding files on Windows PowerShell.
+  $fileCount = [Int64]0
   $totalBytes = [Int64]0
-  foreach ($file in $files) {
-    $totalBytes += $file.Length
+  foreach ($item in (Get-ChildItem -LiteralPath $Path -Force -ErrorAction Stop)) {
+    if ($ExcludeTopLevelNames -contains $item.Name) { continue }
+    if (-not $item.PSIsContainer) {
+      $fileCount++
+      $totalBytes += $item.Length
+      continue
+    }
+    foreach ($file in (Get-ChildItem -LiteralPath $item.FullName -Recurse -Force -File -ErrorAction Stop)) {
+      $fileCount++
+      $totalBytes += $file.Length
+    }
   }
   return [PSCustomObject]@{
-    FileCount = $files.Count
+    FileCount = $fileCount
     TotalBytes = $totalBytes
   }
 }
@@ -741,85 +750,102 @@ function Update-StagedRuntimeConfigDefaults {
   return $true
 }
 
+# Read up to the first LF and leave the stream at the original line ending.
+# StreamReader would buffer part of the history and lose the exact byte offset.
+function Read-SessionHeader([IO.FileStream]$Stream, [byte[]]$Buffer) {
+  $header = [IO.MemoryStream]::new()
+  try {
+    while (($count = $Stream.Read($Buffer, 0, $Buffer.Length)) -gt 0) {
+      $lf = [Array]::IndexOf($Buffer, [byte]10, 0, $count)
+      if ($lf -lt 0) {
+        $header.Write($Buffer, 0, $count)
+        continue
+      }
+      $header.Write($Buffer, 0, $lf)
+      $length = $header.Length
+      if ($length -gt 0 -and $header.GetBuffer()[$length - 1] -eq 13) { $length-- }
+      $Stream.Position = $length
+      break
+    }
+    return [Text.Encoding]::UTF8.GetString($header.GetBuffer(), 0, $Stream.Position).TrimStart([char]0xfeff)
+  }
+  finally {
+    $header.Dispose()
+  }
+}
+
 function Update-StagedStandaloneSessionBindings {
   param(
     [Parameter(Mandatory = $true)][string]$StagingPath,
-    [Parameter(Mandatory = $true)][string]$SourceRuntimeHomePath,
+    [Parameter(Mandatory = $true)][AllowEmptyCollection()][string[]]$SourceRuntimeHomePaths,
     [Parameter(Mandatory = $true)][string]$TargetRuntimeHomePath
   )
 
   $sessionsPath = Join-Path $StagingPath "workspace\sessions"
-  if (-not (Test-Path -LiteralPath $sessionsPath -PathType Container)) { return 0 }
-  $sourceWorkspacePath = Join-Path $SourceRuntimeHomePath "workspace"
+  if (-not $SourceRuntimeHomePaths.Count -or -not (Test-Path -LiteralPath $sessionsPath -PathType Container)) { return 0 }
+  $sourceWorkspaces = [Collections.Generic.HashSet[string]]::new([StringComparer]::OrdinalIgnoreCase)
+  foreach ($homePath in $SourceRuntimeHomePaths) {
+    [void]$sourceWorkspaces.Add((Get-NormalizedPath -Path (Join-Path $homePath "workspace")))
+  }
   $targetWorkspacePath = Join-Path $TargetRuntimeHomePath "workspace"
   $updatedCount = 0
   $utf8 = New-Object System.Text.UTF8Encoding($false)
+  $buffer = New-Object byte[] 8192
 
   foreach ($sessionFile in @(Get-ChildItem -LiteralPath $sessionsPath -Filter "*.jsonl" -File -Recurse -ErrorAction Stop)) {
-    $bytes = [System.IO.File]::ReadAllBytes($sessionFile.FullName)
-    if ($bytes.Length -eq 0) { continue }
-    $newlineIndex = -1
-    for ($index = 0; $index -lt $bytes.Length; $index++) {
-      if ($bytes[$index] -eq 0x0a) {
-        $newlineIndex = $index
-        break
+    $temporaryPath = $null
+    $sourceStream = [IO.File]::OpenRead($sessionFile.FullName)
+    try {
+      $firstLine = Read-SessionHeader $sourceStream $buffer
+      if (-not $firstLine) { continue }
+      try {
+        $record = $firstLine | ConvertFrom-Json -ErrorAction Stop
       }
-    }
-    $firstLineLength = if ($newlineIndex -ge 0) { $newlineIndex } else { $bytes.Length }
-    if ($firstLineLength -gt 0 -and $bytes[$firstLineLength - 1] -eq 0x0d) {
-      $firstLineLength--
-    }
-    $firstLine = [System.Text.Encoding]::UTF8.GetString($bytes, 0, $firstLineLength).TrimStart([char]0xfeff)
-    try {
-      $record = $firstLine | ConvertFrom-Json -ErrorAction Stop
-    }
-    catch {
-      # Older runtime builds can leave plain-text or otherwise non-session JSONL
-      # files in this directory. They are user data, so preserve them verbatim.
-      continue
-    }
-    $metadataProperty = $record.PSObject.Properties["metadata"]
-    $keyProperty = $record.PSObject.Properties["key"]
-    if ($null -eq $metadataProperty -or $null -eq $metadataProperty.Value -or
-        $null -eq $keyProperty -or -not ([string]$keyProperty.Value).StartsWith("websocket:", [System.StringComparison]::Ordinal)) {
-      continue
-    }
-    $metadata = $metadataProperty.Value
-    $webuiProperty = $metadata.PSObject.Properties["webui"]
-    $projectProperty = $metadata.PSObject.Properties["webuiProjectId"]
-    $workspaceProperty = $metadata.PSObject.Properties["webuiWorkspaceCwd"]
-    if ($null -eq $webuiProperty -or $webuiProperty.Value -ne $true -or
-        $null -eq $projectProperty -or $null -ne $projectProperty.Value -or
-        $null -eq $workspaceProperty -or -not ($workspaceProperty.Value -is [string]) -or
-        -not (Test-SamePath -Left ([string]$workspaceProperty.Value) -Right $sourceWorkspacePath)) {
-      continue
-    }
+      catch {
+        # Older runtime builds can leave plain-text or otherwise non-session JSONL
+        # files in this directory. They are user data, so preserve them verbatim.
+        continue
+      }
+      if ($null -eq $record) { continue }
+      $metadataProperty = $record.PSObject.Properties["metadata"]
+      $keyProperty = $record.PSObject.Properties["key"]
+      if ($null -eq $metadataProperty -or $null -eq $metadataProperty.Value -or
+          $null -eq $keyProperty -or -not ([string]$keyProperty.Value).StartsWith("websocket:", [System.StringComparison]::Ordinal)) {
+        continue
+      }
+      $metadata = $metadataProperty.Value
+      $webuiProperty = $metadata.PSObject.Properties["webui"]
+      $projectProperty = $metadata.PSObject.Properties["webuiProjectId"]
+      $workspaceProperty = $metadata.PSObject.Properties["webuiWorkspaceCwd"]
+      if ($null -eq $webuiProperty -or $webuiProperty.Value -ne $true -or
+          $null -eq $projectProperty -or $null -ne $projectProperty.Value -or
+          $null -eq $workspaceProperty -or -not ($workspaceProperty.Value -is [string])) {
+        continue
+      }
+      $workspace = Get-NormalizedPath -Path $workspaceProperty.Value
+      if (-not $sourceWorkspaces.Contains($workspace)) { continue }
 
-    $workspaceProperty.Value = $targetWorkspacePath
-    $updatedFirstLineBytes = $utf8.GetBytes(($record | ConvertTo-Json -Compress -Depth 100))
-    $suffixOffset = if ($newlineIndex -ge 0) { $firstLineLength } else { $bytes.Length }
-    $updatedBytes = New-Object byte[] ($updatedFirstLineBytes.Length + $bytes.Length - $suffixOffset)
-    [System.Buffer]::BlockCopy($updatedFirstLineBytes, 0, $updatedBytes, 0, $updatedFirstLineBytes.Length)
-    if ($suffixOffset -lt $bytes.Length) {
-      [System.Buffer]::BlockCopy(
-        $bytes,
-        $suffixOffset,
-        $updatedBytes,
-        $updatedFirstLineBytes.Length,
-        $bytes.Length - $suffixOffset
-      )
-    }
-    $temporaryPath = "$($sessionFile.FullName).rebase-$([Guid]::NewGuid().ToString('N')).tmp"
-    try {
-      [System.IO.File]::WriteAllBytes($temporaryPath, $updatedBytes)
+      $workspaceProperty.Value = $targetWorkspacePath
+      $updatedFirstLineBytes = $utf8.GetBytes(($record | ConvertTo-Json -Compress -Depth 100))
+      $temporaryPath = "$($sessionFile.FullName).rebase-$([Guid]::NewGuid().ToString('N')).tmp"
+      $outputStream = [IO.File]::Open($temporaryPath, [IO.FileMode]::CreateNew)
+      try {
+        $outputStream.Write($updatedFirstLineBytes, 0, $updatedFirstLineBytes.Length)
+        $sourceStream.CopyTo($outputStream)
+      }
+      finally {
+        $outputStream.Dispose()
+      }
+      $sourceStream.Dispose()
       Move-Item -LiteralPath $temporaryPath -Destination $sessionFile.FullName -Force -ErrorAction Stop
+      $updatedCount++
     }
     finally {
-      if (Test-Path -LiteralPath $temporaryPath) {
+      $sourceStream.Dispose()
+      if ($temporaryPath -and (Test-Path -LiteralPath $temporaryPath)) {
         Remove-Item -LiteralPath $temporaryPath -Force -ErrorAction SilentlyContinue
       }
     }
-    $updatedCount++
   }
   return $updatedCount
 }
@@ -894,7 +920,6 @@ function Update-StagedRuntimePaths {
 
   $configUpdated = $false
   $memoryPointerUpdated = $false
-  $sessionCount = 0
   $processedSourcePaths = @()
   foreach ($sourceRuntimeHomePath in @($SourceRuntimeHomePaths | Where-Object { $_ })) {
     if (Test-SamePath -Left $sourceRuntimeHomePath -Right $TargetRuntimeHomePath) { continue }
@@ -908,10 +933,6 @@ function Update-StagedRuntimePaths {
         -TargetRuntimeHomePath $TargetRuntimeHomePath) {
       $configUpdated = $true
     }
-    $sessionCount += Update-StagedStandaloneSessionBindings `
-      -StagingPath $StagingPath `
-      -SourceRuntimeHomePath $sourceRuntimeHomePath `
-      -TargetRuntimeHomePath $TargetRuntimeHomePath
     if (Update-StagedMemoryRuntimePointer `
         -StagingPath $StagingPath `
         -SourceRuntimeHomePath $sourceRuntimeHomePath `
@@ -921,6 +942,11 @@ function Update-StagedRuntimePaths {
       $memoryPointerUpdated = $true
     }
   }
+  # Match every trusted alias during one traversal of the staged sessions.
+  $sessionCount = Update-StagedStandaloneSessionBindings `
+    -StagingPath $StagingPath `
+    -SourceRuntimeHomePaths $processedSourcePaths `
+    -TargetRuntimeHomePath $TargetRuntimeHomePath
   Write-MigrationLog -Message "Rebased staged runtime defaults config=$configUpdated standaloneSessions=$sessionCount memoryPointer=$memoryPointerUpdated sources=$($processedSourcePaths -join ';') target=$TargetRuntimeHomePath"
 }
 
@@ -943,32 +969,41 @@ function Invoke-TransactionalDirectoryCopy {
   }
 
   Assert-NoReparsePath -Path $Destination -Description 'migration destination'
+  $category = if ($RuntimeTargetHomePath) { "runtime" } else { "account" }
+  $timer = [Diagnostics.Stopwatch]::StartNew()
   $criticalFileStreams = @(Open-CriticalFilesForMigration -RootPath $Source)
-  $destinationParent = Split-Path -Parent $Destination
-  if (-not (Test-Path -LiteralPath $destinationParent -PathType Container)) {
-    New-Item -ItemType Directory -Path $destinationParent -Force | Out-Null
-  }
-  Assert-NoReparsePath -Path $Destination -Description 'migration destination'
-
-  $token = [Guid]::NewGuid().ToString("N")
-  $stagingPath = "$Destination.migrating-$token"
+  $stagingPath = $null
   $backupPath = $null
   $journalUpdated = $false
   try {
+    Write-MigrationTiming $timer "$category-lock" -Details "handles=$($criticalFileStreams.Count)"
+    $destinationParent = Split-Path -Parent $Destination
+    if (-not (Test-Path -LiteralPath $destinationParent -PathType Container)) {
+      New-Item -ItemType Directory -Path $destinationParent -Force | Out-Null
+    }
+    Assert-NoReparsePath -Path $Destination -Description 'migration destination'
+
+    $token = [Guid]::NewGuid().ToString("N")
+    $stagingPath = "$Destination.migrating-$token"
     Copy-DirectoryContents -Source $Source -Destination $stagingPath -ExcludeTopLevelNames $ExcludeTopLevelNames
+    Write-MigrationTiming $timer "$category-copy"
     Assert-NoReparsePath -Path $Destination -Description 'migration destination'
     Assert-NoReparsePath -Path $stagingPath -Description 'migration staging path'
     $sourceFingerprint = Get-DirectoryFingerprint -Path $Source -ExcludeTopLevelNames $ExcludeTopLevelNames
+    Write-MigrationTiming $timer "$category-source-scan" -Details "files=$($sourceFingerprint.FileCount) bytes=$($sourceFingerprint.TotalBytes)"
     $stagingFingerprint = Get-DirectoryFingerprint -Path $stagingPath
     if ($sourceFingerprint.FileCount -ne $stagingFingerprint.FileCount -or
         $sourceFingerprint.TotalBytes -ne $stagingFingerprint.TotalBytes) {
+      Write-MigrationTiming $timer "$category-verify" "failed"
       throw "Copied data verification failed for $Source"
     }
+    Write-MigrationTiming $timer "$category-verify"
     if ($RuntimeSourceHomePaths.Count -gt 0 -and $RuntimeTargetHomePath) {
       Update-StagedRuntimePaths `
         -StagingPath $stagingPath `
         -SourceRuntimeHomePaths $RuntimeSourceHomePaths `
         -TargetRuntimeHomePath $RuntimeTargetHomePath
+      Write-MigrationTiming $timer "$category-rebase"
     }
 
     $destinationExisted = Test-Path -LiteralPath $Destination
@@ -994,13 +1029,14 @@ function Invoke-TransactionalDirectoryCopy {
       Move-Item -LiteralPath $Destination -Destination $backupPath -Force -ErrorAction Stop
     }
     Move-Item -LiteralPath $stagingPath -Destination $Destination -Force -ErrorAction Stop
+    Write-MigrationTiming $timer "$category-journal-and-swap"
     Write-MigrationLog -Message "Prepared data copy: $Source -> $Destination"
     return $copyRecord
   }
   catch {
     $copyFailure = $_
     try {
-      if (Test-Path -LiteralPath $stagingPath) {
+      if ($stagingPath -and (Test-Path -LiteralPath $stagingPath)) {
         Remove-Item -LiteralPath $stagingPath -Recurse -Force -ErrorAction Stop
       }
       if ($backupPath -and (Test-Path -LiteralPath $backupPath)) {
@@ -1703,6 +1739,7 @@ try {
     Write-JsonFileAtomically -Path $StatePath -Value $state
     Write-MigrationLog -Message "Migration marked as requiring startup rollback."
   }
+  Write-MigrationTiming $migrationTimer "total"
   exit 0
 }
 catch {
@@ -1724,6 +1761,7 @@ catch {
     Write-MigrationLog -Message ("Migration failed: {0}" -f $_.Exception.Message)
   }
   catch {}
-  Write-Error $_.Exception.Message
+  Write-MigrationTiming $migrationTimer "total" "failed"
+  Write-Error $migrationError.Exception.Message
   exit 5
 }

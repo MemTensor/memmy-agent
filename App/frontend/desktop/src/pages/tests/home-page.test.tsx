@@ -920,7 +920,15 @@ describe("HomePage", () => {
     expect(agentComposerPrimaryAction({ isRunning: true, isGoalActive: true, hasIntent: true })).toBe("send");
     expect(agentComposerPrimaryAction({ isRunning: true, isGoalActive: false, hasIntent: true })).toBe("send");
     expect(agentComposerPrimaryAction({ isRunning: false, isGoalActive: false, hasIntent: false })).toBe("send");
-    expect(source).toContain("const hasComposerIntent = Boolean(input.trim() || pendingAttachments.length > 0);");
+    const paused = { isRunning: false, isGoalActive: false, hasIntent: false, canContinue: true };
+    expect(agentComposerPrimaryAction(paused)).toBe("continue");
+    expect(agentComposerPrimaryAction({ ...paused, hasIntent: true })).toBe("send");
+    expect(agentComposerPrimaryAction({ ...paused, isRunning: true })).toBe("stop");
+    const button = renderToString(<ComposerSubmitButton isSending={false} disabled={false}
+      sendLabel="发送" stopLabel="停止" continueLabel="继续" onClick={vi.fn()} />);
+    expect(button).toContain('aria-label="继续"');
+    expect(button).toContain('title="继续"');
+    expect(button).toContain('lucide-play');
     expect(conversationComposer.match(/<ComposerSubmitButton/g)).toHaveLength(1);
     expect(source).toContain('isSending={composerPrimaryAction === "stop"}');
     expect(source).toContain('onClick={composerPrimaryAction === "stop" ? stopCurrentTurn : () => void sendMessage()}');

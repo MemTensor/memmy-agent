@@ -22,9 +22,9 @@ async function writeFile(path: string, data: string | Uint8Array, encoding?: Buf
   await writeFileRaw(path, data, encoding);
 }
 
-function readFile(path: string, encoding: "utf8"): Promise<string>;
+function readFile(path: string, encoding: "utf8" | "utf16le"): Promise<string>;
 function readFile(path: string): Promise<Buffer>;
-async function readFile(path: string, encoding?: "utf8"): Promise<string | Buffer> {
+async function readFile(path: string, encoding?: "utf8" | "utf16le"): Promise<string | Buffer> {
   if (path.toLowerCase().endsWith("app.sqlite") && encoding === "utf8") {
     const contents = await readFileRaw(path);
     const markerEnd = contents.indexOf(0, 100);
@@ -56,6 +56,14 @@ describe.runIf(process.platform === "win32")("Windows data migration helper", ()
 
     const prepared = runMigration("Prepare", fixture, false, "", "current-install-authority", "1.1.0");
     expect(prepared.status, prepared.stderr || prepared.stdout).toBe(0);
+    const log = await readFile(fixture.logPath, "utf8");
+    const timings = [...log.matchAll(/timing pid=\d+ owner=installer mode=Prepare stage=([\w-]+) result=ok elapsedMs=\d+/gu)];
+    expect(timings.map((match) => match[1])).toEqual([
+      "account-lock", "account-copy", "account-source-scan", "account-verify", "account-journal-and-swap",
+      "runtime-lock", "runtime-copy", "runtime-source-scan", "runtime-verify", "runtime-rebase", "runtime-journal-and-swap",
+      "total"
+    ]);
+    expect(log).toMatch(/stage=account-source-scan .* files=1 bytes=4096/u);
     expect(await readFile(join(fixture.targetUserDataPath, "app.sqlite"), "utf8"))
       .toBe("login-state");
     expect(await readFile(join(fixture.targetRuntimeHomePath, "memory-service", "memory.sqlite"), "utf8"))
@@ -80,6 +88,18 @@ describe.runIf(process.platform === "win32")("Windows data migration helper", ()
       join(fixture.sourceDataPath, ".memmy")
     ]);
     expect(existsSync(fixture.lockPath)).toBe(true);
+  });
+
+  it("keeps migration and rollback usable when the log path is a directory", async () => {
+    const fixture = await createFixture();
+    await mkdir(fixture.logPath);
+    await mkdir(join(fixture.sourceDataPath, "Memmy"), { recursive: true });
+    await writeFile(join(fixture.sourceDataPath, "Memmy", "app.sqlite"), "before-update");
+    expect(runMigration("Prepare", fixture).status).toBe(0);
+    expect(await readFile(join(fixture.targetUserDataPath, "app.sqlite"), "utf8")).toBe("before-update");
+    expect(runMigration("Rollback", fixture).status).toBe(0);
+    expect(existsSync(fixture.statePath)).toBe(false);
+    expect(await readFile(join(fixture.sourceDataPath, "Memmy", "app.sqlite"), "utf8")).toBe("before-update");
   });
 
   it("rejects a migration target whose existing ancestor is a directory junction", async () => {
@@ -183,6 +203,48 @@ describe.runIf(process.platform === "win32")("Windows data migration helper", ()
       "utf8"
     )).resolves.toBe(customContents);
     await expect(readFile(standalonePath, "utf8")).resolves.toBe(standaloneContents);
+  });
+
+  it("matches multiple workspace aliases in one pass and preserves the original history bytes", async () => {
+    const fixture = await createFixture();
+    const home = join(fixture.sourceDataPath, ".memmy");
+    const sessions = join(home, "workspace", "sessions");
+    const target = join(fixture.targetRuntimeHomePath, "workspace");
+    await mkdir(sessions, { recursive: true });
+    await writeFile(join(home, "config.yaml"), "current-runtime");
+    const header = (root: string, padding = "") => JSON.stringify({
+      key: "websocket:standalone",
+      metadata: { webui: true, webuiProjectId: null, webuiWorkspaceCwd: join(root, "workspace") },
+      padding
+    });
+    // Split CR and LF across two reads. The suffix also contains invalid UTF-8.
+    const prefix = "\uFEFF" + header(fixture.legacyRuntimeHomePath);
+    const padded = "\uFEFF" + header(fixture.legacyRuntimeHomePath, "a".repeat(8191 - Buffer.byteLength(prefix)));
+    const suffix = Buffer.concat([Buffer.from("\r\n"), Buffer.alloc(130_000, 0xff), Buffer.from("\n")]);
+    const original = Buffer.concat([Buffer.from(padded), suffix]);
+    await Promise.all([
+      writeFile(join(sessions, "legacy.jsonl"), original),
+      writeFile(join(sessions, "current.jsonl"), header(home)),
+      writeFile(join(sessions, "lf.jsonl"), header(home) + "\nraw\n"),
+      writeFile(join(sessions, "invalid.jsonl"), "old-data\n" + header(home)),
+      writeFile(join(sessions, "empty.jsonl"), "")
+    ]);
+
+    const result = runMigration("Prepare", fixture, false, "", "current-install-authority", "1.0.9");
+    expect(result.status, result.stderr || result.stdout).toBe(0);
+    const migrated = join(target, "sessions");
+    const legacy = await readFile(join(migrated, "legacy.jsonl"));
+    const cr = legacy.indexOf(13);
+    expect(JSON.parse(legacy.subarray(0, cr).toString()).metadata.webuiWorkspaceCwd).toBe(target);
+    expect(legacy.subarray(cr).equals(suffix)).toBe(true);
+    const current = await readFile(join(migrated, "current.jsonl"), "utf8");
+    expect(JSON.parse(current).metadata.webuiWorkspaceCwd).toBe(target);
+    expect(current).not.toContain("\n");
+    expect(await readFile(join(migrated, "lf.jsonl"), "utf8")).toBe(current + "\nraw\n");
+    expect(await readFile(join(migrated, "invalid.jsonl"), "utf8")).toBe("old-data\n" + header(home));
+    expect(await readFile(join(migrated, "empty.jsonl"), "utf8")).toBe("");
+    expect((await readFile(join(sessions, "legacy.jsonl"))).equals(original)).toBe(true);
+    expect(await readFile(fixture.logPath, "utf8")).toContain("standaloneSessions=3");
   });
 
   it.each(["desktop", "standalone"] as const)("rebases a copied newer Memory runtime and preserves its identity (%s executable)", async (executableOwner) => {
@@ -393,6 +455,29 @@ describe.runIf(process.platform === "win32")("Windows data migration helper", ()
     const competing = runMigration("Prepare", fixture, true);
     expect(competing.status).not.toBe(0);
     expect(existsSync(fixture.lockPath)).toBe(true);
+  });
+
+  it("counts nested database sidecars and excludes only top-level update artifacts from verification", async () => {
+    const fixture = await createFixture();
+    const account = join(fixture.sourceDataPath, "Memmy");
+    await mkdir(join(account, "nested", "updates"), { recursive: true });
+    await mkdir(join(account, "updates"), { recursive: true });
+    await Promise.all([
+      writeFile(join(account, "app.sqlite"), "account"),
+      writeFile(join(account, "app.sqlite-wal"), "wal"),
+      writeFile(join(account, "nested", "items.db"), "db"),
+      writeFile(join(account, "nested", "items.db-shm"), "shm"),
+      writeFile(join(account, "nested", "updates", "note.txt"), "keep"),
+      writeFile(join(account, "updates", "old.exe"), "ignored")
+    ]);
+
+    const prepared = runMigration("Prepare", fixture);
+    expect(prepared.status, prepared.stderr || prepared.stdout).toBe(0);
+    const log = await readFile(fixture.logPath, "utf8");
+    expect(log).toMatch(/stage=account-lock .* handles=4/u);
+    expect(log).toMatch(/stage=account-source-scan .* files=5 bytes=4108/u);
+    expect(existsSync(join(fixture.targetUserDataPath, "updates"))).toBe(false);
+    expect(await readFile(join(fixture.targetUserDataPath, "nested", "updates", "note.txt"), "utf8")).toBe("keep");
   });
 
   it("refuses to copy a SQLite database that is still open for writing", async () => {

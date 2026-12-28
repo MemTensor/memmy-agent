@@ -268,7 +268,10 @@ export interface AgentState {
   runStatusVersionByChatId: Record<string, number>;
   currentSessionsRequestRunStatusVersionByChatId: Record<string, number> | null;
   activeTurnIdByChatId: Record<string, string | null>;
-  interruptedByChatId: Record<string, boolean>;
+  pausedTurnByChatId: Record<string, {
+    turnId: string;
+    reason: "taskPaused" | "taskInterrupted" | "delegationInterrupted" | "restartInterrupted" | "connectionInterrupted";
+  }>;
   activeTurnSourceByChatId: Record<string, AgentTurnSource | null>;
   transcriptOffsetByChatId: Record<string, number>;
   closedTurnIdsByChatId: Record<string, Record<string, "stopped" | "ended">>;
@@ -317,6 +320,7 @@ export interface AgentState {
   restartStartedAt: number | null;
   restartSawDisconnect: boolean;
   restartCompletedAt: number | null;
+  restartGeneration: number | null;
   restartError: string | null;
   refreshRequested: boolean;
   newChatRequestId: number;
@@ -458,7 +462,7 @@ export const initialAgentState: AgentState = {
   runStatusVersionByChatId: {},
   currentSessionsRequestRunStatusVersionByChatId: null,
   activeTurnIdByChatId: {},
-  interruptedByChatId: {},
+  pausedTurnByChatId: {},
   activeTurnSourceByChatId: {},
   transcriptOffsetByChatId: {},
   closedTurnIdsByChatId: {},
@@ -496,6 +500,7 @@ export const initialAgentState: AgentState = {
   restartStartedAt: null,
   restartSawDisconnect: false,
   restartCompletedAt: null,
+  restartGeneration: null,
   restartError: null,
   refreshRequested: false,
   newChatRequestId: 0,
@@ -1349,6 +1354,7 @@ function completeRecoveryChatLoad(
       canonicalContainsPendingUser
       && isChatBusy(state, action.chatId)
       && !recoveryTurnClosed
+      && !recoveryTurnInterrupted
     ) {
       nextState = setOperationError(nextState, "chat", recoveryNotice(
         action.chatId,
@@ -1969,11 +1975,18 @@ function settleHistoryTurn(state: AgentState, chatId: string, thread: MemmyAgent
     countsAsCompletion: !interrupted,
     interrupted,
   });
+  const previous = state.pausedTurnByChatId[chatId];
+  const reconnecting = state.recoveryKind === "reconnect" && state.recoveringChatId === chatId;
+  const reason = thread.paused_by_user ? "taskPaused"
+    : thread.delegation_interrupted ? "delegationInterrupted"
+    : previous && previous.turnId === thread.last_turn_id ? previous.reason
+    : reconnecting && state.restartGeneration === state.connectionGeneration ? "restartInterrupted"
+    : reconnecting ? "connectionInterrupted" : "taskInterrupted";
   return {
     ...next,
-    interruptedByChatId: interrupted
-      ? { ...next.interruptedByChatId, [chatId]: true }
-      : clearChatMapValue(next.interruptedByChatId, chatId),
+    pausedTurnByChatId: interrupted && thread.last_turn_id
+      ? { ...next.pausedTurnByChatId, [chatId]: { turnId: thread.last_turn_id, reason } }
+      : clearChatMapValue(next.pausedTurnByChatId, chatId),
   };
 }
 
@@ -3165,8 +3178,19 @@ function reduceWsEvent(state: AgentState, event: MemmyAgentWsEvent): AgentState 
       return event.chat_id
         ? endTurn(state, event.chat_id, event.latency_ms, eventTurnId(event), event)
         : state;
-    case "stop_result":
-      return event.chat_id ? markChatIdle(state, event.chat_id, { source: "stop_result", turnId: eventTurnId(event) }) : state;
+    case "stop_result": {
+      const chatId = event.chat_id;
+      if (!chatId) return state;
+      const turnId = eventTurnId(event);
+      const active = state.activeTurnIdByChatId[chatId];
+      if (active && active !== turnId) return state;
+      const paused = event.paused === true && (event.stopped ?? 0) > 0;
+      const next = markChatIdle(state, chatId, { source: "stop_result", turnId, interrupted: paused });
+      if (!paused || !turnId) return next;
+      return { ...next, pausedTurnByChatId: {
+        ...next.pausedTurnByChatId, [chatId]: { turnId, reason: "taskPaused" },
+      } };
+    }
     case "session_updated":
       return event.chat_id ? markSessionUpdated(state, event.chat_id, event.scope) : state;
     case "message_accepted":
@@ -3567,6 +3591,7 @@ function completeRestartAfterReconnect(state: AgentState): AgentState {
     ...state,
     isRestarting: false,
     restartCompletedAt: Date.now(),
+    restartGeneration: state.connectionGeneration,
     restartError: null
   };
 }
@@ -4795,7 +4820,7 @@ function markChatRunning(
   delete optimisticSendingByChatId[chatId];
   return {
     ...state,
-    interruptedByChatId: clearChatMapValue(state.interruptedByChatId, chatId),
+    pausedTurnByChatId: clearChatMapValue(state.pausedTurnByChatId, chatId),
     runStartedAtByChatId: { ...state.runStartedAtByChatId, [chatId]: startedAt },
     goalRunClockByChatId: updateGoalRunClockForRunning(state, chatId, startedAt, turnId),
     runStatusVersionByChatId: bumpRunStatusVersion(state, chatId),
@@ -5085,9 +5110,11 @@ function endTurn(
   const hasGoalOutcome = isAgentGoalStatus(event?.goal_outcome);
   const validPair = hasGoalId && hasGoalOutcome;
   const malformedPair = hasGoalId !== hasGoalOutcome;
-  const countsAsCompletion = malformedPair
-    ? false
-    : !validPair || event?.goal_outcome === "completed";
+  const stopping = Boolean(state.stopInFlightByChatId[effectiveChatId]);
+  const awaitingChildren = state.subagentTasksByChatId[effectiveChatId]?.some(task =>
+    task.parentTurnId === turnId && (task.state === "running" || task.pendingResult));
+  const countsAsCompletion = !stopping && !awaitingChildren && !malformedPair
+    && (!validPair || event?.goal_outcome === "completed");
   return markChatIdle(state, effectiveChatId, {
     source: "turn_end",
     latencyMs,

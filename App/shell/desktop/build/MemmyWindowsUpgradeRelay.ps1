@@ -225,6 +225,12 @@ function Assert-MemmyRelaySourceIsSafe {
   Assert-MemmyNoReparsePath $normalizedInstallerPath 'staged installer path'
 }
 
+function Write-RelayTiming([Diagnostics.Stopwatch]$Timer, [string]$Stage, [string]$Result = 'ok') {
+  try {
+    Write-MemmyUpgradeLog "timing pid=$PID parent=$OriginalInstallerPid stage=$Stage result=$Result elapsedMs=$($Timer.ElapsedMilliseconds)"
+  } catch {}
+}
+
 function Invoke-MemmyDataMigration([ValidateSet('Prepare', 'Complete', 'Rollback', 'RequireRecovery')][string]$Mode) {
   if (-not (Test-Path -LiteralPath $migrationScriptPath -PathType Leaf)) {
     throw "data migration helper is missing: $migrationScriptPath"
@@ -261,8 +267,15 @@ function Invoke-MemmyDataMigration([ValidateSet('Prepare', 'Complete', 'Rollback
   if ($InstalledVersion) {
     $arguments += @('-SourceInstalledVersion', $InstalledVersion)
   }
-  $migrationOutput = @(& $powershellPath @arguments 2>&1)
-  $migrationExitCode = $LASTEXITCODE
+  # Include the child PowerShell cold start, unlike the migration script's internal total.
+  $timer = [Diagnostics.Stopwatch]::StartNew()
+  $migrationExitCode = 'launch-failed'
+  try {
+    $migrationOutput = @(& $powershellPath @arguments 2>&1)
+    $migrationExitCode = $LASTEXITCODE
+  } finally {
+    Write-RelayTiming $timer "migration-$Mode" $migrationExitCode
+  }
   if ($migrationExitCode -ne 0) {
     $migrationDetail = @($migrationOutput | ForEach-Object { [string]$_ } | Where-Object { $_ }) -join ' | '
     if ($migrationDetail) {
@@ -512,17 +525,21 @@ try {
     }
     Write-MemmyUpgradeLog "parent accepted relay pid=$OriginalInstallerPid"
   }
+  $relayTimer = [Diagnostics.Stopwatch]::StartNew()
   Wait-MemmyInstallProcessesExit -TimeoutSeconds 20
+  Write-RelayTiming $relayTimer 'relay-guard'
   Assert-MemmyRelaySourceIsSafe
 
   if (Test-Path -LiteralPath $dataPath -PathType Container) {
     if (Test-Path -LiteralPath $backupRoot) {
       throw "refusing to overwrite existing upgrade backup root: $backupRoot"
     }
+    $relayTimer.Restart()
     Move-MemmyDirectory -Source $dataPath -Destination $backupPath
     $dataMoved = $true
     $relayPhase = 'data-moved'
     Write-MemmyRelayState
+    Write-RelayTiming $relayTimer 'data-move'
     Write-MemmyUpgradeLog "data moved to $backupPath"
   }
 
@@ -555,6 +572,7 @@ try {
   $relayPhase = 'installer-starting'
   Write-MemmyRelayState
   Assert-MemmyRelocationTargetIsSafe -AllowPreparedMigrationTarget:$migrationPrepared
+  $relayTimer.Restart()
   if ($InstallerMode -eq 'Interactive') {
     $installerProcess = Start-Process -FilePath $InstallerPath -ArgumentList $arguments -PassThru -WindowStyle Normal
   } else {
@@ -562,6 +580,7 @@ try {
   }
   $installerProcess.WaitForExit()
   $installerExit = if ($null -eq $installerProcess.ExitCode) { 1 } else { $installerProcess.ExitCode }
+  Write-RelayTiming $relayTimer 'child-installer' $installerExit
   Write-MemmyUpgradeLog "installer exit $installerExit"
   $verifiedInstalledVersion = Get-MemmyInstalledVersion
   $upgradeVerified = $installerExit -eq 0 -and (Test-MemmyRelayInstalledVersion $verifiedInstalledVersion $ExpectedVersion)

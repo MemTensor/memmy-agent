@@ -5,6 +5,7 @@ import { MEMORY_SUMMARY_MAX_TOKENS, type LlmConfig } from "../config/index.js";
 import { createMemoryLogger, memoryErrorFields } from "../logging/logger.js";
 import { resolveMemoryAgentRegion } from "./agent-region.js";
 import { interactiveModelSignal } from "./request-scope.js";
+import { recordModelUsage } from "./credit-checkpoint.js";
 import { bearer, isCreditModelError, ModelHttpError, postJsonWithRetry, trimTrailingSlash } from "./http.js";
 import {
   HttpByokTokenUsageRecorder,
@@ -707,15 +708,16 @@ class HttpLlmClient implements LlmClient {
       return;
     }
 
-    this.usageRecorder.record({
-      kind: this.options.modelRole,
+    const kind = this.options.modelRole;
+    recordModelUsage(response, () => this.usageRecorder.record({
+      kind,
       operation: options.operation,
       provider: this.config.sourceProvider ?? this.config.provider,
       model: this.config.model,
       endpoint: this.config.endpoint,
       actualModelContext: this.config.actualModelContext,
       usage: extractModelTokenUsage(response)
-    });
+    }));
   }
 }
 

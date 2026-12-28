@@ -511,17 +511,23 @@ describe('real WebSocket user → asynchronous progress hook → managed Compute
     expect(f.native.callTool.mock.calls.filter(call => call[0] === 'get_app_state')).toHaveLength(2);
   });
 
-  it('does not treat an automatic pending notice as a fresh user retry of a blocked message', async () => {
+  it('does not treat a pending subagent report as a fresh user retry of a blocked message', async () => {
     const f = fixture();
     const first = await f.inbound();
-    const copied = await f.inbound('22222222-2222-4222-8222-222222222222');
-    copied.senderId = 'goal-runtime';
-    copied.metadata.computerUseInteractive = true;
+    f.loop.subagents.runner.run = vi.fn(async () =>
+      new AgentRunResult({ finalContent: 'child report delivered', stopReason: 'completed' }));
+    let admitted = false;
     let observations = 0;
     f.native.callTool.mockImplementation(async (name: string) => {
       if (name === 'get_app_state' && ++observations === 1) {
         f.owner.permissionDenied(f.invoke.mock.calls[0][3]!, 'accessibility');
-        (f.loop as any).pendingQueues.get(first.sessionKey).put(copied);
+        await f.loop.subagents.spawn({
+          task: 'report', originChannel: first.channel, originChatId: first.chatId,
+          sessionKey: first.sessionKey, originMessageId: requestID,
+        });
+        await Promise.all(f.loop.subagents.runningTasks.values());
+        const notice = f.bus.inbound.getNowait();
+        if (notice) admitted = await f.loop['tryAdmitSubagentResult'](first.sessionKey, notice);
       }
       return { content: [{ type: 'text', text: name === 'list_apps'
         ? 'WPS Office — com.kingsoft.wpsoffice.mac [running]' : 'observed WPS' }] };
@@ -529,6 +535,8 @@ describe('real WebSocket user → asynchronous progress hook → managed Compute
     f.responses.push(...[1, 2].map(n => new LLMResponse({ content: null, toolCalls: [new ToolCallRequest({ id: `observe-${n}`,
       name: f.tool.name, arguments: { app: 'WPS Office' } })] })), new LLMResponse({ content: 'done' }));
     await f.loop.dispatchMessage(first);
+    expect(admitted).toBe(true);
+    expect(f.loop.subagents.pendingResults(first.sessionKey)).toHaveLength(0);
     expect(f.invoke.mock.calls.map(call => call[3]?.messageId)).toEqual([requestID, requestID]);
     expect(observations).toBe(1);
     expect(f.ask).toHaveBeenCalledOnce();

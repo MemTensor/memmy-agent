@@ -55,7 +55,7 @@ import { useTranslation } from "../i18n/use-translation.js";
 import { userTimeZone } from "../lib/user-time-zone.js";
 import type { MessageKey, MessageValues, ResolvedLanguage } from "../i18n/messages.js";
 import { WINDOW_CONTROLS_OVERLAY_SAFE_TOP_STYLE } from "../theme/window-controls-overlay.js";
-import type { AgentChatMediaAttachment, AgentChatMessage, AgentCompactionStatus, AgentRetryWaitStatus } from "../state/agent-chat-slice.js";
+import type { AgentChatMediaAttachment, AgentChatMessage, AgentCompactionStatus, AgentRetryWaitStatus, AgentState } from "../state/agent-chat-slice.js";
 import type { RecallEvidenceOutput, RecallHit } from "@memmy/local-api-contracts";
 import type { MemoryRuntimeClient } from "../api/memory-runtime-client.js";
 import type { AgentTaskPlanState, AgentSubagentTask } from "../api/memmy-agent-client.js";
@@ -127,6 +127,7 @@ interface AgentThreadMessagesProps {
   historyVersion?: number;
   isSending?: boolean;
   activeTurnId?: string | null;
+  pausedTurn?: AgentState["pausedTurnByChatId"][string];
   taskPlan?: AgentTaskPlanState | null;
   pluginInteractionStatus?: { label: string; agentToolCallId: string | null; awaiting: boolean } | null;
   sanitizePlatformApiErrors?: boolean;
@@ -232,6 +233,10 @@ export const AgentThreadMessages = memo(function AgentThreadMessages(props: Agen
     }
     return -1;
   }, [units]);
+  const lastActivity = units[lastActivityIndex];
+  const pausedActivity = props.pausedTurn && lastActivity?.type === "activity"
+    && lastActivity.messages.some(message => message.turnId === props.pausedTurn?.turnId) ? lastActivity : null;
+  const stoppedActivity = props.pausedTurn?.reason === "taskPaused" ? pausedActivity : null;
   const taskPlanAnchor = props.taskPlan?.plan_id ? taskPlanActivityIndex(units, props.taskPlan) : -1;
   const hasCompletedInteractionTool = Boolean(props.pluginInteractionStatus?.agentToolCallId && props.messages.some((message) =>
     (message.toolEvents ?? []).some((event) => (event.phase === "end" || event.phase === "error")
@@ -298,7 +303,7 @@ export const AgentThreadMessages = memo(function AgentThreadMessages(props: Agen
         if (!isAutoOpenRunning && (wasRunning || current[unit.activityKey] === undefined)) {
           // Cursor-style: after an activity finishes streaming, collapse it by default.
           // Only user-stopped runs stay open so the last visible state is preserved.
-          const nextOpen = unit.stoppedByUser;
+          const nextOpen = unit.stoppedByUser || unit === stoppedActivity;
           if (current[unit.activityKey] !== nextOpen) {
             next[unit.activityKey] = nextOpen;
             changed = true;
@@ -317,7 +322,7 @@ export const AgentThreadMessages = memo(function AgentThreadMessages(props: Agen
       if (live) nextLive.add(activityKey);
     }
     liveActivityKeysRef.current = nextLive;
-  }, [activityRunningByKey, pendingAssistIndex, props.isSending, units]);
+  }, [activityRunningByKey, pendingAssistIndex, props.isSending, stoppedActivity, units]);
 
   return (
     <SubagentTasksContext.Provider value={props.subagentTasks ?? EMPTY_SUBAGENT_TASKS}>
@@ -333,9 +338,10 @@ export const AgentThreadMessages = memo(function AgentThreadMessages(props: Agen
           // arrived), not the polled request list.
           const assistOpen = unit.awaitsAssist === true
             || (index === pendingAssistIndex && props.pendingAssist != null);
+          const stoppedByUser = unit.stoppedByUser || unit === stoppedActivity;
           const open = (processInteraction && index === interactionAnchor)
             || unit.messages.some((message) => Boolean(activeQuestionId && readAgentQuestionCard(message.agentUi)?.requestId === activeQuestionId))
-            || (assistOpen ? (manualOpen ?? true) : (isAutoOpenRunning ? manualOpen ?? true : manualOpen ?? unit.stoppedByUser));
+            || (assistOpen ? (manualOpen ?? true) : (isAutoOpenRunning ? manualOpen ?? true : manualOpen ?? stoppedByUser));
           return (
             <Fragment key={unit.activityKey}>
               <AgentActivityCluster
@@ -347,7 +353,8 @@ export const AgentThreadMessages = memo(function AgentThreadMessages(props: Agen
                 taskPlanRunActive={taskPlanToolActive}
                 pluginInteractionStatus={index === interactionAnchor ? processInteraction : null}
                 isRunning={isAutoOpenRunning}
-                stoppedByUser={unit.stoppedByUser}
+                stoppedByUser={stoppedByUser}
+                paused={unit === pausedActivity && unit !== stoppedActivity}
                 open={open}
                 onToggle={() => setManualOpenByActivityKey((current) => ({ ...current, [unit.activityKey]: !open }))}
                 artifactClient={props.artifactClient}
@@ -435,6 +442,7 @@ function areAgentThreadMessagesPropsEqual(previous: AgentThreadMessagesProps, ne
     && previous.historyVersion === next.historyVersion
     && previous.isSending === next.isSending
     && previous.activeTurnId === next.activeTurnId
+    && previous.pausedTurn === next.pausedTurn
     && previous.taskPlan === next.taskPlan
     && previous.pluginInteractionStatus?.label === next.pluginInteractionStatus?.label
     && previous.pluginInteractionStatus?.agentToolCallId === next.pluginInteractionStatus?.agentToolCallId
@@ -1293,7 +1301,10 @@ function contextCompactionStatus(message: AgentChatMessage): AgentCompactionStat
 function ContextCompactionDivider(props: { message: AgentChatMessage }) {
   const status = contextCompactionStatus(props.message);
   const isRunning = status === "running";
-  const label = props.message.content.trim() || contextCompactionFallbackText(status);
+  const { t } = useTranslation();
+  const label = props.message.compactionId?.startsWith("continuation:")
+    ? t("home.agent.continued")
+    : props.message.content.trim() || contextCompactionFallbackText(status);
   return (
     <div
       className={`agent-context-compaction-divider agent-context-compaction-divider--${status}`}
@@ -2657,6 +2668,7 @@ function AgentActivityCluster(props: {
   pluginInteractionStatus?: AgentThreadMessagesProps["pluginInteractionStatus"];
   isRunning: boolean;
   stoppedByUser: boolean;
+  paused?: boolean;
   open: boolean;
   onToggle: () => void;
   artifactClient?: AgentArtifactClient | null;
@@ -2673,7 +2685,8 @@ function AgentActivityCluster(props: {
     const ordinary = buildActivitySegments(props.messages, t);
     return props.taskPlan?.plan_id ? embedTaskPlanInSegments(ordinary, props.taskPlan, t) : ordinary;
   }, [props.messages, props.taskPlan, t]);
-  const headerLabel = activityHeaderLabel(props.messages, props.isRunning, props.stoppedByUser, t);
+  const headerLabel = props.paused ? t("agent.activity.paused")
+    : activityHeaderLabel(props.messages, props.isRunning, props.stoppedByUser, t);
   const Chevron = props.open ? ChevronDown : ChevronRight;
 
   return (
@@ -3096,7 +3109,9 @@ function BaselineTraceLine(props: { item: ActivityToolStepItem; t: Translate; on
   const taskId = subagentTaskIdForToolEvent(props.item.event);
   const task = taskId ? tasks.find(candidate => candidate.taskId === taskId) : undefined;
   const active = task?.state === "running";
-  const status = task ? props.t(`home.subagents.${active ? "working" : task.state}`) : undefined;
+  const stopped = task?.state === "interrupted" && task.pausedByTurnId;
+  const status = stopped ? props.t("home.subagents.cancelled")
+    : task ? props.t(`home.subagents.${active ? "working" : task.state}`) : undefined;
   const detail = task?.label ?? props.item.detail;
   const pluginLabel = usePluginCapabilityLabel(props.item.event);
   const question = toolEventName(props.item.event) === "ask_question";
@@ -3118,12 +3133,12 @@ function BaselineTraceLine(props: { item: ActivityToolStepItem; t: Translate; on
               {detail}
             </ActivityFileControl>
           ) : null}
-          {status && !active ? <span className="agent-activity-timeline-item__detail">{status}</span> : null}
+          {status && !active ? <span className="agent-activity-timeline-item__status" role="status">{status}</span> : null}
         </p>
       </div>
     </>
   );
-  const className = `agent-activity-timeline-item agent-activity-timeline-item--tool agent-activity-timeline-item--${category}${active ? " agent-subagent-row--busy" : ""}`;
+  const className = `agent-activity-timeline-item agent-activity-timeline-item--tool agent-activity-timeline-item--${category}${active ? " agent-subagent-row--busy" : subagent ? " agent-subagent-row--idle" : ""}`;
   if (props.item.details.length > 0) {
     return (
       <details className={`${className} agent-activity-tool-details`} aria-busy={active || undefined} title={status}>

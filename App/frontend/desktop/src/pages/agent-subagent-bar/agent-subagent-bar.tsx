@@ -3,19 +3,17 @@ import type { AgentSubagentTask } from "../../api/memmy-agent-client.js";
 import { useTranslation } from "../../i18n/use-translation.js";
 import "./agent-subagent-bar.css";
 
-export function AgentSubagentBar({ tasks, activeTurnId, disabled, onResume }: {
+export function AgentSubagentBar({ tasks, activeTurnId }: {
   tasks: AgentSubagentTask[];
   activeTurnId: string | null;
-  disabled: boolean;
-  onResume: (task: AgentSubagentTask) => void;
 }) {
   const { t } = useTranslation();
   const [open, setOpen] = useState(false);
   const boundary = useRef<HTMLDivElement>(null);
   const trigger = useRef<HTMLButtonElement>(null);
   const popoverId = useId();
-  const visible = tasks.filter(task => task.state === "running" || task.state === "interrupted");
-  const running = tasks.filter(task => task.state === "running").length;
+  const visible = tasks.filter(task => task.state === "running");
+  const running = visible.length;
   const pending = tasks.some(task => task.pendingResult);
   const summarizing = activeTurnId !== null && tasks.some(task => task.pendingResult || task.resultTurnId === activeTurnId);
   const hasActivity = visible.length > 0 || pending || summarizing;
@@ -63,10 +61,7 @@ export function AgentSubagentBar({ tasks, activeTurnId, disabled, onResume }: {
         {visible.map(task => <li className="agent-subagent-bar__task" key={task.taskId}>
           <span className="agent-subagent-bar__avatar" aria-hidden="true">{Array.from(agentName)[0]}</span>
           <div className="agent-subagent-bar__copy"><strong>{agentName}</strong><span>{task.label}</span></div>
-          <span className="agent-subagent-bar__status">{t(`home.subagents.${task.state === "running" ? "working" : task.state}`)}</span>
-          {task.state === "interrupted" && <button className="agent-subagent-bar__resume" type="button" disabled={disabled} onClick={() => onResume(task)}>
-            {t("home.subagents.resume")}
-          </button>}
+          <span className="agent-subagent-bar__status">{t("home.subagents.working")}</span>
         </li>)}
       </ul>
     </div>}

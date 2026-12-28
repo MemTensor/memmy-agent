@@ -1,4 +1,3 @@
-import { AgentInterruptedTaskBar } from "./agent-interrupted-task-bar.js";
 import { AgentSubagentBar } from "./agent-subagent-bar/agent-subagent-bar.js";
 import { ComposerHighlightedTextarea, composerDisplayOffsetFromDraft, type ComposerLeadingToken } from "./composer-highlighted-textarea.js";
 import { CommandTokenCatalogContext } from "./command-token.js";
@@ -155,7 +154,7 @@ import { HomeStarterActions } from "./home-starter-actions.js";
 import { LlmProviderLogo } from "./llm-provider-logo.js";
 import { Mic, Pause, Plus, Send } from "./memory/memory-prototype-icons.js";
 import { resolveWorkspaceEnvironmentScope, useWorkspaceEnvironment } from "./use-workspace-environment.js";
-import { ArrowDown, AtSign, Check, Folder, Loader2, MessageSquare, PanelRight, Plus as LucidePlus, RotateCw, Search, Target, X } from "lucide-react";
+import { ArrowDown, AtSign, Check, Folder, Loader2, MessageSquare, PanelRight, Play, Plus as LucidePlus, RotateCw, Search, Target, X } from "lucide-react";
 
 export { agentChatScopeKey, updateComposerDraftForScope };
 export { hydrateAgentThreadInBackground };
@@ -259,6 +258,7 @@ const TRANSLATABLE_AGENT_ERROR_KEYS = new Set<MessageKey>([
   "home.asrNotConfigured",
   "home.agent.messageNotRecorded",
   "home.agent.executionInterrupted",
+  "home.agent.continueUnavailable",
   "home.agent.recoveryTimeout",
   "home.composer.emptyMessage",
   "home.goal.controlUnknown",
@@ -292,6 +292,7 @@ export interface ComposerSubmitButtonProps {
   sendLabel: string;
   /** Stop label. */
   stopLabel: string;
+  continueLabel?: string;
   /** Variant. */
   variant?: "empty" | "compact";
   /** On click. */
@@ -537,7 +538,7 @@ export function ComposerFileAttachmentChip(props: {
  * Renders the send/stop button on the right side of the input box.
  *
  * @param props Button state, label, style variant, and action.
- * @returns While sending, renders only stop; when idle, renders only send.
+ * @returns The primary action follows the current turn and composer draft.
  */
 export function ComposerSubmitButton(props: ComposerSubmitButtonProps) {
   const isCompact = props.variant === "compact";
@@ -546,6 +547,7 @@ export function ComposerSubmitButton(props: ComposerSubmitButtonProps) {
   const stateClassName = props.disabled
     ? "bg-text-ink/25 text-white cursor-not-allowed"
     : "bg-action-sky text-white hover:bg-action-sky-hover shadow-sm cursor-pointer";
+  const label = props.isSending ? props.stopLabel : props.continueLabel ?? props.sendLabel;
   const className = `composer-action-submit ${stateClassName}`;
 
   return (
@@ -553,12 +555,17 @@ export function ComposerSubmitButton(props: ComposerSubmitButtonProps) {
       type="button"
       disabled={props.disabled}
       onClick={props.onClick}
-      aria-label={props.isSending ? props.stopLabel : props.sendLabel}
-      title={props.isSending ? props.stopLabel : props.sendLabel}
+      aria-label={label}
+      title={label}
       className={className}
       data-demo-guide={props.demoGuideAnchor}
     >
-      {props.isSending ? (
+      {!props.isSending && props.continueLabel ? (
+        <span className="inline-flex items-center justify-center">
+          <Play size={sendIconSize} className="translate-x-[1px]" fill="currentColor" aria-hidden />
+          <span className="sr-only">{label}</span>
+        </span>
+      ) : props.isSending ? (
         <span className="inline-flex items-center justify-center">
           <span
             className="block shrink-0 bg-white"
@@ -581,8 +588,11 @@ export function agentComposerPrimaryAction(input: {
   isRunning: boolean;
   isGoalActive: boolean;
   hasIntent: boolean;
-}): "send" | "stop" {
-  return input.isRunning && !input.hasIntent ? "stop" : "send";
+  canContinue?: boolean;
+}): "send" | "stop" | "continue" {
+  if (input.hasIntent) return "send";
+  if (input.isRunning) return "stop";
+  return input.canContinue ? "continue" : "send";
 }
 
 /** Displays the selected slash command as a removable composer token. */
@@ -1564,10 +1574,14 @@ export function HomePage(props: { hiddenSurface?: boolean } = {}) {
       openArtifact: (path: string) => client.openArtifact(path, scope)
     };
   }, [clients?.memmyAgent, state.agent.currentSessionKey, selectedDraftProject?.id]);
+  const currentSubagents = state.agent.currentChatId
+    ? state.agent.subagentTasksByChatId[state.agent.currentChatId] ?? [] : [];
   const isCurrentAgentRunning = Boolean(
     state.agent.currentChatId &&
     (
       state.agent.isSending ||
+      (!state.agent.pausedTurnByChatId[state.agent.currentChatId]
+        && currentSubagents.some(task => task.state === "running" || task.pendingResult)) ||
       // The run lifecycle is the source of truth for running state; the message streaming flag is only for rendering and may lag behind the completion event.
       state.agent.runStartedAtByChatId[state.agent.currentChatId] ||
       state.agent.optimisticSendingByChatId[state.agent.currentChatId]
@@ -2384,7 +2398,9 @@ export function HomePage(props: { hiddenSurface?: boolean } = {}) {
   const sanitizePlatformApiErrors = isAccountMode;
   const hasBlockedPendingMedia = pendingAttachments.some((item) => item.status !== "ready");
   const hasComposerPayload = Boolean(input.trim() || pendingAttachments.some((item) => item.status === "ready"));
-  const hasComposerIntent = Boolean(input.trim() || pendingAttachments.length > 0);
+  const hasComposerIntent = Boolean(input.trim() || pendingAttachments.length || pendingMentions.length || selectedComposerCommand);
+  const pausedTurn = state.agent.currentChatId && !isCurrentAgentRunning
+    ? state.agent.pausedTurnByChatId[state.agent.currentChatId] : undefined;
   const stopInFlight = state.agent.currentChatId ? Boolean(state.agent.stopInFlightByChatId[state.agent.currentChatId]) : false;
   const composerSendDisabled = !hasComposerPayload
     || hasBlockedPendingMedia
@@ -2406,9 +2422,11 @@ export function HomePage(props: { hiddenSurface?: boolean } = {}) {
   const composerPrimaryAction = agentComposerPrimaryAction({
     isRunning: isCurrentAgentRunning,
     isGoalActive: isCurrentGoalActive,
-    hasIntent: hasComposerIntent
+    hasIntent: hasComposerIntent,
+    canContinue: Boolean(pausedTurn)
   });
-  const composerSubmitDisabled = composerPrimaryAction === "stop" ? composerStopDisabled : composerSendDisabled;
+  const composerSubmitDisabled = composerPrimaryAction === "stop" ? composerStopDisabled
+    : composerPrimaryAction === "continue" ? recommendationSendDisabled || stopInFlight : composerSendDisabled;
 
   useEffect(() => {
     // A new query or a shorter list drops the highlight instead of guessing an entry.
@@ -2587,6 +2605,29 @@ export function HomePage(props: { hiddenSurface?: boolean } = {}) {
     const sendScopeKey = chatScopeKey;
     if (messageSendLocksRef.current.has(sendScopeKey)) return;
     const clientRequestId = crypto.randomUUID();
+    if (!fromRecommendation && composerPrimaryAction === "continue") {
+      const chatId = state.agent.currentChatId;
+      const generation = connection?.getReadyGeneration();
+      if (composerSubmitDisabled || !chatId || !pausedTurn || !connection || generation == null) return;
+      messageSendLocksRef.current.add(sendScopeKey);
+      dispatch(agentActions.messageSendLockUpdated(sendScopeKey, clientRequestId));
+      try {
+        resumeAgentConversationAutoScroll();
+        await connection.submitMessage({
+          chatId, clientRequestId, language, content: "", continueTurnId: pausedTurn.turnId,
+        }, generation);
+      } catch (error) {
+        dispatch(agentActions.operationFailed("chat", createAgentOperationError({
+          source: "send", chatId,
+          message: error instanceof MemmyAgentMessageRejectedError && error.reason === "turn_not_continuable"
+            ? "home.agent.continueUnavailable" : readableError(error),
+        })));
+      } finally {
+        messageSendLocksRef.current.delete(sendScopeKey);
+        dispatch(agentActions.messageSendLockUpdated(sendScopeKey, null));
+      }
+      return;
+    }
     const submittedDraft = messageInput;
     const submittedAttachments = fromRecommendation ? [] : [...pendingAttachments];
     const submittedCommand = fromRecommendation ? null : selectedComposerCommand;
@@ -4089,6 +4130,7 @@ export function HomePage(props: { hiddenSurface?: boolean } = {}) {
                 retryWaitStatus={state.agent.currentChatId ? state.agent.retryWaitStatusByChatId[state.agent.currentChatId] ?? null : null}
                 isSending={state.agent.isSending}
                 activeTurnId={currentActiveTurnId}
+                pausedTurn={pausedTurn}
                 taskPlan={state.agent.taskPlanState}
                 pluginInteractionStatus={features.processInteraction}
                 sanitizePlatformApiErrors={sanitizePlatformApiErrors}
@@ -4116,12 +4158,10 @@ export function HomePage(props: { hiddenSurface?: boolean } = {}) {
           <div ref={composerOverlayRef} className="agent-conversation-composer">
             <div className="agent-conversation-content agent-conversation-content--composer agent-conversation-column">
               <div className="agent-composer-flow">
-                <AgentSubagentBar
-                  tasks={state.agent.currentChatId ? state.agent.subagentTasksByChatId[state.agent.currentChatId] ?? [] : []}
+                {!pausedTurn && <AgentSubagentBar
+                  tasks={currentSubagents}
                   activeTurnId={isCurrentAgentRunning ? currentActiveTurnId : null}
-                  disabled={recommendationSendDisabled}
-                  onResume={task => void sendMessage(t("home.subagents.resumePrompt", { id: task.taskId, label: task.label }))}
-                />
+                />}
                 {mentionOpen && (
                   <div className="absolute left-0 bottom-full mb-3 z-40" style={{ width: "min(448px, 100%)" }}>
                     <CollabSessionMentionMenu
@@ -4210,9 +4250,11 @@ export function HomePage(props: { hiddenSurface?: boolean } = {}) {
                 ) : null}
                 <AgentOperationErrorSlot message={agentError} />
                 <div className="agent-composer-stack">
-                  {state.agent.currentChatId && state.agent.interruptedByChatId[state.agent.currentChatId] && !isCurrentAgentRunning ? (
-                    <AgentInterruptedTaskBar disabled={recommendationSendDisabled} onResume={() => void sendMessage(t("home.agent.resumeInterruptedPrompt"))} />
-                  ) : null}
+                  {pausedTurn && (
+                    <p className="mx-auto mb-2 text-xs text-text-ink/70" role="status">
+                      {t(`home.agent.${pausedTurn.reason}`)}
+                    </p>
+                  )}
                   <div ref={setQuestionDockTarget} className="agent-question-dock">
                     {pendingNativeCard ? <AgentQuestionCard key={pendingNativeCard.requestId} card={pendingNativeCard}
                       onSubmit={(response) => answerQuestion(pendingNativeCard, response)} /> : null}
@@ -4331,8 +4373,9 @@ export function HomePage(props: { hiddenSurface?: boolean } = {}) {
                         <ComposerSubmitButton
                           isSending={composerPrimaryAction === "stop"}
                           disabled={composerSubmitDisabled}
+                          {...(composerPrimaryAction === "continue" ? { continueLabel: t("home.agent.resumeInterrupted") } : {})}
                           sendLabel={t("home.send")}
-                          stopLabel={t("home.stop")}
+                          stopLabel={t("home.agent.pause")}
                           variant="compact"
                           demoGuideAnchor="composer-send"
                           onClick={composerPrimaryAction === "stop" ? stopCurrentTurn : () => void sendMessage()}

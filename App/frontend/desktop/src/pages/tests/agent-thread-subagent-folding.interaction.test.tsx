@@ -5,7 +5,7 @@ import { expect, it } from "vitest";
 import { I18nProvider } from "../../i18n/i18n-provider.js";
 import { AgentThreadMessages } from "../agent-thread-messages.js";
 import type { AgentChatMessage } from "../../state/agent-chat-slice.js";
-import type { AgentSubagentTask } from "../../api/memmy-agent-client.js";
+import { parseSubagentTasks, type AgentSubagentTask } from "../../api/memmy-agent-client.js";
 
 (globalThis as typeof globalThis & { IS_REACT_ACT_ENVIRONMENT: boolean }).IS_REACT_ACT_ENVIRONMENT = true;
 
@@ -57,7 +57,37 @@ it("keeps launches outside step folding, uses their labels and follows child sta
     expect(launchRows()[0]!.getAttribute("aria-busy")).toBeNull();
     expect(launchRows()[0]!.querySelector("summary")?.textContent).toContain("已完成");
     expect(launchRows()[1]!.getAttribute("aria-busy")).toBe("true");
+    render([{ ...tasks[0]!, state: "complete" }, { ...tasks[1]!, state: "interrupted" }]);
+    expect(launchRows()[0]!.querySelector("summary")?.textContent).toContain("已完成");
+    expect(launchRows()[1]!.querySelector("summary")?.textContent).toContain("已暂停");
+    expect(launchRows()[1]!.getAttribute("aria-busy")).toBeNull();
     render([{ ...tasks[0]!, taskId: "different-child" }]);
     expect(launchRows().every(row => row.getAttribute("aria-busy") !== "true")).toBe(true);
+    const renderPaused = (reason: "taskPaused" | "delegationInterrupted") => {
+      const pausedTasks = parseSubagentTasks(tasks.map(task => ({
+        ...task, state: "interrupted", pausedByTurnId: reason === "taskPaused" ? turnId : null,
+      })));
+      act(() => root.render(
+        <I18nProvider language="zh-CN">
+          <AgentThreadMessages chatScopeKey="subagents" messages={messages} isSending={false}
+            pausedTurn={{ turnId, reason }} subagentTasks={pausedTasks ?? []} />
+        </I18nProvider>
+      ));
+    };
+    renderPaused("taskPaused");
+    const header = container.querySelector(".agent-activity-cluster__toggle");
+    expect(header?.textContent).toBe("已停止，保留活动");
+    expect(header?.getAttribute("aria-expanded")).toBe("true");
+    expect(container.querySelector(".agent-activity-cluster--running")).toBeNull();
+    expect(container.querySelector(".agent-narration-block__label")?.textContent).toBe("思考一下");
+    expect(launchRows()).toHaveLength(2);
+    for (const row of launchRows()) {
+      expect(row.getAttribute("aria-busy")).toBeNull();
+      expect(row.querySelector(".agent-activity-timeline-item__detail")?.textContent).toMatch(/^zebra-[ab]$/);
+      expect(row.querySelector('.agent-activity-timeline-item__status[role="status"]')?.textContent).toBe("已停止");
+    }
+    renderPaused("delegationInterrupted");
+    expect(container.querySelector(".agent-activity-cluster__toggle")?.textContent).toBe("已暂停");
+    expect(launchRows()[0]?.querySelector('[role="status"]')?.textContent).toBe("已暂停");
   } finally { act(() => root.unmount()); container.remove(); }
 });

@@ -551,6 +551,11 @@ describeOnWindows("Windows upgrade relay", () => {
     expect(existsSync(fixture.backupPath)).toBe(true);
     const log = await readFile(fixture.logPath, "utf8");
     expect(log).toContain(`data moved to ${fixture.backupPath}`);
+    expect(log).toMatch(/stage=relay-guard result=ok elapsedMs=\d+/u);
+    expect(log).toMatch(/stage=data-move result=ok elapsedMs=\d+/u);
+    expect(log).toMatch(/stage=migration-Prepare result=0 elapsedMs=\d+/u);
+    expect(log).toMatch(/stage=child-installer result=0 elapsedMs=\d+/u);
+    expect(log).toMatch(/stage=migration-Complete result=0 elapsedMs=\d+/u);
     expect(log).toContain("data migration Prepare completed");
     expect(log).toContain("data migration Complete completed");
     expect(log).toContain("upgrade verified");

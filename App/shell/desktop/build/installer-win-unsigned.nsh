@@ -31,7 +31,71 @@
 !ifdef BUILD_UNINSTALLER
   ; Only the standalone uninstaller uses electron-builder's process macro.
   Var pid
+  Var IsPowerShellAvailable
 !endif
+
+Var MemmyInstallerPid
+Var MemmyUpgradeRoute
+Var MemmyStageTick
+Var MemmyStageResult
+Var MemmyTimingErrors
+!ifdef BUILD_UNINSTALLER
+  !define MEMMY_TIMING_FUNCTION un.MemmyWriteTiming
+!else
+  !define MEMMY_TIMING_FUNCTION MemmyWriteTiming
+!endif
+
+!macro MemmyStartTiming
+  System::Call 'kernel32::GetTickCount() i.s'
+  Pop $MemmyStageTick
+!macroend
+
+; End one interval and start the next after logging. Never leak register changes
+; or log I/O errors into electron-builder's uninstall result / retry handling.
+!macro MemmyTiming STAGE RESULT
+  StrCpy $MemmyStageResult "stage=${STAGE} result=${RESULT}"
+  Call ${MEMMY_TIMING_FUNCTION}
+!macroend
+
+Function ${MEMMY_TIMING_FUNCTION}
+  StrCpy $MemmyTimingErrors "0"
+  IfErrors 0 +2
+  StrCpy $MemmyTimingErrors "1"
+  Push $0
+  Push $1
+  Push $2
+  Push $3
+  Push $4
+  Push $5
+  Push $6
+  Push $7
+  Push $8
+  System::Call 'kernel32::GetTickCount() i.r0'
+  IntOp $0 $0 - $MemmyStageTick
+  CreateDirectory "$LOCALAPPDATA\Memmy\upgrade-logs"
+  ClearErrors
+  FileOpen $1 "$LOCALAPPDATA\Memmy\upgrade-logs\installer-timing.log" a
+  IfErrors memmy_timing_done
+  FileSeek $1 0 END
+  ${GetTime} "" "LS" $2 $3 $4 $5 $6 $7 $8
+  FileWrite $1 "$4-$3-$2T$6:$7:$8Z version=${VERSION} pid=$MemmyInstallerPid route=$MemmyUpgradeRoute $MemmyStageResult elapsedMs=$0$\r$\n"
+  FileClose $1
+
+  memmy_timing_done:
+    Pop $8
+    Pop $7
+    Pop $6
+    Pop $5
+    Pop $4
+    Pop $3
+    Pop $2
+    Pop $1
+    Pop $0
+    !insertmacro MemmyStartTiming
+    ClearErrors
+    StrCmp $MemmyTimingErrors "1" 0 +2
+    SetErrors
+FunctionEnd
 
 !macro MemmyCloseInstalledProcesses
   InitPluginsDir
@@ -52,9 +116,11 @@
     ${EndIf}
 
   memmy_guard_run:
+    !insertmacro MemmyStartTiming
     nsExec::ExecToStack /TIMEOUT=45000 '"$SYSDIR\WindowsPowerShell\v1.0\powershell.exe" -NoProfile -NonInteractive -ExecutionPolicy Bypass -File "$PLUGINSDIR\MemmyWindowsInstallGuard.ps1" -SourceDir "$R0" -TargetDir "$INSTDIR" $R1'
     Pop $0
     Pop $1
+    !insertmacro MemmyTiming install-guard "$0"
     DetailPrint "Memmy exit check ($0) $1"
     StrCmp $0 "0" memmy_guard_done
     StrCmp $0 "10" 0 memmy_guard_failed
@@ -75,9 +141,15 @@
 !macro customCheckAppRunning
   !ifdef BUILD_UNINSTALLER
     ; A standalone uninstaller can have a stale $INSTDIR. Preserve its current-user fallback.
-    !insertmacro IS_POWERSHELL_AVAILABLE
+    System::Call 'kernel32::GetCurrentProcessId() i.s'
+    Pop $MemmyInstallerPid
+    StrCpy $MemmyUpgradeRoute "uninstaller"
+    !insertmacro MemmyStartTiming
+    ; _CHECK_APP_RUNNING uses 1 for tasklist/taskkill. Probing CIM and the
+    ; execution policy first would start PowerShell up to twice for no effect.
     StrCpy $IsPowerShellAvailable "1"
     !insertmacro _CHECK_APP_RUNNING
+    !insertmacro MemmyTiming uninstall-guard ok
   !endif
 
   !ifndef BUILD_UNINSTALLER
@@ -103,6 +175,8 @@
       StrCpy $appExe "$MemmyUpgradeSourceInstallDir\${PRODUCT_FILENAME}.exe"
 
     memmy_check_app_running_complete:
+      ; Includes the shortcut probe, old uninstaller discovery, copy and all retries.
+      !insertmacro MemmyStartTiming
   !endif
 !macroend
 
@@ -113,7 +187,6 @@
   Var MemmyInstalledExePath
   Var MemmyInstalledInstallDir
   Var MemmySelectedInstallDir
-  Var MemmyUpgradeRoute
   Var MemmyFinalDirectoryReady
   Var MemmyRelayInstallerMode
   Var MemmyUpgradeSourceInstallDir
@@ -137,7 +210,6 @@
   Var MemmyMigrationScriptPath
   Var MemmyMigrationLockPath
   Var MemmyMigrationLogPath
-  Var MemmyInstallerPid
   Var MemmyInstallNextButton
   Var MemmyInstallNextText
   Var MemmyLaunchMethod
@@ -152,10 +224,11 @@
     StrCpy $MemmyDirectMigrationPrepared "0"
     StrCpy $MemmyStandardUpgradeSafe "0"
     StrCpy $MemmyPreparedInstallDir ""
-    StrCpy $MemmyUpgradeRoute "relay"
+    StrCpy $MemmyUpgradeRoute "preflight"
     StrCpy $MemmyFinalDirectoryReady "0"
     System::Call 'kernel32::GetCurrentProcessId() i.r0'
     StrCpy $MemmyInstallerPid $0
+    !insertmacro MemmyStartTiming
     ReadRegStr $MemmyPreviousInstallDir HKCU "${INSTALL_REGISTRY_KEY}" "InstallLocation"
     ; electron-builder stores DisplayVersion under the uninstall key, while
     ; InstallLocation lives under the product key.
@@ -257,6 +330,7 @@
     IfErrors memmy_uninstall_check_exec_failed memmy_uninstall_check_restore_target_app_exe
 
     memmy_uninstall_check_exec_failed:
+      !insertmacro MemmyTiming old-uninstall launch-failed
       StrCmp $MemmyIsRelayedUpgrade "1" 0 memmy_uninstall_check_exec_failed_report
       StrCpy $appExe "$MemmyUpgradeTargetInstallDir\${PRODUCT_FILENAME}.exe"
 
@@ -265,6 +339,7 @@
       Return
 
     memmy_uninstall_check_restore_target_app_exe:
+      !insertmacro MemmyTiming old-uninstall "$R0"
       StrCmp $MemmyIsRelayedUpgrade "1" 0 memmy_uninstall_check_result
       StrCpy $appExe "$MemmyUpgradeTargetInstallDir\${PRODUCT_FILENAME}.exe"
 
@@ -278,13 +353,40 @@
       ${EndIf}
   !macroend
 
+  ; Memmy's updater keeps its own downloaded package and relay staging copy.
+  ; The electron-updater cache is discarded by pruneWindowsLegacyUpdateCaches.
+  !macro MemmyCacheInstaller
+    !define MEMMY_TIMED_EXTRACTION
+    !insertmacro MemmyTiming extract-and-copy ok
+    ${If} ${isUpdated}
+      !insertmacro MemmyTiming installer-cache skipped
+      ClearErrors
+    ${Else}
+      !insertmacro copyFile "$EXEPATH" "$LOCALAPPDATA\${APP_INSTALLER_STORE_FILE}"
+      ${If} ${Errors}
+        SetErrors
+        !insertmacro MemmyTiming installer-cache failed
+      ${Else}
+        !insertmacro MemmyTiming installer-cache copied
+      ${EndIf}
+    ${EndIf}
+  !macroend
+
   !macro customInstall
+    !ifdef MEMMY_TIMED_EXTRACTION
+      !insertmacro MemmyTiming uninstaller-and-registration ok
+    !else
+      ; Direct electron-builder invocations may use an unpatched template.
+      !insertmacro MemmyTiming install-files-and-registration ok
+    !endif
     WriteRegStr SHELL_CONTEXT "${UNINSTALL_REGISTRY_KEY}" "InstallLocation" "$INSTDIR"
     Call MemmyAddCliToUserPath
+    !insertmacro MemmyTiming cli-path done
     Call MemmyInstallLaunchProxy
     Call MemmyMigrateLoginLaunchProxy
     !insertmacro MemmyPointShortcutsToLaunchProxy
     Call MemmyClearRelayedUpgradeMarkers
+    !insertmacro MemmyTiming launcher-and-shortcuts done
     ; Release the direct-install barrier only after every install-time mutation is complete.
     Call MemmyCompleteDirectDataMigration
   !macroend
@@ -292,8 +394,10 @@
 
 !ifdef BUILD_UNINSTALLER
   !macro customUnInstall
+    !insertmacro MemmyStartTiming
     Call un.MemmyRemoveCliFromUserPath
     Call un.MemmyRemoveLaunchProxy
+    !insertmacro MemmyTiming uninstall-integration done
   !macroend
 !endif
 
@@ -446,6 +550,7 @@ FunctionEnd
 ; Resolves and probes the selected install folder, roaming user-data folder, and
 ; installation-drive runtime folder. Output: pushes "1" on success, else "0".
 Function MemmyValidateSelectedDirectories
+  !insertmacro MemmyStartTiming
   Call MemmyNormalizeInstallDirectory
 
   StrCmp $MemmyPreviousInstallDir "" memmy_validate_resolve_paths
@@ -528,10 +633,12 @@ Function MemmyValidateSelectedDirectories
     Goto memmy_validate_failed
 
   memmy_validate_succeeded:
+    !insertmacro MemmyTiming directory-validation ok
     Push "1"
     Return
 
   memmy_validate_failed:
+    !insertmacro MemmyTiming directory-validation failed
     Push "0"
 FunctionEnd
 
@@ -624,9 +731,11 @@ Function MemmyPrepareDirectDataMigration
 
   memmy_direct_prepare_run:
     StrCpy $R5 "$SYSDIR\WindowsPowerShell\v1.0\powershell.exe"
+    !insertmacro MemmyStartTiming
     nsExec::ExecToStack '$\"$R5$\" -NoProfile -NonInteractive -ExecutionPolicy Bypass -File $\"$MemmyMigrationScriptPath$\" -Mode Prepare -SourceDataPath $\"$MemmyDirectSourceDataPath$\" -SourceAuthority $MemmyDirectSourceAuthority -SourceInstallDir $\"$MemmyDirectSourceInstallDir$\" -TargetInstallDir $\"$INSTDIR$\" -SourceInstalledVersion $\"$MemmyPreviousInstalledVersion$\" -InstallationRecordPath $\"$MemmyInstallationRecordPath$\" -LegacyRuntimeHomePath $\"$PROFILE\.memmy$\" -TargetUserDataPath $\"$MemmyTargetUserDataPath$\" -TargetRuntimeHomePath $\"$MemmyTargetRuntimeHomePath$\" -PointerPath $\"$MemmyDataPointerPath$\" -StatePath $\"$MemmyMigrationStatePath$\" -LockPath $\"$MemmyMigrationLockPath$\" -LogPath $\"$MemmyMigrationLogPath$\" -Owner installer -InstallerPid $MemmyInstallerPid -InstallerPath $\"$EXEPATH$\" -InstallerInstallDir $\"$INSTDIR$\" -AcquireLock'
     Pop $0
     Pop $1
+    !insertmacro MemmyTiming migration-prepare "$0"
     StrCmp $0 "0" memmy_direct_prepare_succeeded
     StrCpy $R8 "Memmy data migration could not be prepared. The existing data was left in place; close Memmy and retry the upgrade. Installation will not continue."
     DetailPrint "$R8"
@@ -661,9 +770,11 @@ FunctionEnd
 Function MemmyCompleteDirectDataMigration
   StrCmp $MemmyDirectMigrationPrepared "1" 0 memmy_direct_complete_done
   StrCpy $R5 "$SYSDIR\WindowsPowerShell\v1.0\powershell.exe"
+  !insertmacro MemmyStartTiming
   nsExec::ExecToStack '$\"$R5$\" -NoProfile -NonInteractive -ExecutionPolicy Bypass -File $\"$MemmyMigrationScriptPath$\" -Mode Complete -SourceDataPath $\"$MemmyDirectSourceDataPath$\" -SourceAuthority $MemmyDirectSourceAuthority -SourceInstallDir $\"$MemmyDirectSourceInstallDir$\" -SourceInstalledVersion $\"$MemmyPreviousInstalledVersion$\" -InstallationRecordPath $\"$MemmyInstallationRecordPath$\" -LegacyRuntimeHomePath $\"$PROFILE\.memmy$\" -TargetUserDataPath $\"$MemmyTargetUserDataPath$\" -TargetRuntimeHomePath $\"$MemmyTargetRuntimeHomePath$\" -PointerPath $\"$MemmyDataPointerPath$\" -StatePath $\"$MemmyMigrationStatePath$\" -LockPath $\"$MemmyMigrationLockPath$\" -LogPath $\"$MemmyMigrationLogPath$\" -Owner installer'
   Pop $0
   Pop $1
+  !insertmacro MemmyTiming migration-complete "$0"
   StrCmp $0 "0" memmy_direct_complete_succeeded
   DetailPrint "Memmy data migration completion failed; the migration will be rolled back and installation will continue."
   Call MemmyRecoverDirectDataMigration
@@ -679,9 +790,11 @@ FunctionEnd
 Function MemmyRecoverDirectDataMigration
   StrCmp $MemmyDirectMigrationPrepared "1" 0 memmy_direct_recover_done
   StrCpy $R5 "$SYSDIR\WindowsPowerShell\v1.0\powershell.exe"
+  !insertmacro MemmyStartTiming
   nsExec::ExecToStack '$\"$R5$\" -NoProfile -NonInteractive -ExecutionPolicy Bypass -File $\"$MemmyMigrationScriptPath$\" -Mode Recover -SourceDataPath $\"$MemmyDirectSourceDataPath$\" -SourceAuthority $MemmyDirectSourceAuthority -SourceInstallDir $\"$MemmyDirectSourceInstallDir$\" -SourceInstalledVersion $\"$MemmyPreviousInstalledVersion$\" -InstallationRecordPath $\"$MemmyInstallationRecordPath$\" -LegacyRuntimeHomePath $\"$PROFILE\.memmy$\" -TargetUserDataPath $\"$MemmyTargetUserDataPath$\" -TargetRuntimeHomePath $\"$MemmyTargetRuntimeHomePath$\" -PointerPath $\"$MemmyDataPointerPath$\" -StatePath $\"$MemmyMigrationStatePath$\" -LockPath $\"$MemmyMigrationLockPath$\" -LogPath $\"$MemmyMigrationLogPath$\" -Owner installer'
   Pop $0
   Pop $1
+  !insertmacro MemmyTiming migration-recover "$0"
   StrCmp $0 "0" 0 memmy_direct_recover_failed
   RMDir /r "$MemmyMigrationLockPath"
   StrCpy $MemmyDirectMigrationPrepared "0"
@@ -689,9 +802,11 @@ Function MemmyRecoverDirectDataMigration
 
   memmy_direct_recover_failed:
     DetailPrint "Memmy data migration recovery failed with exit code $0; handing the prepared transaction to startup recovery."
+    !insertmacro MemmyStartTiming
     nsExec::ExecToStack '$\"$R5$\" -NoProfile -NonInteractive -ExecutionPolicy Bypass -File $\"$MemmyMigrationScriptPath$\" -Mode RequireRecovery -SourceDataPath $\"$MemmyDirectSourceDataPath$\" -SourceAuthority $MemmyDirectSourceAuthority -SourceInstallDir $\"$MemmyDirectSourceInstallDir$\" -SourceInstalledVersion $\"$MemmyPreviousInstalledVersion$\" -InstallationRecordPath $\"$MemmyInstallationRecordPath$\" -LegacyRuntimeHomePath $\"$PROFILE\.memmy$\" -TargetUserDataPath $\"$MemmyTargetUserDataPath$\" -TargetRuntimeHomePath $\"$MemmyTargetRuntimeHomePath$\" -PointerPath $\"$MemmyDataPointerPath$\" -StatePath $\"$MemmyMigrationStatePath$\" -LockPath $\"$MemmyMigrationLockPath$\" -LogPath $\"$MemmyMigrationLogPath$\" -Owner installer'
     Pop $2
     Pop $3
+    !insertmacro MemmyTiming migration-require-recovery "$2"
     StrCmp $2 "0" memmy_direct_recover_handoff_done
     DetailPrint "Memmy startup recovery marker could not be updated; startup will conservatively recover the remaining prepared state."
 
@@ -705,6 +820,7 @@ Function MemmyRecoverDirectDataMigration
 FunctionEnd
 
 Function .onInstFailed
+  !insertmacro MemmyTiming install failed
   Call MemmyRecoverDirectDataMigration
 FunctionEnd
 
@@ -802,7 +918,9 @@ Function MemmyRelayLegacyUpgrade
     Return
 
   memmy_relay_evaluate:
+    !insertmacro MemmyStartTiming
     Call MemmyEvaluateStandardUpgradeSafety
+    !insertmacro MemmyTiming layout-check "$MemmyUpgradeRoute"
     StrCmp $MemmyStandardUpgradeSafe "1" memmy_relay_done
     StrCmp $MemmyUpgradeRoute "blocked" memmy_relay_blocked
     StrCpy $MemmyUpgradeSourceInstallDir "$MemmyInstalledInstallDir"
@@ -880,6 +998,7 @@ Function MemmyRelayLegacyUpgrade
     IfFileExists "$R8.accepted" memmy_relay_failed
     IfFileExists "$R8.failed" memmy_relay_failed
 
+    !insertmacro MemmyTiming relay-staging ok
     StrCpy $R9 "launch"
     ClearErrors
     ExecShell "open" "$R5" '-NoProfile -NonInteractive -ExecutionPolicy Bypass -WindowStyle Hidden -File $\"$R3$\" -InstallerPath $\"$R4$\" -SourceInstallDir $\"$MemmyUpgradeSourceInstallDir$\" -TargetInstallDir $\"$MemmyUpgradeTargetInstallDir$\" -RequireParentAck -OriginalInstallerPid $2 -LegacyHelperPid $3 -ExpectedVersion $\"${VERSION}$\" -InstalledVersion $\"$MemmyPreviousInstalledVersion$\" -InstallerMode $MemmyRelayInstallerMode -ReopenAfterInstall $R6 -ReadyPath $\"$R8$\" -WorkDir $\"$R1$\" -LogPath $\"$R7$\"' SW_HIDE
@@ -904,6 +1023,7 @@ Function MemmyRelayLegacyUpgrade
     Rename "$R8" "$R8.accepted"
     IfErrors memmy_relay_failed
 
+    !insertmacro MemmyTiming relay-ready accepted
     ; The old 1.0.8 helper must not reopen the old executable while the relay owns the upgrade.
     StrCmp $MemmyRelayInstallerMode "Interactive" memmy_relay_interactive_parent_done
     SetErrorLevel 1602
@@ -921,6 +1041,7 @@ Function MemmyRelayLegacyUpgrade
     Return
 
   memmy_relay_failed:
+    !insertmacro MemmyTiming relay-failed "$R9"
     CreateDirectory "$LOCALAPPDATA\Memmy\upgrade-logs"
     ClearErrors
     FileOpen $0 "$LOCALAPPDATA\Memmy\upgrade-logs\installer-relay.log" a
@@ -977,6 +1098,7 @@ Function MemmyReadRelayedUpgradeContext
     StrCpy $0 "$MemmyUpgradeSourceInstallDir.memmy-upgrade-backup\$4"
     StrCmp $MemmyUpgradeBackupRoot $0 0 memmy_relay_context_failed
     StrCpy $MemmyIsRelayedUpgrade "1"
+    StrCpy $MemmyUpgradeRoute "relay-child"
     Return
 
   memmy_relay_context_failed:
@@ -1140,10 +1262,19 @@ FunctionEnd
 !endif
 
 !ifdef BUILD_UNINSTALLER
+Function un.onUninstSuccess
+  !insertmacro MemmyTiming uninstall-files-and-registration ok
+FunctionEnd
+
+Function un.onUninstFailed
+  !insertmacro MemmyTiming uninstall-files-and-registration failed
+FunctionEnd
+
 Function un.MemmyRemoveCliFromUserPath
   StrCpy $0 "$INSTDIR\resources\cli"
   ReadRegStr $1 HKCU "Environment" "Path"
   StrCmp $1 "" memmy_remove_cli_done
+  StrCpy $2 $1
 
   Push "$1"
   Push "$0;"
@@ -1160,6 +1291,8 @@ Function un.MemmyRemoveCliFromUserPath
   Push ""
   Call un.MemmyRemovePathSegment
   Pop $1
+  ; No environment change to broadcast when the CLI path was already absent.
+  StrCmpS $1 $2 memmy_remove_cli_done
   WriteRegExpandStr HKCU "Environment" "Path" "$1"
   System::Call 'user32::SendMessageTimeout(i 0xffff, i ${MEMMY_WM_SETTINGCHANGE}, i 0, t "Environment", i 0x0002, i 5000, *i .r0)'
 
