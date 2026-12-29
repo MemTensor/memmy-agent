@@ -69,11 +69,19 @@ export function isCreditModelError(error: unknown): boolean {
   return error instanceof Error && /\b(?:40308|40309)\b/.test(error.message);
 }
 
+export function isProviderInputLimit(error: ModelHttpError): boolean {
+  const code = error.errorCode?.toUpperCase();
+  if (code === "CONTEXT_LENGTH_EXCEEDED" || code === "CREDIT_CONTENT_TOO_LARGE") return true;
+  return error.httpStatus === 400 && !modelCreditFailure(error) &&
+    /maximum.{0,40}(?:input|context).{0,40}(?:length|tokens?)|input.{0,40}(?:too long|token limit)|too many tokens/i
+      .test([error.message, error.detail].join("\n"));
+}
+
 /** A different provider, degraded prompt or outer retry must not bypass a terminal rejection. */
 export function shouldStopModelFallback(error: unknown): boolean {
   return isCreditModelError(error) || error instanceof ModelInputLimitError || error instanceof AccountModelPausedError ||
     (error instanceof ModelHttpError && (
-      error.errorCode?.toLowerCase() === "context_length_exceeded" || accountFailureReason(error) !== undefined
+      isProviderInputLimit(error) || accountFailureReason(error) !== undefined
     ));
 }
 
@@ -207,7 +215,7 @@ async function postJsonAttempts<T>(
         });
       }
       lastError = error;
-      if (!isCreditModelError(error) && input.actualModelContext?.source !== "account" && attempt < maxRetries && isRetryableModelRequestError(error)) {
+      if (!shouldStopModelFallback(error) && input.actualModelContext?.source !== "account" && attempt < maxRetries && isRetryableModelRequestError(error)) {
         const delayMs = Math.min(1_000 * Math.pow(2, attempt), 8_000);
         logger.warn("request.retry_scheduled", {
           provider: input.provider,

@@ -1,7 +1,7 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { modelExecutionContinuity, ModelExecutionInterruptedError } from "../src/model/execution-continuity.js";
 import { interactiveModelSignal, withDirectInference, withInteractiveModelRequest } from "../src/model/request-scope.js";
-import { isCreditModelError, ModelHttpError, postJsonWithRetry } from "../src/model/http.js";
+import { isCreditModelError, ModelHttpError, postJsonWithRetry, shouldStopModelFallback } from "../src/model/http.js";
 import { JobLeaseLostError, withJobLeaseGuard } from "../src/storage/job-lease-context.js";
 import { classifyProcessingError } from "../src/service/worker/job-handlers.js";
 
@@ -11,6 +11,16 @@ afterEach(() => {
 });
 
 describe("model HTTP responses", () => {
+  it.each([
+    [413, "CREDIT_CONTENT_TOO_LARGE", "payload exceeds limit"],
+    [400, "context_length_exceeded", "context rejected"],
+    [400, undefined, "This model's maximum context length is 8192 tokens"]
+  ] as const)("stops model fallback and worker retries on an input rejection (%s, %s)", (status, code, detail) => {
+    const error = new ModelHttpError("rejected", "openai_compatible", status, code, detail);
+    expect(shouldStopModelFallback(error)).toBe(true);
+    expect(classifyProcessingError(error)).toEqual({ code: "model_input_too_long", retryAction: "none" });
+  });
+
   it("recognizes credit failures without overriding a different structured provider error", () => {
     expect(isCreditModelError(new Error("CREDIT_CALL_UNCERTAIN"))).toBe(true);
     expect(classifyProcessingError(new Error("CREDIT_CALL_UNCERTAIN"))).toEqual({ code: "CREDIT_CALL_UNCERTAIN", retryAction: "none" });

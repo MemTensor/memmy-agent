@@ -14,7 +14,7 @@ import type {
   Repositories,
   SessionRecord
 } from "../../storage/repositories.js";
-import { accountFailureReason, modelCreditFailure, ModelHttpError, ModelInputLimitError, ModelRequestTimeoutError } from "../../model/http.js";
+import { accountFailureReason, isProviderInputLimit, modelCreditFailure, ModelHttpError, ModelInputLimitError, ModelRequestTimeoutError } from "../../model/http.js";
 import type { JobType,MemoryRow,RuntimeNamespace } from "../../types.js";
 import { newId,stableHash } from "../../utils/id.js";
 import { isRecord } from "../../utils/json.js";
@@ -643,7 +643,7 @@ export function classifyProcessingError(error: unknown): {
     return { code: "model_input_too_long", retryAction: "none" };
   }
   const creditCode = error instanceof ModelHttpError ? error.errorCode?.toUpperCase() : undefined;
-  if (creditCode === "CONTEXT_LENGTH_EXCEEDED" || creditCode === "CREDIT_CONTENT_TOO_LARGE") {
+  if (error instanceof ModelHttpError && isProviderInputLimit(error)) {
     return { code: "model_input_too_long", retryAction: "none" };
   }
   const account = error instanceof ModelHttpError && accountFailureReason(error);
@@ -716,10 +716,6 @@ export function classifyProcessingError(error: unknown): {
   }
   if (/trace payload is missing|memory content is missing|corrupt|malformed memory/.test(normalized)) {
     return { code: "memory_corrupt", retryAction: "none" };
-  }
-  if (error instanceof ModelHttpError && error.httpStatus === 400 &&
-    /maximum.{0,40}(?:input|context).{0,40}(?:length|tokens?)|input.{0,40}(?:too long|token limit)|too many tokens/i.test(message)) {
-    return { code: "model_input_too_long", retryAction: "none" };
   }
   if (error instanceof ModelHttpError && error.httpStatus >= 400 && error.httpStatus < 500 &&
     error.httpStatus !== 408 && error.httpStatus !== 429) {

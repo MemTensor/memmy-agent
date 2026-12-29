@@ -43,7 +43,6 @@ interface PendingMachineItem {
 
 const l3FieldLogger = createMemoryLogger("l3-field");
 const MAX_INPUT_CHARS = 65_536;
-/** After the model rejects an input as too long for its context, the group is asked once more with this much. */
 /** The output is a short list of ops; a smaller budget leaves room for the input in the context window. */
 const MAX_OUTPUT_TOKENS = 16_384;
 const MAX_USER_PROJECTS = 50;
