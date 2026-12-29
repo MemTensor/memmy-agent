@@ -32,8 +32,21 @@ describe.each(["/api/v1/memory/search", "/api/v1/turns/start"])("%s retrieval co
     return { app, outbound };
   }
 
+  it("returns an ordinary 503 immediately without retry or deadline masking", async () => {
+    const fetchImpl = vi.fn<typeof fetch>(async () => Response.json({
+      error: { code: "internal", message: "model failed" }
+    }, { status: 503 }));
+    const { app } = gateway(fetchImpl);
+    const result = await app.inject({ method: "POST", url, headers: { ...headers, [budget]: "500" }, payload });
+    expect(result.statusCode).toBe(503);
+    expect(result.json().error.code).toBe("internal");
+    expect(fetchImpl).toHaveBeenCalledOnce();
+  });
+
   it("shares a short inbound budget across dispatch and backoff, including an expired caller", async () => {
-    const fetchImpl = vi.fn<typeof fetch>(async () => Response.json({}, { status: 503 }));
+    const fetchImpl = vi.fn<typeof fetch>(async () => Response.json({
+      error: { code: "memory_starting", message: "starting" }
+    }, { status: 503 }));
     const { app } = gateway(fetchImpl);
     for (const ms of ["0", "80"]) {
       const result = await app.inject({ method: "POST", url, headers: { ...headers, [budget]: ms }, payload });
