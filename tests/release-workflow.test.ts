@@ -225,6 +225,74 @@ describe("release identifier policy in actual workflow programs", () => {
   });
 });
 
+describe("Development branch version PR", () => {
+  const workflow = YAML.parse(readFileSync(resolve(repoRoot, ".github/workflows/version-branch.yml"), "utf8"));
+  const job = workflow.jobs.sync;
+  const select = job.steps.find((step: { id?: string }) => step.id === "target");
+  const sync = job.steps.find((step: { run?: string }) => step.run?.includes("npm run version:sync"));
+
+  it("only proposes changes to the source branch on creation or manual retry", () => {
+    expect(Object.keys(workflow.on).sort()).toEqual(["create", "workflow_dispatch"]);
+    expect(job.if).toContain("github.repository == 'MemTensor/memmy-agent'");
+    expect(job.if).toContain("github.ref_type == 'branch'");
+    const pr = job.steps.at(-1);
+    expect(pr.uses).toMatch(/^peter-evans\/create-pull-request@[a-f0-9]{40}$/);
+    expect(pr.with.base).toBe("${{ github.ref_name }}");
+    expect(pr.with.branch).toBe("automation/version-${{ github.ref_name }}");
+    expect(sync.if).toBe("steps.target.outputs.version != ''");
+    expect(pr.if).toBe(sync.if);
+    expect(sync.run).toContain("npm run version:check");
+  });
+
+  it("filters branch names, prevents downgrades and synchronizes a clean checkout", () => {
+    const cwd = mkdtempSync(resolve(tmpdir(), "memmy-branch-version-"));
+    try {
+      for (const file of [
+        "scripts/main-sync/core.mjs",
+        "scripts/sync-project-version.mjs",
+        "package.json",
+        "package-lock.json",
+        ...memmyVersionedManifests,
+        "App/memmy-agent/package-lock.json",
+        "App/backend/src/project-version.ts",
+        "App/native-computer-use/packages/OpenComputerUseKit/Sources/OpenComputerUseKit/OpenComputerUseVersion.swift",
+        "App/native-computer-use/apps/OpenComputerUseLinux/version.go",
+        "App/native-computer-use/apps/OpenComputerUseWindows/version.go",
+      ]) {
+        cpSync(resolve(repoRoot, file), resolve(cwd, file));
+      }
+      const run = (script: string, env: Record<string, string>) => {
+        const result = spawnSync("bash", ["-eo", "pipefail", "-c", script], {
+          cwd, env: { ...process.env, ...env }, encoding: "utf8",
+        });
+        expect(result.status, result.stderr).toBe(0);
+      };
+      const output = resolve(cwd, "output");
+      const target = (branch: string, release = "v1.3.1") => {
+        writeFileSync(output, "");
+        run(select.run, { GITHUB_REF_NAME: branch, RELEASE_TAG: release, GITHUB_OUTPUT: output });
+        return readFileSync(output, "utf8").trim();
+      };
+      const manifest = resolve(cwd, "package.json");
+      const pkg = JSON.parse(readFileSync(manifest, "utf8"));
+      writeFileSync(manifest, JSON.stringify({ ...pkg, version: "1.3.2" }, null, 2) + "\n");
+      for (const branch of ["main", "release/v1.3.3", "v1.3.3_dev", "v01.3.3", "v1.3.2", "v1.3.1"]) {
+        expect(target(branch), branch).toBe("");
+      }
+      expect(target("v1.3.3", "v1.3.10")).toBe("");
+      expect(target("v1.3.3", "v1.3.3")).toBe("");
+      expect(target("v1.3.3")).toBe("version=1.3.3");
+      run(sync.run, { VERSION: "1.3.3" });
+      for (const file of ["package.json", ...memmyVersionedManifests, "package-lock.json", "App/memmy-agent/package-lock.json"]) {
+        expect(JSON.parse(readFileSync(resolve(cwd, file), "utf8")).version).toBe("1.3.3");
+      }
+      expect(target("v1.3.3")).toBe("");
+    } finally {
+      rmSync(cwd, { recursive: true, force: true });
+    }
+  }, 15_000);
+});
+
 describe("Memmy release workflow metadata", () => {
   it("keeps Memmy metadata aligned while preserving the independent Memory version", () => {
     const version = readJson("package.json").version;
