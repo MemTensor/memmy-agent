@@ -194,6 +194,7 @@ export const ARCHIVED_SESSION_TEXT = "这个任务只留下了压缩存档，这
  * and the directory the index recorded.
  */
 export interface LocatedSessionFile {
+  nativeTitle?: string;
   path: string;
   compressed: boolean;
   /**
@@ -579,7 +580,7 @@ export function createLocalSessionReader(deps: CreateLocalSessionReaderDeps): Lo
       if (!session) {
         throw new LocalSessionReadError("not_found", `Session not found: ${input.sourceId}/${input.conversationId}`);
       }
-      return session;
+      return located?.nativeTitle ? { ...session, title: located.nativeTitle } : session;
     },
 
     async readMany(input) {
@@ -608,7 +609,7 @@ export function createLocalSessionReader(deps: CreateLocalSessionReaderDeps): Lo
         if (located && !located.compressed && input.sourceId === "codex" && (input.projectMemory || input.linked)) {
           grouper ??= createSessionGrouper(adapter);
           try {
-            indexed.push(await readIndexedRollout(adapter, grouper, conversationId, located.path, located.workspacePath ?? null, input.projectMemory));
+            indexed.push(await readIndexedRollout(adapter, grouper, conversationId, located.path, located.workspacePath ?? null, input.projectMemory, located.nativeTitle));
             continue;
           } catch {
             // A stale index can point at the old path. Try the ordinary adapter scan.
@@ -646,7 +647,7 @@ export function createLocalSessionReader(deps: CreateLocalSessionReaderDeps): Lo
       // Group by the directory the index recorded: a compressed file carries no ready-made directory information the
       // way a scan path does.
       return await readArchivedSession(adapter, createSessionGrouper(adapter), conversationId,
-        located.path, located.workspacePath ?? null, captureProjectMemory);
+        located.path, located.workspacePath ?? null, captureProjectMemory, located.nativeTitle);
     } catch {
       return null;
     }

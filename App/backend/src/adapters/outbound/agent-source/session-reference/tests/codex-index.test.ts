@@ -115,6 +115,22 @@ describe("codex index listing", () => {
     }
   });
 
+  it("uses the sidebar name for a linked rollout even when the transcript only contains a question", async () => {
+    const { adapter, root } = setup({
+      threads: [thread({ id: "task", name: "优化全部事项加载速度", cwd: "/repo", firstUserMessage: "全部事项的加载还是有点慢" })]
+    });
+    const timestamp = "2026-12-29T04:05:00.000Z";
+    writeFileSync(join(root, "sessions/2026/11/24/rollout-task.jsonl"), [
+      JSON.stringify({ type: "session_meta", timestamp, payload: { id: "task", cwd: "/repo" } }),
+      JSON.stringify({ type: "response_item", timestamp, payload: {
+        type: "message", role: "user", content: [{ type: "input_text", text: "全部事项的加载还是有点慢" }]
+      } })
+    ].join("\n"));
+    const reader = createLocalSessionReader({ registry: createSourceRegistry([adapter]) });
+    const batch = await reader.readMany({ sourceId: "codex", conversationIds: ["task"], linked: true });
+    expect(batch.sessions[0]).toMatchObject({ title: "优化全部事项加载速度", lastQuestion: "全部事项的加载还是有点慢" });
+  });
+
   it("lists people's own threads with the title Codex gave them and the project they ran in", async () => {
     const { adapter } = setup({
       threads: [
@@ -229,6 +245,7 @@ describe("codex index listing", () => {
     expect(sessions?.map((session) => session.conversationId)).toEqual(["compressed"]);
     await expect(codexSessionFileFor(adapter, "compressed")).resolves.toEqual({
       path: join(root, "sessions", "2026", "11", "24", "rollout-old.jsonl.zst"),
+      nativeTitle: "压过的会话",
       compressed: true,
       workspacePath: "/repo"
     });
@@ -261,6 +278,7 @@ describe("codex index listing", () => {
     await expect(codexSessionFileFor(adapter, "put-away")).resolves.toEqual({ blocked: "userArchived" });
     await expect(codexSessionFileFor(adapter, "kept")).resolves.toEqual({
       path: join(tempDir!, "sessions", "2026", "11", "24", "rollout-kept.jsonl.zst"),
+      nativeTitle: "留着的",
       compressed: true,
       workspacePath: "/repo"
     });

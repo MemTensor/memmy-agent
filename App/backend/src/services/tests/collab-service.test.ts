@@ -146,6 +146,26 @@ describe("collab service", () => {
     expect(parseSessionReference(shareTextFor("查询本机 codex 版本", link))).toBe(cloudSession.id);
   });
 
+  it("uses the indexed title in my list and detail when a previous client sent a directory name", async () => {
+    const session = { ...cloudSession, mine: true, title: "MemOS-WorkSpace · 12/29" };
+    const { fetcher } = fakeFetch({
+      "GET /api/collab/projects/p-1/sessions": () => ({ code: 0, data: { project: { id: "p-1" }, sessions: [session] } }),
+      [`GET /api/collab/sessions/${session.id}`]: () => ({ code: 0, data: { session: { ...session, turns: [] } } })
+    });
+    const projectsDir = mkdtempSync(join(tmpdir(), "memmy-title-"));
+    roots.push(projectsDir);
+    const svc = service(fetcher, { projectsDir });
+    await svc.bindLocalProject("p-1", "local-1");
+    const path = join(projectsDir, "p-1", "links.json");
+    const links = JSON.parse(readFileSync(path, "utf8"));
+    links.synced = { [sessionKey({ sourceId: "codex", conversationId: "a" })]: {
+      cloudSessionId: session.id, title: "调整 MemOS 热力图时间范围", updatedAt: session.lastActiveAt, groupId: null
+    } };
+    writeFileSync(path, JSON.stringify(links));
+    expect((await svc.listSessions("p-1")).sessions[0]?.title).toBe("调整 MemOS 热力图时间范围");
+    expect((await svc.readSessionDetail(session.id)).session.title).toBe("调整 MemOS 热力图时间范围");
+  });
+
   it("adds the link and share text to listed sessions", async () => {
     const { fetcher, calls } = fakeFetch({
       "GET /api/collab/projects/p-1/sessions": () => ({ code: 0, data: { project: { id: "p-1", name: "Memmy 开发" }, sessions: [cloudSession] } })
@@ -433,8 +453,8 @@ describe("collab service", () => {
     const local: LocalAgentSession[] = [
       { ...localSession("claude_code", "a1", "/repo", "2026-10-22T01:00:00.000Z"), title: "关于MemOS项目记忆这部分内容，算法这边提出了疑问" }
     ];
-    // The upload rereads the session, so its title is the same one the listing reported.
-    let readTitle = "关于MemOS项目记忆这部分内容，算法这边提出了疑问";
+    // The transcript still carries the first question after the Agent names the session.
+    const readTitle = "关于MemOS项目记忆这部分内容，算法这边提出了疑问";
     const { fetcher, calls } = fakeFetch({
       "POST /api/v1/agent-sessions/available": () => ({ sessions: local, refreshing: false }),
       "POST /api/v1/agent-sessions/read": () => ({
@@ -452,7 +472,6 @@ describe("collab service", () => {
 
     // The agent finally names the conversation; nothing else about the session changed.
     calls.length = 0;
-    readTitle = "Memmy项目协作记忆方案";
     local[0] = { ...local[0]!, title: "Memmy项目协作记忆方案" };
     expect(await svc.syncLinkedSessions()).toEqual({ uploaded: 1, removed: 0, failed: 0 });
     expect(uploadedIds(calls)).toEqual(["a1"]);
@@ -1892,7 +1911,7 @@ describe("collab service", () => {
         "POST /api/v1/agent-sessions/available": () => ({ sessions: local, refreshing: false }),
         "POST /api/v1/agent-sessions/read-many": () => ({
           sessions: local.map(session => ({
-            ...session, group: ["moved", "picked"].includes(session.conversationId) ? { id: "memory" } : session.group,
+            ...session, title: "首条提问", group: ["moved", "picked"].includes(session.conversationId) ? { id: "memory" } : session.group,
             turns: [{ question: "问", reply: "答", steps: [], startedAt: "" }]
           })), missing: []
         }),
@@ -1909,6 +1928,7 @@ describe("collab service", () => {
       });
       await waitForUploads(svc, "p-1");
       expect(uploadedIds(calls).sort()).toEqual(["picked", "stayed"]);
+      expect(uploadedTitles(calls).sort()).toEqual(["会话 picked", "会话 stayed"]);
     });
 
   it("adds the current task alone, and keeps tasks already linked", async () => {
