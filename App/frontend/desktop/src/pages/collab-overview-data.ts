@@ -37,15 +37,21 @@ interface TopicList {
   topics: TopicListItem[];
 }
 
+const TOPIC_LIST_FRESH_MS = 15_000;
+const LIST_CONCURRENCY = 3;
+let topicReads = new WeakMap<BoardCache, { pending?: Promise<TopicList>; completedAt?: number; controller?: AbortController }>();
 let topicLists = new WeakMap<BoardCache, TopicList>();
 
 export function clearOverviewCache() {
   overviews = new WeakMap();
   topicLists = new WeakMap();
+  topicReads = new WeakMap();
 }
 
 /** Drops one topic locally after it was deleted; the next refresh reads the server list again. */
 export function removeCachedTopic(cache: BoardCache, topicId: string) {
+  topicReads.get(cache)?.controller?.abort();
+  topicReads.delete(cache);
   const list = readAllTopicsCache(cache);
   if (list?.topics.some((topic) => topic.id === topicId)) {
     topicLists.set(cache, { ...list, topics: list.topics.filter((topic) => topic.id !== topicId) });
@@ -65,17 +71,41 @@ export function readAllTopicsCache(cache: BoardCache) {
   return cache.controller.signal.aborted ? undefined : topicLists.get(cache);
 }
 
-export async function refreshAllTopics(cache: BoardCache, reader: ProjectMemoryReader, viewSignal: AbortSignal) {
-  const signal = AbortSignal.any([cache.controller.signal, viewSignal]);
-  const list: TopicList = { spaceBound: true, topics: [] };
-  // The cloud lists topics in storage order, so sort only after all pages arrive.
-  for (let page = 1; ; page++) {
+export function refreshAllTopics(cache: BoardCache, reader: ProjectMemoryReader) {
+  const current = topicReads.get(cache);
+  if (current?.pending) return current.pending;
+  const cached = readAllTopicsCache(cache);
+  if (cached && current?.completedAt !== undefined && Date.now() - current.completedAt < TOPIC_LIST_FRESH_MS) {
+    return Promise.resolve(cached);
+  }
+
+  // Navigation can leave and rejoin this read. Deletion and loss of access invalidate it.
+  const controller = new AbortController();
+  const signal = AbortSignal.any([cache.controller.signal, controller.signal]);
+  const pending = loadAllTopics(cache, reader, signal).then((list) => {
     signal.throwIfAborted();
-    const result = await reader.list(page, signal);
+    topicReads.set(cache, { completedAt: Date.now() });
+    return list;
+  }).catch((error) => {
+    controller.abort();
+    if (topicReads.get(cache)?.pending === pending) topicReads.delete(cache);
+    throw error;
+  });
+  topicReads.set(cache, { pending, controller });
+  return pending;
+}
+
+async function loadAllTopics(cache: BoardCache, reader: ProjectMemoryReader, signal: AbortSignal) {
+  signal.throwIfAborted();
+  const list: TopicList = { spaceBound: true, topics: [] };
+  const first = await reader.list(1, signal);
+  const pageCount = Math.ceil(first.total / MEMORY_TOPIC_PAGE_SIZE);
+  // Merge in storage order so equal timestamps retain their original order.
+  const append = (result: typeof first) => {
     if (result.space_bound === false) {
       list.spaceBound = false;
       list.topics = [];
-      break;
+      return;
     }
     for (const topic of result.topics) {
       const { id, topic_name, topic_summary, update_time, timeline, sources } = topic;
@@ -85,7 +115,17 @@ export async function refreshAllTopics(cache: BoardCache, reader: ProjectMemoryR
         userIds: [...new Set(sources.flatMap(({ user_id }) => user_id ?? []))]
       });
     }
-    if (!result.topics.length || page * MEMORY_TOPIC_PAGE_SIZE >= result.total) break;
+  };
+  append(first);
+  for (let start = 2; list.spaceBound && list.topics.length && start <= pageCount; start += LIST_CONCURRENCY) {
+    signal.throwIfAborted();
+    const count = Math.min(LIST_CONCURRENCY, pageCount - start + 1);
+    const pages = await Promise.all(Array.from({ length: count }, (_, i) => reader.list(start + i, signal)));
+    for (const page of pages) {
+      append(page);
+      if (!list.spaceBound) break;
+    }
+    if (pages.some((page) => !page.topics.length)) break;
   }
   signal.throwIfAborted();
   list.topics.sort((left, right) => (time(right.update_time) || 0) - (time(left.update_time) || 0));

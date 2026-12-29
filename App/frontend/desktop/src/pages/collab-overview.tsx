@@ -172,6 +172,17 @@ export function CollabOverview({ config, project, members, cache = boardCache(""
   const reader = useMemo(() => createProjectMemoryReader(config, project.id), [config, project.id]);
   const [view, setView] = useState<View>({ kind: "overview" });
   const { calendar, loaded, preview, result, forgetTopic } = useOverview(cache, reader, project.id, view.kind === "overview");
+  const preload = view.kind === "overview" && !!loaded?.total;
+  useEffect(() => {
+    if (!preload) return;
+    const timer = setTimeout(() => {
+      if (document.hidden || !document.hasFocus() || cache.controller.signal.aborted) return;
+      void refreshAllTopics(cache, reader).catch((error) => {
+        if (!cache.controller.signal.aborted && lostProjectAccess(error)) removeCollabProject(project.id);
+      });
+    }, 350);
+    return () => clearTimeout(timer);
+  }, [cache, reader, project.id, preload]);
   const { windowDays, days } = calendar;
   const activity = useMemo(() => preview?.activity ?? overviewActivity(loaded?.topics ?? [], windowDays), [loaded, preview, windowDays]);
   const roster = useMemo(() => new Map(members.map((member) => [member.userId, member])), [members]);
@@ -325,7 +336,7 @@ function AllTopics({ cache, projectId, reader, page, setPage, query, onQueryChan
 }) {
   const { t } = useTranslation();
   const dates = useDates();
-  const read = useMemo(() => (signal: AbortSignal) => refreshAllTopics(cache, reader, signal).catch((error) => {
+  const read = useMemo(() => (signal: AbortSignal) => refreshAllTopics(cache, reader).catch((error) => {
     if (!signal.aborted && !cache.controller.signal.aborted && lostProjectAccess(error)) removeCollabProject(projectId);
     throw error;
   }), [cache, projectId, reader]);

@@ -126,6 +126,7 @@ describe("the project overview", () => {
     const fetcher = vi.spyOn(globalThis, "fetch")
       .mockResolvedValueOnce(Response.json({ topics: [topic], total: 1 }))
       .mockResolvedValueOnce(Response.json(topic))
+      .mockResolvedValueOnce(Response.json({ topics: [topic], total: 1 })) // All topics preload
       .mockResolvedValueOnce(Response.json({ topics: [next, topic], total: 2 }))
       .mockResolvedValueOnce(Response.json(next));
     await render();
@@ -137,7 +138,7 @@ describe("the project overview", () => {
     await act(async () => root.render(null));
     window.dispatchEvent(new Event("focus"));
     await advance(60_000);
-    expect(fetcher).toHaveBeenCalledTimes(4);
+    expect(fetcher).toHaveBeenCalledTimes(5);
   });
 
   it("leaves the cached DOM alone on timeout, without fast retries, and recovers on the next poll", async () => {
@@ -146,6 +147,7 @@ describe("the project overview", () => {
     const fetcher = vi.spyOn(globalThis, "fetch")
       .mockResolvedValueOnce(Response.json({ topics: [topic], total: 1 }))
       .mockResolvedValueOnce(Response.json(topic))
+      .mockResolvedValueOnce(Response.json({ topics: [topic], total: 1 })) // All topics preload
       .mockRejectedValueOnce(new Error("timeout"))
       .mockResolvedValueOnce(Response.json({ topics: [], total: 0 }));
     await render();
@@ -155,7 +157,7 @@ describe("the project overview", () => {
     await advance(180_000);
     expect(host.innerHTML).toBe(board);
     await advance(179_999);
-    expect(fetcher).toHaveBeenCalledTimes(3);
+    expect(fetcher).toHaveBeenCalledTimes(4);
     await advance(1);
     expect(host.textContent).toBe(emptyOverview);
     expect(host.querySelector("[role=alert]")).toBeNull();
@@ -741,44 +743,52 @@ describe("the project overview", () => {
     expect(next?.disabled).toBe(true);
   });
 
-  it("shows cached topics while refreshing, keeps them on failure, and replaces them on success", async () => {
-    const topic = makeTopic();
-    const responses: Array<(response: Response) => void> = [];
+  it("shares a preload across navigation, waits for out-of-order pages and reuses the sorted result", async () => {
+    vi.useFakeTimers();
+    vi.spyOn(document, "hasFocus").mockReturnValue(true);
+    const base = makeTopic();
+    const topics = Array.from({ length: 81 }, (_, i) => ({
+      ...base, id: `t${i}`, topic_name: `事项 ${i}`,
+      update_time: new Date(Date.now() - (81 - i) * 1000).toISOString()
+    }));
+    const requests: number[] = [];
+    const replies = new Map<number, (response: Response) => void>();
     vi.spyOn(globalThis, "fetch").mockImplementation(async (input) => {
       const url = new URL(String(input));
-      if (url.pathname.endsWith(`/topics/${topic.id}`)) return Response.json(topic);
-      if (url.searchParams.get("view") === "versions") return Response.json({ topics: [topic], total: 1 });
-      return new Promise<Response>((resolve) => responses.push(resolve));
+      if (url.searchParams.has("view")) return Response.json({ topics: [base], total: topics.length });
+      if (url.pathname.includes("/topics/")) return Response.json(base);
+      const page = Number(url.searchParams.get("page"));
+      requests.push(page);
+      return new Promise<Response>((resolve) => replies.set(page, resolve));
     });
-    const settle = async (response: Response) => {
-      expect(responses).toHaveLength(1);
-      await act(async () => { responses.shift()!(response); });
+    const finish = async (page: number) => {
+      await act(async () => replies.get(page)!(Response.json({
+        topics: topics.slice((page - 1) * 20, page * 20), total: topics.length
+      })));
     };
-    const card = () => host.querySelector("button[class*=topicCard]");
-
     await render();
-    await click("全部 1 个事项");
-    expect(card()).toBeNull();
-    await settle(Response.json({ topics: [topic], total: 1 }));
-    await click(topic.topic_name);
-    await click("全部事项");
-    const cachedCard = card();
-    expect(cachedCard?.textContent).toContain(topic.topic_summary);
-    expect(host.textContent).not.toContain("加载中");
-    await settle(Response.json({}, { status: 503 }));
-    expect(card()).toBe(cachedCard);
-    expect(host.querySelector("[role='alert']")).toBeNull();
-
+    await advance(500);
+    expect(requests).toEqual([1]);
+    await click("全部 81 个事项");
+    await finish(1);
+    expect(requests).toEqual([1, 2, 3, 4]);
+    await finish(4);
+    await finish(3);
+    expect(host.querySelector("[data-featured]")).toBeNull();
     await click("概览");
-    await click("全部 1 个事项");
-    expect(card()?.textContent).toContain(topic.topic_summary);
-    const updatedTopic = { ...topic, topic_summary: "发布验证已更新。" };
-    await settle(Response.json({ topics: [updatedTopic], total: 1 }));
-    expect(card()?.textContent).toContain(updatedTopic.topic_summary);
+    await click("全部 81 个事项");
+    await finish(2);
+    await finish(5);
+    expect(host.querySelector("[data-featured] strong")?.textContent).toBe("事项 80");
+    await click("概览");
+    await click("全部 81 个事项");
+    expect(requests).toEqual([1, 2, 3, 4, 5]);
+    expect(host.querySelector("[data-featured] strong")?.textContent).toBe("事项 80");
   });
 
   it("shows cached topics while refreshing, keeps them on failure, and replaces them on success", async () => {
     const topic = makeTopic();
+    vi.useFakeTimers();
     const responses: Array<(response: Response) => void> = [];
     vi.spyOn(globalThis, "fetch").mockImplementation(async (input) => {
       const url = new URL(String(input));
@@ -797,6 +807,7 @@ describe("the project overview", () => {
     expect(card()).toBeNull();
     await settle(Response.json({ topics: [topic], total: 1 }));
     await click(topic.topic_name);
+    await advance(16_000);
     await click("全部事项");
     const cachedCard = card();
     expect(cachedCard?.textContent).toContain(topic.topic_summary);
