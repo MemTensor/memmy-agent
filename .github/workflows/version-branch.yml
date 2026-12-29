@@ -16,7 +16,6 @@ jobs:
     timeout-minutes: 5
     permissions:
       contents: write
-      pull-requests: write
     concurrency:
       group: version-branch-${{ github.ref }}
       cancel-in-progress: false
@@ -61,12 +60,32 @@ jobs:
           npm pkg set version="$VERSION"
           npm run version:sync
           npm run version:check
-      - name: Open or update the version PR
+      - name: Commit and push to the triggering version branch
+        id: push
         if: steps.target.outputs.version != ''
-        uses: peter-evans/create-pull-request@197560e40247a4a511e4a792e6dbcfbcabd37b03 # v8.1.4
-        with:
-          base: ${{ github.ref_name }}
-          branch: automation/version-${{ github.ref_name }}
-          commit-message: "chore: bump version to ${{ steps.target.outputs.version }}"
-          title: "chore: bump version to ${{ steps.target.outputs.version }}"
-          body: "Synchronize project version metadata with the development branch. Verified with npm run version:check."
+        env:
+          VERSION: ${{ steps.target.outputs.version }}
+          GH_TOKEN: ${{ github.token }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          if [[ "$GITHUB_REF" != "refs/heads/v$VERSION" ]]; then
+            echo "::error::The target version does not match the triggering branch."
+            exit 1
+          fi
+          remote_git=(git -c 'credential.helper=!gh auth git-credential')
+          tip="$("${remote_git[@]}" ls-remote --exit-code origin "$GITHUB_REF" | cut -f1)"
+          if [[ "$tip" != "$(git rev-parse HEAD)" ]]; then
+            echo "::error::The version branch advanced. Retry on its latest commit."
+            exit 1
+          fi
+          git config user.name 'github-actions[bot]'
+          git config user.email '41898282+github-actions[bot]@users.noreply.github.com'
+          git commit --only -m "chore: bump version to $VERSION" -- \
+            package.json package-lock.json \
+            App/memmy-agent/package.json App/memmy-agent/package-lock.json \
+            App/shell/desktop/package.json App/backend/src/project-version.ts \
+            App/native-computer-use/apps/OpenComputerUseLinux/version.go \
+            App/native-computer-use/apps/OpenComputerUseWindows/version.go \
+            App/native-computer-use/packages/OpenComputerUseKit/Sources/OpenComputerUseKit/OpenComputerUseVersion.swift
+          "${remote_git[@]}" push origin "HEAD:$GITHUB_REF"
