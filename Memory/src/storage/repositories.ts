@@ -5597,7 +5597,7 @@ export class RuntimeRepository {
     return this.db.transaction(() => {
       const rows = this.db.prepare(`SELECT * FROM evolution_jobs j WHERE job_type IN ('episode_assignment','episode_finalize')
         AND status IN ('failed','dead_letter')
-        AND COALESCE(blocked_reason,'') NOT IN ('credit_uncertain','configuration','input_limit','credit_reserved_exhausted')
+        AND COALESCE(blocked_reason,'') NOT IN ('credit_uncertain','configuration','input_limit','credit_reserved_exhausted','credit_risk')
         ${rawTurnId ? "AND json_extract(payload_json, '$.rawTurnId') = ?" : "AND status='dead_letter'"}
         AND EXISTS (SELECT 1 FROM raw_turns r WHERE r.id=json_extract(j.payload_json,'$.rawTurnId')
           AND r.deleted_at IS NULL AND r.redacted_at IS NULL
@@ -5877,7 +5877,7 @@ export class RuntimeRepository {
           last_error = CASE WHEN ${unchangedActive} THEN embedding_retry_queue.last_error ELSE NULL END,
           updated_at = excluded.updated_at
         WHERE NOT (embedding_retry_queue.status = 'failed'
-          AND COALESCE(embedding_retry_queue.blocked_reason,'') IN ('credit_uncertain','input_limit','credit_reserved_exhausted')
+          AND COALESCE(embedding_retry_queue.blocked_reason,'') IN ('credit_uncertain','input_limit','credit_reserved_exhausted','credit_risk')
           AND embedding_retry_queue.source_text = excluded.source_text
           AND embedding_retry_queue.embed_role = excluded.embed_role)
           AND NOT (${unchangedActive}

@@ -1,3 +1,4 @@
+import { AccountModelPausedError, beginAccountSend, type AccountHold } from "./account-gate.js";
 import { creditFailure } from "./credit-failure.js";
 import { acceptsModelStep, checkModelSend, interactiveModelSignal, isBackgroundModelRequest } from "./request-scope.js";
 import { ModelExecutionInterruptedError, modelExecutionContinuity } from "./execution-continuity.js";
@@ -70,11 +71,9 @@ export function isCreditModelError(error: unknown): boolean {
 
 /** A different provider, degraded prompt or outer retry must not bypass a terminal rejection. */
 export function shouldStopModelFallback(error: unknown): boolean {
-  return isCreditModelError(error) || error instanceof ModelInputLimitError ||
+  return isCreditModelError(error) || error instanceof ModelInputLimitError || error instanceof AccountModelPausedError ||
     (error instanceof ModelHttpError && (
-      error.errorCode?.toLowerCase() === "context_length_exceeded" ||
-      (error.actualModelContext?.source === "account" &&
-        (error.httpStatus === 401 || error.errorCategory === "authentication_required"))
+      error.errorCode?.toLowerCase() === "context_length_exceeded" || accountFailureReason(error) !== undefined
     ));
 }
 
@@ -128,6 +127,8 @@ async function postJsonAttempts<T>(
     // Background admission or retry backoff can outlive the originating claim.
     assertCurrentJobLease();
     checkModelSend(input.actualModelContext?.source === "account", checkpoint?.key);
+    const account = input.actualModelContext?.source === "account";
+    const finish = account ? beginAccountSend() : undefined;
     const controller = new AbortController();
     const attemptSignal = AbortSignal.any([signal, controller.signal]);
     let response: Response | undefined;
@@ -149,7 +150,7 @@ async function postJsonAttempts<T>(
         const text = await response.text();
         receivedBody = true;
         interactiveModelSignal()?.throwIfAborted();
-        const failure = parseProviderFailure(text, input.businessEnvelope);
+        const failure = parseProviderFailure(text, account ? "memmy_account" : input.businessEnvelope);
         if (!response.ok || failure.isBusinessError) {
           throw new ModelHttpError(
             formatHttpFailure(input.provider, response, text, failure.message),
@@ -166,12 +167,12 @@ async function postJsonAttempts<T>(
         if (checkpoint && acceptsModelStep(checkpoint.key)) checkpoint.save(result);
         // A complete response can already be available when the process resumes.
         interruption();
+        finish?.(true);
         return result;
       } finally {
         clearTimeout(timeout);
       }
     } catch (error) {
-      interactiveModelSignal()?.throwIfAborted();
       const pause = interruption();
       if (!receivedBody && !(error instanceof ModelHttpError)) {
         // A 401 already confirms rejection even if a local pause aborts the body read.
@@ -183,14 +184,27 @@ async function postJsonAttempts<T>(
           error = pause ?? (controller.signal.aborted ? controller.signal.reason : error);
         }
       }
-      if (error instanceof ModelExecutionInterruptedError && input.actualModelContext?.source !== "account") throw error;
+      const original = account && error instanceof ModelHttpError ? error : undefined;
+      const reason = original && accountFailureReason(original);
+      finish?.(false, reason === "input_limit" ? undefined : reason);
+      interactiveModelSignal()?.throwIfAborted();
+      if (error instanceof ModelExecutionInterruptedError && !account) throw error;
       // Without a cloud call ID, transport failure cannot prove the paid request was not accepted.
-      if (input.actualModelContext?.source === "account" &&
-          (!(error instanceof ModelHttpError) || error.httpStatus >= 500)) {
+      if (account && !reason && (!(error instanceof ModelHttpError) || error.httpStatus >= 500 ||
+          error.errorCode?.toUpperCase() === "CREDIT_METER_UNAVAILABLE")) {
         const uncertain = new ModelHttpError("平台调用结果待核实，已停止自动重试", input.provider, 502,
           "CREDIT_CALL_UNCERTAIN", "平台调用结果待核实；请先核对消费明细，再手动重试未完成步骤。", input.actualModelContext);
         if (error instanceof ModelExecutionInterruptedError) uncertain.cause = error;
         error = uncertain;
+      }
+      if (original && (original.httpStatus >= 500 || reason)) {
+        // Never log a provider body, prompt or account identifier here.
+        const code = original.errorCode?.trim().toUpperCase();
+        logger.warn("account.request_rejected", {
+          operation: input.operation, status: original.httpStatus,
+          code: code && /^(?:CREDIT_[A-Z_]{1,48}|[0-9]{3,6})$/.test(code) ? code : "unknown",
+          reason: meterReason(original) ?? reason ?? "unconfirmed"
+        });
       }
       lastError = error;
       if (!isCreditModelError(error) && input.actualModelContext?.source !== "account" && attempt < maxRetries && isRetryableModelRequestError(error)) {
@@ -225,6 +239,35 @@ async function postJsonAttempts<T>(
     Object.assign(normalized, { actualModelContext: input.actualModelContext });
   }
   throw normalized;
+}
+
+// Keep a low-cardinality diagnostic even for ambiguous calls, without
+// retaining the gateway's arbitrary response text.
+function meterReason(error: ModelHttpError) {
+  if (error.errorCode?.trim().toUpperCase() !== "CREDIT_METER_UNAVAILABLE") return undefined;
+  const text = error.detail.trim();
+  if (/^待结算风险额度已达上限(?:[，,]请稍后重试)?[。.]?$/u.test(text)) return "pending_risk";
+  if (text.startsWith("计量服务繁忙")) return "meter_busy";
+  if (text.startsWith("单次调用超过计量风险上限")) return "request_budget";
+  if (text.startsWith("输入已超过单次计量风险预算")) return "input_budget";
+  if (text.startsWith("单次调用已达到计量风险上限")) return "call_limit";
+  if (text.startsWith("语音调用达到计量风险上限")) return "audio_limit";
+  if (text.startsWith("积分额度暂时不可用")) return "preauthorization";
+  if (text.startsWith("调用记录暂时不可用")) return "record_unavailable";
+  if (text.startsWith("模型计量暂时不可用")) return "meter_unavailable";
+  return undefined;
+}
+
+/** Nine different responses share CREDIT_METER_UNAVAILABLE. Only the
+ * explicit pending-risk rejection may close the account gate. */
+export function accountFailureReason(error: ModelHttpError): AccountHold | "input_limit" | undefined {
+  if (error.actualModelContext?.source !== "account") return undefined;
+  if (error.httpStatus === 401 || error.errorCategory === "authentication_required") return "login";
+  if (modelCreditFailure(error) === "PAUSED_CREDIT" && error.httpStatus < 500) return "balance";
+  const reason = meterReason(error);
+  if (reason === "pending_risk") return "risk";
+  if (reason === "input_budget" || reason === "request_budget") return "input_limit";
+  return undefined;
 }
 
 export function trimTrailingSlash(value: string): string {
@@ -332,7 +375,7 @@ function parseProviderFailure(text: string, businessEnvelope?: ProviderBusinessE
         ? nestedError.message.trim()
         : undefined;
       return {
-        detail: typeof nestedError.message === "string" ? nestedError.message : text,
+        detail: message ?? (typeof parsed.message === "string" ? parsed.message : text),
         errorCode,
         errorType,
         errorCategory,

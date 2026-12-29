@@ -1,3 +1,4 @@
+import type { AccountModelGate } from "./account-gate.js";
 import { AsyncLocalStorage } from "node:async_hooks";
 import { interactiveModelSignal, withoutInteractiveModelRequest } from "./request-scope.js";
 import { embeddingIdentity, rememberEmbeddingIdentity } from "./embedding-identity.js";
@@ -33,7 +34,8 @@ export class MemoryModelTaskRouter {
   constructor(
     private readonly resolveContext: () => MemoryModelTaskContext,
     private readonly concurrency?: WorkerConcurrencyController,
-    private readonly observer?: WorkerObserver
+    private readonly observer?: WorkerObserver,
+    private readonly accountGate?: AccountModelGate
   ) {}
 
   client(role: MemoryModelRole): LlmClient {
@@ -64,7 +66,7 @@ export class MemoryModelTaskRouter {
     const signal = interactiveModelSignal();
     const invoke = async () => {
       interactiveModelSignal()?.throwIfAborted();
-      const result = await operation();
+      const result = await (this.accountGate ? this.accountGate.run(config, operation) : operation());
       interactiveModelSignal()?.throwIfAborted();
       return result;
     };

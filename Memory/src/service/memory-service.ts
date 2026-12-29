@@ -8,7 +8,7 @@ import { settleDisplay, matchesSkillJob, currentRule } from "../storage/skill-jo
 import { orderSkillJobs } from "../storage/skill-order.js";
 import { SkillCatalog } from "../storage/skill-catalog.js";
 import { skillPanelResource } from "./read-model/skill-panel.js";
-import { accountHasCredits } from "../model/credit-checkpoint.js";
+import { AccountModelGate } from "../model/account-gate.js";
 import { rawTurnIdFromMemory, traceMetaWithSource } from "./evolution/trace-meta-with-source.js";
 import { prunedTurnJudgeInput } from "./evolution/turn-judge.js";
 import { runMaintenanceWorker, type MaintenanceEnvironment } from "./worker/startup-maintenance-thread.js";
@@ -466,6 +466,7 @@ export class MemoryService {
   private readonly mode: "local" | "cloud" | "dev";
   private config: MemmyConfig;
   private readonly modelTasks: MemoryModelTaskRouter;
+  private readonly accountGate: AccountModelGate;
   private readonly concurrency: WorkerConcurrencyController;
   private readonly workerMetrics: WorkerObservability;
   private readonly stopConcurrencyMetrics: () => void;
@@ -555,7 +556,8 @@ export class MemoryService {
     this.fetchAppMemoryBudgetFn = options.fetchAppMemoryBudget
       ?? ((signal) => fetchAppMemoryBudget({ signal }));
     this.startAppBudgetReconcile();
-    this.modelTasks = new MemoryModelTaskRouter(() => this.resolveModelTaskContext(), this.concurrency, this.workerMetrics);
+    this.accountGate = new AccountModelGate(this.repos, () => this.workerRunner?.notifyWorkAvailable());
+    this.modelTasks = new MemoryModelTaskRouter(() => this.resolveModelTaskContext(), this.concurrency, this.workerMetrics, this.accountGate);
     this.llm = this.modelTasks.client("summary");
     this.skillLlm = this.modelTasks.client("evolution");
     this.embedder = this.modelTasks.embedder();
@@ -879,7 +881,9 @@ export class MemoryService {
         return stableHash({ summary: config.summary, evolution: config.evolution,
           embedding: config.embedding, roleRouting: config.roleRouting });
       },
+      accountAdmission: () => this.accountGate.admission(this.config),
       beforeRun: async request => {
+        await this.accountGate.checkBalances(this.config);
         await this.ensureAppBudgetReconciled();
         if (request && !request.targetMemoryIds && this.mode !== "cloud" && this.memoryAddEnabled()) {
           // Discover files/records from other writers. Execution belongs to the
@@ -906,7 +910,7 @@ export class MemoryService {
           : role === "memory_evolution" ? resolveEvolutionConfig(this.config) : this.config.embedding);
         const platform = configs.filter(config => config.actualModelContext?.source === "account");
         if (!platform.length) return true;
-        return accountHasCredits(platform[0]!);
+        return this.accountGate.canResume(platform[0]!);
       },
       nowIso,
       encodeChangeCursor: this.encodeChangeCursor.bind(this),
@@ -1222,7 +1226,8 @@ export class MemoryService {
   }
 
   private shouldDeferBudgetedEmbedding(): boolean {
-    return this.isMemoryBudgetPaused() && this.memoryBudgetJobConsumes("embedding");
+    return this.accountGate.admission(this.config).held.has("embedding") ||
+      (this.isMemoryBudgetPaused() && this.memoryBudgetJobConsumes("embedding"));
   }
 
   private shouldDeferBudgetedEvolutionLlm(): boolean {

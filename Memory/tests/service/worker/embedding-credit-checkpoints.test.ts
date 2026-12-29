@@ -146,11 +146,15 @@ describe("durable paid embedding steps", () => {
   });
 
   it("resumes only the unfinished HTTP batch after a credit pause and restart", async () => {
+    vi.useFakeTimers({ toFake: ["Date"] });
     const first = setup(undefined, false, true);
     job(first.runtime, "chunked", "word ".repeat(1_500));
     let funded = false;
     const bodies: string[] = [];
     const fetch = vi.fn(async (_url: unknown, options?: RequestInit) => {
+      if (String(_url).endsWith("/credits/v1/summary")) {
+        return Response.json({ code: 0, data: { account: { spendable: funded ? "10.00" : "0.00" } } });
+      }
       const body = String(options?.body);
       bodies.push(body);
       return bodies.length === 2 && !funded
@@ -166,9 +170,11 @@ describe("durable paid embedding steps", () => {
     const path = first.db.path;
     first.db.close();
     const restarted = setup(new MemoryDb({ path }), false, true);
+    await restarted.service.runWorkerOnce(10);
+    expect(bodies).toHaveLength(2);
     funded = true;
-    restarted.runtime.resumeCreditJob("chunked");
-    await restarted.runner.runLeasedEmbeddingJobs(restarted.runtime.leaseQueuedJobs(10));
+    vi.setSystemTime(Date.now() + 31_000);
+    await restarted.service.runWorkerOnce(10);
     expect(bodies).toHaveLength(3);
     expect(bodies[2]).toBe(bodies[1]);
     expect(restarted.runtime.getJob("chunked")!.status).toBe("succeeded");

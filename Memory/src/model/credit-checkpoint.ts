@@ -26,17 +26,18 @@ export function creditCheckpoint(operation: string | undefined, body: unknown): 
   return { key, read: () => store.read(key), save: (value) => store.save(key, value) };
 }
 
-export async function accountHasCredits(config: { endpoint?: string; apiKey?: string; extraHeaders?: Record<string, string> }): Promise<boolean> {
-  if (!config.endpoint) return false;
+export async function accountSpendable(config: { endpoint?: string; apiKey?: string; extraHeaders?: Record<string, string> }): Promise<number | undefined> {
+  if (!config.endpoint) return undefined;
+  if (!URL.canParse(config.endpoint)) return undefined;
   const url = new URL(config.endpoint);
-  if (!/\/agentExternal(?:\/v1)?\/?$/.test(url.pathname)) return false;
+  if (!/\/agentExternal(?:\/v1)?\/?$/.test(url.pathname)) return undefined;
   url.pathname = url.pathname.replace(/\/agentExternal(?:\/v1)?\/?$/, "/credits/v1/summary");
   url.search = ""; url.hash = "";
   try {
     const response = await fetch(url, { headers: { ...(config.apiKey ? { authorization: `Bearer ${config.apiKey}` } : {}), ...config.extraHeaders }, signal: AbortSignal.timeout(5000) });
-    if (!response.ok) return false;
+    if (!response.ok) return undefined;
     const body = await response.json() as { code?: unknown; data?: { account?: { spendable?: unknown } } };
     const value = body.data?.account?.spendable;
-    return body.code === 0 && typeof value === "string" && /^\d+(?:\.\d{1,2})?$/.test(value) && Number(value) > 0;
-  } catch { return false; }
+    return body.code === 0 && typeof value === "string" && /^\d+(?:\.\d{1,2})?$/.test(value) && Number.isFinite(Number(value)) ? Number(value) : undefined;
+  } catch { return undefined; }
 }

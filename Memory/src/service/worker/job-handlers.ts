@@ -14,7 +14,7 @@ import type {
   Repositories,
   SessionRecord
 } from "../../storage/repositories.js";
-import { modelCreditFailure, ModelHttpError, ModelInputLimitError, ModelRequestTimeoutError } from "../../model/http.js";
+import { accountFailureReason, modelCreditFailure, ModelHttpError, ModelInputLimitError, ModelRequestTimeoutError } from "../../model/http.js";
 import type { JobType,MemoryRow,RuntimeNamespace } from "../../types.js";
 import { newId,stableHash } from "../../utils/id.js";
 import { isRecord } from "../../utils/json.js";
@@ -646,6 +646,10 @@ export function classifyProcessingError(error: unknown): {
   if (creditCode === "CONTEXT_LENGTH_EXCEEDED" || creditCode === "CREDIT_CONTENT_TOO_LARGE") {
     return { code: "model_input_too_long", retryAction: "none" };
   }
+  const account = error instanceof ModelHttpError && accountFailureReason(error);
+  if (account === "input_limit") return { code: "model_input_too_long", retryAction: "none" };
+  if (account === "risk") return { code: "credit_risk_limit", retryAction: "none" };
+  if (account === "login") return { code: "authentication_required", retryAction: "open_settings" };
   const billing = modelCreditFailure(error);
   if (billing) return { code: billing, retryAction: billing === "CREDIT_CALL_UNCERTAIN" ? "none" : "retry" };
   if (error instanceof ModelHttpError && (creditCode === "40308" || creditCode === "40309") &&
