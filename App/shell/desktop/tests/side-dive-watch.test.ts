@@ -336,7 +336,7 @@ describe("desktop application selection on the watch transport", () => {
     const forged = { ...input, app: "untrusted", executable: "/tmp/other" };
     const resolving = watch.desktopTarget(forged, signal, "test");
     await vi.waitFor(() => expect(requests).toHaveLength(1));
-    expect(resolver).toHaveBeenCalledWith("mock-helper", "Example", signal);
+    expect(resolver).toHaveBeenCalledWith(expect.any(Function), "Example", signal);
     const req = reply("desktopTarget", target);
     expect(req).toMatchObject({ ...input, app: selected.app, executable: selected.executable });
     await expect(resolving).resolves.toEqual(target);
@@ -359,6 +359,33 @@ describe("desktop application selection on the watch transport", () => {
       await expect(resolving).resolves.toEqual({ ok: false, reason: "application_identity_changed" });
       expect(requests).toHaveLength(0);
     });
+
+  it("times out only the foreground read and ignores late matches without launching", async () => {
+    vi.useFakeTimers();
+    try {
+      const { watch, requests, send, reply } = harness();
+      const trace = watch.appTrace = vi.fn();
+      const signal = new AbortController().signal;
+      const cold = watch.desktopTarget(input, signal, "test");
+      const read = requests.shift()!;
+      expect(read).toMatchObject({ op: "resolveApplication", name: "Example" });
+      await vi.advanceTimersByTimeAsync(500);
+      await expect(cold).resolves.toMatchObject({ reason: "application_unavailable" });
+      expect(trace).toHaveBeenCalledWith("app_lookup", "timeout", { lookupMs: 500 });
+      const app = { appId: selected.app, executablePath: process.execPath, displayName: "Example" };
+      const hit = { platform: "darwin", status: "resolved", app, metrics: { reused: 3, file: "/private" } };
+      send({ id: read.id, ...hit });
+      expect(requests).toEqual([]);
+      const warm = watch.desktopTarget(input, signal, "test");
+      reply("resolveApplication", hit);
+      await vi.advanceTimersByTimeAsync(1);
+      const executable = (await import("node:fs")).realpathSync(process.execPath);
+      expect(reply("desktopTarget", { ...target, executable })).toMatchObject({ app: selected.app, executable });
+      await expect(warm).resolves.toMatchObject({ app: selected.app, executable });
+      expect(trace).toHaveBeenLastCalledWith("app_lookup", "resolved", { lookupMs: 0, reused: 3 });
+      expect(requests).toEqual([]);
+    } finally { vi.useRealTimers(); }
+  });
 
   it("does not ask the helper for a receiver on ambiguous resolution or cancellation", async () => {
     const { watch, requests } = harness();

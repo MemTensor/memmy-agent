@@ -1,5 +1,18 @@
 import Foundation
 
+// Foundation may reuse a Bundle after an update at the same path. Check the
+// on-disk identity as well, both at lookup and when authorizing a launch.
+public func sideDiveMatchesInstallation(_ url: URL, id: String, executable: URL) -> Bool {
+    guard let bytes = try? Data(contentsOf: url.appendingPathComponent("Contents/Info.plist")),
+          let info = try? PropertyListSerialization.propertyList(from: bytes, format: nil) as? [String: Any],
+          info["CFBundleIdentifier"] as? String == id,
+          let name = info["CFBundleExecutable"] as? String, !name.isEmpty, !name.contains("/"), !name.contains("\0")
+    else { return false }
+    let file = url.appendingPathComponent("Contents/MacOS").appendingPathComponent(name)
+        .resolvingSymlinksInPath().standardizedFileURL
+    return file.path == executable.path && file.path.hasPrefix(url.path + "/Contents/MacOS/")
+}
+
 struct InstalledAppIdentity {
     let url: URL
     let appId: String
@@ -21,7 +34,7 @@ struct InstalledAppIdentityResolution {
                 // independently checks the bundle, executable and running instance.
                 guard let bundle = Bundle(url: app.url), bundle.bundleIdentifier == app.appId,
                       let file = bundle.executableURL?.resolvingSymlinksInPath().standardizedFileURL,
-                      file.path.hasPrefix(app.url.path + "/Contents/MacOS/"),
+                      sideDiveMatchesInstallation(app.url, id: app.appId, executable: file),
                       (try? file.resourceValues(forKeys: [.isRegularFileKey]).isRegularFile) == true,
                       FileManager.default.isExecutableFile(atPath: file.path) else {
                     return try InstalledAppIdentityResolution(status: .unavailable, app: nil).jsonText()
@@ -38,12 +51,18 @@ struct InstalledAppIdentityResolution {
 /// Display control resolves the same OS identity and validates the actual
 /// receiver at dispatch. A metadata lookup does not authorize an input.
 public func sideDiveInstalledAppIdentityJSON(_ query: String) throws -> String {
-    try InstalledAppIdentityLookup.lookup(query, spokenName: true).jsonText(forDesktopControl: true)
+    try InstalledAppIdentityLookup.lookup(query, spokenName: true, roots: InstalledAppIdentityLookup.desktopRoots)
+        .jsonText(forDesktopControl: true)
 }
 
 /// This scan reads installed bundles only. It never queries AX/TCC, launches an
 /// app, or depends on Spotlight's recent-use catalog.
 enum InstalledAppIdentityLookup {
+    // Enumerate the system location directly. Do not follow arbitrary aliases outside a root.
+    static let desktopRoots = AppDiscovery.standardApplicationSearchRoots + [
+        URL(fileURLWithPath: "/System/Cryptexes/App/System/Applications", isDirectory: true)
+    ]
+
     static func resolve(_ query: String, roots: [URL] = AppDiscovery.standardApplicationSearchRoots,
                         maxVisitedEntries: Int = 100_000, maxDuration: TimeInterval = 3,
                         clock: () -> TimeInterval = { ProcessInfo.processInfo.systemUptime }) -> InstalledAppIdentityResolution {
@@ -58,6 +77,19 @@ enum InstalledAppIdentityLookup {
     fileprivate static func lookup(_ query: String, spokenName: Bool = false, roots: [URL] = AppDiscovery.standardApplicationSearchRoots,
                                    maxVisitedEntries: Int = 100_000, maxDuration: TimeInterval = 3,
                                    clock: () -> TimeInterval = { ProcessInfo.processInfo.systemUptime }) -> InstalledAppIdentityResolution {
+        guard !normalized(query).isEmpty, query.count <= 256, !query.contains("\0") else {
+            return InstalledAppIdentityResolution(status: .notFound, app: nil)
+        }
+        let start = clock()
+        var apps: [InstalledAppIdentity] = []
+        guard scan(roots: roots, maxVisitedEntries: maxVisitedEntries, proceed: { clock() - start < maxDuration },
+                   visit: { if let app = identity(at: $0) { apps.append(app) } }) else {
+            return InstalledAppIdentityResolution(status: .unavailable, app: nil)
+        }
+        return match(query, spokenName: spokenName, apps: apps)
+    }
+
+    static func match(_ query: String, spokenName: Bool, apps: [InstalledAppIdentity]) -> InstalledAppIdentityResolution {
         let wanted = normalized(query)
         guard !wanted.isEmpty, query.count <= 256, !query.contains("\0") else {
             return InstalledAppIdentityResolution(status: .notFound, app: nil)
@@ -72,10 +104,25 @@ enum InstalledAppIdentityLookup {
         let spelled = spokenName && (words.count == 1 || words.allSatisfy { $0.count == 1 })
             && letters.utf8.count >= 2 && letters.utf8.allSatisfy { (65...90).contains($0) || (97...122).contains($0) }
             ? letters.uppercased() : nil
-        let start = clock()
+        let matches = apps.filter { app in
+            let printed = spelled.map { token in
+                app.displayName.split(whereSeparator: { $0.isWhitespace }).first == Substring(token)
+            } ?? false
+            return normalized(app.appId) == wanted || app.names.contains(wantedName) || printed
+        }
+        guard matches.count == 1, let app = matches.first else {
+            return InstalledAppIdentityResolution(status: matches.isEmpty ? .notFound : .ambiguous, app: nil)
+        }
+        if spokenName && apps.contains(where: { $0.url != app.url && normalized($0.appId) == normalized(app.appId) }) {
+            return InstalledAppIdentityResolution(status: .ambiguous, app: nil)
+        }
+        return InstalledAppIdentityResolution(status: .resolved, app: app)
+    }
+
+    static func scan(roots: [URL], maxVisitedEntries: Int, proceed: () -> Bool,
+                     visit: (URL) throws -> Void) rethrows -> Bool {
         var visited = 0
         var seenPaths: Set<String> = []
-        var matches: [InstalledAppIdentity] = []
         let manager = FileManager.default
         for root in roots {
             let rootPath = root.resolvingSymlinksInPath().standardizedFileURL.path
@@ -86,39 +133,28 @@ enum InstalledAppIdentityLookup {
                 includingPropertiesForKeys: [.isDirectoryKey, .isSymbolicLinkKey],
                 options: [.skipsHiddenFiles, .skipsPackageDescendants],
                 errorHandler: { _, _ in scanFailed = true; return false }) else {
-                return InstalledAppIdentityResolution(status: .unavailable, app: nil)
+                return false
             }
             for case let url as URL in enumerator {
                 visited += 1
-                guard visited <= maxVisitedEntries, clock() - start < maxDuration else {
-                    return InstalledAppIdentityResolution(status: .unavailable, app: nil)
-                }
+                guard visited <= maxVisitedEntries, proceed() else { return false }
                 if url.pathExtension.caseInsensitiveCompare("app") == .orderedSame {
                     // Do not inspect nested helper bundles inside an application.
                     enumerator.skipDescendants()
                     let canonical = url.resolvingSymlinksInPath().standardizedFileURL
-                    guard canonical.path.hasPrefix(rootPath + "/"), seenPaths.insert(canonical.path).inserted,
-                          let app = identity(at: canonical) else { continue }
-                    let printed = spelled.map { token in
-                        app.displayName.split(whereSeparator: { $0.isWhitespace }).first == Substring(token)
-                    } ?? false
-                    if normalized(app.appId) == wanted || app.names.contains(wantedName) || printed {
-                        matches.append(app)
-                    }
+                    guard canonical.path.hasPrefix(rootPath + "/"), seenPaths.insert(canonical.path).inserted else { continue }
+                    try visit(canonical)
                 } else if (try? url.resourceValues(forKeys: [.isSymbolicLinkKey]).isSymbolicLink) == true {
                     enumerator.skipDescendants()
                 }
             }
             // An incomplete scan must not turn a partial match into a unique identity.
-            if scanFailed { return InstalledAppIdentityResolution(status: .unavailable, app: nil) }
+            if scanFailed { return false }
         }
-        guard matches.count == 1, let app = matches.first else {
-            return InstalledAppIdentityResolution(status: matches.isEmpty ? .notFound : .ambiguous, app: nil)
-        }
-        return InstalledAppIdentityResolution(status: .resolved, app: app)
+        return true
     }
 
-    private static func normalized(_ value: String) -> String {
+    static func normalized(_ value: String) -> String {
         value.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
     }
 
@@ -163,14 +199,14 @@ enum InstalledAppIdentityLookup {
         return names
     }
 
-    private static func metadataDictionary(at url: URL) -> [String: Any]? {
+    static func metadataDictionary(at url: URL) -> [String: Any]? {
         guard let size = try? url.resourceValues(forKeys: [.fileSizeKey]).fileSize, size <= 128 * 1024,
               let data = try? Data(contentsOf: url),
               let value = try? PropertyListSerialization.propertyList(from: data, format: nil) else { return nil }
         return value as? [String: Any]
     }
 
-    private static func nameValues(in dictionary: [String: Any]) -> [String] {
+    static func nameValues(in dictionary: [String: Any]) -> [String] {
         ["CFBundleDisplayName", "CFBundleName"].compactMap { key in
             guard let name = dictionary[key] as? String, !name.isEmpty, name.count <= 256 else { return nil }
             return name

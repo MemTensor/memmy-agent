@@ -28,18 +28,18 @@ export class NativeAppResolutionError extends Error {
 }
 
 export async function resolveNativeApp(binary: string, query: string, platform: NodeJS.Platform): Promise<ResolvedNativeApp> {
-  return queryInstalledApp(binary, query, platform, "resolve-app");
+  const { stdout } = await promisify(execFile)(binary, ["resolve-app", "--query", query], { timeout: 25_000, maxBuffer: 16_384, windowsHide: true });
+  return parseInstalledApp(JSON.parse(stdout), platform);
 }
 
-/** Only used by the macOS display controller. Never accept a resolver mode from IPC or a model. */
-export async function resolveSideDiveApp(binary: string, query: string): Promise<ResolvedNativeApp> {
-  return queryInstalledApp(binary, query, "darwin", "side-dive-resolve-app");
+/** Only accept a response from the bundled watch process. Re-stat the executable on every lookup. */
+export function parseSideDiveApp(result: unknown): ResolvedNativeApp {
+  if (!result || typeof result !== "object" || "pid" in result) throw new NativeAppResolutionError("unavailable");
+  return parseInstalledApp(result as Record<string, unknown>, "darwin");
 }
 
-async function queryInstalledApp(binary: string, query: string, platform: NodeJS.Platform,
-  command: "resolve-app" | "side-dive-resolve-app"): Promise<ResolvedNativeApp> {
-  const { stdout } = await promisify(execFile)(binary, [command, "--query", query], { timeout: 25_000, maxBuffer: 16_384, windowsHide: true });
-  const result = JSON.parse(stdout) as Record<string, unknown>, app = result.app as Record<string, unknown> | undefined;
+function parseInstalledApp(result: Record<string, unknown>, platform: NodeJS.Platform): ResolvedNativeApp {
+  const app = result.app as Record<string, unknown> | undefined;
   if (result.platform === platform && (result.status === "ambiguous" || result.status === "blocked" ||
       result.status === "not-found" || result.status === "unavailable")) throw new NativeAppResolutionError(result.status);
   if (result.status !== "resolved" || result.platform !== platform || !["darwin", "win32"].includes(platform) || !app

@@ -2298,6 +2298,10 @@ private final class SideDiveDesktopDelivery {
 
 @MainActor
 final class SideDiveWatch: NSObject {
+    private let applications = SideDiveAppDirectory()
+    private var warmup: Task<Void, Never>?
+    private var lookups: [Int: Task<Void, Never>] = [:]
+    private var scanProgress: Int?
     private let pacing = ClickPacing()
     private var pacingID: Int?
     private var input = Data()
@@ -2357,6 +2361,8 @@ final class SideDiveWatch: NSObject {
 
     private func finishAndExit(_ status: Int32) {
         guard !exiting else { return }
+        warmup?.cancel()
+        for task in lookups.values { task.cancel() }
         cancelDesktopInput()
         #if MEMMY_SIDE_DIVE_DEVELOPMENT
         if !developerRecording.isActive { exit(status) }
@@ -2382,6 +2388,7 @@ final class SideDiveWatch: NSObject {
     }
 
     private func begin() {
+        preheatApplications()
         #if MEMMY_SIDE_DIVE_DEVELOPMENT
         // A disconnected development host should still let the writer finish
         // closing files. The normal helper retains its existing signal path.
@@ -2565,6 +2572,51 @@ final class SideDiveWatch: NSObject {
         send(["id": id, "ok": true, "pid": Int(pid), "app": bundle, "launch": launch, "window": Int(window)])
     }
 
+    private func preheatApplications() {
+        scanProgress = 0
+        let update: @Sendable (Int) -> Void = { [weak self] count in
+            Task { @MainActor [weak self] in
+                if self?.scanProgress != nil { self?.scanProgress = count }
+            }
+        }
+        warmup = Task(priority: .utility) { [weak self, applications] in
+            let metrics = await applications.warm(progress: update)
+            guard !Task.isCancelled else { return }
+            self?.scanProgress = nil
+            self?.send(["kind": "appDirectory", "phase": "warm", "metrics": metrics])
+        }
+        Task { [weak self] in
+            var previous = 0
+            while let count = self?.scanProgress {
+                try? await Task.sleep(for: .seconds(10))
+                guard let current = self?.scanProgress else { return }
+                if current == count && current == previous {
+                    self?.send(["kind": "appDirectory", "phase": "waiting", "metrics": ["entries": current]])
+                }
+                previous = current
+            }
+        }
+    }
+
+    private func resolveApplication(_ id: Int, _ item: [String: Any]) {
+        guard let name = item["name"] as? String, !name.isEmpty, name.count <= 256,
+              lookups[id] == nil, lookups.count < 12 else {
+            send(["id": id, "status": "unavailable", "platform": "darwin"])
+            return
+        }
+        lookups[id] = Task { [weak self, applications] in
+            let result = await applications.resolve(name)
+            self?.lookups[id] = nil
+            guard !Task.isCancelled else { return }
+            let data = result.json.map { Data($0.utf8) }
+            var response = data.flatMap { try? JSONSerialization.jsonObject(with: $0) as? [String: Any] }
+                ?? ["status": "unavailable", "platform": "darwin"]
+            response["id"] = id
+            response["metrics"] = result.metrics
+            self?.send(response)
+        }
+    }
+
     private func receive(_ data: Data) {
         guard !exiting else { return }
         input.append(data)
@@ -2586,6 +2638,7 @@ final class SideDiveWatch: NSObject {
             case "probe": probe(id, item["app"] as? String ?? "")
             case "referenceWindow": referenceWindow(id, item)
             case "desktopEditor": desktopEditor(id, item)
+            case "resolveApplication": resolveApplication(id, item)
             case "desktopTarget": desktopTarget(id, item)
             case "desktopInput": desktopInput(id, item)
             case "desktopCancel":
@@ -4807,7 +4860,7 @@ private extension SideDiveWatch {
         guard let url = ws.urlForApplication(withBundleIdentifier: id)?.resolvingSymlinksInPath().standardizedFileURL,
               url.isFileURL, url.pathExtension.lowercased() == "app", let bundle = Bundle(url: url), bundle.bundleIdentifier == id,
               let file = bundle.executableURL?.resolvingSymlinksInPath().standardizedFileURL,
-              file.path == executable, file.path.hasPrefix(url.path + "/Contents/MacOS/"),
+              file.path == executable, sideDiveMatchesInstallation(url, id: id, executable: file),
               FileManager.default.isExecutableFile(atPath: file.path) else {
             throw SideDiveDesktopRefusal("application_identity_changed")
         }

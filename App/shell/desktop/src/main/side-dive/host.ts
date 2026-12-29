@@ -417,6 +417,7 @@ export class SideDiveHost {
       if (name === "displays" && feed.devRecordingEnabled && this.windows)
         this.recordVisiblePanel(feed, this.windows, current, en, session);
     }, o.hostWindow, true, native ? () => this.canvases?.visibleWindowIds() ?? [] : undefined));
+    if (recall) feed.appTrace = (stage, reason, metrics) => recall.port.trace?.({ stage, reason, metrics, diskOnly: true });
     feed.start();
     const front = feed.active();
     const desktop = this.desktop = desktopVision(feed, current, () => {
