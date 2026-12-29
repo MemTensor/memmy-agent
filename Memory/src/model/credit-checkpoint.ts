@@ -53,7 +53,7 @@ export function recordModelUsage(response: unknown, record: () => void): void {
   }
 }
 
-export function creditCheckpoint(operation: string | undefined, body: unknown): { read(): unknown; save(value: unknown): void } | undefined {
+export function creditCheckpoint(operation: string | undefined, body: unknown): { key: string; read(): unknown; save(value: unknown): void } | undefined {
   const store = current.getStore();
   if (!store) return undefined;
   const identity = body && typeof body === "object" && !Array.isArray(body) ? { ...body } as Record<string, unknown> : body;
