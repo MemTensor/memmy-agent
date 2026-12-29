@@ -75,7 +75,7 @@ describe("the project overview", () => {
   });
   async function render(selectedProject = project, account = "") {
     await act(async () => root.render(<I18nProvider language="zh-CN"><CollabOverview
-      config={config} cache={boardCache(account, selectedProject.id)} project={selectedProject} members={[{ userId: "u1", name: "成员一" }]} /></I18nProvider>));
+      scrollRef={{ current: host }} config={config} cache={boardCache(account, selectedProject.id)} project={selectedProject} members={[{ userId: "u1", name: "成员一" }]} /></I18nProvider>));
   }
   async function click(label: string) {
     const button = [...host.querySelectorAll("button")].find((candidate) => candidate.textContent?.includes(label));
@@ -293,6 +293,7 @@ describe("the project overview", () => {
 
   it("loads the overview and reads messages for titled sources", async () => {
     const first = makeTopic();
+    first.decisions[0].subject = " 发布验证时机 ";
     first.decisions[0].conflicts = [entry("c", "发布时同步验证。", timestamp(new Date(), 12))];
     const second = { ...first, id: "older", topic_name: "早期系统方案" };
     vi.spyOn(globalThis, "fetch").mockImplementation(async (input, init) => {
@@ -315,12 +316,13 @@ describe("the project overview", () => {
     });
     await render();
     expect(host.textContent).toContain("最近动态");
-    expect(host.textContent).toContain("+1 项进展");
+    expect(host.textContent).not.toContain("+1 项进展");
     const headings = [...host.querySelectorAll("h3")].map((heading) => heading.textContent);
     expect(headings).toContain("近期活跃");
     expect(headings).toContain("最近动态");
     await click("全部 2 个事项");
     await click("早期系统方案");
+    expect(host.textContent).toContain("决策对象发布验证时机发布前先验证。");
     const [conflict, history] = host.querySelectorAll("details");
     expect(conflict.querySelector("summary")?.textContent).toBe("存在不同结论（1）");
     expect(history.querySelector("summary")?.textContent).toBe("修改过 1 次");
@@ -851,6 +853,10 @@ describe("the project overview", () => {
     await render();
     await click("全部 22 个事项");
     expect(titles()).not.toContain(target.topic_name);
+    host.scrollTop = 1600;
+    await click(titles().at(-1)!);
+    expect(host.scrollTop).toBe(0);
+    await click("全部事项");
     const requests = fetcher.mock.calls.length;
     await search(" api ");
     expect(titles()).toEqual([target.topic_name]);

@@ -52,6 +52,7 @@ const experience = entry.extend({
   confidence: z.number().nullish(), version: z.number().nullish()
 });
 const decision = entry.extend({
+  subject: z.string().trim().nullish(),
   history: z.array(entry).nullish().transform((value) => value ?? []),
   conflicts: z.array(entry).nullish().transform((value) => value ?? [])
 });

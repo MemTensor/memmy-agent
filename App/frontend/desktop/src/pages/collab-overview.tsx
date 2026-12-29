@@ -1,6 +1,6 @@
 import type { RuntimeConfig } from "@memmy/local-api-contracts";
 import { ArrowLeft, ChevronDown, ChevronLeft, ChevronRight, Link2, Quote, Repeat2, Search, Trash2 } from "lucide-react";
-import { useEffect, useLayoutEffect, useMemo, useRef, useState, type CSSProperties, type ReactNode } from "react";
+import { useEffect, useLayoutEffect, useMemo, useRef, useState, type CSSProperties, type ReactNode, type RefObject } from "react";
 import { createProjectMemoryReader, MEMORY_TOPIC_PAGE_SIZE, type MemoryEntry, type MemoryExperience, type MemorySource, type MemoryTopic, type MemoryTopicPreview, type ProjectMemoryReader } from "../api/project-memory-reader.js";
 import { boardCache, lostProjectAccess, type BoardCache } from "../app/collab-board-cache.js";
 import { removeCollabProject } from "../app/collab-projects-store.js";
@@ -161,8 +161,9 @@ function useOverview(cache: BoardCache, reader: ProjectMemoryReader, projectId: 
   return { calendar, loaded, preview, result, forgetTopic };
 }
 
-export function CollabOverview({ config, project, members, cache = boardCache("", project.id) }: {
+export function CollabOverview({ scrollRef, config, project, members, cache = boardCache("", project.id) }: {
   cache?: BoardCache;
+  scrollRef?: RefObject<HTMLDivElement | null>;
   config: RuntimeConfig;
   project: { id: string; createdAt: string | null; role?: string };
   members: readonly Member[];
@@ -196,6 +197,9 @@ export function CollabOverview({ config, project, members, cache = boardCache(""
   const boardRef = useRef<HTMLDivElement>(null);
   const tipRef = useRef<HTMLDivElement>(null);
   const open = (id: string, from: "overview" | "all") => setView({ kind: "detail", id, from });
+  useLayoutEffect(() => {
+    if (view.kind === "detail" && scrollRef?.current) scrollRef.current.scrollTop = 0;
+  }, [view, scrollRef]);
   const canDelete = project.role === "owner";
   const deleted = (id: string, from: "overview" | "all") => {
     forgetTopic(id);
@@ -317,7 +321,7 @@ export function CollabOverview({ config, project, members, cache = boardCache(""
           <span className={styles.feedIcon} data-kind={item.kind} aria-hidden="true">{item.kind === "rewrite" ? <Repeat2 size={14} /> : <i />}</span>
           <span className={styles.feedMain}>
             <span className={styles.feedText}>{item.entry.content}
-              {more > 0 ? <em>{t(item.kind === "rewrite" ? "collab.overview.moreRewrites" : "collab.overview.moreProgress", { count: more })}</em> : null}
+              {item.kind === "rewrite" && more > 0 ? <em>{t("collab.overview.moreRewrites", { count: more })}</em> : null}
             </span>
             {item.previous ? <span className={styles.feedOld}>{item.previous.content}</span> : null}
             <span className={styles.feedMeta}>{[topic.topic_name, ...people(item.entry.user_ids, roster).map((member) => member.name),
@@ -548,6 +552,10 @@ function TopicDetail({ id, reader, roster, initialTopic, canDelete, onDeleted }:
       </details>
     );
     return <div className={styles.decision} key={entry.id || entry.content}>
+      {entry.subject && <div className={styles.decisionSubject}>
+        <span>{t("collab.overview.decisionSubject")}</span>
+        <strong>{entry.subject}</strong>
+      </div>}
       <p><InlineText text={entry.content} /></p>
       <div className={styles.dMeta}><span>{meta(entry)}</span>{entrySourceButton(entry)}</div>
       {conflicts.length || history.length ? <div className={styles.decisionActions}>

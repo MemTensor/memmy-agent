@@ -567,6 +567,24 @@
   border-radius: 14px;
   background: var(--ov-paper);
 }
+.decisionSubject {
+  display: flex;
+  align-items: baseline;
+  gap: 8px;
+  margin-bottom: 6px;
+  font-size: 15px;
+  line-height: 1.5;
+  overflow-wrap: anywhere;
+}
+.decisionSubject > span {
+  flex: none;
+  padding: 2px 6px;
+  border-radius: 5px;
+  background: color-mix(in srgb, var(--ov-mint) 12%, transparent);
+  color: color-mix(in srgb, var(--ov-mint-deep) 65%, var(--ov-ink));
+  font-size: 12px;
+  font-weight: 600;
+}
 .decision > p { font-size: 15px; line-height: 1.75; }
 .decisionActions {
   display: flex;
