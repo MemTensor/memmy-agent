@@ -704,15 +704,15 @@ describe("the project overview", () => {
     });
     await render();
     await click(topic.topic_name);
-    const rows = [...host.querySelectorAll("button")].filter(button => button.textContent?.includes("支撑"));
+    const rows = [...host.querySelectorAll("button")].filter(button => button.querySelector("b"));
     expect(rows).toHaveLength(2);
     const [task, excerpt] = rows.map(row => row.textContent);
     expect(task).toContain("发布联调任务");
     expect(task).toContain("成员一");
-    expect(task).toContain("支撑 1 条");
+    expect(task).not.toContain("支撑");
     expect(excerpt).toContain("我需要测试下 token 消耗");
     expect(excerpt).not.toContain("`");
-    expect(excerpt).toContain("成员一 · 12月10日 · 支撑 1 条");
+    expect(excerpt).toMatch(/成员一 · 12月10日$/);
     expect(host.textContent).not.toContain("不需要这两个配置啊");
   });
 

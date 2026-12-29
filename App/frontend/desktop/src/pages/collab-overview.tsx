@@ -419,7 +419,7 @@ const plainExcerpt = (text: string) => text.replace(/[*`]/gu, "").replace(/\s+/g
 
 /** What each source conversation contributed: the entries citing it, with the latest excerpt a person said and its date. */
 function citationIndex(topic: MemoryTopic) {
-  const index = new Map<string, { count: number; quote?: string; time?: string }>();
+  const index = new Map<string, { quote?: string; time?: string }>();
   for (const entry of [...topic.decisions, ...topic.experiences]) {
     for (const source of entrySources(entry)) {
       const conversation = sourceConversation(source);
@@ -428,7 +428,7 @@ function citationIndex(topic: MemoryTopic) {
       const time = source.chat_time?.trim() || entry.time;
       const quote = sourceQuote(source);
       const latest = quote && (!current?.time || Date.parse(time) >= Date.parse(current.time));
-      index.set(conversation, { count: (current?.count ?? 0) + 1, quote: latest ? quote : current?.quote, time: latest ? time : current?.time });
+      index.set(conversation, { quote: latest ? quote : current?.quote, time: latest ? time : current?.time });
     }
   }
   return index;
@@ -480,7 +480,7 @@ function TopicDetail({ id, reader, roster, initialTopic, canDelete, onDeleted }:
     const task = source.source_title?.trim() || peer?.source_title?.trim();
     const citation = conversation ? cited.get(conversation) : undefined;
     const time = task ? source.source_last_active_at?.trim() || peer?.source_last_active_at?.trim() : citation?.time;
-    return { title: task || (citation?.quote ? plainExcerpt(citation.quote) : t("collab.overview.sourceConversation")), time, count: citation?.count ?? 0 };
+    return { title: task || (citation?.quote ? plainExcerpt(citation.quote) : t("collab.overview.sourceConversation")), time };
   };
   const referenceOf = (source: MemorySource) => {
     if (source.role && !["user", "assistant", "tool"].includes(source.role)) return;
@@ -699,10 +699,10 @@ function TopicDetail({ id, reader, roster, initialTopic, canDelete, onDeleted }:
         {sources.size ? <section>
           <h3 className={styles.secTitle}>{t("collab.overview.sources")}</h3>
           {[...sources].map(([conversation, source]) => {
-            const { title, time, count } = summary(source);
+            const { title, time } = summary(source);
             const owners = people([source.user_id ?? []].flat(), roster);
-            const detail = [owners.map((member) => member.name).join(" · "), time ? dateLabel(dates.day, time) : "",
-              count ? t("collab.overview.sourceSupports", { count }) : ""].filter(Boolean).join(" · ");
+            const detail = [owners.map((member) => member.name).join(" · "), time ? dateLabel(dates.day, time) : ""]
+              .filter(Boolean).join(" · ");
             return <button type="button" key={conversation} className={styles.source}
               onClick={(event) => openSourceConversations([{ conversation, title, references: [] }], event.currentTarget)}>
               {owners.length ? <Avatars members={owners.slice(0, 1)} small /> : null}
