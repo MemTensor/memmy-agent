@@ -10,7 +10,7 @@ import { interactiveModelSignal } from "./request-scope.js";
 import { bearer, postJsonWithRetry, trimTrailingSlash } from "./http.js";
 import {
   aggregateOpenAiEmbeddingVectors,
-  planOpenAiEmbeddingInputs
+  EmbeddingInputLimitError, planOpenAiEmbeddingInputs
 } from "./openai-embedding-inputs.js";
 import {
   HttpByokTokenUsageRecorder,
@@ -166,8 +166,9 @@ class HttpEmbedder implements Embedder {
       return vectors;
     } catch (error) {
       this.lastError = error instanceof Error ? error.message : String(error);
-      logger.error("request.failed", {
+      logger.error(error instanceof EmbeddingInputLimitError ? "request.input_limit" : "request.failed", {
         ...fields,
+        ...(error instanceof EmbeddingInputLimitError ? { estimatedInput: error.estimatedInput, limit: error.limit } : {}),
         durationMs: Date.now() - startedAt,
         ...memoryErrorFields(error)
       });
@@ -240,7 +241,8 @@ class HttpEmbedder implements Embedder {
       throw new Error(`${provider} embedding provider requires apiKey or endpoint`);
     }
     const plan = provider === "openai_compatible"
-      ? planOpenAiEmbeddingInputs(texts, this.config.model, this.config.maxInputTokens, this.config.maxInputBytes)
+      ? planOpenAiEmbeddingInputs(texts, this.config.model, this.config.maxInputTokens, this.config.maxInputBytes,
+        this.config.actualModelContext?.source === "account" || this.config.sourceProvider === "memmy_account")
       : null;
     if (!plan) return this.requestOpenAiShape(texts, provider, url, role);
 
@@ -277,8 +279,8 @@ class HttpEmbedder implements Embedder {
       ...(this.config.sourceProvider === "memmy_account" ? { businessEnvelope: "memmy_account" as const } : {}),
       body: {
         model: this.config.model,
-        input: inputs,
-        ...(this.config.extraBody ?? {})
+        ...(this.config.extraBody ?? {}),
+        input: inputs
       }
     });
     const vectors = validateVectors(provider, response.data?.map((row) => row.embedding), inputs.length);

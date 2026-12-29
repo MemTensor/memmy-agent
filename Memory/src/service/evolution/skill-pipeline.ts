@@ -1,7 +1,7 @@
 import { contentInstruction, displayInstruction, validPresentation, type Presentation } from "../../algorithm/skill-presentation.js";
 import { guideHeading, localizeGuide, savedSkillLanguage, generatedSkillTitle } from "../../algorithm/skill-display.js";
 import { ModelExecutionInterruptedError } from "../../model/execution-continuity.js";
-import { isCreditModelError } from "../../model/http.js";
+import { shouldStopModelFallback } from "../../model/http.js";
 import { revisionInputHash } from "./episode-revision.js";
 import { readPolicyContributions } from "./episode-contributions.js";
 import { initialSkillEtaContributions, reviseSkillEtaSource, readSkillEtaContributions, skillEtaBodyRevision } from "./skill-eta-contributions.js";
@@ -1575,7 +1575,7 @@ export class SkillPipeline<D extends SkillPolicyDeps = SkillPipelineDeps> {
         }
       };
     } catch (error) {
-      if (error instanceof ModelExecutionInterruptedError || isCreditModelError(error)) throw error;
+      if (error instanceof ModelExecutionInterruptedError || shouldStopModelFallback(error)) throw error;
       return {
         ok: false,
         reason: `llm-failed: ${errorMessageFromUnknown(error) ?? "unknown"}`,

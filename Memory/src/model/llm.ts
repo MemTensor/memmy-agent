@@ -5,7 +5,7 @@ import { MEMORY_SUMMARY_MAX_TOKENS, type LlmConfig } from "../config/index.js";
 import { createMemoryLogger, memoryErrorFields } from "../logging/logger.js";
 import { resolveMemoryAgentRegion } from "./agent-region.js";
 import { interactiveModelSignal } from "./request-scope.js";
-import { bearer, isCreditModelError, ModelHttpError, postJsonWithRetry, trimTrailingSlash } from "./http.js";
+import { bearer, shouldStopModelFallback, ModelInputLimitError, ModelHttpError, postJsonWithRetry, trimTrailingSlash } from "./http.js";
 import {
   HttpByokTokenUsageRecorder,
   extractModelTokenUsage,
@@ -174,6 +174,9 @@ class HttpLlmClient implements LlmClient {
     }
     logger.debug("request.started", fields);
     try {
+      // Check the original input before any summary shortening. completeJson
+      // comes through here again with the actual repair hint and output budget.
+      assertInputFits(messages, this.config, callOptions.maxTokens);
       const requestMessages = this.options.modelRole === "memory_summary"
         ? constrainSummaryMessages(messages, callOptions.maxTokens!, fields, options.inputTokenBudget)
         : messages;
@@ -190,8 +193,9 @@ class HttpLlmClient implements LlmClient {
       return result;
     } catch (error) {
       this.lastError = error instanceof Error ? error.message : String(error);
-      logger.error("request.failed", {
+      logger.error(error instanceof ModelInputLimitError ? "request.input_limit" : "request.failed", {
         ...fields,
+        ...(error instanceof ModelInputLimitError ? { estimatedInput: error.estimatedInput, limit: error.limit } : {}),
         durationMs: Date.now() - startedAt,
         ...memoryErrorFields(error)
       });
@@ -426,7 +430,7 @@ class HttpLlmClient implements LlmClient {
     try {
       response = await request(automaticResponseFormat);
     } catch (error) {
-      if (isCreditModelError(error) || automaticResponseFormat !== "json_object" || !requiresTextResponseFormat(error)) {
+      if (shouldStopModelFallback(error) || automaticResponseFormat !== "json_object" || !requiresTextResponseFormat(error)) {
         throw error;
       }
       this.openAiJsonResponseFormat = "text";
@@ -729,6 +733,43 @@ function requiresTextResponseFormat(error: unknown): boolean {
     && /\btext\b/.test(detail);
 }
 
+// Both account routes use the smaller thinking-mode allowance. Keep the
+// role's own (usually much smaller) evidence budget independent of this cap.
+const ACCOUNT_CONTEXT_WINDOW = 1_000_000;
+const ACCOUNT_INPUT_LIMIT = 983_616;
+const ACCOUNT_OUTPUT_LIMIT = 131_072;
+
+function assertInputFits(messages: LlmMessage[], config: LlmConfig, output?: number): void {
+  const account = config.actualModelContext?.source === "account" ||
+    (!config.actualModelContext && config.sourceProvider === MEMMY_ACCOUNT_PROVIDER);
+  const window = Math.min(config.contextWindowTokens ?? Infinity, account ? ACCOUNT_CONTEXT_WINDOW : Infinity);
+  const extra = config.extraBody;
+  const reserved = Math.max(output ?? 0, ...[extra?.max_completion_tokens, extra?.max_tokens, extra?.max_output_tokens]
+    .filter((n): n is number => typeof n === "number" && Number.isFinite(n)));
+  const limit = Math.min(config.maxInputTokens ?? Infinity, account ? ACCOUNT_INPUT_LIMIT : Infinity,
+    window - reserved - SUMMARY_CONTEXT_SAFETY_MARGIN);
+  if (account && reserved > ACCOUNT_OUTPUT_LIMIT) {
+    throw new ModelInputLimitError("Requested output exceeds the model output limit", reserved, ACCOUNT_OUTPUT_LIMIT);
+  }
+  if (!Number.isFinite(limit)) return;
+
+  // cl100k is an estimate. Count template overhead and any provider-supplied
+  // prompt fields as well. Most requests fit even at one token per UTF-8 byte.
+  const parts = messages.map(message => message.content);
+  for (const key of ["messages", "input", "system", "instructions", "tools", "response_format"]) {
+    if (extra?.[key] !== undefined) parts.push(JSON.stringify(extra[key]));
+  }
+  let estimated = 4 * messages.length;
+  if (parts.reduce((sum, part) => sum + Buffer.byteLength(part), estimated) <= limit) return;
+  for (const part of parts) {
+    // Bound tokenizer allocations even when a source document is enormous.
+    for (let i = 0; i < part.length && estimated <= limit; i += 8192) {
+      estimated += countSummaryTokens(part.slice(i, i + 8192));
+    }
+  }
+  if (estimated > limit) throw new ModelInputLimitError("Model input exceeds the token budget", estimated, limit);
+}
+
 function constrainSummaryMessages(
   messages: LlmMessage[],
   outputTokens: number,
@@ -751,7 +792,7 @@ function constrainSummaryMessages(
   const contentCount = messages.filter((message) => message.role !== "system").length;
   const markerTokens = summaryEncoder.encode(SUMMARY_INPUT_TRUNCATION_MARKER, [], []).length + 2;
   if (systemTokens + contentCount * markerTokens > budget) {
-    throw new Error("Summary system instructions exceed the input token budget");
+    throw new ModelInputLimitError("Summary system instructions exceed the input token budget", systemTokens + contentCount * markerTokens, budget);
   }
   // Keep system instructions intact regardless of message order. Short
   // messages keep their contents; long evidence messages share the remainder.

@@ -15,6 +15,14 @@ export class ModelRequestTimeoutError extends DOMException {
   }
 }
 
+export class ModelInputLimitError extends Error {
+  override readonly name: string = "ModelInputLimitError";
+
+  constructor(message: string, readonly estimatedInput?: number, readonly limit?: number) {
+    super(message);
+  }
+}
+
 export type ModelErrorCategory =
   | "authentication_required"
   | "permission_denied"
@@ -58,6 +66,16 @@ export function isCreditModelError(error: unknown): boolean {
     return error.errorCode === "40308" || error.errorCode === "40309";
   }
   return error instanceof Error && /\b(?:40308|40309)\b/.test(error.message);
+}
+
+/** A different provider, degraded prompt or outer retry must not bypass a terminal rejection. */
+export function shouldStopModelFallback(error: unknown): boolean {
+  return isCreditModelError(error) || error instanceof ModelInputLimitError ||
+    (error instanceof ModelHttpError && (
+      error.errorCode?.toLowerCase() === "context_length_exceeded" ||
+      (error.actualModelContext?.source === "account" &&
+        (error.httpStatus === 401 || error.errorCategory === "authentication_required"))
+    ));
 }
 
 export async function postJsonWithRetry<T>(

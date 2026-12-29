@@ -4,7 +4,7 @@ import { creditCheckpoint, withCreditCheckpoints } from "../../model/credit-chec
 import { finishStartupSteps, type StartupSteps } from "./startup-reconciliation.js";
 import { WINDOWS_CRT_SHA256 } from "../../runtime-build.js";
 import { isImportedSkill } from "../../storage/imported-skill.js";
-import { ModelHttpError } from "../../model/http.js";
+import { ModelHttpError, ModelInputLimitError } from "../../model/http.js";
 /**
  * Worker scheduling and execution domain.
  *
@@ -2100,6 +2100,7 @@ function isInterruptedAccountCall(error: unknown): boolean {
 // A rejected input can poison a whole provider request. Probe each original
 // item once; do not split authentication, quota, rate-limit or server failures.
 function shouldIsolateEmbeddingBatch(error: unknown): boolean {
+  if (error instanceof ModelInputLimitError) return false;
   const classification = classifyProcessingError(error);
   return classification.code === "model_input_too_long" ||
     (classification.code === "invalid_model_request" && error instanceof ModelHttpError &&

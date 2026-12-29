@@ -1,5 +1,4 @@
 import { episodeGeneration } from "../evolution/episode-revision.js";
-import { EmbeddingInputLimitError } from "../../model/openai-embedding-inputs.js";
 /**
  * Worker job routing and durable write-back helpers.
  *
@@ -15,7 +14,7 @@ import type {
   Repositories,
   SessionRecord
 } from "../../storage/repositories.js";
-import { modelCreditFailure, ModelHttpError, ModelRequestTimeoutError } from "../../model/http.js";
+import { modelCreditFailure, ModelHttpError, ModelInputLimitError, ModelRequestTimeoutError } from "../../model/http.js";
 import type { JobType,MemoryRow,RuntimeNamespace } from "../../types.js";
 import { newId,stableHash } from "../../utils/id.js";
 import { isRecord } from "../../utils/json.js";
@@ -640,10 +639,13 @@ export function classifyProcessingError(error: unknown): {
   if (error instanceof ModelRequestTimeoutError) {
     return { code: "transient_provider_error", retryAction: "retry" };
   }
-  if (error instanceof EmbeddingInputLimitError) {
+  if (error instanceof ModelInputLimitError) {
     return { code: "model_input_too_long", retryAction: "none" };
   }
   const creditCode = error instanceof ModelHttpError ? error.errorCode?.toUpperCase() : undefined;
+  if (creditCode === "CONTEXT_LENGTH_EXCEEDED" || creditCode === "CREDIT_CONTENT_TOO_LARGE") {
+    return { code: "model_input_too_long", retryAction: "none" };
+  }
   const billing = modelCreditFailure(error);
   if (billing) return { code: billing, retryAction: billing === "CREDIT_CALL_UNCERTAIN" ? "none" : "retry" };
   if (error instanceof ModelHttpError && (creditCode === "40308" || creditCode === "40309") &&

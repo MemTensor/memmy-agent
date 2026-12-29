@@ -1,6 +1,7 @@
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { get_encoding } from "tiktoken";
 import type { LlmConfig } from "../src/config/index.js";
+import { ModelInputLimitError, shouldStopModelFallback } from "../src/model/http.js";
 import { createLlmClient } from "../src/model/llm.js";
 import type { LlmMessage } from "../src/model/types.js";
 import { prepareObservationExtractionInput } from "../src/service/evidence/observation-memory-pipeline.js";
@@ -16,6 +17,42 @@ afterEach(() => {
   } else {
     process.env.MEMMY_LOG_LEVEL = originalLogLevel;
   }
+});
+
+describe("model input admission before retries and fallback", () => {
+  it.each([["memory_summary", 6], ["memory_evolution", 6]] as const)("checks the full %s message before sending", async (modelRole, limit) => {
+    const fetchMock = sequenceFetch([openAiResponse("ok"), openAiResponse("ok")]);
+    vi.stubGlobal("fetch", fetchMock);
+    const client = createLlmClient({ ...llmConfig(), maxInputTokens: limit }, { modelRole });
+    for (const content of ["one", "one two"]) {
+      await expect(client.complete([{ role: "user", content }], { operation: "ok" })).resolves.toBe("ok");
+    }
+    const failure = await client.complete([{ role: "user", content: "one two three" }], { operation: "over" }).catch(e => e);
+    expect(failure).toMatchObject({ name: "ModelInputLimitError", estimatedInput: 7, limit });
+    expect(shouldStopModelFallback(failure)).toBe(true);
+    await expect(client.completeJson([{ role: "user", content: "one" }], { operation: "json" })).rejects.toBeInstanceOf(ModelInputLimitError);
+    expect(fetchMock).toHaveBeenCalledTimes(2);
+  });
+
+  it("checks enlarged output, JSON hints and the actual provider override", async () => {
+    const fetchMock = sequenceFetch([openAiResponse('{"x":', "length")]);
+    vi.stubGlobal("fetch", fetchMock);
+    const config = { ...llmConfig(), contextWindowTokens: 900, maxTokens: 256 };
+    const messages: LlmMessage[] = [{ role: "user", content: "one" }];
+    await expect(createLlmClient(config).completeJson(messages, { operation: "expanded" })).rejects.toBeInstanceOf(ModelInputLimitError);
+    await expect(createLlmClient({ ...config, extraBody: { max_completion_tokens: 400 } })
+      .complete(messages, { operation: "override" })).rejects.toBeInstanceOf(ModelInputLimitError);
+    expect(fetchMock).toHaveBeenCalledOnce();
+  });
+
+  it("rejects a platform request that exceeds the shared window even before summary shortening", async () => {
+    const fetchMock = vi.fn();
+    vi.stubGlobal("fetch", fetchMock);
+    const client = createLlmClient({ ...llmConfig(), sourceProvider: "memmy_account" }, { modelRole: "memory_evolution" });
+    await expect(client.complete([{ role: "system", content: "词。".repeat(500_000) }],
+      { operation: "test", maxTokens: 16_384 })).rejects.toBeInstanceOf(ModelInputLimitError);
+    expect(fetchMock).not.toHaveBeenCalled();
+  }, 30_000);
 });
 
 describe("memory summary input budget", () => {

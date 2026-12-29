@@ -3,7 +3,7 @@ import { join } from "node:path";
 import { pathToFileURL } from "node:url";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { createMemoryHttpServer, DEFAULT_MEMMY_CONFIG, MemoryDb } from "../../../src/index.js";
-import { ModelHttpError } from "../../../src/model/http.js";
+import { ModelHttpError, ModelInputLimitError } from "../../../src/model/http.js";
 import type { LlmClient } from "../../../src/model/types.js";
 import { l3FailureHandling } from "../../../src/service/worker/job-handlers.js";
 import { Repositories, type EvolutionJobRecord } from "../../../src/storage/repositories.js";
@@ -160,6 +160,7 @@ describe("L3 retries through the job queue", () => {
 
   it.each([
     [new Error("CREDIT_CALL_UNCERTAIN"), "credit_uncertain"],
+    [new ModelInputLimitError("oversized"), "input_limit"],
     [new ModelHttpError("in progress", "host", 409, "CREDIT_CALL_IN_PROGRESS", "active"), "credit_uncertain"]
   ] as const)("never replays %s on startup or a bulk retry", async (error, block) => {
     const complete = vi.fn<LlmClient["complete"]>(async () => { throw error; });

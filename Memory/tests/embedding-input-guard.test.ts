@@ -76,3 +76,12 @@ it("rejects an impossible character budget before making any HTTP request", asyn
   await expect(embedder.embedOne("🙂")).rejects.toThrow("one complete character");
   expect(fetchMock).not.toHaveBeenCalled();
 });
+
+it.each([{ maxInputBytes: 3 }, { maxInputTokens: 1 }])("does not split an over-limit platform input %j", async limits => {
+  const send = vi.fn();
+  vi.stubGlobal("fetch", send);
+  const embedder = createEmbedder({ ...DEFAULT_MEMMY_CONFIG.embedding, provider: "openai_compatible",
+    sourceProvider: "memmy_account", model: "embedding", endpoint: "https://example.test", ...limits });
+  await expect(embedder.embedOne("one two")).rejects.toMatchObject({ name: "EmbeddingInputLimitError" });
+  expect(send).not.toHaveBeenCalled();
+});

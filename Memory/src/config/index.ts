@@ -77,6 +77,8 @@ export interface LlmConfig {
   thinkingBudget?: number;
   temperature: number;
   maxTokens?: number;
+  maxInputTokens?: number;
+  contextWindowTokens?: number;
   timeoutMs: number;
   maxRetries: number;
   malformedRetries: number;
@@ -835,6 +837,8 @@ function normalizeLlm(input: Record<string, unknown>, defaults: LlmConfig): LlmC
     enableThinking: booleanValue(input.enableThinking, defaults.enableThinking),
     temperature: numberValue(input.temperature, defaults.temperature),
     maxTokens: numberValue(input.maxTokens, defaults.maxTokens ?? 1200),
+    maxInputTokens: positiveInteger(input.maxInputTokens),
+    contextWindowTokens: positiveInteger(input.contextWindowTokens),
     timeoutMs: numberValue(input.timeoutMs, defaults.timeoutMs),
     maxRetries: numberValue(input.maxRetries, defaults.maxRetries),
     malformedRetries: numberValue(input.malformedRetries, defaults.malformedRetries)
