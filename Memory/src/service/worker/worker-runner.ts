@@ -1,3 +1,4 @@
+import { reservationDelay } from "../../model/credit-failure.js";
 import { MODEL_BACKGROUND_RECOVERY_MS, ModelExecutionInterruptedError } from "../../model/execution-continuity.js";
 import { creditCheckpoint, withCreditCheckpoints } from "../../model/credit-checkpoint.js";
 import { finishStartupSteps, type StartupSteps } from "./startup-reconciliation.js";
@@ -86,6 +87,13 @@ export interface WorkerJobRunResult {
   succeeded: number;
   failed: number;
   ref: JobRef;
+}
+
+function terminalBlock(code: string): string | undefined {
+  if (code === "CREDIT_CALL_UNCERTAIN") return "credit_uncertain";
+  if (code === "CREDIT_BALANCE_RESERVED") return "credit_reserved_exhausted";
+  if (code === "model_input_too_long") return "input_limit";
+  return undefined;
 }
 
 export interface EmbeddingRetryRunSummary {
@@ -1254,12 +1262,15 @@ export class WorkerRunner {
       return { succeeded: 0, failed: 0, ref: { ...jobToRef(deferred), status: "queued" } };
     }
     const classification = classifyProcessingError(error);
-    if (classification.code === "PAUSED_CREDIT" || classification.code === "CREDIT_BALANCE_RESERVED") {
+    const delay = reservationDelay(classification.code, job.failureCount ?? 0, job.maxAttempts);
+    if (classification.code === "PAUSED_CREDIT" || delay !== undefined) {
       const at = this.deps.nowIso();
       const paused = classification.code === "PAUSED_CREDIT";
-      const queued = paused
+      const queued = delay === undefined
         ? this.deps.repos.runtime.pauseForCredits(job.id, at, job)
-        : this.deps.repos.runtime.deferProcessingJob(job.id, new Date(Date.parse(at) + 30_000).toISOString(), at, job);
+        : this.deps.repos.runtime.rescheduleFailedJob(job.id, {
+          runAfter: new Date(Date.parse(at) + delay).toISOString(), error: classification.code, at
+        }, job);
       if (!queued) return this.lostLeaseResult(job);
       const stage = processingStageForJob(job.jobType);
       if (job.jobType === "observation_extract" && job.targetMemoryId
@@ -1276,14 +1287,17 @@ export class WorkerRunner {
       this.observeWork({ queue: "main", job }, "finished", "released");
       return { succeeded: 0, failed: 0, ref: jobToRef(queued) };
     }
+    const block = terminalBlock(classification.code);
     const l3Handling = l3FailureHandling(job, error);
-    if (classification.code !== "CREDIT_CALL_UNCERTAIN" && (l3Handling.kind === "retry_later" || l3Handling.kind === "suspend")) return this.rescheduleFailedL3Job(job, error, l3Handling);
+    if (!block && (l3Handling.kind === "retry_later" || l3Handling.kind === "suspend")) {
+      return this.rescheduleFailedL3Job(job, error, l3Handling);
+    }
     const errorMessage = processingStageForJob(job.jobType)
       ? sanitizeProcessingError(error)
       : error instanceof Error ? error.message : String(error);
     const quotaExhausted = isQuotaProcessingErrorCode(classification.code);
     const configurationBlocked = classification.retryAction === "open_settings" && !quotaExhausted;
-    const forceDeadLetter = l3Handling.kind === "dead_letter" || quotaExhausted
+    const forceDeadLetter = Boolean(block) || l3Handling.kind === "dead_letter" || quotaExhausted
       || classification.retryAction === "none"
       || error instanceof UnknownJobPolicyError
       || isTerminalL3WorldModelError(error)
@@ -1300,7 +1314,8 @@ export class WorkerRunner {
       this.deps.nowIso(),
       forceDeadLetter,
       job,
-      { availableAt, blockedReason: classification.code === "CREDIT_CALL_UNCERTAIN" ? "credit_uncertain" : configurationBlocked ? "configuration" : null, countFailure: !configurationBlocked && !interruptedAccountCall }
+      { availableAt, blockedReason: block ?? (configurationBlocked ? "configuration" : null),
+        countFailure: !configurationBlocked && !interruptedAccountCall }
     );
     if (!failedJob) return this.lostLeaseResult(job);
     const failOp = failedJob.status === "dead_letter" ? "dead_letter" : "failed";
@@ -1436,7 +1451,8 @@ export class WorkerRunner {
       stage,
       activeJobId: terminal ? null : job.id,
       attemptCount: job.attempts,
-      retryAction: job.blockedReason === "configuration" ? "open_settings" : terminal ? classification.retryAction : "retry",
+      retryAction: job.blockedReason === "configuration" ? "open_settings"
+        : terminal && terminalBlock(classification.code) ? "none" : terminal ? classification.retryAction : "retry",
       errorCode: classification.code,
       errorMessage: message,
       failedAt: this.deps.nowIso(),
@@ -1700,11 +1716,12 @@ export class WorkerRunner {
       }
       const message = sanitizeProcessingError(error);
       const classification = classifyProcessingError(error);
-      if (classification.code === "PAUSED_CREDIT" || classification.code === "CREDIT_BALANCE_RESERVED") {
+      const delay = reservationDelay(classification.code, retry.attempts, retry.maxAttempts);
+      if (classification.code === "PAUSED_CREDIT" || delay !== undefined) {
         const now = this.nowMs();
         const deferred = this.deps.repos.runtime.markEmbeddingRetryRetryClaimed(retry.id, {
-          ...claim, attempts: retry.attempts, now, error: classification.code,
-          nextAttemptAt: classification.code === "PAUSED_CREDIT" ? 253402300799000 : now + 30_000
+          ...claim, attempts: delay === undefined ? retry.attempts : attemptNo, now, error: classification.code,
+          nextAttemptAt: delay === undefined ? 253402300799000 : now + delay
         });
         if (deferred) this.deps.appendEmbeddingRetryChange(deferred, "retry", retry);
         this.observeWork({ queue: "embedding_retry", retry }, "finished", deferred ? "released" : "fenced");
@@ -1712,7 +1729,8 @@ export class WorkerRunner {
       }
       const configurationBlocked = classification.retryAction === "open_settings" &&
         !isQuotaProcessingErrorCode(classification.code);
-      const terminal = classification.retryAction !== "retry" || attemptNo >= retry.maxAttempts;
+      const block = terminalBlock(classification.code);
+      const terminal = Boolean(block) || classification.retryAction !== "retry" || attemptNo >= retry.maxAttempts;
       const updated = configurationBlocked
         ? this.deps.repos.runtime.markEmbeddingRetryConfigurationBlockedClaimed(retry.id, {
           ...claim, error: message, now: this.nowMs()
@@ -1721,6 +1739,7 @@ export class WorkerRunner {
         ? this.deps.repos.runtime.markEmbeddingRetryFailedClaimed(retry.id, {
           ...claim,
           attempts: isInterruptedAccountCall(error) ? retry.attempts : attemptNo,
+          blockedReason: block,
           error: message,
           now: this.nowMs()
         })

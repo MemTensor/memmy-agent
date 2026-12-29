@@ -1,4 +1,4 @@
-import { creditFailure } from "../../model/credit-failure.js";
+import { creditFailure, reservationDelay } from "../../model/credit-failure.js";
 import type { EvolutionJobRecord, Repositories } from "../../storage/repositories.js";
 import { isRecord } from "../../utils/json.js";
 import type { EnqueueWorkerJobInput } from "../embedding/embedding-job-processor.js";
@@ -79,7 +79,8 @@ export class DependencyRecovery {
       if (job.jobType === "episode_assignment") {
         if (state.selection) return;
         const code = recoverLegacyCredit && creditFailure(job.blockedReason, job.lastError);
-        if (!job.blockedReason && (code === "PAUSED_CREDIT" || code === "CREDIT_BALANCE_RESERVED")) {
+        if (!job.blockedReason && (code === "PAUSED_CREDIT" ||
+            (code === "CREDIT_BALANCE_RESERVED" && legacyReservationDelay(job) !== undefined))) {
           // Older releases left the turn pending. An intervening startup may
           // already have failed it and blocked its confirmation.
           if ((state.status !== "pending" && state.status !== "failed") || (state.failedJobId && state.failedJobId !== job.id)) return;
@@ -157,7 +158,7 @@ export class DependencyRecovery {
       repos.processing.update(id, { retryAction: "none", errorCode: "CREDIT_CALL_UNCERTAIN", updatedAt: at }, ["failed"]);
       return;
     }
-    if (!code || old.blockedReason) return;
+    if (!code || old.blockedReason || (code === "CREDIT_BALANCE_RESERVED" && legacyReservationDelay(old) === undefined)) return;
     if (type === "import_summary") {
       if (!memoryNeedsImportSummary(memory)) return;
     } else if (type === "observation_extract") {
@@ -181,12 +182,18 @@ export class DependencyRecovery {
   /** Preserve the original failure and let the normal worker resume the successor. */
   private enqueueCreditRetry(old: EvolutionJobRecord, code: "PAUSED_CREDIT" | "CREDIT_BALANCE_RESERVED", at: string, dedupeKey?: string) {
     const paused = code === "PAUSED_CREDIT";
-    const runAfter = paused ? "9999-12-31T00:00:00.000Z" : new Date(Date.parse(at) + 30_000).toISOString();
+    const runAfter = paused ? "9999-12-31T00:00:00.000Z" : new Date(Date.parse(at) + legacyReservationDelay(old)!).toISOString();
     const job = this.deps.enqueueJob({ jobType: old.jobType, userId: old.userId, sessionId: old.sessionId, episodeId: old.episodeId,
       targetMemoryId: old.targetMemoryId, dedupeKey, createdAt: at, maxAttempts: old.maxAttempts,
       payload: { ...old.payload, previousJobId: old.id, runAfter, ...(paused ? { creditState: code } : {}) } });
-    this.deps.repos.db.prepare(`UPDATE evolution_jobs SET available_at=?, blocked_reason=?, last_error=? WHERE id=? AND status='queued'`)
-      .run(runAfter, paused ? "credits" : null, code, job.id);
+    this.deps.repos.db.prepare(`UPDATE evolution_jobs SET available_at=?, blocked_reason=?, last_error=?,
+      failure_count=? WHERE id=? AND status='queued'`)
+      .run(runAfter, paused ? "credits" : null, code, paused ? 0 : Math.max(1, old.failureCount ?? 0), job.id);
     return job;
   }
+}
+
+function legacyReservationDelay(job: EvolutionJobRecord): number | undefined {
+  // Legacy dead letters already made at least one request.
+  return reservationDelay("CREDIT_BALANCE_RESERVED", Math.max(0, (job.failureCount ?? 0) - 1), job.maxAttempts);
 }

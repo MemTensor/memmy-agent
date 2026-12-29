@@ -89,7 +89,7 @@ describe("durable credit pauses", () => {
     expect(runner.deps.canResumeCredits.mock.calls).toEqual([["reflection"], ["trace_summary"]]);
   });
 
-  it("defers reserved credits without an exhaustion state or replaying completed steps", async () => {
+  it("counts reserved attempts without replaying completed steps", async () => {
     const config = accountRuntimeConfig();
     const { db, service } = fixture.createTestService({config});
     let available = false;
@@ -101,7 +101,7 @@ describe("durable credit pauses", () => {
         : Response.json({result:step});
     }));
     db.db.prepare(`INSERT INTO evolution_jobs(id,job_type,status,user_id,payload_json,attempts,max_attempts,created_at,updated_at)
-      VALUES('reserved-job','reflection','queued','local-user','{}',0,1,?,?)`).run(new Date().toISOString(),new Date().toISOString());
+      VALUES('reserved-job','reflection','queued','local-user','{}',0,3,?,?)`).run(new Date().toISOString(),new Date().toISOString());
     const runner = (service as any).workerRunner;
     runner.deps.jobHandlers.processJob = async () => {
       for (const step of ["first","second"]) await postJsonWithRetry({provider:"openai_compatible",operation:step,
@@ -111,7 +111,7 @@ describe("durable credit pauses", () => {
     await service.runWorkerOnce(1);
     const runtime = new Repositories(db.db).runtime;
     const deferred = runtime.getJob("reserved-job")!;
-    expect(deferred.status).toBe("queued"); expect(deferred.attempts).toBe(0);
+    expect(deferred.status).toBe("queued"); expect(deferred.attempts).toBe(1);
     expect(deferred.payload.creditState).toBeUndefined();
     expect(Date.parse(String(deferred.payload.runAfter))).toBeGreaterThan(Date.now()+20_000);
     expect(service.health().creditPaused).toBe(false);
@@ -123,7 +123,7 @@ describe("durable credit pauses", () => {
     expect(calls).toEqual(["first","second","second"]);
     expect(runtime.getJob("reserved-job")?.status).toBe("succeeded");
   });
-  it("defers legacy embedding reservation conflicts without consuming attempts", () => {
+  it("respects a lower embedding attempt limit on reservation conflicts", () => {
     const {db, service} = fixture.createTestService({config:accountRuntimeConfig()});
     const runtime = new Repositories(db.db).runtime;
     const now=Date.now();
@@ -131,11 +131,46 @@ describe("durable credit pauses", () => {
     const [retry] = runtime.claimDueEmbeddingRetries({now,workerId:"fixture",leaseUntil:now+1000});
     (service as any).workerRunner.failClaimedEmbeddingRetry(retry,{workerId:"fixture",leaseUntil:now+1000,leaseToken:retry!.leaseToken!},1,
       new ModelHttpError("reserved","openai_compatible",409,"CREDIT_BALANCE_RESERVED","reserved"));
-    expect(runtime.getEmbeddingRetry(retry!.id)?.attempts).toBe(0);
+    expect(runtime.getEmbeddingRetry(retry!.id)).toMatchObject({ attempts: 1, status: "failed", blockedReason: "credit_reserved_exhausted" });
     expect(service.health().creditPaused).toBe(false);
     expect(runtime.claimDueEmbeddingRetries({now:now+5000,workerId:"fixture",leaseUntil:now+6000})).toEqual([]);
-    expect(runtime.claimDueEmbeddingRetries({now:now+35000,workerId:"fixture",leaseUntil:now+36000})).toHaveLength(1);
+    expect(runtime.claimDueEmbeddingRetries({now:now+35000,workerId:"fixture",leaseUntil:now+36000})).toHaveLength(0);
   });
+  it("shares the 0/30/150 second limit across restarts, scans and both queues", async () => {
+    vi.useFakeTimers({ toFake: ["Date"] });
+    const start = Date.now();
+    const config = accountRuntimeConfig();
+    const { db, service } = fixture.createTestService({ config });
+    const runtime = new Repositories(db.db).runtime;
+    const input = { id: "reservation-vector", targetKind: "trace" as const, targetId: "target",
+      vectorField: "vec_summary" as const, sourceText: "unchanged", maxAttempts: 6 };
+    runtime.enqueueEmbeddingRetry(input);
+    runtime.enqueueJob({ id: "reservation", jobType: "reflection", status: "queued", userId: "fixture",
+      payload: {}, attempts: 0, maxAttempts: 6, createdAt: new Date().toISOString(), updatedAt: new Date().toISOString() });
+    const failure = new ModelHttpError("reserved", "openai_compatible", 409, "CREDIT_BALANCE_RESERVED", "reserved");
+    const calls: number[] = [];
+    service["workerRunner"]["deps"].jobHandlers.processJob = async () => { calls.push(Date.now() - start); throw failure; };
+    const vectorCalls: number[] = [];
+    for (const seconds of [0, 29, 30, 149, 150, 300, 600]) {
+      vi.setSystemTime(start + seconds * 1000);
+      service.reconcileWorkerStartup();
+      runtime.enqueueEmbeddingRetry(input);
+      const leaseUntil = Date.now() + 1000;
+      const [row] = runtime.claimDueEmbeddingRetries({ now: Date.now(), workerId: "fixture", leaseUntil });
+      if (row) {
+        vectorCalls.push(Date.now() - start);
+        service["workerRunner"].failClaimedEmbeddingRetry(row, {workerId: "fixture", leaseUntil, leaseToken: row.leaseToken!},
+          row.attempts + 1, failure);
+      }
+      await service.runWorkerOnce(1);
+    }
+    expect(calls).toEqual([0, 30_000, 150_000]);
+    expect(vectorCalls).toEqual(calls);
+    expect(runtime.getJob("reservation")).toMatchObject({ status: "dead_letter", failureCount: 3, blockedReason: "credit_reserved_exhausted" });
+    expect(runtime.getEmbeddingRetry(input.id)).toMatchObject({ status: "failed", attempts: 3 });
+    expect(runtime.enqueueEmbeddingRetry({ ...input, sourceText: "changed" })).toMatchObject({ status: "pending", attempts: 0 });
+  });
+
   it("does not silently repeat an account call whose transport outcome is unknown", async () => {
     const config = accountRuntimeConfig();
     const { db, service } = fixture.createTestService({ config });

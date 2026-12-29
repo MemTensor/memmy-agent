@@ -762,6 +762,8 @@ const CANNOT_CONNECT_CODES = new Set([
  */
 export function l3FailureHandling(job: EvolutionJobRecord, error: unknown): L3FailureHandling {
   if (!L3_RETRY_JOB_TYPES.includes(job.jobType) || isTerminalL3WorldModelError(error)) return { kind: "default" };
+  const classification = classifyProcessingError(error);
+  if (classification.retryAction === "none" || classification.code === "CREDIT_BALANCE_RESERVED") return { kind: "dead_letter" };
   if (cannotConnect(error)) return { kind: "suspend" };
   const message = error instanceof Error ? error.message : String(error);
   // What the model clients really throw (model/http.ts, model/llm.ts): an empty body or missing
@@ -771,7 +773,6 @@ export function l3FailureHandling(job: EvolutionJobRecord, error: unknown): L3Fa
     .test(message);
   const network = error instanceof Error && (error.name === "AbortError" || error.name === "TimeoutError" ||
     (error instanceof TypeError && /fetch failed|network|socket/i.test(message)));
-  const classification = classifyProcessingError(error);
   if (!emptyReply && !network && classification.retryAction === "open_settings") {
     return isQuotaProcessingErrorCode(classification.code) ? { kind: "suspend" } : { kind: "default" };
   }
