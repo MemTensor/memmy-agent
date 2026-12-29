@@ -46,6 +46,24 @@ describe.each(["/api/v1/memory/search", "/api/v1/turns/start"])("%s retrieval co
     expect(forwarded).toBeLessThanOrEqual(80);
   });
 
+  it.each([
+    ["11000", "30000", 11_000],
+    ["30000", "30000", 12_000],
+    ["30000", "9000", 9_000]
+  ] as const)("bounds the forwarded budget for setting %s and caller %s", async (setting, caller, limit) => {
+    vi.stubEnv("MEMMY_INTERACTIVE_RETRIEVAL_TIMEOUT_MS", setting);
+    onTestFinished(() => { vi.unstubAllEnvs(); });
+    const fetchImpl = vi.fn<typeof fetch>(async () => Response.json({
+      error: { code: "memory_retrieval_deadline_exceeded", message: "deadline" }
+    }, { status: 504 }));
+    const { app } = gateway(fetchImpl);
+    const result = await app.inject({ method: "POST", url, headers: { ...headers, [budget]: caller }, payload });
+    expect(result.statusCode).toBe(504);
+    const forwarded = Number(new Headers(fetchImpl.mock.calls[0]?.[1]?.headers).get(budget));
+    expect(forwarded).toBeGreaterThan(8_000);
+    expect(forwarded).toBeLessThanOrEqual(limit);
+  });
+
   it("never extends the cap for malformed or oversized budgets", async () => {
     const fetchImpl = vi.fn<typeof fetch>(async () => Response.json({
       error: { code: "memory_retrieval_deadline_exceeded", message: "deadline" }

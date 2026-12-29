@@ -1,6 +1,6 @@
 import { AsyncLocalStorage } from "node:async_hooks";
+import { interactiveRetrievalTimeoutMs } from "@memmy/agent-source-core/memory-connection";
 
-export const INTERACTIVE_RETRIEVAL_TIMEOUT_MS = 8_000;
 export const RETRIEVAL_BUDGET_HEADER = "x-memmy-retrieval-budget-ms";
 
 export class RetrievalDeadlineError extends DOMException {
@@ -54,8 +54,8 @@ export async function withInteractiveModelRequest<T>(
     interactiveModelSignal()?.throwIfAborted();
     return run();
   }
-  return runWithDeadline(run, Math.min(options.timeoutMs ?? INTERACTIVE_RETRIEVAL_TIMEOUT_MS,
-    INTERACTIVE_RETRIEVAL_TIMEOUT_MS), options.signal);
+  const ceiling = interactiveRetrievalTimeoutMs(process.env);
+  return runWithDeadline(run, Math.min(options.timeoutMs ?? ceiling, ceiling), options.signal);
 }
 
 /** Cancelling speculative work must not expire its enclosing search or turn. */

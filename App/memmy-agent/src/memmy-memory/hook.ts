@@ -34,7 +34,7 @@ import {
   type MemoryLifecycleEventKey,
 } from "../analytics/memory-lifecycle-analytics.js";
 import type { MemmyMemoryClient } from "./client.js";
-import { renderL3WorldModelContext } from "@memmy/local-api-contracts";
+import { interactiveRetrievalTimeoutMs, renderL3WorldModelContext } from "@memmy/local-api-contracts";
 import {
   normalizeWorkspaceRoot,
   workspaceHostIdFromInstallationId,
@@ -285,14 +285,19 @@ export class MemmyMemoryHook extends AgentHook implements MemmyMemoryToolRuntime
     const turn = this.interactiveTurn(ctx, sessionKey);
     // The loop may await DAG compaction after beforeBuildSystemPrompt.
     // Start the recall budget here so that preparation cannot exhaust it.
-    turn.deadline = performance.now() + INTERACTIVE_MEMORY_TIMEOUT_MS;
+    const recallTimeoutMs = interactiveRetrievalTimeoutMs(process.env);
+    turn.deadline = performance.now() + recallTimeoutMs;
     turn.userText = isGoalContinuation ? internalObjective : lastUserText(messages);
     turn.messageStartIndex = messages.length;
     const memoryTurnContext: MemmyMemoryTurnContext = { turnId: turn.turnId };
     if (ctx.spec) ctx.spec.memoryTurnContext = memoryTurnContext;
     try {
       await this.withTurnDeadline(turn, "recall", async (signal) => {
-        const sessionId = await this.ensureSession(ctx, sessionKey, turn.generation);
+        // A longer recall budget must not prolong a wait for shared initialization.
+        const session = this.ensureSession(ctx, sessionKey, turn.generation);
+        const sessionId = recallTimeoutMs > INTERACTIVE_MEMORY_TIMEOUT_MS
+          ? await waitForMemory(() => session, INTERACTIVE_MEMORY_TIMEOUT_MS, signal)
+          : await session;
         signal.throwIfAborted();
         this.assertCurrentTurn(turn);
         turn.sessionId = sessionId;

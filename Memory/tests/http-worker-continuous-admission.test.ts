@@ -3,7 +3,7 @@ import type { Server } from "node:http";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { createMemoryHttpServer, type LlmClient, type LlmCompletionOptions, type LlmMessage } from "../src/index.js";
 import { RETRIEVAL_QUERY_EXTRACT_PROMPT } from "../src/algorithm/plugin-algorithms.js";
-import { interactiveModelSignal, RETRIEVAL_BUDGET_HEADER } from "../src/model/request-scope.js";
+import { interactiveModelSignal, interactiveWorkBudget, RETRIEVAL_BUDGET_HEADER } from "../src/model/request-scope.js";
 import { Repositories } from "../src/storage/repositories.js";
 import { closeMemoryHttpServer } from "../src/server/http.js";
 import { addAgentSourceImport, createBatchReflectionLlm, createMemoryServiceFixture, LEGACY_TEST_CONFIG } from "./fixtures/memory-service-fixture.js";
@@ -224,6 +224,26 @@ describe("interactive HTTP recall with ongoing worker jobs", () => {
       await writing;
     }
     expect((await post(base, path, body)).status).toBe(200);
+  });
+
+  it("uses the shorter HTTP budget when the configured ceiling exceeds eight seconds", async () => {
+    vi.stubEnv("MEMMY_INTERACTIVE_RETRIEVAL_TIMEOUT_MS", "12000");
+    const llm = controlledCloudLlm();
+    let remaining = 0;
+    llm.completeJson = async <T extends Record<string, unknown>>() => {
+      remaining = interactiveWorkBudget(30_000).deadlineAt - Date.now();
+      return { queryVecText: "订单金额", keywords: ["订单", "金额"] } as unknown as T;
+    };
+    const { service, db } = fixture.createTestService({ llm, config });
+    insertOrders(new Repositories(db.db));
+    const base = await listen(createMemoryHttpServer({ auth: { allowAnonymous: true }, service, workerStartupFallbackMs: 60_000 }));
+    const response = await fetch(base + "/api/v1/memory/search", {
+      method: "POST", headers: { "content-type": "application/json", [RETRIEVAL_BUDGET_HEADER]: "10000" },
+      body: JSON.stringify({ namespace, query: identifier, layers: ["L1"] })
+    });
+    expect(response.status).toBe(200);
+    expect(remaining).toBeGreaterThan(8_000);
+    expect(remaining).toBeLessThanOrEqual(10_000);
   });
 
   it.each(["disconnect", "budget"] as const)("propagates the HTTP %s to the active model call", async mode => {

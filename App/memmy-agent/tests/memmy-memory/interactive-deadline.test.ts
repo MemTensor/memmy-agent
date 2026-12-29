@@ -37,9 +37,7 @@ function expectUnavailable(ctx: AgentHookContext) {
 }
 
 describe("interactive memory deadline", () => {
-  it("stays well inside the window the desktop client allows a send", () => {
-    // The client abandons a message after 30s. A best-effort enrichment that
-    // could outlast that turns a slow memory service into a failed send.
+  it("keeps initialization well inside the desktop send window", () => {
     expect(INTERACTIVE_MEMORY_TIMEOUT_MS).toBeLessThan(30_000);
   });
 
@@ -207,6 +205,36 @@ describe("interactive memory deadline", () => {
       expect(client.startTurn).toHaveBeenCalledTimes(2);
       expect(hook.lastError).toBeNull();
     } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  it("allows a longer recall without extending the wait for session initialization", async () => {
+    vi.useFakeTimers();
+    vi.stubEnv("MEMMY_INTERACTIVE_RETRIEVAL_TIMEOUT_MS", "12000");
+    try {
+      const client = memoryClient();
+      const hook = new MemmyMemoryHook(client as any);
+      const slow = context();
+      client.startTurn.mockImplementationOnce(async () => {
+        await new Promise(resolve => setTimeout(resolve, 9_000));
+        return { injectedContext: { markdown: "slow recall" } };
+      });
+      await hook.beforeBuildSystemPrompt(slow);
+      const recall = hook.beforeRun(slow);
+      await vi.advanceTimersByTimeAsync(9_000);
+      await recall;
+      expect(JSON.stringify(slow.messages)).toContain("slow recall");
+
+      client.openSession.mockImplementationOnce(() => new Promise(() => {}));
+      const stuck = context("turn-2", "websocket:stuck");
+      const run = hook.beforeRun(stuck);
+      await vi.advanceTimersByTimeAsync(INTERACTIVE_MEMORY_TIMEOUT_MS + 1);
+      await run;
+      expectUnavailable(stuck);
+      expect(client.startTurn).toHaveBeenCalledOnce();
+    } finally {
+      vi.unstubAllEnvs();
       vi.useRealTimers();
     }
   });
