@@ -392,6 +392,26 @@ describe("history, task, direction and delivery", () => {
   const life = new AbortController().signal;
   const page = ["主图配色确认使用浅棕。", "2", "3", "4", "5"];
   const collect = () => vi.fn(async (_r: RecallResult) => {});
+  it("keeps the verified task page across repeated input conflicts and isolates ambiguous work", async () => {
+    const recall = paged(() => page);
+    const m = new RealtimeMemory({ lifetime: life, recall }, life);
+    const send = collect();
+    const more = () => m.lookup("产品", send, "page", { query: "产品", mode: "more" });
+    m.task("task_active", 4);
+    await m.lookup("产品", send);
+    m.inputConflict();
+    m.inputConflict();
+    await m.lookup("产品", send);
+    expect(recall).toHaveBeenCalledOnce();
+    expect(send.mock.calls.at(-1)?.[0].newEvidenceCount).toBe(0);
+    m.task("task_active", 5);
+    m.inputConflict();
+    await more();
+    expect(send.mock.calls.at(-1)?.[0].historicalReference).toBeNull();
+    m.task("task_removed", 5);
+    await more();
+    expect(send.mock.calls.at(-1)?.[0].historicalReference).toMatchObject([{ content: "5" }]);
+  });
   it("keeps separate pages across voice, queued, multiple active and bounded reactivation", async () => {
     const recall = paged(query => query === "产品" ? page : ["a", "b", "c", "d", "e"]);
     const m = new RealtimeMemory({ lifetime: life, recall }, life);

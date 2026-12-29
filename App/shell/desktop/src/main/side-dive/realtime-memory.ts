@@ -143,6 +143,19 @@ export class RealtimeMemory {
   }
 
   get currentTurn() { return this.turn; }
+  get currentTask() { return this.taskId; }
+
+  // A physical conflict does not end a task. Keep the bound evidence,
+  // pages and in-flight results. Unassigned evidence must not be promoted
+  // to a different task after a conflict.
+  inputConflict() {
+    this.checkOwner();
+    if (this.taskId == null) {
+      this.submission = undefined;
+      this.switchTo(new MemoryEvidence(), "unbound_conflict");
+    }
+    this.trace("input_conflict", { diskOnly: true, reason: this.taskId != null ? "task_retained" : "unbound" });
+  }
 
   feedback(stage: string, detail: Omit<FeedbackEvent, "stage"> = {}) {
     try { this.port.feedback?.({ peer: this.peer, turn: this.turn, task: this.taskId, stage, ...detail }); }

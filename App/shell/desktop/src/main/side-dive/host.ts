@@ -528,6 +528,7 @@ export class SideDiveHost {
       },
       finished,
       draw: (m) => finished.show(m),
+      desktopReply: text => current() && windows.desktopReply(text),
       pointer: () => {
         const p = screen?.getCursorScreenPoint?.();
         return p && [p.x, p.y];

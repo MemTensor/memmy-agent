@@ -55,6 +55,43 @@ const frame = view();
 const call = (call_id: string, args: unknown = { name: "Example Writer" }) =>
   ({ type: "tool.call", call_id, name: "open_app", arguments: args, input_video_capture_ntp_ms: 0 });
 describe("native desktop command boundary", () => {
+  it("rejects only dependent gestures on a held boundary, including early retries and late old frames", () => {
+    const q = new NativeCommands(frame, true);
+    const held = { ...frame, boundary: { ...frame.boundary, keysDown: true, inputRevision: 6 } };
+    const released = { ...frame, layout: { ...frame.layout, captureTime: 52 },
+      boundary: { ...held.boundary, keysDown: false, inputRevision: 7 } };
+    q.accept(batch(1, ready("mouse", move), ready("click", click)), frame);
+    q.accept(batch(2, ready("label", { type: "computer.label", at: [10, 20], text: "answer" })), frame);
+    expect(q.expired(held)?.entries.map(e => e.ids)).toEqual([["mouse"], ["click"]]);
+    expect(q.expired(held)).toBeUndefined();
+    expect(q.take(held)?.ids).toEqual(["label"]);
+    expect(q.acceptTool(call("early"), held, true, true)).toBe("user_input_changed");
+    q.accept(batch(3, { op: "begin", command_id: "partial", command_type: "computer.text" }), held);
+    q.published(released, Date.now());
+    q.accept(batch(4, ready("partial", { type: "computer.text", text: "old" })), released);
+    expect(q.expired(released)?.entries.map(e => e.ids)).toEqual([["partial"]]);
+    q.published(released, Date.now());
+    expect(q.needsPicture).toBe(true);
+    const now = Date.now();
+    q.published({ ...released, layout: { ...released.layout, captureTime: 53 } }, now);
+    expect(q.needsPicture).toBe(false);
+    expect(q.acceptTool({ ...call("before"), input_video_capture_ntp_ms: now + 2208988800000 - 50 },
+      released, true, true)).toBe("stale_observation");
+    expect(q.acceptTool(call("new"), released, true, true)).toBeUndefined();
+    expect(q.take(released)?.toolCallID).toBe("new");
+  });
+
+  it("keeps withdrawal, shape validation and real input coordinates strict for memory sessions", () => {
+    const q = new NativeCommands(frame, true);
+    const label = { type: "computer.label", at: [15, 660], text: "answer" };
+    expect(q.accept(batch(1, ready("bad", { ...label, text: "" })), frame, undefined, true)?.invalid).toBe("bad");
+    expect(q.accept(batch(2, ready("outside", { ...move, x: { absolute: 970 } })), frame, undefined, true)?.invalid).toBe("outside");
+    q.accept(batch(3, ready("gone", label)), frame);
+    q.accept(batch(4, { op: "cancelled", command_id: "gone" }), frame);
+    expect(q.available).toBe(false);
+    q.accept(batch(5, ready("current", label)), frame);
+    expect(q.take(frame)?.command).toMatchObject({ op: "mark", shape: label });
+  });
   it("preserves the wire order and independent identity of application calls and gesture batches", () => {
     const q = new NativeCommands(frame);
     q.accept(batch(1, ready("first", move)), frame);
@@ -422,9 +459,11 @@ describe("continuous native speech and desktop observation", () => {
     };
     const sample = vi.fn(async () => ({ ...frame, layout: { ...frame.layout, captureTime: performance.now() } }));
     const session = new NativeSession(connection, sample, make, memory, writeback);
-    const execute = vi.fn(async () => ({ dispatch: "not_sent" as const }));
+    const execute = vi.fn<import("../src/main/side-dive/display-input.js").DisplayPort["execute"]>(
+      async () => ({ dispatch: "not_sent" }));
+    const draw = vi.fn(), desktopReply = vi.fn(() => true);
     const panel = new SideDiveSession({
-      current: () => true, nativeSession: session, en: true, draw() {}, changed() {},
+      current: () => true, nativeSession: session, en: true, draw, desktopReply, changed() {},
       preferences: () => preferences, display: { next: sample, execute },
       feed: { clear() {}, active: vi.fn(), probe: vi.fn(), referenceWindow: vi.fn(), watch: vi.fn(), sample: vi.fn() },
       plan: session.plan.bind(session), endReview: () => session.retire(), endModel: () => session.retire(),
@@ -437,8 +476,107 @@ describe("continuous native speech and desktop observation", () => {
       start: vi.fn(), stop: vi.fn(), cancel: vi.fn(), pushAudio: vi.fn(),
     }, panel, vi.fn(), undefined, undefined, (signal, fail) =>
       session.openVoice(panel, signal, fail, paused => panel.state.listening && allowed(paused), renew));
-    return { session, panel, control, failed, renew, peers, offers, execute, open, voice, sample };
+    return { session, panel, control, failed, renew, peers, offers, execute, open, voice, sample, draw, desktopReply };
   }
+
+  it.each(["type", "move"])("never resumes %s with an uncertain delivery after physical input", async op => {
+    const { panel, session, open, peers, execute, control, sample } = directTest({}, defaults,
+      { lifetime: new AbortController().signal, recall: vi.fn(async () => []) });
+    sample.mockImplementation(async () => {
+      const layout = { ...frame.layout, captureTime: performance.now() };
+      return { ...frame, layout, currentLayout: () => layout };
+    });
+    try {
+      const mic = (await open())!;
+      mic.push(Buffer.alloc(2560, 8));
+      const peer = peers[0];
+      const grants: boolean[] = [];
+      execute.mockImplementationOnce(async (_mapped, _view, _signal, _id, _review, authorize) => {
+        grants.push(authorize());
+        panel.input("input", { kind: "input", edge: "down", inputRevision: 6, pointerInputAt: 2, inputAt: 2,
+          keysDown: false, buttonsDown: true });
+        return { dispatch: "uncertain", reason: "no_receipt" };
+      });
+      await vi.waitFor(() => expect(peer.audio).toHaveBeenCalled());
+      peer.events.push(batch(1, ready("first", op === "type" ? { type: "computer.text", text: "example" } : move),
+        ready("tail", op === "type" ? move : click)));
+      await vi.waitFor(() => expect(grants).toEqual([true]));
+      await vi.waitFor(() => expect(peer.close).toHaveBeenCalled());
+      expect(execute).toHaveBeenCalledOnce();
+      expect(peer.send.mock.calls.some(([v]) => "results" in v)).toBe(false);
+    } finally { control.abort(); panel.close(); session.close(); }
+  });
+
+  it.each(["reservation", "refusal"])("preserves memory, replies and same-task authority after a physical %s", async phase => {
+    const trace = vi.fn(), feedback = vi.fn(), recall = vi.fn(async () => ["青山配色为浅棕"]);
+    const { panel, session, open, peers, execute, sample, control, failed, renew, draw, desktopReply } =
+      directTest({}, defaults, { lifetime: new AbortController().signal, recall, trace, feedback });
+    let held = false, revision = 5, late: (() => boolean) | undefined;
+    sample.mockImplementation(async () => ({ ...frame, layout: { ...frame.layout, captureTime: performance.now() },
+      boundary: { inputRevision: revision, keysDown: held, buttonsDown: false } }));
+    const key = (down: boolean) => {
+      held = down;
+      panel.input("key", { kind: "key", edge: down ? "down" : "up", inputRevision: ++revision,
+        keyAt: revision, inputAt: revision, keysDown: down, buttonsDown: false });
+    };
+    const lookup = (id: string) => ({ type: "tool.call", name: "recall_memory", call_id: id,
+      arguments: { query: "青山配色", progress: "正在查配色" } });
+    try {
+      const mic = (await open())!;
+      mic.push(Buffer.alloc(2560, 8));
+      const peer = peers[0];
+      const response = (id: string) => {
+        const packet = peer.send.mock.calls.find(([v]) => "call_id" in v && v.call_id === id)?.[0];
+        return packet && "output" in packet ? JSON.parse(String(packet.output)) : null;
+      };
+      const results = () => peer.send.mock.calls.flatMap(([v]) => "results" in v ?
+        (v.results as { command_id: string; status: string }[]).map(r => [r.command_id, r.status]) : []);
+      await vi.waitFor(() => expect(peer.audio).toHaveBeenCalled());
+      peer.events.push({ type: "memory.update", update: { update_id: "first", base_revision: 0,
+        next_task_id: 2, upsert_tasks: [{ id: 1, state: "active", title: "Task", source: "spoken_summary" }] } }, lookup("q1"));
+      await vi.waitFor(() => expect(response("q1")).toMatchObject({ newEvidenceCount: 1 }));
+      execute.mockImplementationOnce(async (_mapped, _view, signal, _id, _review, authorize) => {
+        late = authorize;
+        if (phase === "reservation") await new Promise(resolve =>
+          signal.addEventListener("abort", resolve, { once: true }));
+        return { dispatch: "not_sent" as const, reason: "user_input_changed" };
+      });
+      peer.events.push(call("open"), batch(1, ready("tail", move)));
+      await vi.waitFor(() => expect(execute).toHaveBeenCalledOnce());
+      key(true);
+      await vi.waitFor(() => expect(response("open")).toMatchObject({ reason: "user_input_changed" }));
+      expect(late!()).toBe(false);
+      peer.events.push(lookup("q2"), call("blocked"), batch(2, ready("plain",
+        { type: "computer.label", at: [10, 20], text: "answer" })), batch(3, ready("outside",
+        { type: "computer.label", at: [90, 665], text: "unplaced" })));
+      await vi.waitFor(() => expect(results()).toEqual([["tail", "failed"], ["plain", "succeeded"], ["outside", "succeeded"]]));
+      expect(draw).toHaveBeenCalledWith(expect.arrayContaining([expect.objectContaining({ label: "answer" })]));
+      expect(desktopReply).toHaveBeenCalledWith("unplaced");
+      expect(response("blocked")).toMatchObject({ reason: "user_input_changed" });
+      expect(response("q2")).toMatchObject({ newEvidenceCount: 0 });
+      expect(feedback).toHaveBeenCalledWith(expect.objectContaining({ stage: "lookup", call: "q2", task: 1 }));
+      expect(recall).toHaveBeenCalledOnce();
+      expect(execute).toHaveBeenCalledOnce();
+      const previous = peer.image.mock.calls.length;
+      key(false);
+      await vi.waitFor(() => expect(peer.image.mock.calls.length).toBeGreaterThan(previous));
+      const grants: boolean[] = [];
+      execute.mockImplementationOnce(async (_mapped, _view, _signal, _id, _review, authorize) => {
+        grants.push(authorize());
+        return { dispatch: "sent", foreground: true, afterMs: 1 };
+      });
+      peer.events.push(call("fresh"));
+      await vi.waitFor(() => expect(response("fresh")).toMatchObject({ foreground: true }));
+      expect(grants).toEqual([true]);
+      peer.events.push({ type: "memory.update", update: { update_id: "end", base_revision: 1,
+        upsert_tasks: [{ id: 1, state: "done", title: "Task", source: "spoken_summary" }] } }, call("late"));
+      await vi.waitFor(() => expect(response("late")).toMatchObject({ reason: "before_input" }));
+      expect(execute).toHaveBeenCalledTimes(2);
+      expect(peer.close).not.toHaveBeenCalled();
+      expect(renew).not.toHaveBeenCalled();
+      expect(failed).not.toHaveBeenCalled();
+    } finally { control.abort(); panel.close(); session.close(); }
+  });
 
   it.each(["ready", "cancel", "retry"])("distinguishes native capture from session readiness on %s", async mode => {
     const { panel, voice, sample, peers, session } = directTest(

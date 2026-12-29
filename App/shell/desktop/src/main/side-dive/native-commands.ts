@@ -6,7 +6,8 @@ import { shapes } from "./drawing.js";
 import { ModelError } from "./model-protocol.js";
 import type { Point } from "./contract.js";
 
-type Entry = { ids: string[]; toolCallID?: string; command: DisplayCommand; created: number; inputRevision?: number };
+type Entry = { ids: string[]; toolCallID?: string; command: DisplayCommand; created: number; inputRevision?: number;
+  independent?: boolean; blocked?: boolean };
 const ntpOffset = 2_208_988_800_000;
 const proposalLifetimeMs = 10_000;
 
@@ -95,7 +96,7 @@ export class NativeCommands {
   private readonly queue: AppEventQueue;
   private readonly size: Point;
   private pending: Entry[] = [];
-  private fragment?: { created: number; inputRevision?: number };
+  private fragment?: Pick<Entry, "created" | "inputRevision" | "blocked">;
   private lastProgress?: number;
   private stale?: "user_input_changed" | "stale_observation";
   private refreshAfter?: number;
@@ -105,7 +106,9 @@ export class NativeCommands {
   private readonly opened = Date.now();
   private inputFrom = 0;
   private readonly origin;
-  constructor(view: DesktopObservation) {
+  private fence?: { capture: number; revision: number };
+  private actionFrom = 0;
+  constructor(view: DesktopObservation, private readonly separateInput = false) {
     const { layout } = view;
     const cursor = pointerPixels(view);
     this.origin = layout;
@@ -121,6 +124,28 @@ export class NativeCommands {
   // the user speaks again. Its source image belongs to the previous turn.
   resumeAfterTakeover() {
     this.inputFrom = Date.now();
+  }
+  // A failed proposal is never held for later delivery. A new physical
+  // proposal needs a released frame sent after the conflicting input.
+  get needsPicture() { return !!this.fence; }
+  requirePicture(view: DesktopObservation, revision = 0) {
+    if (!this.separateInput || this.ended) return;
+    this.fence = { capture: view.layout.captureTime, revision: Math.max(revision, this.fence?.revision ?? 0) };
+    if (this.fragment) this.fragment.blocked = true;
+    for (const entry of this.pending) if (!entry.independent) entry.blocked = true;
+  }
+  published(view: DesktopObservation, sentAt: number) {
+    const edge = view.boundary;
+    if (!this.fence || !this.complete || this.ended || this.stale || this.pending.some(e => !e.independent) ||
+        view.layout.captureTime <= this.fence.capture || edge?.inputRevision == null ||
+        edge.inputRevision < this.fence.revision || edge.keysDown !== false || edge.buttonsDown !== false) return;
+    const cursor = pointerPixels(view);
+    this.queue.rebasePointer(cursor && [cursor.x, cursor.y]);
+    this.actionFrom = sentAt;
+    this.fence = undefined;
+  }
+  private blocked(view: DesktopObservation) {
+    return this.separateInput && (!!this.fence || !!view.boundary?.buttonsDown || !!view.boundary?.keysDown);
   }
   private updates(packet: { updates: AppUpdate[] }, now: number, expired?: Set<string>) {
     if (!Array.isArray(packet.updates) || packet.updates.length > 128) throw new ModelError("format");
@@ -165,9 +190,22 @@ export class NativeCommands {
     if (grid && grid.some((n, i) => Math.abs(n - this.size[i]) > 1)) throw new ModelError("size");
     const now = Date.now();
     const expired = new Set<string>();
-    const updates = this.updates(packet, now, expired);
+    const normalized = this.updates(packet, now, expired);
     const wire = new Map<string, unknown>();
-    for (const u of updates) if (u.op === "ready") wire.set(u.command_id, u.command);
+    const updates = normalized.map(u => {
+      if (u.op !== "ready") return u;
+      wire.set(u.command_id, u.command);
+      if (this.separateInput && u.command?.type === "computer.label") {
+        const shape = shapes.safeParse(u.command).data;
+        // The queue validates a geometric plan, but the executor receives
+        // the original label from wire. Never project it onto a made-up tile.
+        if (shape?.type === "computer.label" && shape.at.some((p, i) => p >= this.size[i]))
+          return { ...u, command: { ...u.command, at: [0, 0] } };
+      }
+      return u;
+    });
+    const olderFrame = this.actionFrom > 0 && packet.updates.some(u =>
+      !!u.input_video_capture_ntp_ms && u.input_video_capture_ntp_ms - ntpOffset < this.actionFrom);
     let declined: { ids: string[]; invalid: string } | undefined;
     const items = this.queue.accept({ type: packet.type, batch_seq: packet.batch_seq, updates }, (ids) => {
       for (const id of ids) this.withdrawn.add(id);
@@ -210,7 +248,10 @@ export class NativeCommands {
     // Hold, text and drawing updates can cross several network records.
     // Completing a gesture cannot grant it a newer user-input boundary.
     const origin = this.fragment ?? { created: now, inputRevision: view.boundary?.inputRevision };
+    if (this.blocked(view) || olderFrame) origin.blocked = true;
     if (this.pending.length + items.length > 256) throw new ModelError("size");
+    const independent = this.separateInput && this.complete && items.every(item =>
+      ["mark", "clear", "observe", "wait"].includes(item.plan.steps[0].op));
     for (const item of items) {
       const step = item.plan.steps[0];
       const ids = item.groupIDs ?? [item.id];
@@ -232,7 +273,7 @@ export class NativeCommands {
         ids.unshift(...this.confirmation.ids);
         this.confirmation = undefined;
       }
-      this.pending.push({ command, ids, ...origin });
+      this.pending.push({ command, ids, ...origin, ...(independent && { independent: true }) });
     }
     this.fragment = this.complete ? undefined : origin;
   }
@@ -253,8 +294,9 @@ export class NativeCommands {
     if (!openApp || packet.name !== "open_app") return "unsupported_tool";
     if (this.ended || !this.complete) return "unfinished_gesture";
     const now = Date.now();
+    if (this.blocked(view)) return "user_input_changed";
     if (!view.current() || !sameVideoDesktop(this.origin, view.layout) ||
-        !timely(packet.input_video_capture_ntp_ms, this.opened, now, this.inputFrom)) return "stale_observation";
+        !timely(packet.input_video_capture_ntp_ms, this.opened, now, Math.max(this.actionFrom, this.inputFrom))) return "stale_observation";
     const args = packet.arguments;
     if (!args || typeof args !== "object" || Array.isArray(args) || Object.keys(args).length !== 1 ||
         !("name" in args)) return "invalid_arguments";
@@ -286,14 +328,28 @@ export class NativeCommands {
     return this.pending.splice(0);
   }
   get awaitingBoundary() { return !!this.stale; }
+  // A complete, standalone overlay does not inherit pointer dependencies.
+  // Partial gestures still consume their ordered deltas before rejection.
+  conflict(view: DesktopObservation) {
+    this.requirePicture(view);
+    if (!this.complete || this.ended) {
+      this.invalidate("user_input_changed", view.layout.captureTime);
+      return [];
+    }
+    this.queue.rebasePointer();
+    this.stale = this.refreshAfter = undefined;
+    const rejected = this.pending.filter(e => !e.independent && (e.ids.length || e.toolCallID));
+    this.pending = this.pending.filter(e => e.independent || (!e.ids.length && !e.toolCallID));
+    return rejected;
+  }
   invalidate(reason: "user_input_changed" | "stale_observation", after?: number) {
     if (this.ended) return;
     if (reason === "user_input_changed" || !this.stale) this.stale = reason;
     if (after != null) this.refreshAfter = after;
   }
-  // Expiration is sticky even while a fragmented command is still coming
-  // in. Keep accepting its deltas and cancellations, but dispatch nothing
-  // until we can decline the entire group on a fresh, released boundary.
+  // Keep consuming deltas and cancellations of a fragmented gesture.
+  // Memory peers can fail the complete group before the user releases
+  // the device. The subsequent physical action still needs a fresh frame.
   expired(view: DesktopObservation, now = Date.now()) {
     this.check(view);
     const entry = this.first;
@@ -303,11 +359,14 @@ export class NativeCommands {
       this.refreshAfter = undefined;
       return;
     }
-    if (entry && (entry.inputRevision !== boundary?.inputRevision || boundary?.buttonsDown || boundary?.keysDown))
+    if (entry && !entry.independent && (entry.blocked || entry.inputRevision !== boundary?.inputRevision ||
+        boundary?.buttonsDown || boundary?.keysDown))
       this.invalidate("user_input_changed");
     if (entry && this.tooOld(entry, now)) this.stale ??= "stale_observation";
     const reason = this.stale;
     if (!reason) return;
+    if (this.separateInput && reason === "user_input_changed" && this.complete)
+      return { reason, entries: this.conflict(view) };
     if (!this.complete || (this.refreshAfter != null && view.layout.captureTime <= this.refreshAfter) ||
         boundary?.inputRevision == null ||
         boundary.buttonsDown !== false || boundary.keysDown !== false) return;
@@ -323,8 +382,8 @@ export class NativeCommands {
     if (
       entry &&
       (entry.ids.length || entry.toolCallID) &&
-      (this.stale || this.tooOld(entry, now) || entry.inputRevision !== view.boundary?.inputRevision ||
-        view.boundary?.buttonsDown || view.boundary?.keysDown)
+      (this.stale || this.tooOld(entry, now) || (!entry.independent && (entry.blocked ||
+        entry.inputRevision !== view.boundary?.inputRevision || view.boundary?.buttonsDown || view.boundary?.keysDown)))
     )
       throw new Error("Expired desktop input");
     return this.pending.shift();

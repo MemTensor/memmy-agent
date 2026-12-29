@@ -393,6 +393,12 @@ export class LiveWindows {
   feedback(event: FeedbackEvent) {
     if (!this.closed) this.presentation?.receive(event);
   }
+  desktopReply(text: string) {
+    if (this.closed || !this.presentation) return false;
+    this.presentation.unplacedLabel(text);
+    this.cardEvent("reply_unplaced", "desktop");
+    return true;
+  }
   panelPainted(status: unknown) {
     if (this.presentation && typeof status === "string" && status === this.state?.memoryStatus && this.isVisible())
       this.diagnostic?.("status_visible", status, {});

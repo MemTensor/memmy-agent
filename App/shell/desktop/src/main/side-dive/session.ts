@@ -17,7 +17,7 @@ import { setTimeout as delay } from "node:timers/promises";
 import { scrollPanePixels } from "./desktop-picture.js";
 import type { DesktopObservation } from "./desktop-vision.js";
 import { dialoguePage, priorDialogue } from "./display-context.js";
-import { hasInputBoundary, inputHeld } from "./input-boundary.js";
+import { hasInputBoundary, inputHeld, inputScope } from "./input-boundary.js";
 import { DisplayJournal, type RecalledFrame } from "./display-journal.js";
 import { reviewSource, nativeStep, type NativeStep, type ScrollPane, displayObservation, displayProof, displayConfirmation, mapDisplayInput,
   commandScreen, pointSource, wheelDirection, wheelFeedback, commandGrid, referencesObservation, observedTargetPresent,
@@ -1679,10 +1679,21 @@ export class SideDiveSession extends PanelSession<SessionOptions, PanelOwner> {
             this.remove();
           }
           else {
-            const marks = displayMarks(desktop, command.shape, this.o.preferences().speed);
+            const detached = native?.separateInput && command.shape.type === "computer.label" &&
+              command.shape.at.some((p, i) => p >= desktop.layout.size[i]);
+            const marks = detached ? [] : displayMarks(desktop, command.shape, this.o.preferences().speed);
             sideDiveDiagnostic("session.overlay", { shape: command.shape.type, visible: marks.length,
               screens: desktop.layout.displays.length }, r.submissionID);
             if (!marks.length) {
+              // A plain reply uses the existing card, even if its proposed
+              // anchor is in the padding between displays. Never move a
+              // spatial mark or an input to another location.
+              if (native?.separateInput && command.shape.type === "computer.label" && desktop.current() &&
+                  native.valid(command) && this.o.desktopReply?.(command.shape.text)) {
+                await native.receipt(command, true);
+                history.push({ command, result: "desktop reply", displayID });
+                continue;
+              }
               if (this.o.nativeSession && await this.o.nativeSession.receipt(command, false, "outside_display")) continue;
               if (this.o.nativeSession) throw new Halt(this.words.sequenceChanged);
               history.push({ command, result: "overlay outside visible displays", displayID });
@@ -1773,7 +1784,10 @@ export class SideDiveSession extends PanelSession<SessionOptions, PanelOwner> {
         // Duplicate response IDs are rejected at the stream boundary. A new
         // proposal on a fresh observation is independent of prior coordinates,
         // the observed pixel delta and the number of earlier clicks.
-        r.actionScope = step.op === "type" || step.op === "key" || step.op === "hotkey" ? "keyboard" : "pointer";
+        r.actionScope = native?.separateInput ? inputScope(command) :
+          step.op === "type" || step.op === "key" || step.op === "hotkey" ? "keyboard" : "pointer";
+        const actionLookup = r.lookup = native?.separateInput ? new AbortController() : undefined;
+        const actionSignal = actionLookup ? AbortSignal.any([signal, actionLookup.signal]) : signal;
         this.update({ phase: "acting", caption: this.words.acting });
         let result: DisplayResult | undefined;
         try {
@@ -1788,20 +1802,24 @@ export class SideDiveSession extends PanelSession<SessionOptions, PanelOwner> {
             let interrupted: boolean;
             do {
               interrupted = false;
-              result = await display.execute(mapped, desktop, signal, r.submissionID, async target => {
+              result = await display.execute(mapped, desktop, actionSignal, r.submissionID, async target => {
                 this.barrier(r, revision);
                 if (prompt) {
                   await this.confirmReceiver(r, revision, target.name, prompt);
                   return true as const;
                 }
               }, () => {
-                if (!sameSpeech(request) || (this.o.nativeSession && !this.o.nativeSession.valid(command!))) return false;
+                if (actionSignal.aborted || !sameSpeech(request) || (this.o.nativeSession && !this.o.nativeSession.valid(command!))) return false;
                 if (blocked(progress)) {
                   interrupted = !prompt;
                   return false;
                 }
                 return authorize();
               });
+              if (actionLookup?.signal.aborted && result.dispatch === "not_sent") {
+                result = { dispatch: "not_sent", reason: "user_input_changed" };
+                break;
+              }
               if (!interrupted || result.dispatch !== "not_sent") break;
               sideDiveDiagnostic("session.awaiting_speech", { command: command.op }, r.submissionID);
               // Do not wait inside native receiver access. No permission or
@@ -1813,6 +1831,7 @@ export class SideDiveSession extends PanelSession<SessionOptions, PanelOwner> {
               receipt: { dispatch: result.dispatch, no_replay: result.dispatch === "uncertain" } };
           });
         } finally {
+          r.lookup = undefined;
           r.actionScope = undefined;
           // A thrown call after admission is also an unresolved delivery.
           if (result) r.pending = result.dispatch === "uncertain";
@@ -1900,7 +1919,7 @@ export class SideDiveSession extends PanelSession<SessionOptions, PanelOwner> {
             if (await this.o.nativeSession.receipt(command, false, "stale_observation")) continue;
             throw new Halt(this.words.sequenceChanged);
           }
-          const missed = (r.fromVoice && (reason === "user_input_changed" || reason === "input_cancelled")) ||
+          const missed = ((r.fromVoice || native?.separateInput) && (reason === "user_input_changed" || reason === "input_cancelled")) ||
             reason === "target_unavailable" || reason === "desktop_target_unavailable" ||
             reason === "desktop_target_changed" || reason === "point_title_mismatch" ||
             reason === "pointer_receiver_changed" || reason === "pointer_not_at_target" ||

@@ -215,6 +215,11 @@ export class MemoryPresentation {
     this.refresh();
   }
 
+  unplacedLabel(text: string) {
+    this.append(text, "desktop");
+    this.refresh();
+  }
+
   project(base: PanelState): PanelState {
     const native = base.reply;
     const permission = base.reviewId != null || base.controlPermissionId != null;
