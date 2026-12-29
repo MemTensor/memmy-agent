@@ -1,15 +1,16 @@
 import { createHash } from "node:crypto";
-import { afterEach, describe, expect, it } from "vitest";
+import { afterEach, describe, expect, it, vi } from "vitest";
 import type { AgentSkillReconcileSkill } from "../../../src/service/import/agent-skill-library.js";
 import { withLegacyImportedSkillWriter } from "../../fixtures/legacy-imported-skill-writer.js";
 import { DEFAULT_MEMMY_CONFIG } from "../../../src/index.js";
 import { embeddingTextForMemory } from "../../../src/service/embedding/embedding-pipeline.js";
 import { Repositories } from "../../../src/storage/repositories.js";
-import { createCapturingEmbedder, createMemoryServiceFixture, runWorkerRounds } from "../../fixtures/memory-service-fixture.js";
+import { createEmbedder } from "../../../src/model/embedder.js";
+import { accountRuntimeConfig, createCapturingEmbedder, createMemoryServiceFixture, runWorkerRounds } from "../../fixtures/memory-service-fixture.js";
 
 const { cleanup, createTestService } = createMemoryServiceFixture();
 
-afterEach(cleanup);
+afterEach(async () => { vi.useRealTimers(); vi.unstubAllGlobals(); await cleanup(); });
 
 const namespace = { source: "claude_code", profileId: "default", userId: "skill-reconcile-user" };
 
@@ -46,6 +47,77 @@ function inFts(db: Db, memoryId: string): boolean {
 }
 
 describe("agent skill reconcile", () => {
+  it.each(["risk", "uncertain", "oversize", "reserved"] as const)(
+    "shares terminal %s work across repeated scans and startup without permanently blocking fresh inputs", async kind => {
+      vi.useFakeTimers({ toFake: ["Date"] });
+      const config = accountRuntimeConfig();
+      config.embedding = { ...config.embedding, cache: false, maxInputBytes: kind === "oversize" ? 2 : undefined };
+      const { db, service } = createTestService({ config, embedder: createEmbedder(config.embedding) });
+      const runtime = new Repositories(db.db).runtime;
+      let recovered = false;
+      const vectors = vi.fn();
+      vi.stubGlobal("fetch", vi.fn(async (url: string | URL) => {
+        if (String(url).endsWith("/embeddings")) {
+          vectors();
+          if (recovered) return Response.json({ data: [{ embedding: [1, 0] }] });
+          if (kind === "reserved") return Response.json({ code: "CREDIT_BALANCE_RESERVED", message: "busy" }, { status: 409 });
+          if (kind === "risk") return Response.json({ code: "CREDIT_METER_UNAVAILABLE",
+            message: "待结算风险额度已达上限，请稍后重试" }, { status: 503 });
+          return Response.json({}, { status: 503 });
+        }
+        return Response.json({ choices: [{ message: { content: "ok" } }] });
+      }));
+      const scan = (content = "Review the diff.") => service.reconcileAgentSkills({
+        namespace, sourceAgentId: "codex", complete: true, skills: [skill("review", content)]
+      }).skills[0]!.memoryId!;
+      const id = scan();
+      const drain = () => service.runWorkerOnce(10, { targetMemoryIds: [id] });
+      await drain();
+      for (let i = 0; i < 4; i++) {
+        vi.setSystemTime(Date.now() + 120_000);
+        expect(scan()).toBe(id);
+        if (i % 2 === 0) service.reconcileWorkerStartup();
+        await drain();
+      }
+      const expected = kind === "oversize" ? 0 : kind === "reserved" ? 3 : 1;
+      expect(vectors).toHaveBeenCalledTimes(expected);
+      expect(embeddingJobs(db, id)).toBe(1);
+      expect(runtime.latestJobForTarget(id, "embedding")?.status).toBe("dead_letter");
+      recovered = true;
+      vi.setSystemTime(Date.now() + 600_000);
+      await service["llm"].complete([{ role: "user", content: "independent work" }], { operation: "probe" });
+      scan();
+      service.reconcileWorkerStartup();
+      await drain();
+      scan();
+      expect(embeddingJobs(db, id)).toBe(kind === "risk" ? 2 : 1);
+      expect(vectors).toHaveBeenCalledTimes(kind === "risk" ? 2 : expected);
+      if (kind === "risk") expect(runtime.latestJobForTarget(id, "embedding")?.status).toBe("succeeded");
+      const next = scan("Changed document.");
+      expect(runtime.getPendingJob(next, "embedding")).toBeDefined();
+    }
+  );
+
+  it("does not release a legacy uncertain result or confuse rotation with a different model", () => {
+    const config = accountRuntimeConfig();
+    const { service, db } = createTestService({ config });
+    const scan = () => service.reconcileAgentSkills({ namespace, sourceAgentId: "codex", complete: true,
+      skills: [skill("rotate", "Keep previous outcome.")] }).skills[0]!.memoryId!;
+    const id = scan();
+    db.db.prepare("UPDATE evolution_jobs SET status='dead_letter',blocked_reason='credit_uncertain' WHERE target_memory_id=?").run(id);
+    service["config"].embedding.apiKey = "rotated";
+    scan();
+    expect(embeddingJobs(db, id)).toBe(1);
+    service["config"].embedding.model = "other-model";
+    scan();
+    expect(embeddingJobs(db, id)).toBe(2);
+    db.db.prepare(`UPDATE evolution_jobs SET status='dead_letter',blocked_reason='credit_uncertain',
+      payload_json=json_remove(payload_json,'$.retrievalModelKey') WHERE target_memory_id=?`).run(id);
+    scan();
+    service.reconcileWorkerStartup();
+    expect(embeddingJobs(db, id)).toBe(2);
+  });
+
   it("writes a skill once and leaves an unchanged skill alone on the next scan", () => {
     const { db, service } = createTestService();
     const first = service.reconcileAgentSkills({ namespace, sourceAgentId: "codex", complete: true, skills: [skill("review", "Review the diff.")] });

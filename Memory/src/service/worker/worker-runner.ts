@@ -1,3 +1,4 @@
+import { retrievalEmbeddingWork, type RetrievalEmbeddingScope } from "../embedding/retrieval-work.js";
 import { AccountModelPausedError, type AccountModelGate } from "../../model/account-gate.js";
 import { reservationDelay } from "../../model/credit-failure.js";
 import { MODEL_BACKGROUND_RECOVERY_MS, ModelExecutionInterruptedError } from "../../model/execution-continuity.js";
@@ -176,6 +177,7 @@ export interface WorkerRunnerDeps {
   memoryBudgetNextReconcileAtMs?: () => number | undefined;
   skillMaintenanceEnabled?: () => boolean;
   summaryModelConfigured: () => boolean;
+  retrievalScope?: () => RetrievalEmbeddingScope;
   accountAdmission?: () => ReturnType<AccountModelGate["admission"]>;
   canResumeCredits?: (jobType: string) => Promise<boolean>;
   configurationFingerprint?: () => string;
@@ -520,17 +522,17 @@ export class WorkerRunner {
       if (isL3FieldSnapshotMemory(memory)) return;
       if (!this.deps.capture.embedAfterCapture || retrievalDocumentIsCurrent(memory)) return;
       if (isImportedSkill(memory) && !this.deps.repos.isImportedSkillEligibleForEmbedding(memory)) return;
-      if (this.deps.repos.runtime.hasPendingJob(memory.id, "embedding")) return;
-      const sourceHash = retrievalDocumentSourceHash(memory);
+      const work = retrievalEmbeddingWork(this.deps.repos.runtime, memory, this.deps.retrievalScope?.());
+      if (!work) return;
       this.deps.enqueueJob({
         jobType: "embedding",
         userId: memory.userId,
         sessionId: memory.sessionId,
         targetMemoryId: memory.id,
-        dedupeKey: `embedding:retrieval-v2:${memory.id}:${sourceHash}${externalSkillGeneration(memory) ? `:${externalSkillGeneration(memory)}` : ""}`,
+        dedupeKey: work.dedupeKey,
         payload: {
           reason: "startup.retrieval_document_v2",
-          retrievalSourceHash: sourceHash, ...externalSkillJobPayload(memory)
+          ...work.payload, ...externalSkillJobPayload(memory)
         },
         maxAttempts: 6,
         createdAt: at

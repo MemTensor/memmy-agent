@@ -8,6 +8,7 @@ import { settleDisplay, matchesSkillJob, currentRule } from "../storage/skill-jo
 import { orderSkillJobs } from "../storage/skill-order.js";
 import { SkillCatalog } from "../storage/skill-catalog.js";
 import { skillPanelResource } from "./read-model/skill-panel.js";
+import { retrievalEmbeddingScope } from "./embedding/retrieval-work.js";
 import { AccountModelGate } from "../model/account-gate.js";
 import { rawTurnIdFromMemory, traceMetaWithSource } from "./evolution/trace-meta-with-source.js";
 import { prunedTurnJudgeInput } from "./evolution/turn-judge.js";
@@ -779,6 +780,7 @@ export class MemoryService {
       repos: this.repos,
       nowIso,
       embedAfterCapture: () => importJobOwner.config.algorithm.capture.embedAfterCapture,
+      retrievalScope: () => retrievalEmbeddingScope(this.config.embedding),
       resolveUserId: (request) => this.resolveContext(request).userId,
       buildMemory: (input) => this.buildMemory(input as Parameters<MemoryService["buildMemory"]>[0]),
       enqueueJob: (input) => this.enqueueJob(input),
@@ -881,6 +883,7 @@ export class MemoryService {
         return stableHash({ summary: config.summary, evolution: config.evolution,
           embedding: config.embedding, roleRouting: config.roleRouting });
       },
+      retrievalScope: () => retrievalEmbeddingScope(this.config.embedding),
       accountAdmission: () => this.accountGate.admission(this.config),
       beforeRun: async request => {
         await this.accountGate.checkBalances(this.config);
@@ -4381,7 +4384,8 @@ export class MemoryService {
     return {
       writeEnabled: this.maintenanceWriteEnabled,
       acquire: signal => this.panelWrites.acquire(signal),
-      settings: () => ({ embedAfterCapture: this.config.algorithm.capture.embedAfterCapture, algorithm: this.config.algorithm })
+      settings: () => ({ embedAfterCapture: this.config.algorithm.capture.embedAfterCapture, algorithm: this.config.algorithm,
+        retrievalScope: retrievalEmbeddingScope(this.config.embedding) })
     };
   }
 

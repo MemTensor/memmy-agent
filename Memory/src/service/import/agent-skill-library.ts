@@ -8,7 +8,8 @@ import {
 import { createMemoryLogger, memoryErrorFields } from "../../logging/logger.js";
 import { isBusy } from "../../storage/fts-maintenance.js";
 import type { EvolutionJobRecord, Repositories } from "../../storage/repositories.js";
-import { retrievalDocumentForMemory, retrievalDocumentIsCurrent, retrievalDocumentSourceHash } from "../../algorithm/plugin-algorithms.js";
+import { retrievalEmbeddingWork, type RetrievalEmbeddingScope } from "../embedding/retrieval-work.js";
+import { retrievalDocumentForMemory, retrievalDocumentIsCurrent } from "../../algorithm/plugin-algorithms.js";
 import {
   IMPORTED_SKILL_RETRIEVAL_VERSION,
   IMPORTED_SKILL_STATE_VERSION,
@@ -130,10 +131,12 @@ export interface AgentSkillLibraryDeps {
   repos: Repositories;
   nowIso(): string;
   embedAfterCapture(): boolean;
+  retrievalScope?(): RetrievalEmbeddingScope | undefined;
   resolveUserId(request: RequestEnvelope): string;
   buildMemory(input: Record<string, unknown>): MemoryRow;
   enqueueJob(input: {
     jobType: "embedding";
+    dedupeKey?: string;
     userId: string;
     sessionId?: string;
     targetMemoryId: string;
@@ -536,13 +539,8 @@ export class AgentSkillLibrary<Deps extends SkillMaintenanceDeps = AgentSkillLib
     } else {
       if (retry && retry.sourceText !== retrievalDocumentForMemory(current)) return;
       if (hasVector && !retrievalDocumentIsCurrent(current)) return;
-      if (
-        !hasVector &&
-        this.deps.embedAfterCapture() &&
-        (!retry || retry.status === "succeeded") &&
-        !repos.runtime.hasPendingJob(current.id, "embedding")
-      )
-        return;
+      if (!hasVector && this.deps.embedAfterCapture() &&
+          retrievalEmbeddingWork(repos.runtime, current, this.deps.retrievalScope?.())) return;
     }
     return { sourceSkillId: skill.sourceSkillId, outcome: "unchanged", memoryId: current.id };
   }
@@ -1816,17 +1814,16 @@ export class AgentSkillLibrary<Deps extends SkillMaintenanceDeps = AgentSkillLib
   }
 
   private enqueueEmbedding(memory: MemoryRow, at: string): void {
-    if (!this.deps.embedAfterCapture() || !this.deps.repos.isImportedSkillEligibleForEmbedding(memory) || this.deps.repos.runtime.hasPendingJob(memory.id, "embedding")) return;
-    const retry = this.deps.repos.runtime.getEmbeddingRetryByTarget("skill", memory.id, "vec");
-    // Matching work keeps its lease, backoff and terminal policy, including
-    // model migration work that does not change the document's representation.
-    if (retry && retry.status !== "succeeded" && retry.sourceText === retrievalDocumentForMemory(memory)) return;
+    if (!this.deps.embedAfterCapture() || !this.deps.repos.isImportedSkillEligibleForEmbedding(memory)) return;
+    const work = retrievalEmbeddingWork(this.deps.repos.runtime, memory, this.deps.retrievalScope?.());
+    if (!work) return;
     this.deps.enqueueJob({
       jobType: "embedding",
       userId: memory.userId,
       sessionId: memory.sessionId,
       targetMemoryId: memory.id,
-      payload: { source: RECONCILE_SOURCE, retrievalSourceHash: retrievalDocumentSourceHash(memory) },
+      dedupeKey: work.dedupeKey,
+      payload: { source: RECONCILE_SOURCE, ...work.payload },
       createdAt: at
     });
   }

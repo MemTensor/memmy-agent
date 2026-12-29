@@ -5211,6 +5211,17 @@ export class RuntimeRepository {
     return row ? jobFromSql(row) : undefined;
   }
 
+  retrievalEmbeddingOutcome(target: string, user: string, hash: string, generation?: string, modelKey?: string) {
+    return cachedStatement(this.db, `SELECT status, blocked_reason, updated_at FROM evolution_jobs
+      WHERE target_memory_id=? AND job_type='embedding' AND user_id=?
+        AND json_extract(payload_json,'$.retrievalSourceHash')=?
+        AND json_extract(payload_json,'$.externalSkillGeneration') IS ?
+        AND (json_extract(payload_json,'$.retrievalModelKey') IS NULL OR
+             json_extract(payload_json,'$.retrievalModelKey') IS ?)
+      ORDER BY rowid DESC LIMIT 1`).get(target, user, hash, generation ?? null, modelKey ?? null) as
+      { status: string; blocked_reason: string | null; updated_at: string } | undefined;
+  }
+
   // The newest job of a type for a memory, whatever its status; rebuilt jobs
   // copy the per-turn judgment flags from it.
   latestJobForTarget(targetMemoryId: string, jobType: JobType): EvolutionJobRecord | undefined {
