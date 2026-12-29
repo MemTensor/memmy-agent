@@ -1027,7 +1027,71 @@ it("exposes only the memory display with a painted reply and restores protection
   }
 });
 
-it("centers memory progress, replaces it with a single desktop reply and never revives dismissed drawings", async () => {
+it("keeps a scaled second display across producer changes, operation avoidance and task switches until close", async () => {
+  vi.resetModules();
+  const surfaces: Panel[] = [];
+  const main = { id: 1, bounds: area, workArea: area };
+  const side = { id: 2, bounds: { ...area, x: -1400, y: -900 }, workArea: { x: -1370, y: -875, width: 1370, height: 800 } };
+  const displays = [main, side];
+  vi.doMock("electron", () => ({
+    BrowserWindow: class extends Panel {
+      box = area;
+      constructor() { super(); surfaces.push(this); }
+      setBounds(b = area) { this.box = b; }
+      getBounds() { return this.box; }
+    },
+    screen: {
+      getAllDisplays: () => displays, getCursorScreenPoint: () => ({ x: 1, y: 1 }),
+      getDisplayMatching: () => main, getDisplayNearestPoint: () => main,
+    },
+    session: { fromPartition: () => ({ setPermissionCheckHandler() {}, setPermissionRequestHandler() {} }) },
+  }));
+  const { LiveWindows } = await import("../src/main/side-dive/windows.js");
+  const windows = new LiveWindows("center", false, vi.fn(), () => true, vi.fn(), undefined, undefined, false, true);
+  const state: PanelState = { phase: "thinking", caption: "", listening: true, partial: "", busy: true,
+    hasMarks: false, usage: 0, en: false, canResume: false };
+  const wait = () => new Promise<void>(resolve => setImmediate(resolve));
+  const latest = (overlay: Panel) => overlay.webContents.send.mock.calls.filter(([k]) => k === "side-dive:reply").at(-1);
+  try {
+    await windows.open(state);
+    windows.feedback({ stage: "typing", turn: 1 });
+    windows.feedback({ stage: "task_active", task: 1 });
+    windows.feedback({ stage: "lookup", turn: 1, task: 1, call: "a", progress: "检索中", anchor: [-576, -836], display: 2 });
+    await wait();
+    const overlay = surfaces.find(v => v.url.endsWith("#marks") && v.getBounds().x < 0)!;
+    const zone = { anchor: { x: 824, y: 64 }, area: { x: 30, y: 25, width: 1370, height: 800 } };
+    expect(latest(overlay)![1].zone).toMatchObject(zone);
+    expect(latest(overlay)![1].zone.panel.x).toBeGreaterThan(side.bounds.width);
+    windows.draw([{ display: 1, kind: "note", textStyle: "body", window: 0,
+      speed: "fast", rect: [34, 162, 24, 24], label: "正式回答", replyId: 1 }]);
+    expect(latest(overlay)![1]).toMatchObject({ zone, text: "正式回答" });
+    const id = latest(overlay)![1].id;
+    const sender = { sender: overlay.webContents, senderFrame: overlay.webContents.mainFrame } as unknown as import("electron").IpcMainEvent;
+    windows.overlayRendered(sender, "reply", id, true, undefined, [824, 64, 180, 88]);
+    await windows.pointerScope({ displayID: 2, x: -555, y: -810, action: "move", generation: 1, revision: 1,
+      inputRevision: 1 }, async () => {
+      expect(latest(overlay)).toEqual(["side-dive:reply", null, true]);
+    });
+    await vi.waitFor(() => expect(latest(overlay)![1]).toMatchObject({ zone, id }));
+    windows.feedback({ stage: "task_done", task: 1 });
+    windows.feedback({ stage: "voice", turn: 2 });
+    windows.feedback({ stage: "task_active", task: 2 });
+    windows.update({ ...state, reply: { text: "下一项", anchor: [660, 520] } });
+    expect(latest(overlay)![1]).toMatchObject({ zone, text: "下一项" });
+    windows.closeReply(latest(overlay)![1].id, overlay as unknown as import("electron").BrowserWindow, true);
+    windows.update({ ...state, reply: { text: "另一张", anchor: [660, 520] } });
+    await wait();
+    const other = surfaces.find(v => v.url.endsWith("#marks") && v.getBounds().x === 0)!;
+    expect(latest(other)![1].zone.anchor).toEqual({ x: 660, y: 520 });
+    expect(latest(overlay)![1]).toBeNull();
+    displays.pop();
+    windows.reconfigureDisplays();
+    await wait();
+    expect(surfaces.filter(v => v.url.endsWith("#marks") && !v.isDestroyed())).toHaveLength(1);
+  } finally { windows.destroy(); vi.doUnmock("electron"); vi.resetModules(); }
+});
+
+it("places memory progress in the usable area and never revives dismissed drawings", async () => {
   vi.resetModules();
   const surfaces: Panel[] = [], log = vi.fn();
   const display = { id: 1, bounds: area, workArea: { x: 60, y: 25, width: 1340, height: 800 } };
@@ -1049,19 +1113,27 @@ it("centers memory progress, replaces it with a single desktop reply and never r
       hasMarks: false, usage: 0, en: false, canResume: false };
     await windows.open(state);
     windows.feedback({ stage: "typing", turn: 1 });
-    windows.feedback({ stage: "lookup", turn: 1, call: "a", progress: "private-progress-text" });
+    windows.feedback({ stage: "lookup", turn: 1, call: "a", progress: "private-progress-text", anchor: [824, 64], display: 1 });
     await new Promise<void>(resolve => setImmediate(resolve));
     const overlay = surfaces.find(v => v.url.endsWith("#marks"))!;
     const latest = (channel = "side-dive:reply") => overlay.webContents.send.mock.calls.filter(([k]) => k === channel).at(-1)?.[1];
     const progress = latest();
-    expect(progress).toMatchObject({ text: "private-progress-text", pending: true, centered: true, rolling: true, bounds: { x: 520, y: 123, width: 420 } });
+    expect(progress).toMatchObject({ text: "private-progress-text", pending: true,
+      zone: { area: display.workArea, anchor: { x: 824, y: 64 } } });
     expect(surfaces[0]!.lastState()).toMatchObject({ caption: "正在思考" });
     const sender = { sender: overlay.webContents, senderFrame: overlay.webContents.mainFrame } as unknown as import("electron").IpcMainEvent;
-    windows.overlayRendered(sender, "reply", progress.id, true);
-    windows.overlayRendered(sender, "reply-painted", progress.id, true, undefined, [520, 123, 420, 113]);
+    windows.overlayRendered(sender, "reply", progress.id, true, undefined, [824, 64, 250, 88]);
+    windows.overlayRendered(sender, "reply-painted", progress.id, true, undefined, [824, 64, 250, 64]);
+    windows.overlayRendered(sender, "reply-expanded", progress.id, true, undefined, [824, 64, 250, 88, 0]);
     expect(log).toHaveBeenCalledWith("reply_visible", "progress", expect.objectContaining({
-      visibleCount: 1, width: 420, layoutToVisibleMs: expect.any(Number),
+      visibleCount: 1, width: 250, layoutToVisibleMs: expect.any(Number),
     }));
+    expect(log).toHaveBeenCalledWith("reply_first_visible", "progress", expect.objectContaining({ receiveToVisibleMs: expect.any(Number) }));
+    expect(log).toHaveBeenCalledWith("reply_expanded", "progress", expect.objectContaining({ receiveToExpandedMs: expect.any(Number) }));
+    windows.overlayRendered(sender, "reply-painted", progress.id, true, undefined, [824, 64, 250, 88]);
+    windows.overlayRendered(sender, "reply-expanded", progress.id, true, undefined, [824, 64, 250, 88, 0]);
+    expect(log.mock.calls.filter(([stage]) => stage === "reply_visible")).toHaveLength(1);
+    expect(log.mock.calls.filter(([stage]) => stage === "reply_expanded")).toHaveLength(1);
     windows.closeReply(progress.id, overlay as unknown as import("electron").BrowserWindow);
     windows.feedback({ stage: "lookup", turn: 1, call: "b", progress: "more" });
     expect(latest()).toBeNull();
@@ -1071,6 +1143,7 @@ it("centers memory progress, replaces it with a single desktop reply and never r
     windows.draw([{ ...note, replyId: 1 }, arrow, { ...note, replyId: 2 }]);
     const final = latest();
     expect(final.text).toBe("final");
+    expect(final.zone.anchor).toEqual({ x: 97, y: 752 });
     expect(latest("side-dive:marks").marks.map((v: { slot: number }) => v.slot)).toEqual([1]);
     windows.closeReply(progress.id, overlay as unknown as import("electron").BrowserWindow);
     expect(latest()).toEqual(final);
@@ -1079,13 +1152,13 @@ it("centers memory progress, replaces it with a single desktop reply and never r
     windows.draw([{ ...note, replyId: 1 }, arrow]);
     expect(latest()).toBeNull();
     windows.update({ ...state, phase: "waiting", reply: { text: "which?" } });
-    expect(latest()).toMatchObject({ text: "which?", keepOpen: false, rolling: true });
+    expect(latest()).toMatchObject({ text: "which?", keepOpen: false, zone: { area: display.workArea } });
     expect(log).toHaveBeenCalledWith("progress_ready", "received", { retained: 1 });
     expect(log).toHaveBeenCalledWith("reply_closed", "dismissed", expect.objectContaining({ durationMs: expect.any(Number) }));
     expect(JSON.stringify(log.mock.calls)).not.toMatch(/private-progress-text|which\?/);
     windows.closeReply(latest().id, overlay as unknown as import("electron").BrowserWindow);
     expect(windows.desktopReply("private-unplaced-answer")).toBe(true);
-    expect(latest()).toMatchObject({ text: "private-unplaced-answer", centered: true, rolling: true });
+    expect(latest()).toMatchObject({ text: "private-unplaced-answer", zone: { area: display.workArea } });
     expect(JSON.stringify(log.mock.calls)).not.toContain("private-unplaced-answer");
   } finally { windows.destroy(); vi.doUnmock("electron"); vi.resetModules(); }
 });

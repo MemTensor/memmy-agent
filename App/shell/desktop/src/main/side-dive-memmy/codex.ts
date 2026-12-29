@@ -165,7 +165,7 @@ export async function exchange(
         type: "skydive",
         model: "sd-fast",
         ...(bootstrap && { history: bootstrap.history, state_snapshot: bootstrap.state_snapshot }),
-        tools: [openAppTool, recallMemoryTool()],
+        tools: [openAppTool, recallMemoryTool(bootstrap?.replyPicture)],
         computer: {
           platform: "macos",
           timing: { client_action_freshness: true },
@@ -279,7 +279,9 @@ export function codexConnection(
   };
 }
 
-function recallMemoryTool() {
+function recallMemoryTool(picture?: NativeBootstrap["replyPicture"]) {
+  const screen = picture ? `${picture.width} by ${picture.height}, origin top left` : "origin top left";
+  const reserve = picture ? `Reserve ${picture.cardWidth} by ${picture.cardHeight} pixels. ` : "";
   const today = new Date();
   const day = ["Sunday", "Monday", "Tuesday", "Wednesday", "Thursday", "Friday", "Saturday"][today.getDay()];
   const query = "Current date: " + localDay(today) + ", " + day + ". " +
@@ -306,7 +308,9 @@ function recallMemoryTool() {
         query: { type: "string", description: query },
         // sd-fast accepts only a primitive type and description here. Enforce values locally.
         mode: { type: "string", description: "Optional. search initially, more for the next page, refine for an independent new clue, replace only if the user explicitly corrects and invalidates the prior request." },
-        progress: { type: "string", description: "Optional user-facing update, even on the first call. Explain the goal, findings, uncertainty or next check. Summarize naturally. Two visible lines, aim for 12–26 Chinese characters or 25–45 English characters, longer if needed." },
+        progress: { type: "string", description: "Optional user-facing update, even on the first call. Explain the goal, findings, uncertainty or next check. Summarize naturally. Aim for 12–26 Chinese characters or 25–45 English characters, longer if needed." },
+        progressAnchor: { type: "string", description: 'Optional "x,y" integer pair. If progress is given, choose a free spot on the current screen for its card. ' +
+          `Use top-left x,y in screenshot pixels (${screen}). ` + reserve + "Avoid covering work content. Reuse this spot on later updates if possible." },
       },
       required: ["query"],
     },

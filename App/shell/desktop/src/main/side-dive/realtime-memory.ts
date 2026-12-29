@@ -23,6 +23,7 @@ export interface RecallEvent {
 
 export type FeedbackEvent = Pick<RecallEvent, "peer" | "turn" | "stage" | "reason" | "call"> & {
   progress?: string; task?: number; count?: number; title?: string;
+  anchor?: [number, number]; display?: number;
 };
 export interface RealtimeMemoryPort {
   feedback?(event: FeedbackEvent): void;
@@ -37,14 +38,16 @@ export function recallQuery(args: unknown): string | undefined {
 }
 
 export function recallRequest(args: unknown): RecallRequest | undefined {
-  if (!args || typeof args !== "object" || Array.isArray(args) || Object.keys(args).some(k => !["query", "progress", "mode"].includes(k)) ||
+  if (!args || typeof args !== "object" || Array.isArray(args) || Object.keys(args).some(k => !["query", "progress", "mode", "progressAnchor"].includes(k)) ||
       !("query" in args) || typeof args.query !== "string" || args.query.length > 256) return;
   const text = args.query.trim();
   if (text.length < 2 || /[\u0000-\u001f]/.test(args.query) || !queryKey(text)) return;
   const mode = "mode" in args ? args.mode : "search";
   if (mode !== "more" && mode !== "refine" && mode !== "search" && mode !== "replace") return;
   const progress = "progress" in args && typeof args.progress === "string" ? args.progress.trim() || undefined : undefined;
-  return { query: text, mode, progress };
+  const hint = "progressAnchor" in args ? args.progressAnchor : undefined;
+  const parts = progress && typeof hint === "string" && hint.length <= 32 && /^\s*(\d{1,6})\s*,\s*(\d{1,6})\s*$/u.exec(hint);
+  return { query: text, mode, progress, ...(parts && { progressAnchor: [Number(parts[1]), Number(parts[2])] as [number, number] }) };
 }
 
 type RecordState = { evidence: MemoryEvidence; expires: number };
@@ -242,7 +245,7 @@ export class RealtimeMemory {
   }
 
   async lookup(query: string, deliver: (result: RecallResult) => Promise<void | false>, call: string = randomUUID(),
-    request: RecallRequest = { query }) {
+    request: RecallRequest = { query }, placement?: Pick<FeedbackEvent, "anchor" | "display">) {
     if (this.life.aborted) return;
     const started = performance.now();
     const turn = this.turn;
@@ -287,7 +290,7 @@ export class RealtimeMemory {
       const category = sensitiveCategory(progress);
       trace("progress_received", { diskOnly: true, reason: category, metrics: { sensitive: Number(category !== "none") } });
     }
-    this.feedback("lookup", { call, progress });
+    this.feedback("lookup", { call, progress, ...placement });
     if (inflight.has(key) || (execute && before >= 4)) {
       const reason = inflight.has(key) ? "duplicate" : "rate_limit";
       if (reason === "rate_limit") history.rejected++;

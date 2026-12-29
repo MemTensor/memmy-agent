@@ -1,20 +1,8 @@
-import type { Rectangle } from "electron";
 import type { PanelState } from "./contract.js";
 import type { FeedbackEvent } from "./realtime-memory.js";
 import { isDesktopReply, isReplyBackdrop, type DisplayMark } from "./finished-marks.js";
 
 type Reply = NonNullable<PanelState["reply"]>;
-// Desktop coordinates are in DIP. Use the display hosting the launcher,
-// including its work-area offset on screens to the left of the primary.
-export function memoryReplyBounds(area: Rectangle, panel: Rectangle, surfaceBottom: number) {
-  const margin = Math.min(20, Math.floor(Math.min(area.width, area.height) / 12));
-  const width = Math.max(1, Math.min(420, area.width - 2 * margin));
-  const bottom = area.y + area.height - margin;
-  const y = Math.min(bottom - 1, Math.max(area.y + margin, Math.ceil(panel.y + surfaceBottom) + 14));
-  return { x: Math.round(area.x + (area.width - width) / 2), y, width, height: Math.min(312, bottom - y) };
-}
-
-
 type Source = Reply["source"];
 
 // This projection exists only for memory sessions. The active producer
@@ -23,7 +11,9 @@ export class MemoryPresentation {
   private peer?: string;
   private task?: number;
   private turn = 0;
-  private active = false;
+  // Native replies may precede the first task notice. After retirement,
+  // wait for a fresh input or task assignment before accepting more.
+  private active?: boolean;
   private speaking = false;
   private status?: "thinking" | "acting";
   private dismissed = false;
@@ -32,75 +22,35 @@ export class MemoryPresentation {
   private lastNative?: Reply;
   private lastDesktop = 0;
   private stream = 0;
-  private retain = 0;
   private fresh = true;
   private shown?: Reply;
   private messages: { text: string; source: Source }[] = [];
-  private lastArrival = -Infinity;
-  private batchTimer?: NodeJS.Timeout;
-  private batch?: { started: number; received: number; reply: Reply };
   readonly suppressed = new Set<number>();
 
   constructor(private refresh: () => void,
     private record?: (stage: string, reason: string, metrics: Record<string, number>) => void) {}
 
-  private discardBatch() {
-    clearTimeout(this.batchTimer);
-    this.batch = undefined;
-  }
-
-  private flush() {
-    const group = this.batch;
-    if (!group) return;
-    this.discardBatch();
-    this.shown = group.reply;
-    this.record?.("reply_grouped", group.reply.source ?? "answer", {
-      merged: group.received, retained: this.messages.length,
-      durationMs: Math.round(performance.now() - group.started), drawingId: group.reply.drawing ?? 0,
-    });
-  }
-
-  private append(text: string, source?: Source, drawing?: number) {
+  private append(text: string, source?: Source, drawing?: number, anchor?: Reply["anchor"], display?: number) {
     const value = text.trim();
     if (!value) return;
     const prev = this.messages.at(-1);
-    if (!this.fresh && prev?.text === value) return;
-    const priority = !this.fresh && prev?.source === "progress" && source !== "progress";
-    if (priority || this.fresh) {
-      // The renderer knows which soft-wrapped lines have been read. Keep
-      // earlier formal answers even when they are still off screen.
-      if (priority) while (this.messages.at(-1)?.source === "progress") this.messages.pop();
-      this.retain = priority ? this.messages.map(m => m.text).join("\n").length : 0;
+    if (this.fresh) {
       this.stream++;
       this.messages = [];
-      this.discardBatch();
-    } else if (prev && value.startsWith(prev.text)) this.messages.pop();
+    } else if (source !== "progress" && prev?.source === "progress") {
+      // A final answer replaces outstanding search updates. Earlier
+      // independent answers stay in the transcript, even during a burst.
+      while (this.messages.at(-1)?.source === "progress") this.messages.pop();
+    } else if (prev?.text === value) return;
+    const tail = this.messages.at(-1);
+    if (tail && value.startsWith(tail.text)) this.messages.pop();
     this.messages.push({ text: value, source });
-    const reply: Reply = { text: this.messages.map(m => m.text).join("\n"), source, drawing,
-      stream: this.stream, retain: this.retain, ...(source === "progress" && { pending: true, voiceTurn: this.turn }) };
-    const now = performance.now();
-    const immediate = this.fresh || priority || now - this.lastArrival > 150;
+    this.shown = { text: this.messages.map(m => m.text).join("\n"), source, drawing, anchor, display,
+      stream: this.stream, ...(source === "progress" && { pending: true, voiceTurn: this.turn }) };
     this.fresh = false;
-    this.lastArrival = now;
-    if (immediate) {
-      this.discardBatch();
-      this.shown = reply;
-      return;
-    }
-    const group = this.batch ??= { started: now, received: 0, reply };
-    group.reply = reply;
-    group.received++;
-    clearTimeout(this.batchTimer);
-    this.batchTimer = setTimeout(() => {
-      this.flush();
-      this.refresh();
-    }, Math.min(150, Math.max(0, group.started + 750 - now)));
-    this.batchTimer.unref();
   }
 
   private retire() {
-    if (this.batch?.reply.source !== "progress") this.flush();
-    this.discardBatch();
     this.fresh = true;
     this.active = this.speaking = this.dismissed = false;
     this.task = this.status = undefined;
@@ -115,7 +65,6 @@ export class MemoryPresentation {
   }
 
   dismiss(automatic = false) {
-    this.discardBatch();
     if (!automatic && !this.fresh && this.shown?.source === "progress") {
       this.dismissed = true;
       if (this.task != null) this.closedTasks.add(this.task);
@@ -181,7 +130,7 @@ export class MemoryPresentation {
           return;
         }
         if (e.call) this.seen.add(key);
-        this.append(e.progress, "progress");
+        this.append(e.progress, "progress", undefined, e.anchor, e.display);
         this.record?.("progress_ready", "received", { retained: this.messages.length });
         break;
       }
@@ -209,15 +158,21 @@ export class MemoryPresentation {
       if (prior >= 0 && isReplyBackdrop(marks[prior], m)) this.suppressed.add(prior);
       if (m.replyId > this.lastDesktop) {
         this.lastDesktop = m.replyId;
-        this.append(m.label, "desktop", m.replyId);
+        if (this.active === false) continue;
+        // marker() stores the projected label point at the centre of
+        // its hit box, already in global desktop DIP.
+        const [x, y, w, h] = m.rect;
+        this.append(m.label, "desktop", m.replyId, [x + w / 2, y + h / 2], m.display);
       }
     }
     this.refresh();
   }
 
   unplacedLabel(text: string) {
+    if (this.active === false) return false;
     this.append(text, "desktop");
     this.refresh();
+    return true;
   }
 
   project(base: PanelState): PanelState {
@@ -225,7 +180,8 @@ export class MemoryPresentation {
     const permission = base.reviewId != null || base.controlPermissionId != null;
     if (native !== this.lastNative) {
       this.lastNative = native;
-      if (native && !permission) this.append(native.text);
+      if (native && !permission && this.active !== false)
+        this.append(native.text, undefined, undefined, native.anchor, native.display);
     }
     if (permission) return base;
     const status = !this.speaking && !base.partial && !base.reconnecting && !base.repeatSpeech &&

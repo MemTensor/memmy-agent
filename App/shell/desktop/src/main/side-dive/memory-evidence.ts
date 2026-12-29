@@ -3,7 +3,12 @@ import { recordedDay } from "./calendar-day.js";
 import type { RecallEvent } from "./realtime-memory.js";
 
 type Metrics = NonNullable<RecallEvent["metrics"]>;
-export type RecallRequest = { query: string; mode?: "search" | "more" | "refine" | "replace"; progress?: string };
+export type RecallRequest = {
+  query: string;
+  mode?: "search" | "more" | "refine" | "replace";
+  progress?: string;
+  progressAnchor?: [number, number];
+};
 type Reference = { content: string; source?: string; fieldType?: string; recordedAt?: string; attachmentName?: string };
 export type RecallResult = {
   historicalReference: Reference[] | null;

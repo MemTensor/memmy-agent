@@ -12,6 +12,7 @@ import type { desktopVision, DesktopObservation } from "./desktop-vision.js";
 import type { DisplayCommand } from "./display-command.js";
 import type { CanvasResult } from "./canvas-protocol.js";
 import { sameVideoDesktop } from "./desktop-picture.js";
+import { progressPosition, replyPicture } from "./reply-picture.js";
 import { NativeCommands, oldestCaptureAgeMs } from "./native-commands.js";
 import { NativeContext, type NativeContextStream } from "./native-context.js";
 import type { MemoryWriter } from "./memory.js";
@@ -257,7 +258,8 @@ class NativeChannel {
         } else await this.peer.send(packet);
       }, error => this.close(error));
       this.recall?.trace("registering");
-      const answer = await this.connection.negotiate(sdp, signal, stream.offer);
+      const offer = this.recall && this.last ? { ...stream.offer, replyPicture: replyPicture(this.last.layout) } : stream.offer;
+      const answer = await this.connection.negotiate(sdp, signal, offer);
       this.check();
       this.sessionID = answer.sessionID;
       await this.peer.answer(answer.sdp);
@@ -620,7 +622,7 @@ class NativeChannel {
                 type: "tool.result.submit", event_id, call_id: packet.call_id,
                 status: receipt.status === "unavailable" ? "failed" : "succeeded", output: JSON.stringify(receipt),
               });
-            }, packet.call_id, request).catch(error => this.close(error));
+            }, packet.call_id, request, progressPosition(this.last, request.progressAnchor)).catch(error => this.close(error));
             break;
           }
           const reason = this.commands!.acceptTool(packet, this.last, this.inputAllowed && this.sameTask, this.openApp);

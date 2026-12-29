@@ -512,15 +512,18 @@ describe("continuous native speech and desktop observation", () => {
     const { panel, session, open, peers, execute, sample, control, failed, renew, draw, desktopReply } =
       directTest({}, defaults, { lifetime: new AbortController().signal, recall, trace, feedback });
     let held = false, revision = 5, late: (() => boolean) | undefined;
-    sample.mockImplementation(async () => ({ ...frame, layout: { ...frame.layout, captureTime: performance.now() },
-      boundary: { inputRevision: revision, keysDown: held, buttonsDown: false } }));
+    sample.mockImplementation(async () => {
+      const layout = { ...frame.layout, captureTime: performance.now() };
+      return { ...frame, layout, currentLayout: () => layout,
+        boundary: { inputRevision: revision, keysDown: held, buttonsDown: false } };
+    });
     const key = (down: boolean) => {
       held = down;
       panel.input("key", { kind: "key", edge: down ? "down" : "up", inputRevision: ++revision,
         keyAt: revision, inputAt: revision, keysDown: down, buttonsDown: false });
     };
     const lookup = (id: string) => ({ type: "tool.call", name: "recall_memory", call_id: id,
-      arguments: { query: "青山配色", progress: "正在查配色" } });
+      arguments: { query: "青山配色", progress: "正在查配色", progressAnchor: id === "q1" ? "300,201" : "999999,0" } });
     try {
       const mic = (await open())!;
       mic.push(Buffer.alloc(2560, 8));
@@ -535,6 +538,8 @@ describe("continuous native speech and desktop observation", () => {
       peer.events.push({ type: "memory.update", update: { update_id: "first", base_revision: 0,
         next_task_id: 2, upsert_tasks: [{ id: 1, state: "active", title: "Task", source: "spoken_summary" }] } }, lookup("q1"));
       await vi.waitFor(() => expect(response("q1")).toMatchObject({ newEvidenceCount: 1 }));
+      expect(feedback).toHaveBeenCalledWith(expect.objectContaining({ stage: "lookup", call: "q1",
+        progress: "正在查配色", anchor: [300, 201], display: 7 }));
       execute.mockImplementationOnce(async (_mapped, _view, signal, _id, _review, authorize) => {
         late = authorize;
         if (phase === "reservation") await new Promise(resolve =>
@@ -554,7 +559,8 @@ describe("continuous native speech and desktop observation", () => {
       expect(desktopReply).toHaveBeenCalledWith("unplaced");
       expect(response("blocked")).toMatchObject({ reason: "user_input_changed" });
       expect(response("q2")).toMatchObject({ newEvidenceCount: 0 });
-      expect(feedback).toHaveBeenCalledWith(expect.objectContaining({ stage: "lookup", call: "q2", task: 1 }));
+      expect(feedback).toHaveBeenCalledWith(expect.objectContaining({ stage: "lookup", call: "q2", task: 1, progress: "正在查配色" }));
+      expect(feedback.mock.calls.find(([e]) => e.stage === "lookup" && e.call === "q2")?.[0]).not.toHaveProperty("anchor");
       expect(recall).toHaveBeenCalledOnce();
       expect(execute).toHaveBeenCalledOnce();
       const previous = peer.image.mock.calls.length;

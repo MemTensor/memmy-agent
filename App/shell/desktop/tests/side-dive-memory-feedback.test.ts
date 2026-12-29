@@ -1,7 +1,7 @@
 import { afterEach, describe, expect, it, vi } from "vitest";
 import type { PanelState } from "../src/main/side-dive/contract.js";
 import type { DisplayMark } from "../src/main/side-dive/finished-marks.js";
-import { MemoryPresentation, memoryReplyBounds } from "../src/main/side-dive/memory-presentation.js";
+import { MemoryPresentation } from "../src/main/side-dive/memory-presentation.js";
 import { MemoryEvidence, type RecallResult } from "../src/main/side-dive/memory-evidence.js";
 import { RecallHistory, RealtimeMemory, recallRequest, type FeedbackEvent } from "../src/main/side-dive/realtime-memory.js";
 
@@ -149,7 +149,7 @@ describe("memory-only reply projection", () => {
     expect(view().reply?.text).toBe("完整答复\n继续核对");
     ui.clear();
   });
-  it("keeps the first label readable through an eight-label burst, coalescing duplicates and prefixes", () => {
+  it("immediately extends the first label through a burst, coalescing duplicates and prefixes", () => {
     const { ui, view } = start();
     const labels = ["第一", "第二", "第二", "第三", "第三句", "第四", "第五", "第六"];
     const times = [0, 73, 61, 53, 48, 63, 112, 57];
@@ -158,7 +158,8 @@ describe("memory-only reply projection", () => {
       ui.draw([{ kind: "note", speed: "fast", rect: [0, 0, 300, 80], window: 0,
         textStyle: "body", label, replyId: i + 1 }]);
       ui.draw([]);
-      expect(view().reply?.text).toBe("第一");
+      expect(view().reply?.text).toMatch(/^第一/);
+      expect(view().reply?.text.endsWith(label)).toBe(true);
     }
     vi.advanceTimersByTime(151);
     expect(view().reply?.text).toBe("第一\n第二\n第三句\n第四\n第五\n第六");
@@ -166,7 +167,7 @@ describe("memory-only reply projection", () => {
     expect(vi.getTimerCount()).toBe(0);
   });
 
-  it("retains eight independent facts over 513ms without eight replacements, even with fresh drawing IDs", () => {
+  it("keeps eight independent facts over 513ms on one stream, with no deferred playback", () => {
     const { ui, view } = start();
     const replies = new Set();
     const text: string[] = [];
@@ -175,11 +176,12 @@ describe("memory-only reply projection", () => {
       text.push("事实 " + i);
       ui.draw([{ kind: "note", speed: "fast", rect: [0, 0, 300, 80], window: 0,
         textStyle: "body", label: text[i], replyId: i + 1 }]);
-      replies.add(view().reply);
+      replies.add(view().reply?.stream);
+      expect(view().reply?.text).toBe(text.join("\n"));
     }
     vi.advanceTimersByTime(151);
-    replies.add(view().reply);
-    expect(replies.size).toBe(2);
+    expect(replies.size).toBe(1);
+    expect(vi.getTimerCount()).toBe(0);
     expect(view().reply?.text).toBe(text.join("\n"));
     ui.clear();
   });
@@ -194,15 +196,26 @@ describe("memory-only reply projection", () => {
     ui.clear();
   });
 
-  it("centers on the panel display, accounting for side and bottom docks and negative origins", () => {
-    for (const x of [-1440, 0, 1200]) for (const y of [-800, 0, 85]) for (const dock of ["left", "right", "bottom"]) {
-      const area = { x: x + (dock === "left" ? 70 : 0), y: y + 25, width: dock === "bottom" ? 1200 : 1130,
-        height: dock === "bottom" ? 385 : 455 };
-      const r = memoryReplyBounds(area, { ...area, y: area.y + 1 }, 83);
-      expect(r.x + r.width / 2).toBe(area.x + area.width / 2);
-      expect(r.y).toBe(area.y + 98);
-      expect(r.y + r.height).toBeLessThanOrEqual(area.y + area.height - 20);
-    }
+  it("carries DIP hints across producers and rejects late contributions to retired work", () => {
+    const { ui, emit, view } = start();
+    emit("task_active", { task: 8 });
+    emit("lookup", { call: "a", progress: "查找", display: 5, anchor: [-200, 100] });
+    const initial = view().reply;
+    expect(initial).toMatchObject({ anchor: [-200, 100], display: 5 });
+    emit("lookup", { call: "a", progress: "重复事件" });
+    expect(view().reply).toBe(initial);
+    const label: DisplayMark = { kind: "note", window: 0, speed: "fast", textStyle: "body", label: "结论",
+      rect: [34, 162, 24, 24], display: 7, replyId: 1 };
+    ui.draw([label]);
+    expect(view().reply).toMatchObject({ text: "结论", anchor: [46, 174], display: 7 });
+    emit("lookup", { call: "b", progress: "补查" });
+    const final = ui.project({ ...state, reply: { text: "补充", anchor: [11, 12] } }).reply;
+    expect(final).toMatchObject({ text: "结论\n补充", anchor: [11, 12] });
+    emit("task_done", { task: 8 });
+    emit("lookup", { call: "c", task: 8, progress: "失效" });
+    ui.draw([{ ...label, replyId: 2, label: "迟到" }]);
+    expect(ui.unplacedLabel("迟到")).toBe(false);
+    expect(view().reply).toBe(final);
   });
 });
 

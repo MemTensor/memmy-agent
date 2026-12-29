@@ -24,7 +24,8 @@ const fields = new Set(["before", "concurrent", "peak", "rejected", "revision", 
   "targetMs", "accessMs", "dispatchMs", "launchMs", "foregroundMs", "foreground", "launched",
   "inputAcks", "memoryUpdates", "contextRequests", "commandBatches", "toolCalls", "otherPackets", "lastBusiness",
   "inputKind", "activeTasks", "pendingCommands", "pendingLookups", "awaitingFrame", "offered", "incompleteGroup",
-  "draining", "labels", "beforeVisible", "layoutToVisibleMs",
+  "draining", "labels", "beforeVisible", "layoutToVisibleMs", "receiveToVisibleMs", "receiveToExpandedMs",
+  "receiveToDispatchMs", "overflow", "anchored", "expandedMs",
   "returnedUnits", "keywordMs", "fusionMs", "vectorSearches", "vectorHits", "vectorCount", "vectorMs", "windowMs",
   "filtered_project", "filtered_code", "filtered_date", "rechecked", "hasProgress", "sensitive", "queryMs", "dim", "keywords", "stored", "dense", "eligible", "local", "scored",
   "storageError", "dbMs", "rerankMs", "totalMs", "fallback", "quietMs", "admitted", "betweenTurns",
@@ -125,7 +126,7 @@ export class MemoryTrace {
     const action = stage === "action_dispatched" && !["mark", "move", "wait", "stop"].includes(reason ?? "");
     const answer = stage === "reply_visible" && (row.metrics?.replyId == null || row.metrics.replyId !== c.replyId);
     if (answer && typeof row.metrics?.replyId === "number") c.replyId = row.metrics.replyId;
-    const meaningful = answer || action || (stage === "reply_rolled" && Number(row.metrics?.line) > 0);
+    const meaningful = answer || action;
     const visible = meaningful || stage === "status_visible";
     if (visible || stage === "task_finished" || stage === "task_done") {
       const kind = stage + "/" + reason;
@@ -243,7 +244,7 @@ export class MemoryTrace {
       clock.businessGap = Math.max(clock.businessGap, at - clock.progress);
       clock.progress = at;
     }
-    const visible = answer || action || status || (stage === "reply_rolled" && Number(row.metrics?.line) > 0);
+    const visible = answer || action || status;
     if (visible) {
       clock.gap = Math.max(clock.gap, at - clock.last);
       clock.last = at;
