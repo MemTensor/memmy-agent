@@ -1,6 +1,6 @@
 import type { RuntimeConfig } from "@memmy/local-api-contracts";
 import { ArrowLeft, ChevronDown, ChevronLeft, ChevronRight, Link2, Quote, Repeat2, Search, Trash2 } from "lucide-react";
-import { useEffect, useLayoutEffect, useMemo, useRef, useState, type CSSProperties, type ReactNode } from "react";
+import { useEffect, useLayoutEffect, useMemo, useRef, useState, type CSSProperties, type ReactNode, type RefObject } from "react";
 import { createProjectMemoryReader, MEMORY_TOPIC_PAGE_SIZE, type MemoryEntry, type MemoryExperience, type MemorySource, type MemoryTopic, type MemoryTopicPreview, type ProjectMemoryReader } from "../api/project-memory-reader.js";
 import { boardCache, lostProjectAccess, type BoardCache } from "../app/collab-board-cache.js";
 import { removeCollabProject } from "../app/collab-projects-store.js";
@@ -80,9 +80,9 @@ function LoadState({ failed, retry, partial = false }: { failed?: boolean; retry
   </div>;
 }
 
-function useOverview(cache: BoardCache, reader: ProjectMemoryReader, projectId: string, createdAt: string | null, visible: boolean) {
+function useOverview(cache: BoardCache, reader: ProjectMemoryReader, projectId: string, visible: boolean) {
   const [now, setNow] = useState(() => new Date());
-  const calendar = useMemo(() => activityDays(now, createdAt), [now, createdAt]);
+  const calendar = useMemo(() => activityDays(now), [now]);
   const { windowDays } = calendar;
   const [attempt, retry] = useState(0);
   const [state, setState] = useState<{ cache: BoardCache; data?: OverviewResult; failed?: boolean }>();
@@ -161,8 +161,9 @@ function useOverview(cache: BoardCache, reader: ProjectMemoryReader, projectId: 
   return { calendar, loaded, preview, result, forgetTopic };
 }
 
-export function CollabOverview({ config, project, members, cache = boardCache("", project.id) }: {
+export function CollabOverview({ scrollRef, config, project, members, cache = boardCache("", project.id) }: {
   cache?: BoardCache;
+  scrollRef?: RefObject<HTMLDivElement | null>;
   config: RuntimeConfig;
   project: { id: string; createdAt: string | null; role?: string };
   members: readonly Member[];
@@ -171,13 +172,20 @@ export function CollabOverview({ config, project, members, cache = boardCache(""
   const dates = useDates();
   const reader = useMemo(() => createProjectMemoryReader(config, project.id), [config, project.id]);
   const [view, setView] = useState<View>({ kind: "overview" });
-  const { calendar, loaded, preview, result, forgetTopic } = useOverview(cache, reader, project.id, project.createdAt, view.kind === "overview");
-  const { createdDay, windowDays, days: defaultDays } = calendar;
+  const { calendar, loaded, preview, result, forgetTopic } = useOverview(cache, reader, project.id, view.kind === "overview");
+  const preload = view.kind === "overview" && !!loaded?.total;
+  useEffect(() => {
+    if (!preload) return;
+    const timer = setTimeout(() => {
+      if (document.hidden || !document.hasFocus() || cache.controller.signal.aborted) return;
+      void refreshAllTopics(cache, reader).catch((error) => {
+        if (!cache.controller.signal.aborted && lostProjectAccess(error)) removeCollabProject(project.id);
+      });
+    }, 350);
+    return () => clearTimeout(timer);
+  }, [cache, reader, project.id, preload]);
+  const { windowDays, days } = calendar;
   const activity = useMemo(() => preview?.activity ?? overviewActivity(loaded?.topics ?? [], windowDays), [loaded, preview, windowDays]);
-  // Imported activity can predate the project; keep its original day without expanding an otherwise short calendar.
-  const { firstActiveDay } = activity;
-  const days = firstActiveDay && firstActiveDay < defaultDays[0]!
-    ? windowDays.filter((day) => day >= firstActiveDay) : defaultDays;
   const roster = useMemo(() => new Map(members.map((member) => [member.userId, member])), [members]);
   const [allPage, setAllPage] = useState(1);
   const [allQuery, setAllQuery] = useState("");
@@ -189,13 +197,16 @@ export function CollabOverview({ config, project, members, cache = boardCache(""
   const boardRef = useRef<HTMLDivElement>(null);
   const tipRef = useRef<HTMLDivElement>(null);
   const open = (id: string, from: "overview" | "all") => setView({ kind: "detail", id, from });
+  useLayoutEffect(() => {
+    if (view.kind === "detail" && scrollRef?.current) scrollRef.current.scrollTop = 0;
+  }, [view, scrollRef]);
   const canDelete = project.role === "owner";
   const deleted = (id: string, from: "overview" | "all") => {
     forgetTopic(id);
     setView({ kind: from });
   };
   const back = (kind: "overview" | "all") => <button className={styles.back} type="button" onClick={() => setView({ kind })}>
-    <ArrowLeft size={14} />{t(kind === "all" ? "collab.overview.all" : "collab.tab.overview")}</button>;
+    <ArrowLeft size={14} />{t(kind === "all" ? "collab.overview.all" : "collab.overview.back")}</button>;
 
   // The tip sits inside the board so it can be clamped to the board edges, like the prototype.
   useLayoutEffect(() => {
@@ -249,12 +260,12 @@ export function CollabOverview({ config, project, members, cache = boardCache(""
       {result.data && !result.data.partial && result.data.total > 0 && !activity.lanes.length ?
         <p className={styles.quiet}>{t("collab.overview.quiet")}</p> : null}
       {activity.lanes.length ? <div className={styles.board} ref={boardRef}
-        style={{ "--days": days.length, "--heat": `${days.length * 12 - 2}px` } as CSSProperties}
+        style={{ "--days": days.length, "--heat": `${days.length * 20 - 4}px` } as CSSProperties}
         onMouseLeave={() => setTip(null)} onBlurCapture={() => setTip(null)}>
         <div className={styles.axis} aria-hidden="true"><span />
           <div className={styles.ticks}>{days.map((day, i) => {
             const remaining = days.length - 1 - i;
-            return remaining % (days.length <= 10 ? 3 : 7) === 0
+            return remaining % 3 === 0
               ? <span key={day} style={{ gridColumn: i + 1 }} data-now={remaining ? undefined : true}>
                 {remaining ? calendarLabel(dates.tick, day) : t("collab.overview.today")}
               </span> : null;
@@ -271,7 +282,6 @@ export function CollabOverview({ config, project, members, cache = boardCache(""
             <div className={styles.cells}>{days.map((day, i) => {
               const data = lane.days.get(day);
               const count = data?.count ?? 0;
-              const before = day < createdDay;
               const shared = {
                 className: styles.cell, "data-cell": `${lane.topic.id}|${day}`, "data-today": i === days.length - 1 || undefined,
                 onMouseEnter: () => setTip({ lane: lane.topic.id, day }), onFocus: () => setTip({ lane: lane.topic.id, day })
@@ -280,7 +290,7 @@ export function CollabOverview({ config, project, members, cache = boardCache(""
                 {count ? <button type="button" {...shared} data-level={activity.level(count)}
                   aria-label={`${lane.topic.topic_name} · ${calendarLabel(dates.day, day)} · ${t("collab.overview.updates", { count })}`}
                   onClick={() => open(lane.topic.id, "overview")} />
-                  : <span {...shared} data-before={before || undefined} aria-hidden="true" />}
+                  : <span {...shared} aria-hidden="true" />}
               </span>;
             })}</div>
             <span className={styles.lanePeople} title={activePeople.map((member) => member.name).join(" · ")}>
@@ -292,7 +302,7 @@ export function CollabOverview({ config, project, members, cache = boardCache(""
         {tip ? <div className={styles.heatTip} ref={tipRef} role="tooltip">
           <div className={styles.tipHead}>{tipDate} · {tipDay
             ? `${t("collab.overview.updates", { count: tipDay.count })} · ${t("collab.members", { count: tipDay.userCount })}`
-            : t(tip.day < createdDay ? "collab.overview.beforeCreation" : "collab.overview.noUpdates")}</div>
+            : t("collab.overview.noUpdates")}</div>
           {tipDay?.top.map(({ kind, entry }, i) => <div className={styles.tipEntry} key={i}>
             <i data-kind={kind} />
             <span><b>{entry.content}</b><em>{t(activityKeys[kind])} · {people(entry.user_ids, roster).map((member) => member.name).join(" · ")}</em></span>
@@ -311,7 +321,7 @@ export function CollabOverview({ config, project, members, cache = boardCache(""
           <span className={styles.feedIcon} data-kind={item.kind} aria-hidden="true">{item.kind === "rewrite" ? <Repeat2 size={14} /> : <i />}</span>
           <span className={styles.feedMain}>
             <span className={styles.feedText}>{item.entry.content}
-              {more > 0 ? <em>{t(item.kind === "rewrite" ? "collab.overview.moreRewrites" : "collab.overview.moreProgress", { count: more })}</em> : null}
+              {item.kind === "rewrite" && more > 0 ? <em>{t("collab.overview.moreRewrites", { count: more })}</em> : null}
             </span>
             {item.previous ? <span className={styles.feedOld}>{item.previous.content}</span> : null}
             <span className={styles.feedMeta}>{[topic.topic_name, ...people(item.entry.user_ids, roster).map((member) => member.name),
@@ -330,7 +340,7 @@ function AllTopics({ cache, projectId, reader, page, setPage, query, onQueryChan
 }) {
   const { t } = useTranslation();
   const dates = useDates();
-  const read = useMemo(() => (signal: AbortSignal) => refreshAllTopics(cache, reader, signal).catch((error) => {
+  const read = useMemo(() => (signal: AbortSignal) => refreshAllTopics(cache, reader).catch((error) => {
     if (!signal.aborted && !cache.controller.signal.aborted && lostProjectAccess(error)) removeCollabProject(projectId);
     throw error;
   }), [cache, projectId, reader]);
@@ -343,9 +353,12 @@ function AllTopics({ cache, projectId, reader, page, setPage, query, onQueryChan
     return all.filter((topic) => topic.topic_name.toLowerCase().includes(keyword) ||
       people(topic.userIds, roster).some(({ name }) => name.toLowerCase().includes(keyword)));
   }, [data, keyword, roster]);
-  const pages = Math.max(1, Math.ceil(topics.length / MEMORY_TOPIC_PAGE_SIZE));
+  // On the first page the featured topic occupies its own row above the regular cards.
+  const featuredCount = keyword ? 0 : 1;
+  const pages = Math.max(1, Math.ceil((topics.length - featuredCount) / MEMORY_TOPIC_PAGE_SIZE));
   const currentPage = Math.min(page, pages);
-  const visible = topics.slice((currentPage - 1) * MEMORY_TOPIC_PAGE_SIZE, currentPage * MEMORY_TOPIC_PAGE_SIZE);
+  const start = currentPage === 1 ? 0 : (currentPage - 1) * MEMORY_TOPIC_PAGE_SIZE + featuredCount;
+  const visible = topics.slice(start, currentPage * MEMORY_TOPIC_PAGE_SIZE + featuredCount);
   const searchLabel = t("collab.overview.searchPlaceholder");
   return <section>
     <div className={`${styles.cardHead} ${styles.allHead}`}>
@@ -361,7 +374,7 @@ function AllTopics({ cache, projectId, reader, page, setPage, query, onQueryChan
       ? <div className={styles.empty}><strong>{t("collab.overview.unboundTitle")}</strong>{t("collab.overview.unbound")}</div>
       : <>
       <div className={styles.items}>{visible.map((topic, i) => {
-        const featured = !keyword && currentPage === 1 && i === 0;
+        const featured = featuredCount > 0 && currentPage === 1 && i === 0;
         return <button type="button" key={topic.id} className={styles.topicCard} data-featured={featured || undefined} onClick={() => onOpen(topic.id)}>
           {featured ? <span className={styles.eyebrow}>{t("collab.overview.recentlyUpdated")}</span> : null}
           <strong>{topic.topic_name}</strong>
@@ -410,7 +423,7 @@ const plainExcerpt = (text: string) => text.replace(/[*`]/gu, "").replace(/\s+/g
 
 /** What each source conversation contributed: the entries citing it, with the latest excerpt a person said and its date. */
 function citationIndex(topic: MemoryTopic) {
-  const index = new Map<string, { count: number; quote?: string; time?: string }>();
+  const index = new Map<string, { quote?: string; time?: string }>();
   for (const entry of [...topic.decisions, ...topic.experiences]) {
     for (const source of entrySources(entry)) {
       const conversation = sourceConversation(source);
@@ -419,7 +432,7 @@ function citationIndex(topic: MemoryTopic) {
       const time = source.chat_time?.trim() || entry.time;
       const quote = sourceQuote(source);
       const latest = quote && (!current?.time || Date.parse(time) >= Date.parse(current.time));
-      index.set(conversation, { count: (current?.count ?? 0) + 1, quote: latest ? quote : current?.quote, time: latest ? time : current?.time });
+      index.set(conversation, { quote: latest ? quote : current?.quote, time: latest ? time : current?.time });
     }
   }
   return index;
@@ -471,7 +484,7 @@ function TopicDetail({ id, reader, roster, initialTopic, canDelete, onDeleted }:
     const task = source.source_title?.trim() || peer?.source_title?.trim();
     const citation = conversation ? cited.get(conversation) : undefined;
     const time = task ? source.source_last_active_at?.trim() || peer?.source_last_active_at?.trim() : citation?.time;
-    return { title: task || (citation?.quote ? plainExcerpt(citation.quote) : t("collab.overview.sourceConversation")), time, count: citation?.count ?? 0 };
+    return { title: task || (citation?.quote ? plainExcerpt(citation.quote) : t("collab.overview.sourceConversation")), time };
   };
   const referenceOf = (source: MemorySource) => {
     if (source.role && !["user", "assistant", "tool"].includes(source.role)) return;
@@ -523,24 +536,32 @@ function TopicDetail({ id, reader, roster, initialTopic, canDelete, onDeleted }:
   };
   const meta = (entry: MemoryEntry) => [dateLabel(dates.day, entry.time), ...people(entry.user_ids, roster).map((member) => member.name)].filter(Boolean).join(" · ");
   const decision = (entry: MemoryTopic["decisions"][number]) => {
-    const card = <><p><InlineText text={entry.content} /></p>
-      <span className={styles.dMeta}><span>{meta(entry)}</span>{entrySourceButton(entry)}
-        {entry.history.length ? <span className={styles.dToggle}>{t("collab.overview.history", { count: entry.history.length })}<ChevronDown size={13} /></span> : null}
-      </span></>;
-    return <div key={entry.id || entry.content}>
-      {entry.history.length ? <details className={styles.decision} data-history>
-        <summary className={styles.dCard}>{card}</summary>
-        <div className={styles.historyList}>{[...entry.history].sort(newestFirst).map((old, i) => <div className={styles.historyItem} key={old.id || i}>
-          {old.reason ? <span className={styles.why}><b>{t("collab.overview.reason")}</b><InlineText text={old.reason} /></span> : null}
-          <p><InlineText text={old.content} /></p><div className={styles.entryMeta}><small>{meta(old)}</small>{entrySourceButton(old)}</div>
-        </div>)}</div>
-      </details> : <div className={styles.decision}><div className={styles.dCard}>{card}</div></div>}
-      {entry.conflicts.length ? <details className={styles.conflict}>
-        <summary>{t("collab.overview.conflicts")}<ChevronDown size={13} /></summary>
-        <div className={styles.historyList}>{[...entry.conflicts].sort(newestFirst).map((conflict, i) => <div className={styles.historyItem} key={conflict.id || i}>
-          <p><InlineText text={conflict.content} /></p><div className={styles.entryMeta}><small>{meta(conflict)}</small>{entrySourceButton(conflict)}</div>
-        </div>)}</div>
-      </details> : null}
+    const { conflicts, history } = entry;
+    const section = (items: MemoryEntry[], label: string, showReason: boolean) => (
+      <details>
+        <summary className={styles.dToggle}>{label}<ChevronDown size={13} /></summary>
+        <div className={styles.historyList}>
+          {[...items].sort(newestFirst).map((item, i) => (
+            <div className={styles.historyItem} key={item.id || i}>
+              {showReason && item.reason ? <span className={styles.why}><b>{t("collab.overview.reason")}</b><InlineText text={item.reason} /></span> : null}
+              <p><InlineText text={item.content} /></p>
+              <div className={styles.entryMeta}><small>{meta(item)}</small>{entrySourceButton(item)}</div>
+            </div>
+          ))}
+        </div>
+      </details>
+    );
+    return <div className={styles.decision} key={entry.id || entry.content}>
+      {entry.subject && <div className={styles.decisionSubject}>
+        <span>{t("collab.overview.decisionSubject")}</span>
+        <strong>{entry.subject}</strong>
+      </div>}
+      <p><InlineText text={entry.content} /></p>
+      <div className={styles.dMeta}><span>{meta(entry)}</span>{entrySourceButton(entry)}</div>
+      {conflicts.length || history.length ? <div className={styles.decisionActions}>
+        {conflicts.length ? section(conflicts, t("collab.overview.conflicts", { count: conflicts.length }), false) : null}
+        {history.length ? section(history, t("collab.overview.history", { count: history.length }), true) : null}
+      </div> : null}
     </div>;
   };
   const STEP_PREVIEW = 3;
@@ -686,10 +707,10 @@ function TopicDetail({ id, reader, roster, initialTopic, canDelete, onDeleted }:
         {sources.size ? <section>
           <h3 className={styles.secTitle}>{t("collab.overview.sources")}</h3>
           {[...sources].map(([conversation, source]) => {
-            const { title, time, count } = summary(source);
+            const { title, time } = summary(source);
             const owners = people([source.user_id ?? []].flat(), roster);
-            const detail = [owners.map((member) => member.name).join(" · "), time ? dateLabel(dates.day, time) : "",
-              count ? t("collab.overview.sourceSupports", { count }) : ""].filter(Boolean).join(" · ");
+            const detail = [owners.map((member) => member.name).join(" · "), time ? dateLabel(dates.day, time) : ""]
+              .filter(Boolean).join(" · ");
             return <button type="button" key={conversation} className={styles.source}
               onClick={(event) => openSourceConversations([{ conversation, title, references: [] }], event.currentTarget)}>
               {owners.length ? <Avatars members={owners.slice(0, 1)} small /> : null}

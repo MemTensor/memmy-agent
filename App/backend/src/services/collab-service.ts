@@ -645,6 +645,11 @@ export interface SubmittedTask {
   sourcePath?: string;
 }
 
+export interface ExplicitSessionLink extends CollabSessionLink {
+  accountId: string;
+  projectId: string;
+}
+
 export interface CollabService {
   listProjects(): Promise<{
     projects: CollabProject[];
@@ -820,7 +825,7 @@ export interface CollabService {
      * adding another.
      */
     submission?: SubmittedTask;
-  }): Promise<{ text: string; ok?: true }>;
+  }): Promise<{ text: string; ok?: true; linkedSession?: ExplicitSessionLink }>;
   /** Who is in the project and how people join it; owners and admins also get the requests waiting for them. */
   listMembers(projectId: string): Promise<CollabMembers>;
   /**
@@ -1632,7 +1637,7 @@ export function createCollabService(options: CollabServiceOptions): CollabServic
    */
   async function uploadSession(
     stored: StoredLinks,
-    session: { sourceId: string; conversationId: string },
+    session: LocalAgentSession,
     preloaded: PreloadedSession = null
   ): Promise<string | null> {
     const { projectId } = stored;
@@ -1662,8 +1667,16 @@ export function createCollabService(options: CollabServiceOptions): CollabServic
       if (!sessionInProject(latest, { ...session, groupId })) return null;
     }
     if (requireAccount().accountId !== stored.accountId) return null;
-    const turns = list(local.turns).slice(-MAX_UPLOAD_TURNS).map(toUploadTurn);
-    return putCloudSession(projectId, session.sourceId, session.conversationId, text(local.title), isoOrNull(local.updatedAt), turns);
+    const turns = list(local.turns).slice(-MAX_UPLOAD_TURNS).map((raw) => {
+      if (session.sourceId !== "codex") return toUploadTurn(raw);
+      const turn = toTurn(raw);
+      // Extract before clipping: attachment metadata can fill the entire cloud preview.
+      const question = turn.question.trim().replace(/^# (?:Files mentioned by the user|Response annotations):[\s\S]*?^## My request:[ \t]*\r?\n/imu, "");
+      return toUploadTurn({ ...turn, question: question.replace(/(?:\s*\[image \d+\])+\s*$/iu, "") });
+    });
+    // The listing includes names from Agent indexes that the transcript alone may lack.
+    const title = session.title.trim() || text(local.title);
+    return putCloudSession(projectId, session.sourceId, session.conversationId, title, isoOrNull(local.updatedAt), turns);
   }
 
   /**
@@ -2108,9 +2121,15 @@ export function createCollabService(options: CollabServiceOptions): CollabServic
    * of other members or other agents stay null.
    */
   function withLocalConversation(stored: StoredLinks, session: CollabProjectSession): CollabProjectSession {
-    if (!session.mine || session.source !== MEMMY_SOURCE_ID) return session;
+    if (!session.mine) return session;
     const entry = Object.entries(stored.synced).find(([, synced]) => synced.cloudSessionId === session.id);
-    return entry ? { ...session, conversationId: parseSessionKey(entry[0]).conversationId } : session;
+    if (!entry) return session;
+    const { sourceId, conversationId } = parseSessionKey(entry[0]);
+    if (session.source === MEMMY_SOURCE_ID) return { ...session, conversationId };
+    // Earlier clients recorded the sidebar title but uploaded the transcript fallback.
+    const title = entry[1].title?.trim();
+    if (sourceId !== session.source || !title || title === session.title) return session;
+    return { ...session, title, shareText: shareTextFor(title, session.link) };
   }
 
   /**
@@ -2685,7 +2704,12 @@ export function createCollabService(options: CollabServiceOptions): CollabServic
     async readSessionDetail(sessionId) {
       // Same payload the reference reads, and the reader stays a viewer.
       const data = record((await cloud(`/sessions/${encodeURIComponent(sessionId)}`)).session);
-      return { session: withLink(data), turns: list(data.turns).map(toTurn) };
+      const session = withLink(data);
+      if (session.mine && session.projectId) {
+        const stored = await readLinks(session.projectId, requireAccount().accountId);
+        return { session: withLocalConversation(stored, session), turns: list(data.turns).map(toTurn) };
+      }
+      return { session, turns: list(data.turns).map(toTurn) };
     },
 
 
@@ -3218,22 +3242,30 @@ export function createCollabService(options: CollabServiceOptions): CollabServic
 
       const account = requireAccount();
       const stored = await readLinks(matched.project.id, account.accountId);
+      const identity = { sourceId: session.sourceId, conversationId: session.conversationId };
+      const linkedSession = { accountId: account.accountId, projectId: matched.project.id, ...identity };
       const inProject = sessionInProject(stored, {
-        sourceId: session.sourceId,
-        conversationId: session.conversationId,
+        ...identity,
         groupId: session.group?.id ?? null
       });
       if (inProject) {
         const groupId = session.group?.id ?? "";
         const viaGroup = stored.groups.some((group) =>
           group.sourceId === session.sourceId && group.groupId === groupId && !group.excluded.includes(session.conversationId));
-        return { text: formatAlready(session, matched.project.name, viaGroup) };
+        const explicitlyLinked = stored.sessions.some(link => sessionKey(link) === sessionKey(identity));
+        return {
+          text: formatAlready(session, matched.project.name, viaGroup),
+          ...(explicitlyLinked ? { linkedSession } : {})
+        };
       }
       const saved = await this.saveLinks(matched.project.id, {
         groups: stored.groups,
-        sessions: [...stored.sessions, { sourceId: session.sourceId, conversationId: session.conversationId }]
+        sessions: [...stored.sessions, identity]
       }, { knownSessions: [session] });
-      return { text: formatAdded(session, matched.project.name, (saved.started ?? 0) > 0 || saved.uploaded > 0) };
+      return {
+        text: formatAdded(session, matched.project.name, (saved.started ?? 0) > 0 || saved.uploaded > 0),
+        linkedSession
+      };
     },
 
     async shareCurrentTask(input) {

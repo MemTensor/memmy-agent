@@ -1776,6 +1776,25 @@
   font-family: var(--font-chat, var(--font-sans));
 }
 
+.readerConversation {
+  position: relative;
+  display: flex;
+  flex: 1;
+  flex-direction: column;
+  min-height: 0;
+}
+
+.readerConversationContent {
+  display: flex;
+  flex: none;
+  flex-direction: column;
+  gap: inherit;
+}
+
+.readerConversation > :global(.agent-scroll-to-bottom-fab) {
+  bottom: 12px;
+}
+
 /* Notice when a single session exceeds its size limit: distinguished from the turn content without pulling attention */
 .readerTrimmed {
   margin: 0;

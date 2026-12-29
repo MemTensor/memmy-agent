@@ -5,7 +5,7 @@ import { z } from "zod";
 import { projectQuestionText, redactSecrets } from "@memmy/agent-source-core";
 import { interleaveProjectHits } from "../../shared/project-search.js";
 import { currentSessionGroup, MAX_READ_MANY, type LocalSessionReader } from "../../adapters/outbound/agent-source/session-reference/local-session-reader.js";
-import { linkedSourceIds, sessionKey, type CollabLinks, type CollabService, type LinkCandidate } from "../collab-service.js";
+import { linkedSourceIds, type ExplicitSessionLink, sessionKey, type CollabLinks, type CollabService, type LinkCandidate } from "../collab-service.js";
 import { id, type Session } from "./contracts.js";
 import type { LinkedScopes } from "./scope.js";
 import { conversationId, type ProjectMemoryService } from "./service.js";
@@ -114,15 +114,30 @@ export class LinkedProjectMemory {
   }
 
   /** The picker calls this after saving the collaboration selection through its original route. */
-  async save(project: string): Promise<void> {
+  /** Save the picker's selection or add just the conversation named by the CLI. */
+  async save(project: string, session?: Omit<ExplicitSessionLink, "projectId">): Promise<void> {
     const { id: account, credential } = this.options.memory.account();
     const collaborationAccount = this.options.getCollabAccount();
-    if (collaborationAccount?.credential !== credential || !(await this.options.agentAccess()).granted) {
+    const access = collaborationAccount?.credential === credential && await this.options.agentAccess();
+    if (!access || !access.granted
+      || (session && (session.accountId !== collaborationAccount?.accountId || access.disabledAgents.includes(session.sourceId)))) {
       throw Object.assign(new Error("Project memory cannot read linked sessions"), { code: "forbidden" });
     }
     const selection = await this.options.collab.getLinks(project);
     if (this.options.getCollabAccount()?.credential !== credential || this.options.memory.account().id !== account) {
       throw Object.assign(new Error("Account changed"), { code: "unauthorized" });
+    }
+    if (session) {
+      const key = sessionKey(session);
+      const currentLink = selection.sessions.find(link => sessionKey(link) === key);
+      if (!currentLink) throw Object.assign(new Error("Session is no longer linked"), { code: "not_found" });
+      const saved = this.readSelection(account, project) ?? { groups: [], sessions: [] };
+      if (saved.sessions.some(link => sessionKey(link) === key)) return;
+      saved.sessions.push(currentLink);
+      this.options.db.prepare(`INSERT INTO project_memory_linked_projects(account,project,selection) VALUES(?,?,?)
+        ON CONFLICT(account,project) DO UPDATE SET selection=excluded.selection`)
+        .run(account, project, JSON.stringify(saved));
+      return;
     }
     this.options.db.prepare(`INSERT INTO project_memory_linked_projects(account,project,selection) VALUES(?,?,?)
       ON CONFLICT(account,project) DO UPDATE SET selection=excluded.selection, checkpoints='{}', revision=revision+1
@@ -148,10 +163,13 @@ export class LinkedProjectMemory {
       ...session, native_conversation_id: session.conversation_id, turn_id: "project:" + input.turn_id, query, limit: 5
     }, true);
     // Only textual evidence may cross the hook boundary. No tool traces, attachments or raw gateway response.
+    const { decisions, ...other } = result.project_mem;
     // A space with only message hits must still get a turn before topics fill the hook's budget.
-    const hits = Object.values(result.project_mem).flat().flatMap(item => {
+    const hits = [decisions ?? [], ...Object.values(other)].flat().flatMap(item => {
       if (item.role === "tool") return [];
-      const text = [item.topic_name, item.content || item.topic_summary, item.task_intent]
+      const conflicts = Array.isArray(item.conflicts) ? item.conflicts.flatMap(version =>
+        typeof version?.content === "string" && version.content.trim() ? ["Conflicting decision: " + version.content] : []) : [];
+      const text = [item.topic_name, item.content || item.topic_summary, item.task_intent, ...conflicts]
         .filter((v): v is string => typeof v === "string" && !!v.trim()).join(" ").trim();
       return text ? [{ project_id: item.project_id, text: text.slice(0, 1200) }] : [];
     });

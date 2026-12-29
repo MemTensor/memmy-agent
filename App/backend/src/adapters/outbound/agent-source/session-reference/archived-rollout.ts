@@ -41,7 +41,8 @@ export async function readArchivedSession(
   conversationId: string,
   filePath: string,
   workspacePath: string | null = null,
-  captureProjectMemory?: boolean
+  captureProjectMemory?: boolean,
+  nativeTitle = ""
 ): Promise<LocalSession> {
   if (!canReadArchive(adapter.descriptor.sourceId)) {
     throw new Error(`Cannot read an archived session of ${adapter.descriptor.sourceId}`);
@@ -52,7 +53,7 @@ export async function readArchivedSession(
     // stripped is what lets the parser treat it as the same session.
     const plainPath = join(workingDirectory, basename(filePath).replace(/\.(?:zst|zstd)$/iu, ""));
     await writeFile(plainPath, decompress(await readFile(filePath)));
-    return await readIndexedRollout(adapter, grouper, conversationId, plainPath, workspacePath, captureProjectMemory);
+    return await readIndexedRollout(adapter, grouper, conversationId, plainPath, workspacePath, captureProjectMemory, nativeTitle);
   } finally {
     await rm(workingDirectory, { recursive: true, force: true }).catch(() => undefined);
   }
@@ -65,9 +66,10 @@ export async function readIndexedRollout(
   conversationId: string,
   plainPath: string,
   workspacePath: string | null,
-  captureProjectMemory?: boolean
+  captureProjectMemory?: boolean,
+  nativeTitle = ""
 ): Promise<LocalSession> {
-  const builder: SessionBuilder = { workspacePath, updatedAt: "", turns: [], nativeTitle: "", captureProjectMemory };
+  const builder: SessionBuilder = { workspacePath, updatedAt: "", turns: [], nativeTitle, captureProjectMemory };
   const linked = captureProjectMemory ? new Set([conversationId]) : undefined;
   for await (const message of readCodexRollout(plainPath, undefined, undefined, linked)) {
     if (message.conversationId !== conversationId) continue;

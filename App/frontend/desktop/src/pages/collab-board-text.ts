@@ -15,7 +15,11 @@ const NOTIFICATION_TURN_PREFIXES = ["<timestamp>", "<system_notification>", "<ta
 export function readableSummary(lastQuestion: string): string {
   // The second guide step sends a line with an execution prompt for the agent appended: keep only the sentence the
   // person wrote.
-  const text = withoutDemoGuideHint(lastQuestion).trim();
+  // Codex prepends selected response excerpts to the actual request. A clipped
+  // preview may end before the closing tag, in which case hide the excerpts.
+  const question = lastQuestion.trim();
+  if (/^# (?:Files mentioned by the user|Response annotations):/iu.test(question) && !/## My request:/iu.test(question)) return "";
+  const text = visibleQuestion(question);
 
   if (!text) return "";
   const head = text.toLowerCase();
@@ -28,6 +32,9 @@ export function readableSummary(lastQuestion: string): string {
  * a bubble that is only a system notification has nothing to show.
  */
 export function visibleQuestion(text: string): string {
+  if (/^# (?:Files mentioned by the user|Response annotations):/iu.test(text.trim())) {
+    text = text.trim().replace(/^[\s\S]*?## My request:\s*/iu, "").replace(/(?:\s*\[image \d+\])+\s*$/iu, "");
+  }
   const queries = [...text.matchAll(/<user_query>\s*([\s\S]*?)\s*<\/user_query>/giu)]
     .map((match) => match[1]?.trim() ?? "")
     .filter((query) => query.length > 0);

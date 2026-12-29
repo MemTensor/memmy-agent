@@ -66,7 +66,7 @@ function object(value: unknown): Record<string, unknown> {
 }
 
 /** The current desktop registry is authoritative, even with an empty assignment list. */
-function desktopProjects(entries: unknown, projectId: (id: string) => string): Map<string, CodexProject> {
+function desktopProjects(entries: unknown): Map<string, CodexProject> {
   const projects = new Map<string, CodexProject>();
   for (const [id, entry] of Object.entries(object(entries))) {
     const project = object(entry);
@@ -75,8 +75,7 @@ function desktopProjects(entries: unknown, projectId: (id: string) => string): M
       ? project.rootPaths.filter((path): path is string => typeof path === "string" && Boolean(path.trim()))
       : [];
     const name = typeof project.name === "string" ? project.name.trim() : "";
-    const key = projectId(id);
-    if (name) projects.set(key, { id: key, name, roots });
+    if (name) projects.set(id, { id, name, roots });
   }
   return projects;
 }
@@ -89,14 +88,10 @@ export function readCodexProjectState(home: string, Database: typeof DatabaseSyn
   try {
     const settings = desktopSettings(home, Database);
     const hosts = object(settings[HOSTS]);
-    const byHost = object(settings[PROJECT_IDS]);
-    const ids = object(byHost[`local:${home}`] ?? byHost.local);
-    // Preserve links saved with the app-server ID when the desktop uses a legacy ID.
-    const projectId = (id: string) => typeof ids[id] === "string" && ids[id] ? ids[id] : id;
     const inferFromRoots = !Object.hasOwn(settings, "local-projects");
     let projects: Map<string, CodexProject>;
     if (!inferFromRoots) {
-      projects = desktopProjects(settings["local-projects"], projectId);
+      projects = desktopProjects(settings["local-projects"]);
     } else {
       const path = newestCodexIndex(home);
       if (!path) return null;
@@ -110,11 +105,15 @@ export function readCodexProjectState(home: string, Database: typeof DatabaseSyn
       }
     }
 
+    // Desktop selections and thread assignments share the sidebar ID.
+    // Only an index-only registry uses app-server keys.
+    const byHost = inferFromRoots ? object(settings[PROJECT_IDS]) : {};
+    const ids = object(byHost[`local:${home}`] ?? byHost.local);
     for (const [thread, entry] of Object.entries(object(settings[ASSIGNMENTS]))) {
       const link = object(entry);
       const id = typeof entry === "string" ? entry : link.projectId;
       const local = (!link.projectKind || link.projectKind === "local") && (!hosts[thread] || hosts[thread] === "local");
-      const project = local && typeof id === "string" ? projects.get(projectId(id)) : null;
+      const project = local && typeof id === "string" ? projects.get(typeof ids[id] === "string" ? ids[id] : id) : null;
       assignments.set(thread, project ?? null);
     }
     const projectless = settings[PROJECTLESS];

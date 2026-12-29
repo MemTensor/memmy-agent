@@ -206,15 +206,21 @@ export async function codexSessionFileFor(
   try {
     if (!index.columns.has("rollout_path")) return null;
     const hasCwd = index.columns.has("cwd");
+    const hasName = index.columns.has("name");
     const row = index.database.prepare(
-      `SELECT rollout_path${hasCwd ? ", cwd" : ""} FROM threads WHERE id = ? LIMIT 1`
-    ).get(conversationId) as { rollout_path?: unknown; cwd?: unknown } | undefined;
+      `SELECT rollout_path${hasName ? ", name" : ""}${hasCwd ? ", cwd" : ""} FROM threads WHERE id = ? LIMIT 1`
+    ).get(conversationId) as { rollout_path?: unknown; cwd?: unknown; name?: unknown } | undefined;
     if (!row) return null;
     const recorded = text(row.rollout_path);
     if (isUserArchived(index, conversationId, recorded)) return { blocked: "userArchived" };
     const located = existingSessionFile(codexHome, sessionsRoot, recorded);
-    // Use the same directory for direct rollout reads and the indexed list.
-    return located && hasCwd ? { ...located, workspacePath: text(row.cwd) } : located;
+    if (!located) return null;
+    const nativeTitle = oneLine(text(row.name) ?? "");
+    return {
+      ...located,
+      ...(hasCwd ? { workspacePath: text(row.cwd) } : {}),
+      ...(nativeTitle ? { nativeTitle } : {})
+    };
   } catch {
     return null;
   } finally {

@@ -9,14 +9,11 @@ const dayAt = (day: string) => Date.parse(`${day}T00:00:00Z`);
 const time = (value: string) => value.trim() ? Date.parse(value) : NaN;
 export const newestFirst = (left: MemoryEntry, right: MemoryEntry) => (time(right.time) || 0) - (time(left.time) || 0);
 
-export function activityDays(now: Date, createdAt: string | null) {
+export function activityDays(now: Date) {
   const end = dayAt(activityDay(now));
-  const created = createdAt ? time(createdAt) : NaN;
-  const createdDay = Number.isFinite(created) ? activityDay(new Date(created)) : "";
   const windowStart = end - 27 * DAY_MS;
-  const start = Math.max(windowStart, Math.min(end - 6 * DAY_MS, createdDay ? dayAt(createdDay) : -Infinity));
   const windowDays = Array.from({ length: 28 }, (_, i) => new Date(windowStart + i * DAY_MS).toISOString().slice(0, 10));
-  return { createdDay, windowDays, days: windowDays.slice((start - windowStart) / DAY_MS) };
+  return { windowDays, days: windowDays.slice(-7) };
 }
 
 // Leave connections and CPU available for the active task during cold starts.
@@ -40,15 +37,21 @@ interface TopicList {
   topics: TopicListItem[];
 }
 
+const TOPIC_LIST_FRESH_MS = 15_000;
+const LIST_CONCURRENCY = 3;
+let topicReads = new WeakMap<BoardCache, { pending?: Promise<TopicList>; completedAt?: number; controller?: AbortController }>();
 let topicLists = new WeakMap<BoardCache, TopicList>();
 
 export function clearOverviewCache() {
   overviews = new WeakMap();
   topicLists = new WeakMap();
+  topicReads = new WeakMap();
 }
 
 /** Drops one topic locally after it was deleted; the next refresh reads the server list again. */
 export function removeCachedTopic(cache: BoardCache, topicId: string) {
+  topicReads.get(cache)?.controller?.abort();
+  topicReads.delete(cache);
   const list = readAllTopicsCache(cache);
   if (list?.topics.some((topic) => topic.id === topicId)) {
     topicLists.set(cache, { ...list, topics: list.topics.filter((topic) => topic.id !== topicId) });
@@ -68,17 +71,41 @@ export function readAllTopicsCache(cache: BoardCache) {
   return cache.controller.signal.aborted ? undefined : topicLists.get(cache);
 }
 
-export async function refreshAllTopics(cache: BoardCache, reader: ProjectMemoryReader, viewSignal: AbortSignal) {
-  const signal = AbortSignal.any([cache.controller.signal, viewSignal]);
-  const list: TopicList = { spaceBound: true, topics: [] };
-  // The cloud lists topics in storage order, so sort only after all pages arrive.
-  for (let page = 1; ; page++) {
+export function refreshAllTopics(cache: BoardCache, reader: ProjectMemoryReader) {
+  const current = topicReads.get(cache);
+  if (current?.pending) return current.pending;
+  const cached = readAllTopicsCache(cache);
+  if (cached && current?.completedAt !== undefined && Date.now() - current.completedAt < TOPIC_LIST_FRESH_MS) {
+    return Promise.resolve(cached);
+  }
+
+  // Navigation can leave and rejoin this read. Deletion and loss of access invalidate it.
+  const controller = new AbortController();
+  const signal = AbortSignal.any([cache.controller.signal, controller.signal]);
+  const pending = loadAllTopics(cache, reader, signal).then((list) => {
     signal.throwIfAborted();
-    const result = await reader.list(page, signal);
+    topicReads.set(cache, { completedAt: Date.now() });
+    return list;
+  }).catch((error) => {
+    controller.abort();
+    if (topicReads.get(cache)?.pending === pending) topicReads.delete(cache);
+    throw error;
+  });
+  topicReads.set(cache, { pending, controller });
+  return pending;
+}
+
+async function loadAllTopics(cache: BoardCache, reader: ProjectMemoryReader, signal: AbortSignal) {
+  signal.throwIfAborted();
+  const list: TopicList = { spaceBound: true, topics: [] };
+  const first = await reader.list(1, signal);
+  const pageCount = Math.ceil(first.total / MEMORY_TOPIC_PAGE_SIZE);
+  // Merge in storage order so equal timestamps retain their original order.
+  const append = (result: typeof first) => {
     if (result.space_bound === false) {
       list.spaceBound = false;
       list.topics = [];
-      break;
+      return;
     }
     for (const topic of result.topics) {
       const { id, topic_name, topic_summary, update_time, timeline, sources } = topic;
@@ -88,7 +115,17 @@ export async function refreshAllTopics(cache: BoardCache, reader: ProjectMemoryR
         userIds: [...new Set(sources.flatMap(({ user_id }) => user_id ?? []))]
       });
     }
-    if (!result.topics.length || page * MEMORY_TOPIC_PAGE_SIZE >= result.total) break;
+  };
+  append(first);
+  for (let start = 2; list.spaceBound && list.topics.length && start <= pageCount; start += LIST_CONCURRENCY) {
+    signal.throwIfAborted();
+    const count = Math.min(LIST_CONCURRENCY, pageCount - start + 1);
+    const pages = await Promise.all(Array.from({ length: count }, (_, i) => reader.list(start + i, signal)));
+    for (const page of pages) {
+      append(page);
+      if (!list.spaceBound) break;
+    }
+    if (pages.some((page) => !page.topics.length)) break;
   }
   signal.throwIfAborted();
   list.topics.sort((left, right) => (time(right.update_time) || 0) - (time(left.update_time) || 0));
@@ -191,8 +228,6 @@ export interface ActivityLane {
   days: Map<string, DayActivity>;
   people: string[];
   latest?: MemoryEntry;
-  weekCount: number;
-  totalCount: number;
 }
 export interface ActivityFeedRow {
   day: string;
@@ -213,9 +248,23 @@ export function overviewActivity(topics: MemoryTopic[], days: string[]) {
   return value;
 }
 
+function rankActivityLanes<Lane extends {
+  topic: { update_time?: string };
+  days: ReadonlyMap<string, Pick<DayActivity, "count">>;
+}>(lanes: Lane[], days: string[]) {
+  const recentDays = days.slice(-7);
+  return lanes.map((lane) => ({
+    lane,
+    recentCount: recentDays.reduce((count, day) => count + (lane.days.get(day)?.count ?? 0), 0),
+    totalCount: [...lane.days.values()].reduce((count, day) => count + day.count, 0),
+    updatedAt: time(lane.topic.update_time ?? "") || 0
+  })).filter(({ recentCount }) => recentCount > 0)
+    .sort((a, b) => b.recentCount - a.recentCount || b.totalCount - a.totalCount || b.updatedAt - a.updatedAt)
+    .map(({ lane }) => lane);
+}
+
 function computeActivity(topics: MemoryTopic[], days: string[]) {
   const daySet = new Set(days);
-  const week = new Set(days.slice(-7));
   const lanes: ActivityLane[] = [];
   const feed: ActivityFeedRow[] = [];
   const counts: number[] = [];
@@ -243,8 +292,6 @@ function computeActivity(topics: MemoryTopic[], days: string[]) {
     }
     const bucketViews = new Map<string, DayActivity>();
     const participation = new Map<string, number>();
-    let weekCount = 0;
-    let totalCount = 0;
     for (const [day, items] of bins) {
       if (!firstActiveDay || day < firstActiveDay) firstActiveDay = day;
       items.sort((a, b) => rank[a.kind] - rank[b.kind] || newestFirst(a.entry, b.entry));
@@ -254,23 +301,20 @@ function computeActivity(topics: MemoryTopic[], days: string[]) {
         participation.set(id, (participation.get(id) ?? 0) + 1);
       }
       counts.push(items.length);
-      totalCount += items.length;
-      if (week.has(day)) weekCount += items.length;
       bucketViews.set(day, { count: items.length, userCount: people.size, top: items.slice(0, 3) });
       for (const kind of ["progress", "rewrite"] as const) {
         const group = items.filter((item) => item.kind === kind);
         if (group[0]) feed.push({ day, topic, activity: group[0], more: group.length - 1 });
       }
     }
-    if (totalCount) lanes.push({ topic, days: bucketViews, weekCount, totalCount, latest: timeline[0],
+    if (bucketViews.size) lanes.push({ topic, days: bucketViews, latest: timeline[0],
       people: [...participation.keys()].sort((a, b) => participation.get(b)! - participation.get(a)!) });
   }
   counts.sort((a, b) => a - b);
   const quartiles = [.25, .5, .75].map((q) => counts[Math.floor(q * (counts.length - 1))] ?? 0);
   return {
     firstActiveDay,
-    lanes: lanes.sort((a, b) => b.weekCount - a.weekCount || b.totalCount - a.totalCount
-      || (time(b.topic.update_time) || 0) - (time(a.topic.update_time) || 0)).slice(0, 6),
+    lanes: rankActivityLanes(lanes, days).slice(0, 6),
     feed: feed.sort((a, b) => newestFirst(a.activity.entry, b.activity.entry)).slice(0, 5),
     quartiles,
     level: activityLevel(quartiles)
@@ -292,7 +336,8 @@ const item = z.object({
 const preview = z.object({
   total: z.number(), quartiles: z.array(z.number()), firstActiveDay: z.string().optional(),
   lanes: z.array(z.object({
-    topic: label, latest: z.object({ content: z.string() }).optional(), people: z.array(z.string()),
+    topic: label.extend({ update_time: z.string().optional() }),
+    latest: z.object({ content: z.string() }).optional(), people: z.array(z.string()),
     days: z.array(z.tuple([z.string(), z.object({ count: z.number(), userCount: z.number(), top: z.array(item) })]))
   })),
   feed: z.array(z.object({ day: z.string(), topic: label, activity: item, more: z.number() }))
@@ -313,6 +358,6 @@ export function readPreview(cache: BoardCache, days: string[]) {
     const feed = saved.feed.filter((row) => days.includes(row.day));
     const firstActiveDay = saved.firstActiveDay && days.includes(saved.firstActiveDay) ? saved.firstActiveDay : undefined;
     return { total: saved.total, partial: false, unbound: false,
-      activity: { lanes, feed, firstActiveDay, level: activityLevel(saved.quartiles) } };
+      activity: { lanes: rankActivityLanes(lanes, days), feed, firstActiveDay, level: activityLevel(saved.quartiles) } };
   });
 }

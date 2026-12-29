@@ -90,6 +90,7 @@ import { CollabOverview } from "./collab-overview.js";
 import overviewStyles from "./collab-overview.module.css";
 import { consumeAssistFocus, getAssistFocus, subscribeAssistFocus } from "../app/collab-assist-focus.js";
 import { CollabAssistConversation } from "./collab-assist-conversation.js";
+import { CollabConversationBody } from "./collab-conversation-body.js";
 import { READER_PANEL_WIDTH_STORAGE_KEY, useReaderPanelWidth } from "./collab-reader-resize.js";
 import { CollabAssistProjectSettings } from "./collab-assist-settings.js";
 import { InfoHint } from "./collab-info-hint.js";
@@ -777,6 +778,7 @@ const CollabBoard = memo(function CollabBoard(props: {
   /** After the user collapses or expands it manually it no longer opens and closes with the width. Cleared when the project changes. */
   const configTouchedRef = useRef(false);
   const pageRef = useRef<HTMLDivElement>(null);
+  const boardScrollRef = useRef<HTMLDivElement>(null);
   /** Project instructions the board currently shows: local projects read a local file, collaboration projects use the content from the cloud list. */
   const [instructions, setInstructions] = useState<ProjectInstructions>(EMPTY_PROJECT_INSTRUCTIONS);
   const [instructionsOpen, setInstructionsOpen] = useState(false);
@@ -2174,7 +2176,7 @@ const CollabBoard = memo(function CollabBoard(props: {
         ) : (
           <>
             {/* Board and project settings side by side: settings belong to the project and do not scroll with the task list. */}
-            <div className={styles.scroller}>
+            <div className={styles.scroller} ref={boardScrollRef}>
               <div className={showingOverview ? `${styles.wrap} ${styles.overviewWrap}` : styles.wrap}>
                 {notice !== null ? (
                   <div className={styles.cloudNotice} role="alert">
@@ -2270,7 +2272,7 @@ const CollabBoard = memo(function CollabBoard(props: {
                 </div> : null}
                 {hasOverview && shared && runtimeConfig ? <div className={styles.overviewPanel} role="tabpanel" id={`${boardTabsId}-overview-panel`}
                   aria-labelledby={`${boardTabsId}-overview`} hidden={!showingOverview}>
-                  {showingOverview ? <CollabOverview key={shared.id} cache={cache} config={runtimeConfig} project={shared} members={boardMembers} /> : null}
+                  {showingOverview ? <CollabOverview key={shared.id} scrollRef={boardScrollRef} cache={cache} config={runtimeConfig} project={shared} members={boardMembers} /> : null}
                 </div> : null}
 
                 {shared ? (
@@ -4087,7 +4089,7 @@ function SessionReaderPanel(props: {
             </button>
           </div>
         </header>
-        <div className={styles.readerBody}>
+        <CollabConversationBody key={data.session.id}>
           {data.session.trimmed ? (
             <p className={styles.readerTrimmed}>{t("collab.reader.trimmed")}</p>
           ) : null}
@@ -4132,7 +4134,7 @@ function SessionReaderPanel(props: {
               </article>
             );
           })}
-        </div>
+        </CollabConversationBody>
         <footer className={styles.readerFoot}>{t("collab.reader.hint")}</footer>
       </aside>
     </div>,

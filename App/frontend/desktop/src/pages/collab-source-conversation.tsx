@@ -1,10 +1,11 @@
 import { X } from "lucide-react";
-import { useEffect, useId, useLayoutEffect, useMemo, useRef, type ReactNode } from "react";
+import { useCallback, useEffect, useId, useLayoutEffect, useMemo, useRef, type ReactNode } from "react";
 import { createPortal } from "react-dom";
 import type { SourceMessage } from "../api/project-memory-reader.js";
 import { useTranslation } from "../i18n/use-translation.js";
 import { AgentMessageContent, isLikelyExpensiveAgentMarkdown } from "./agent-message-content.js";
 import { visibleQuestion, visibleReply } from "./collab-board-text.js";
+import { CollabConversationBody } from "./collab-conversation-body.js";
 import { sourceDialogueText } from "./collab-source-text.js";
 import { READER_PANEL_WIDTH_STORAGE_KEY, useReaderPanelWidth } from "./collab-reader-resize.js";
 import styles from "./collab-overview.module.css";
@@ -147,9 +148,10 @@ type ReaderProps = {
   footerClassName?: string;
 };
 
-export function CollabSourceReader({ title, subtitle, onClose, children, footer, actions, navigation, suspended, footerClassName }: ReaderProps & {
+export function CollabSourceReader({ title, subtitle, onClose, children, footer, actions, navigation, suspended, footerClassName, scrollToCitation }: ReaderProps & {
   children: ReactNode;
   footer?: ReactNode;
+  scrollToCitation?: () => void;
 }) {
   const { t } = useTranslation();
   const titleId = useId();
@@ -182,7 +184,9 @@ export function CollabSourceReader({ title, subtitle, onClose, children, footer,
         </div>
       </header>
       {navigation}
-      <div className={`${readerStyles.readerBody} ${styles.sourceBody}`}>{children}</div>
+      {scrollToCitation
+        ? <CollabConversationBody className={styles.sourceBody} scrollToCitation={scrollToCitation}>{children}</CollabConversationBody>
+        : <div className={`${readerStyles.readerBody} ${styles.sourceBody}`}>{children}</div>}
       {footer ? <footer className={footerClassName ?? styles.sourceFooter}>{footer}</footer> : null}
     </aside>
   </div>, document.body);
@@ -202,7 +206,8 @@ export function CollabSourceConversation({ messages, reference, fallback, ...rea
   const missingRef = useRef<HTMLParagraphElement>(null);
   const hasScrolled = useRef(false);
 
-  useLayoutEffect(() => {
+  const scrollToCitation = useCallback(() => {
+    if (!messages?.length || !reference) return;
     const target = selectedRef.current ?? missingRef.current;
     if (!target) return;
     const smooth = hasScrolled.current && !window.matchMedia?.("(prefers-reduced-motion: reduce)").matches;
@@ -212,7 +217,7 @@ export function CollabSourceConversation({ messages, reference, fallback, ...rea
 
   const citation = <span className={styles.sourceCitation}>{t(match?.tool ? "collab.overview.sourceToolCitation" : "collab.overview.sourceCited")}</span>;
   const limit = messages && messages.length >= 200 ? <span>{t("collab.overview.sourceLimit")}</span> : null;
-  return <CollabSourceReader {...reader} footer={limit || undefined}>
+  return <CollabSourceReader {...reader} footer={limit || undefined} scrollToCitation={turns.length ? scrollToCitation : undefined}>
     {!messages?.length ? fallback : <>
       {reference && !selected ? <p className={styles.sourceNote} ref={missingRef} role="status">{t("collab.overview.sourceReferenceMissing")}</p> : null}
       {!turns.length ? <p className={styles.sourceNote} role="status">{t("collab.overview.sourceNoDialogue")}</p> : null}
