@@ -33,7 +33,9 @@ export function accountKey(config: Config): string | undefined {
 }
 
 function credential(config: Config) {
-  return stableHash([config.apiKey, config.extraHeaders]);
+  // Role-specific routing headers can differ even for the same login.
+  const auth = Object.entries(config.extraHeaders ?? {}).find(([name]) => name.toLowerCase() === "authorization");
+  return stableHash(auth?.[1] ?? config.apiKey ?? config.extraHeaders ?? "local");
 }
 
 // Checked after concurrency admission, checkpoints and any background delay.
@@ -45,6 +47,7 @@ export function beginAccountSend() {
 /** One durable pause per platform owner, shared by all Memory roles. */
 export class AccountModelGate {
   private readonly activeProbes = new Set<string>();
+  private readonly nextBalanceCheck = new Map<string, number>();
 
   constructor(private readonly repos: Repositories, private readonly notify: () => void) {}
 
@@ -58,6 +61,7 @@ export class AccountModelGate {
   }
 
   private save(key: string, pause: Pause | { recoveredAt: number }) {
+    this.nextBalanceCheck.delete(key);
     this.repos.runtime.setKv(key, pause);
     this.notify();
   }
@@ -65,7 +69,7 @@ export class AccountModelGate {
   private blocked(config: Config, state: Pause): boolean {
     if (this.activeProbes.has(state.revision)) return true;
     if (state.probe || state.kind === "risk") return Date.now() < (state.until ?? 0);
-    if (state.kind === "login") return credential(config) === state.credential;
+    if (state.kind === "login") return Date.now() < (state.until ?? 0) || credential(config) === state.credential;
     return !state.ready;
   }
 
@@ -83,7 +87,9 @@ export class AccountModelGate {
         continue;
       }
       held.add(role);
-      if (state.until !== undefined && !this.activeProbes.has(state.revision)) wakeAt = Math.min(wakeAt, state.until);
+      if (this.activeProbes.has(state.revision)) continue;
+      const due = this.nextBalanceCheck.get(key) ?? state.until;
+      if (due !== undefined && (state.kind !== "login" || due > Date.now())) wakeAt = Math.min(wakeAt, due);
     }
     return { held, wakeAt, probing };
   }
@@ -119,10 +125,13 @@ export class AccountModelGate {
       const kind = reason ?? probe?.kind;
       if (!kind) return;
       const revision = newId("pause");
+      // A different error on a risk probe adds its own recovery condition,
+      // but must not shorten the ten-minute hold measured from the failure.
+      const retryAt = probe?.kind === "risk" ? Date.now() + RISK_WAIT_MS : undefined;
       if (kind === "login" && reason === "login") {
-        this.save(key, { kind, revision, credential: credential(config) });
+        this.save(key, { kind, revision, credential: credential(config), until: retryAt });
       } else if (kind === "balance" && reason === "balance") {
-        this.save(key, { kind, revision, balance: probe?.balance, until: Date.now() + CREDIT_CHECK_MS });
+        this.save(key, { kind, revision, balance: probe?.balance, until: retryAt ?? Date.now() + CREDIT_CHECK_MS });
       } else {
         this.save(key, { kind: "risk", revision, until: Date.now() + RISK_WAIT_MS });
       }
@@ -137,11 +146,15 @@ export class AccountModelGate {
       if (!key || checked.has(key)) continue;
       checked.add(key);
       const state = this.read(key);
-      if (state?.kind !== "balance" || state.probe || state.ready || (state.until ?? 0) > Date.now()) continue;
+      if (state?.kind !== "balance" || state.probe || state.ready ||
+          (this.nextBalanceCheck.get(key) ?? state.until ?? 0) > Date.now()) continue;
+      // Keep the polling clock in memory. An unchanged balance should not
+      // dirty SQLite or wake the scheduler on every tick.
+      this.nextBalanceCheck.set(key, Date.now() + CREDIT_CHECK_MS);
       const balance = await accountSpendable(model);
-      if (this.read(key)?.revision !== state.revision) continue;
-      const ready = balance !== undefined && balance > (state.balance ?? 0);
-      this.save(key, { ...state, balance: balance ?? state.balance, ready, until: ready ? undefined : Date.now() + CREDIT_CHECK_MS });
+      if (this.read(key)?.revision !== state.revision || balance === undefined || balance === state.balance) continue;
+      const ready = balance > (state.balance ?? 0);
+      this.save(key, { ...state, balance, ready, until: ready ? undefined : Date.now() + CREDIT_CHECK_MS });
     }
   }
 

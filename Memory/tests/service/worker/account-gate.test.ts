@@ -92,6 +92,42 @@ describe("Memory platform account admission", () => {
     expect(send).toHaveBeenCalledTimes(4);
   });
 
+  it("keeps a login hold across different role headers and only releases after a credential change", () => {
+    const config = accountRuntimeConfig();
+    const { service } = fixture.createTestService({ config });
+    const gate = service["accountGate"];
+    gate.begin(config.summary)(false, "login");
+    config.embedding.extraHeaders = { "x-model": "embedding" };
+    expect(() => gate.begin(config.embedding)).toThrow(AccountModelPausedError);
+    config.embedding.apiKey = "renewed";
+    gate.begin(config.embedding)(true);
+    expect(gate.admission(config).held.size).toBe(0);
+  });
+
+  it.each(["login", "balance"] as const)("keeps the 10-minute floor when a risk probe fails with %s", async reason => {
+    vi.useFakeTimers({ toFake: ["Date"] });
+    const config = accountRuntimeConfig();
+    const { service } = fixture.createTestService({ config });
+    const gate = service["accountGate"];
+    const check = vi.fn(async () => Response.json({ code: 0, data: { account: { spendable: "20.00" } } }));
+    vi.stubGlobal("fetch", check);
+    gate.begin(config.summary)(false, "risk");
+    vi.setSystemTime(Date.now() + 600_000);
+    const finish = gate.begin(config.summary);
+    vi.setSystemTime(Date.now() + 5_000);
+    finish(false, reason);
+    for (const role of ["summary", "evolution", "embedding"] as const) config[role].apiKey = "new";
+    vi.setSystemTime(Date.now() + 599_999);
+    await gate.checkBalances(config);
+    expect(check).not.toHaveBeenCalled();
+    expect(gate.admission(config).wakeAt).toBe(Date.now() + 1);
+    expect(() => gate.begin(config.embedding)).toThrow(AccountModelPausedError);
+    vi.setSystemTime(Date.now() + 1);
+    await gate.checkBalances(config);
+    gate.begin(config.embedding)(true);
+    expect(gate.admission(config).held.size).toBe(0);
+  });
+
   it.each(["login", "risk", "balance"])("prevents new leases and repeated sends during %s", async kind => {
     vi.useFakeTimers({ toFake: ["Date"] });
     const config = accountRuntimeConfig();
