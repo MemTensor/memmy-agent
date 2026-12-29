@@ -1,5 +1,5 @@
 import { spawnSync } from "node:child_process";
-import { cpSync, existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { cpSync, existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { resolve } from "node:path";
 import { pathToFileURL } from "node:url";
@@ -250,14 +250,14 @@ describe("Memmy release workflow metadata", () => {
     expect(existsSync(legacyWorkflowPath)).toBe(false);
   });
 
-  it("tracks release notes whose title matches the current project version", () => {
-    const version = readJson("package.json").version;
-    const notes = readFileSync(
-      resolve(repoRoot, `.github/release-notes/v${version}.md`),
-      "utf8",
-    );
-
-    expect(notes.split(/\r?\n/, 1)[0]).toBe(`# Memmy v${version}`);
+  it("checks each manual override title while allowing Doc Agent to generate new release notes", () => {
+    const directory = resolve(repoRoot, ".github/release-notes");
+    const files = readdirSync(directory).filter((name) => /^v\d+\.\d+\.\d+\.md$/.test(name));
+    expect(files.length).toBeGreaterThan(0);
+    for (const file of files) {
+      const notes = readFileSync(resolve(directory, file), "utf8");
+      expect(notes.split(/\r?\n/, 1)[0], file).toBe(`# Memmy ${file.slice(0, -3)}`);
+    }
   });
 
   it("allows versioned manual release notes to be tracked", () => {
