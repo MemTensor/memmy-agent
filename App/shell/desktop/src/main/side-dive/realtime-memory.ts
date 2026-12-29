@@ -144,6 +144,7 @@ export class RealtimeMemory {
 
   get currentTurn() { return this.turn; }
   get currentTask() { return this.taskId; }
+  get pendingCount() { return this.inflight.size; }
 
   // A physical conflict does not end a task. Keep the bound evidence,
   // pages and in-flight results. Unassigned evidence must not be promoted

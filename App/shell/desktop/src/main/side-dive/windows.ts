@@ -153,6 +153,8 @@ export class LiveWindows {
   private restoreReply?: NodeJS.Timeout;
   private cardRect?: Rectangle;
   private replySent = 0;
+  private replyLayout?: number;
+  private awaitingPaint = false;
   private visibleSince?: number;
   private stopKey?: StopShortcut;
   private dragFocus?: { pid: number; window: number; checking?: boolean };
@@ -406,8 +408,19 @@ export class LiveWindows {
   private cardEvent(stage: string, reason?: string, extra: Record<string, number> = {}) {
     if (!this.diagnostic || !this.presentation) return;
     const now = performance.now();
-    if (stage === "reply_visible") this.visibleSince ??= now;
+    if (stage === "reply_dispatched") {
+      this.replyLayout = undefined;
+      this.awaitingPaint = true;
+    }
+    if (stage === "reply_layout") this.replyLayout ??= now;
+    if (stage === "reply_visible") {
+      this.visibleSince ??= now;
+      this.awaitingPaint = false;
+      if (this.replyLayout != null) extra.layoutToVisibleMs = Math.round(now - this.replyLayout);
+    }
     if (stage === "reply_closed" || stage === "reply_replaced" || stage === "reply_hidden") {
+      extra.beforeVisible = Number(this.awaitingPaint);
+      this.awaitingPaint = false;
       if (this.visibleSince != null) extra.durationMs = Math.round(now - this.visibleSince);
       this.visibleSince = undefined;
     }
@@ -919,7 +932,7 @@ export class LiveWindows {
   }
   destroy() {
     if (this.closed) return;
-    if (this.visibleSince != null) this.cardEvent("reply_closed", "shutdown");
+    if (this.visibleSince != null || this.awaitingPaint) this.cardEvent("reply_closed", "shutdown");
     this.closed = true;
     clearTimeout(this.restoreReply);
     this.presentation?.clear();

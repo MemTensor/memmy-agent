@@ -17,9 +17,14 @@ function scrub(text: string): string {
   if (/password|密码|口令|密钥|api[_ -]?key|token|cookie|authorization|bearer|sk-[\w-]{8,}|BEGIN .*KEY/i.test(text)) return "[敏感查询已隐藏]";
   return text.slice(0, 256).replace(/https?:\/\/\S+|\S+@\S+|\d{7,}|[a-zA-Z0-9_-]{24,}/g, "•••");
 }
-const textMetrics = new Set(["mode", "status", "fallback", "action", "transportState", "blockedReason", "dateKind"]);
+const textMetrics = new Set(["mode", "status", "fallback", "action", "transportState", "blockedReason", "dateKind",
+  "lastBusiness", "inputKind"]);
 const fields = new Set(["before", "concurrent", "peak", "rejected", "revision", "admittedAt", "executed", "mode",
   "complete", "entries", "apps", "parsed", "changed", "removed", "scanMs", "matchUs", "verifyUs", "lookupMs",
+  "targetMs", "accessMs", "dispatchMs", "launchMs", "foregroundMs", "foreground", "launched",
+  "inputAcks", "memoryUpdates", "contextRequests", "commandBatches", "toolCalls", "otherPackets", "lastBusiness",
+  "inputKind", "activeTasks", "pendingCommands", "pendingLookups", "awaitingFrame", "offered", "incompleteGroup",
+  "draining", "labels", "beforeVisible", "layoutToVisibleMs",
   "returnedUnits", "keywordMs", "fusionMs", "vectorSearches", "vectorHits", "vectorCount", "vectorMs", "windowMs",
   "filtered_project", "filtered_code", "filtered_date", "rechecked", "hasProgress", "sensitive", "queryMs", "dim", "keywords", "stored", "dense", "eligible", "local", "scored",
   "storageError", "dbMs", "rerankMs", "totalMs", "fallback", "quietMs", "admitted", "betweenTurns",

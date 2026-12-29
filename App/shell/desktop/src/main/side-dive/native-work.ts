@@ -9,6 +9,7 @@ export class NativeVoiceWork {
   constructor(private show: (title?: string) => void) {}
 
   get pending() { return !!this.active.size; }
+  get count() { return this.active.size; }
   get taskKey() { return [...this.active.keys()].sort((a, b) => a - b).join(","); }
   get single() { return this.active.size === 1; }
 

@@ -219,7 +219,8 @@ export class WindowWatch implements ScreenFeed {
   private directoryStats(value: unknown) {
     const result: Record<string, number> = {};
     if (value && typeof value === "object") {
-      for (const key of ["complete", "entries", "apps", "reused", "parsed", "changed", "removed", "scanMs", "matchUs", "verifyUs"]) {
+      for (const key of ["complete", "entries", "apps", "reused", "parsed", "changed", "removed", "scanMs", "matchUs", "verifyUs",
+        "launchMs", "foregroundMs", "launched", "foreground"]) {
         const n = (value as Record<string, unknown>)[key];
         if (typeof n === "number" && Number.isSafeInteger(n) && n >= 0) result[key] = n;
       }
@@ -318,6 +319,10 @@ export class WindowWatch implements ScreenFeed {
           continue;
         }
         if (message?.id) this.requests.get(message.id)?.(message);
+        else if (message?.kind === "appLaunch") {
+          const stats = this.directoryStats(message.metrics);
+          this.appTrace?.("app_launch", stats.foreground ? "confirmed" : "unconfirmed", stats);
+        }
         else if (message?.kind === "appDirectory" && (message.phase === "warm" || message.phase === "waiting")) {
           const stats = this.directoryStats(message.metrics);
           this.appTrace?.("app_directory", message.phase, stats);

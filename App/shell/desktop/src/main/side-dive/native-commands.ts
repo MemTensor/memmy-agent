@@ -158,6 +158,7 @@ export class NativeCommands {
   get available() {
     return !!this.pending.length;
   }
+  get pendingCount() { return this.pending.length; }
   get first() {
     return this.pending[0];
   }

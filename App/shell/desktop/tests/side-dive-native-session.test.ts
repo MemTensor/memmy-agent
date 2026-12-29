@@ -928,11 +928,14 @@ describe("continuous native speech and desktop observation", () => {
         await vi.waitFor(() => expect(observed("stall_observed")).toBe(true));
         if (mode === "live_control") {
           expect(event("stall_observed").metrics).toMatchObject({ controlGapMs: 1060, controlMessageCount: 17,
+            otherPackets: 17, commandBatches: 0, activeTasks: 1, pendingCommands: 0, lastBusiness: "clear",
             speaking: 0, wouldRecover: 0, action: "observe_only" });
+          expect(JSON.stringify(trace.mock.calls)).not.toContain("test.control");
           expect(observed("recovery_candidate")).toBe(false);
         }
         clock.mockReturnValue(at + 45000);
         await vi.waitFor(() => expect(observed("control_silent")).toBe(true));
+        expect(event("stall_ongoing").metrics.action).toBe("observe_only");
         clock.mockReturnValue(at + 78000);
         await vi.waitFor(() => expect(observed("recovery_candidate")).toBe(true));
         const { metrics } = event("recovery_candidate");

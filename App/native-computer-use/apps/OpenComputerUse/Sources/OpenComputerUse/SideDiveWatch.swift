@@ -4893,8 +4893,20 @@ private extension SideDiveWatch {
         try requireDesktopTarget(command, target, beginning: true)
         delivery.markSent()
         let opened: NSRunningApplication
+        let started = ProcessInfo.processInfo.systemUptime
+        var returned: TimeInterval?
+        var confirmed = false
+        defer {
+            let end = ProcessInfo.processInfo.systemUptime
+            send(["kind": "appLaunch", "metrics": [
+                "launchMs": Int(((returned ?? end) - started) * 1_000),
+                "foregroundMs": Int((end - (returned ?? end)) * 1_000),
+                "launched": returned == nil ? 0 : 1, "foreground": confirmed ? 1 : 0
+            ]])
+        }
         do {
             opened = try await workspace.openApplication(at: url, configuration: config)
+            returned = ProcessInfo.processInfo.systemUptime
         } catch { throw SideDiveDesktopRefusal("application_launch_failed") }
         let live = try desktopIdentity(opened.processIdentifier)
         guard live.app == target.app, live.executable == target.executable,
@@ -4922,6 +4934,7 @@ private extension SideDiveWatch {
                     guard !opened.isTerminated, workspace.frontmostApplication?.processIdentifier == live.pid else {
                         throw SideDiveDesktopRefusal("application_not_frontmost")
                     }
+                    confirmed = true
                     delivery.markSent()
                     return
                 }

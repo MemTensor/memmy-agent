@@ -365,6 +365,8 @@ describe("desktop application selection on the watch transport", () => {
     try {
       const { watch, requests, send, reply } = harness();
       const trace = watch.appTrace = vi.fn();
+      send({ kind: "appLaunch", metrics: { launchMs: 24, foregroundMs: 308, foreground: 1, name: "private", path: "/private" } });
+      expect(trace).toHaveBeenCalledWith("app_launch", "confirmed", { launchMs: 24, foregroundMs: 308, foreground: 1 });
       const signal = new AbortController().signal;
       const cold = watch.desktopTarget(input, signal, "test");
       const read = requests.shift()!;

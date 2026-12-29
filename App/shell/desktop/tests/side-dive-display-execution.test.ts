@@ -154,8 +154,9 @@ function fixture(replies: (ModelReply | ((request: Request) => { op: "click"; at
       return invoke();
     },
   };
+  const appTrace = vi.fn();
   const display = displayPort({
-    owner, next, feed: { desktopTarget, desktopInput, currentDesktopInput: options.currentDesktopInput }, controls,
+    owner, next, feed: { desktopTarget, desktopInput, appTrace, currentDesktopInput: options.currentDesktopInput }, controls,
     followForeground(id, origin) {
       if (origin.current() && (id === 1 || id === 2) && id !== selected) {
         selected = id;
@@ -208,7 +209,7 @@ function fixture(replies: (ModelReply | ((request: Request) => { op: "click"; at
     expect(wireMessages.length).toBeGreaterThan(0);
     expect(requests.every(r => r.desktop && !r.view && r.displayHistory)).toBe(true);
   };
-  return { panel, requests, wireMessages, states, peeks, inputs, desktopTarget, desktopInput, controls, expectDisplayOnly, lookups, next,
+  return { panel, requests, wireMessages, states, peeks, inputs, desktopTarget, desktopInput, appTrace, controls, expectDisplayOnly, lookups, next,
     repaint(value: string) { rendered = value; },
     userInput(notify = false) {
       inputRevision++;
@@ -2183,6 +2184,11 @@ describe("SideDive display execution", () => {
     expect(ui.inputs.map(s => s.action)).toEqual(["open_app"]);
     expect(ui.requests).toHaveLength(1);
     expect(ui.panel.state.phase).not.toBe("done");
+    expect(ui.appTrace.mock.calls).toEqual([
+      ["app_target", "verified", { targetMs: expect.any(Number) }],
+      ["app_access", "granted", { accessMs: expect.any(Number) }],
+      ["app_dispatch", "sent", { dispatchMs: expect.any(Number), foreground: 0 }],
+    ]);
   });
 
   it("does not launch if the user intervenes or requests guidance only", async () => {

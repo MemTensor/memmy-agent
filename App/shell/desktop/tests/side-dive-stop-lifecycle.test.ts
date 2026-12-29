@@ -1059,7 +1059,9 @@ it("centers memory progress, replaces it with a single desktop reply and never r
     const sender = { sender: overlay.webContents, senderFrame: overlay.webContents.mainFrame } as unknown as import("electron").IpcMainEvent;
     windows.overlayRendered(sender, "reply", progress.id, true);
     windows.overlayRendered(sender, "reply-painted", progress.id, true, undefined, [520, 123, 420, 113]);
-    expect(log).toHaveBeenCalledWith("reply_visible", "progress", expect.objectContaining({ visibleCount: 1, width: 420 }));
+    expect(log).toHaveBeenCalledWith("reply_visible", "progress", expect.objectContaining({
+      visibleCount: 1, width: 420, layoutToVisibleMs: expect.any(Number),
+    }));
     windows.closeReply(progress.id, overlay as unknown as import("electron").BrowserWindow);
     windows.feedback({ stage: "lookup", turn: 1, call: "b", progress: "more" });
     expect(latest()).toBeNull();
@@ -1073,6 +1075,7 @@ it("centers memory progress, replaces it with a single desktop reply and never r
     windows.closeReply(progress.id, overlay as unknown as import("electron").BrowserWindow);
     expect(latest()).toEqual(final);
     windows.closeReply(final.id, overlay as unknown as import("electron").BrowserWindow);
+    expect(log).toHaveBeenCalledWith("reply_closed", "dismissed", expect.objectContaining({ beforeVisible: 1 }));
     windows.draw([{ ...note, replyId: 1 }, arrow]);
     expect(latest()).toBeNull();
     windows.update({ ...state, phase: "waiting", reply: { text: "which?" } });
@@ -1080,6 +1083,10 @@ it("centers memory progress, replaces it with a single desktop reply and never r
     expect(log).toHaveBeenCalledWith("progress_ready", "received", { retained: 1 });
     expect(log).toHaveBeenCalledWith("reply_closed", "dismissed", expect.objectContaining({ durationMs: expect.any(Number) }));
     expect(JSON.stringify(log.mock.calls)).not.toMatch(/private-progress-text|which\?/);
+    windows.closeReply(latest().id, overlay as unknown as import("electron").BrowserWindow);
+    expect(windows.desktopReply("private-unplaced-answer")).toBe(true);
+    expect(latest()).toMatchObject({ text: "private-unplaced-answer", centered: true, rolling: true });
+    expect(JSON.stringify(log.mock.calls)).not.toContain("private-unplaced-answer");
   } finally { windows.destroy(); vi.doUnmock("electron"); vi.resetModules(); }
 });
 

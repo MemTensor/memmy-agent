@@ -3,6 +3,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { MemoryTrace, publicRow } from "../src/main/side-dive/memory-trace.js";
+import { controlCounts } from "../src/main/side-dive/native-observation.js";
 import { RealtimeMemory, type RecallEvent } from "../src/main/side-dive/realtime-memory.js";
 
 const roots: string[] = [];
@@ -11,6 +12,22 @@ afterEach(() => {
 });
 
 describe("SideDive memory diagnostics", () => {
+  it("classifies packets and traces application and visibility timings without payloads", () => {
+    const root = mkdtempSync(join(tmpdir(), "side-dive-test-"));
+    roots.push(root);
+    const trace = new MemoryTrace(root, "session");
+    const packets = ["input.accepted", "memory.update.chunk", "memory.update", "memory.attachment.request",
+      "computer.commands", "tool.call", "private-event"].map(type => ({ type, text: "private-text" }));
+    const counts = controlCounts(packets);
+    expect(counts).toEqual({ inputAcks: 1, memoryUpdates: 2, contextRequests: 1, commandBatches: 1, toolCalls: 1, otherPackets: 1 });
+    const metrics = { ...counts, labels: 1, launchMs: 125, foregroundMs: 301, targetMs: 17, accessMs: 11,
+      inputKind: "key", beforeVisible: 1, layoutToVisibleMs: 2137, lastBusiness: "label", pendingCommands: 2 };
+    trace.record({ stage: "stall_ongoing", diskOnly: true, metrics: { ...metrics, file: "/private-path" } });
+    trace.close();
+    const log = readFileSync(join(root, "side-dive-memory.jsonl"), "utf8");
+    expect(log).not.toContain("private");
+    expect(JSON.parse(log).metrics).toEqual(metrics);
+  });
   it("stores observation decisions on disk without exposing them to the debug window", () => {
     const root = mkdtempSync(join(tmpdir(), "side-dive-test-"));
     roots.push(root);
