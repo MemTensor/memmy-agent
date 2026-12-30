@@ -154,6 +154,19 @@ export class MemoryEvidence {
   }
   previouslySearched(query: string) { return this.searched.has(hash(queryKey(query))); }
 
+  // Only the explicitly resumed direction is eligible. Its text must still
+  // survive the normal PageRef recheck in the local service.
+  continuePage(previous: MemoryEvidence, query: string) {
+    if (this.searched.size || this.directions.size || !previous.page(query).length) return false;
+    const key = queryKey(query);
+    this.directions.set(key, previous.directions.get(key)!);
+    this.searched.add(hash(key));
+    this.seen.push(...previous.seen);
+    this.known.push(...previous.known);
+    this.guided = previous.guided;
+    return true;
+  }
+
   page(query: string): PageRef[] {
     const entry = this.directions.get(queryKey(query));
     if (!entry || performance.now() >= entry.until) return [];

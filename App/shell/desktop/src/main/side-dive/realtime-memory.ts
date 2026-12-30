@@ -1,5 +1,6 @@
 import { sideDiveDiagnostic } from "./diagnostics.js";
 import { attachApplication, blocked, type ApplicationResult, MemoryEvidence, queryKey, sensitiveCategory, type PageRef, type RecallRequest, type RecallResult } from "./memory-evidence.js";
+import { shortEndpointMs } from "./voice-buffer.js";
 import { randomUUID } from "node:crypto";
 
 export type IndexStatus = { state: string; total: number; indexed: number; skipped: number; warmMs: number; restored?: number; persistent?: boolean;
@@ -107,6 +108,9 @@ export class RealtimeMemory {
   private active = new Map<number, { title?: string; source?: InputSource }>();
   private submission?: string;
   private historyId?: string;
+  private spoken = false;
+  private quietAt?: number;
+  private voicePage?: { evidence: MemoryEvidence; query: string; turn: number; assigned?: number };
   private peer = randomUUID();
   private turn = 0;
   private action = false;
@@ -197,10 +201,14 @@ export class RealtimeMemory {
     const current = this.active.size === 1 ? this.active.keys().next().value : undefined;
     if (previous !== current || current == null) {
       const promote = this.submission && this.submission === submission && previous == null && current === id;
-      this.submission = undefined;
       this.taskId = current;
       const next = current == null ? new MemoryEvidence() : this.history.take(current, promote ? this.evidence : undefined);
+      const page = this.voicePage;
+      const bind = previous == null && current === id && source === "spoken_summary" &&
+        !this.submission && page?.evidence === this.evidence && page.assigned == null;
+      this.submission = undefined;
       if (next !== this.evidence) this.switchTo(next, current == null ? "unbound" : "task_change");
+      if (bind) this.voicePage = { ...page, assigned: id };
       if (this.active.size > 1) this.feedback("ambiguous");
     }
     if (current != null) this.feedback("task_active", { title: this.active.get(current)?.title, reason: "assigned" });
@@ -215,7 +223,16 @@ export class RealtimeMemory {
   }
 
   trace(stage: string, detail: Omit<RecallEvent, "stage"> = {}) {
-    if (stage === "voice" || stage === "typing") { this.turn++; this.action = false; }
+    if (stage === "voice_quiet") this.quietAt = performance.now();
+    if (stage === "voice" || stage === "typing") {
+      // One short VAD split can occur between "keep writing" and "in this document".
+      this.spoken = stage === "voice";
+      if (!this.spoken || this.voicePage?.assigned != null || this.voicePage?.turn !== this.turn ||
+          this.quietAt == null || performance.now() - this.quietAt > shortEndpointMs) this.voicePage = undefined;
+      this.quietAt = undefined;
+      this.turn++;
+      this.action = false;
+    }
     if (stage === "first_action") {
       if (this.action) return;
       this.action = true;
@@ -257,6 +274,7 @@ export class RealtimeMemory {
   }
 
   private switchTo(evidence: MemoryEvidence, reason: string) {
+    this.voicePage = undefined;
     this.input.abort();
     this.input = new AbortController();
     this.evidence = evidence;
@@ -308,6 +326,15 @@ export class RealtimeMemory {
     const evidence = scope === "ambiguous" ? new MemoryEvidence() : this.evidence;
     const valid = () => !this.life.aborted && !owner.aborted && this.port.lifetime === owner && this.inflight === inflight;
     const key = queryKey(query);
+    // A voice task has no typed submission ID. Require the very next call
+    // to explicitly request the same page from a single new spoken task.
+    if (task != null && this.voicePage) {
+      const pending = this.voicePage;
+      this.voicePage = undefined;
+      if (pending.assigned === task && request.mode === "more" && query === pending.query &&
+          evidence.continuePage(pending.evidence, query))
+        trace("voice_page_resumed", { diskOnly: true, reason: "same_query" });
+    }
     const segmentationRetry = request.mode === "refine" && evidence.canResegment(query);
     const duplicate = request.mode !== "more" && !segmentationRetry && evidence.repeated(query);
     const page = request.mode === "more" ? evidence.page(query) : undefined;
@@ -399,6 +426,8 @@ export class RealtimeMemory {
       if (sent === false) rollback?.();
       trace(sent === false ? "not_sent" : "sent", { reason, metrics: { status: receipt.status, fresh: receipt.newEvidenceCount, redelivered: metrics.redelivered ?? 0 } });
       if (sent !== false && valid()) {
+        if (scope === "temporary" && this.spoken && this.turn === turn && !this.submission)
+          this.voicePage = receipt.hasMoreRelevantEvidence && references.length ? { evidence, query, turn } : undefined;
         this.feedback("sent", { call, count: references.length, reason: reason ?? receipt.status });
       }
     } catch (error) {

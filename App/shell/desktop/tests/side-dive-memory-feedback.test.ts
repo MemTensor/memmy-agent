@@ -725,6 +725,48 @@ describe("history, task, direction and delivery", () => {
     await m.lookup("产品", send, "page", { query: "产品", mode: "more" });
     expect(send.mock.calls[1][0].historicalReference).toEqual(match ? [{ content: "5", fieldType: "summary" }] : null);
   });
+  it("continues a temporary voice page after a brief speech pause and late task assignment", async () => {
+    vi.useFakeTimers();
+    const recall = paged(() => [...page, "6", "7", "8"]);
+    const send = collect();
+    const m = new RealtimeMemory({ lifetime: life, recall }, life);
+    m.trace("voice");
+    await m.lookup("版本", send);
+    m.trace("voice_quiet");
+    vi.advanceTimersByTime(162);
+    m.trace("voice");
+    m.trace("voice_quiet");
+    vi.advanceTimersByTime(12_000);
+    m.task("task_active", 3, undefined, undefined, "spoken_summary");
+    await m.lookup("版本", send, "next", { query: "版本", mode: "more" });
+    expect(send.mock.calls[1][0].historicalReference?.map(x => x.content)).toEqual(["5", "6", "7", "8"]);
+    expect(recall.mock.calls[1][3]).toHaveLength(4);
+    expect(send.mock.calls[1][0].nextAction).not.toContain(firstAction);
+    await m.lookup("版本", send);
+    expect(recall).toHaveBeenCalledTimes(2);
+    await m.lookup("另一个方向", send);
+    expect(send.mock.calls[3][0].newEvidenceCount).toBe(0);
+  });
+  it.each(["typed", "other", "stop", "changed", "ambiguous", "conflict", "late", "new_voice", "expired"])
+    ("does not bind a provisional page across %s", async mode => {
+      vi.useFakeTimers();
+      const recall = paged(() => page);
+      const m = new RealtimeMemory({ lifetime: life, recall }, life);
+      const send = collect();
+      m.trace("voice");
+      await m.lookup("版本", send);
+      if (mode === "stop") m.finish();
+      if (mode === "conflict") m.inputConflict();
+      if (mode === "late") { m.trace("voice_quiet"); vi.advanceTimersByTime(3000); m.trace("voice"); }
+      if (mode === "expired") vi.advanceTimersByTime(31_000);
+      m.task("task_active", 1, undefined, undefined, ["typed", "other"].includes(mode) ? mode : "spoken_summary");
+      if (mode === "ambiguous") { m.task("task_active", 2); m.task("task_done", 2); }
+      if (mode === "new_voice") m.trace("voice");
+      if (mode === "changed") await m.lookup("另一方向", send, "new", { query: "另一方向", mode: "more" });
+      await m.lookup("版本", send, "page", { query: "版本", mode: "more" });
+      expect(send.mock.calls.at(-1)?.[0].historicalReference).toBeNull();
+      expect(recall).toHaveBeenCalledOnce();
+    });
   it("invalidates an in-flight page on a task switch without cancelling ordinary speech", async () => {
     let resolve!: (value: string[]) => void;
     const m = new RealtimeMemory({ lifetime: life, recall: () => new Promise(r => { resolve = r; }) }, life);
