@@ -118,7 +118,13 @@ export class CronTool extends Tool {
   }
 
   get parameters() {
-    return structuredClone(CRON_PARAMETERS);
+    const schema = structuredClone(CRON_PARAMETERS);
+    if (this.cron.scheduleAccess) {
+      schema.properties.tz.description = "Ignored on desktop. Omit this field.";
+      schema.properties.at.description = "One local execution, YYYY-MM-DDTHH:mm:ss. A timestamp with an offset or Z denotes an exact instant.";
+      schema.properties.schedule_expression.description = "Five-field Cron or JSON with rule, optional maxRuns, activeFrom and activeUntil. Omit timeZone. Do not combine with other schedule selectors.";
+    }
+    return schema;
   }
 
   validateParams(params: Record<string, any>): string[] {

@@ -35,7 +35,7 @@ describe("schedule lifecycle", () => {
     expect(book.listJobs().jobs[0]).toMatchObject({ status: "paused", runningCount: 0, nextRunAt: null });
     expect(book.listRuns().runs[0]).toMatchObject({ status: "completed", summary: "Done" });
     const resumed = book.batch({ action: "resume", jobs: [{ id: job.id, expectedVersion: 2 }], idempotencyKey: keys[3]! });
-    expect(resumed.jobs[0]).toMatchObject({ status: "active", version: 3, nextRunAt: "2026-11-04T12:12:00.000Z" });
+    expect(resumed.jobs[0]).toMatchObject({ status: "active", version: 3, nextRunAt: "2026-11-04T20:12:00.000+08:00" });
   });
 
   it("keeps a manually executed paused schedule paused after completion and after editing", async () => {

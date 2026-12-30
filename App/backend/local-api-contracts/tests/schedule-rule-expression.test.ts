@@ -78,13 +78,13 @@ describe("data-only custom schedule expressions", () => {
     const next = nextScheduleRunAt({ ...value, after, anchor, lastScheduledStartAt });
     const preview = previewScheduleExpression(value, { now: after, anchor, lastScheduledStartAt });
     expect(preview[0]).toBe(next);
-    expect(preview[0]).toBe("2026-11-03T12:42:45.769Z");
-    expect(preview[1]).toBe("2026-11-03T12:45:45.769Z");
+    expect(preview[0]).toBe("2026-11-03T20:42:45.769+08:00");
+    expect(preview[1]).toBe("2026-11-03T20:45:45.769+08:00");
   });
 
   it("shows past one-time rules as exhausted and never repeats an exact timestamp", () => {
     expect(previewScheduleExpression(expression({ kind: "at", at: "2026-11-04T01:00:00.000Z" }), { now })).toEqual([]);
     expect(previewScheduleExpression(expression({ kind: "once", date: "2026-11-04", time: "09:00" }), { now })).toEqual([]);
-    expect(previewScheduleExpression(expression({ kind: "at", at: "2026-11-04T03:00:00.000Z" }), { now })).toEqual(["2026-11-04T03:00:00.000Z"]);
+    expect(previewScheduleExpression(expression({ kind: "at", at: "2026-11-04T03:00:00.000Z" }), { now })).toEqual(["2026-11-04T11:00:00.000+08:00"]);
   });
 });

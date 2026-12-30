@@ -19,6 +19,9 @@ export const ENTERPRISE_SCHEDULE_ENDPOINTS = {
   batch: "/api/v1/employee/schedules/batch"
 } as const;
 
+// Existing books contain UTC (Z) timestamps. New writes include the zone offset.
+export const ScheduleTimestampSchema = z.string().datetime({ offset: true })
+  .refine(value => Number.isFinite(Date.parse(value)), "Invalid schedule timestamp");
 const TimeOfDaySchema = z.string().regex(/^(?:[01]\d|2[0-3]):[0-5]\d$/u);
 const LocalDateSchema = z.string().regex(/^\d{4}-\d{2}-\d{2}$/u).refine(isValidLocalDate, "A valid local date is required.");
 const WeekdaySchema = z.number().int().min(1).max(7);
@@ -40,7 +43,7 @@ export const EnterpriseScheduleRuleSchema = z.discriminatedUnion("kind", [
     if (value.split(/\s+/u).length !== 5) return false;
     try { CronExpressionParser.parse(value); return true; } catch { return false; }
   }, "A valid five-field cron expression is required.") }).strict(),
-  z.object({ kind: z.literal("at"), at: z.string().datetime() }).strict()
+  z.object({ kind: z.literal("at"), at: ScheduleTimestampSchema }).strict()
 ]);
 
 export const EnterpriseScheduleAttachmentSchema = z.object({
@@ -114,14 +117,14 @@ export const EnterpriseScheduleJobSchema = EnterpriseScheduleDefinitionSchema.sa
   runningCount: z.number().int().nonnegative(),
   /** Actual scheduled starts accepted by the executor; independent of in-flight concurrency. */
   scheduledRunCount: z.number().int().nonnegative().max(Number.MAX_SAFE_INTEGER).optional(),
-  lastScheduledStartAt: z.string().datetime().nullable().optional(),
+  lastScheduledStartAt: ScheduleTimestampSchema.nullable().optional(),
   endReason: z.enum(["manual", "limit", "schedule"]).nullable().optional(),
   /** Creation or explicit rule-edit time; initial interval baseline shared with previews. */
-  anchorAt: z.string().datetime().optional(),
-  nextRunAt: z.string().datetime().nullable(),
+  anchorAt: ScheduleTimestampSchema.optional(),
+  nextRunAt: ScheduleTimestampSchema.nullable(),
   source: EnterpriseScheduleSourceSchema,
-  createdAt: z.string().datetime(),
-  updatedAt: z.string().datetime()
+  createdAt: ScheduleTimestampSchema,
+  updatedAt: ScheduleTimestampSchema
 }).strict();
 
 /** A personal IM channel the employee has connected and can therefore deliver a schedule to. */
@@ -153,7 +156,7 @@ export const EnterpriseScheduleJobsResponseSchema = z.object({
   revision: z.number().int().nonnegative(),
   jobs: z.array(EnterpriseScheduleJobSchema),
   capabilities: EnterpriseScheduleCapabilitiesSchema,
-  serverTime: z.string().datetime()
+  serverTime: ScheduleTimestampSchema
 }).strict().superRefine((snapshot, context) => {
   const ids = snapshot.jobs.map((job) => job.id);
   if (new Set(ids).size !== ids.length) {
@@ -208,13 +211,13 @@ export const EnterpriseScheduleRunSchema = z.object({
   scheduleName: z.string().min(1),
   status: EnterpriseScheduleRunStatusSchema,
   trigger: z.enum(["scheduled", "manual", "im"]),
-  triggeredAt: z.string().datetime(),
+  triggeredAt: ScheduleTimestampSchema,
   /** Original due slot; triggeredAt remains the actual dispatch time. Null for manual runs. */
-  scheduledAt: z.string().datetime().nullable().optional(),
+  scheduledAt: ScheduleTimestampSchema.nullable().optional(),
   /** One-based automatic start number; null for manual or rejected starts. */
   ordinal: z.number().int().positive().max(Number.MAX_SAFE_INTEGER).nullable().optional(),
-  startedAt: z.string().datetime().nullable(),
-  finishedAt: z.string().datetime().nullable(),
+  startedAt: ScheduleTimestampSchema.nullable(),
+  finishedAt: ScheduleTimestampSchema.nullable(),
   errorCode: z.string().min(1).nullable(),
   errorMessage: z.string().min(1).nullable(),
   artifacts: z.array(EnterpriseScheduleRunArtifactSchema),
@@ -240,7 +243,7 @@ export const EnterpriseScheduleRunsResponseSchema = z.object({
   pageSize: z.number().int().positive(),
   total: z.number().int().nonnegative(),
   hasNext: z.boolean(),
-  serverTime: z.string().datetime()
+  serverTime: ScheduleTimestampSchema
 }).strict().superRefine((snapshot, context) => {
   const ids = snapshot.runs.map((run) => run.id);
   if (new Set(ids).size !== ids.length) {

@@ -1,6 +1,8 @@
+import { formatLocalTimestamp, getSystemTimeZone } from "../time-format.js";
 import { z } from "zod";
 import { CronExpressionParser } from "cron-parser";
 import {
+  ScheduleTimestampSchema,
   EnterpriseScheduleBatchInputSchema,
   EnterpriseScheduleBatchResultSchema,
   EnterpriseScheduleCreateInputSchema,
@@ -52,6 +54,7 @@ export interface ScheduleExecutionRequest {
   permissionTier: EnterpriseSchedulePermissionTier;
   delivery: EnterpriseScheduleDelivery;
   scheduledAt?: string | null;
+  timeZone?: string;
   ordinal?: number | null;
   maxRuns?: number | null;
 }
@@ -88,7 +91,7 @@ export class ScheduleCatalogError extends Error {
 }
 
 const StoredJobSchema = EnterpriseScheduleJobSchema.safeExtend({
-  anchorAt: z.string().datetime()
+  anchorAt: ScheduleTimestampSchema
 }).strict();
 type StoredJob = z.infer<typeof StoredJobSchema>;
 
@@ -168,7 +171,7 @@ export class ScheduleCatalog {
       const started = this.#state.runs.filter(run => run.scheduleId === job.id && run.trigger === "scheduled" && run.startedAt);
       if (job.scheduledRunCount === undefined) { job.scheduledRunCount = started.length; migrated = true; }
       if (job.lastScheduledStartAt === undefined) {
-        job.lastScheduledStartAt = started.map(run => run.startedAt!).sort().at(-1) ?? null;
+        job.lastScheduledStartAt = started.map(run => run.startedAt!).sort((a, b) => Date.parse(a) - Date.parse(b)).at(-1) ?? null;
         migrated = true;
       }
       if (job.maxRuns === undefined) { job.maxRuns = null; migrated = true; }
@@ -236,7 +239,7 @@ export class ScheduleCatalog {
       revision: this.#state.revision,
       jobs,
       capabilities: capabilitiesFromTargets(this.#state.imTargets),
-      serverTime: this.#now().toISOString()
+      serverTime: formatLocalTimestamp(this.#now(), getSystemTimeZone())
     });
   }
 
@@ -254,7 +257,7 @@ export class ScheduleCatalog {
       pageSize,
       total: matched.length,
       hasNext: start + pageSize < matched.length,
-      serverTime: this.#now().toISOString()
+      serverTime: formatLocalTimestamp(this.#now(), getSystemTimeZone())
     });
   }
 
@@ -265,7 +268,7 @@ export class ScheduleCatalog {
     const now = this.#now();
     const { source, idempotencyKey: _key, ...definition } = parsed;
     this.#validateEngine?.(definition, "new");
-    const job = this.#materialize(this.#createId(), definition, source ?? desktopSource(), now, now, 1, now.toISOString());
+    const job = this.#materialize(this.#createId(), definition, source ?? desktopSource(), now, now, 1, formatLocalTimestamp(now, definition.timeZone));
     this.#state.jobs.unshift(job);
     this.#revise(true);
     const result = { revision: this.#state.revision, job: publishJob(job) };
@@ -287,12 +290,14 @@ export class ScheduleCatalog {
     this.#validateEngine?.(submitted, retained ? "saved" : "new");
     // Legacy callers omit the new field; omission must not silently remove a
     // configured limit. Explicit null is the employee's choice to remove it.
-    const definition = { ...submitted, maxRuns: submitted.maxRuns === undefined ? current.maxRuns ?? null : submitted.maxRuns };
-    const ruleChanged = JSON.stringify(current.rule) !== JSON.stringify(definition.rule)
-      || current.timeZone !== definition.timeZone
+    const definition = { ...submitted, timeZone: current.timeZone, maxRuns: submitted.maxRuns === undefined ? current.maxRuns ?? null : submitted.maxRuns };
+    const sameRule = current.rule.kind === "at" && definition.rule.kind === "at"
+      ? Date.parse(current.rule.at) === Date.parse(definition.rule.at)
+      : JSON.stringify(current.rule) === JSON.stringify(definition.rule);
+    const ruleChanged = !sameRule
       || current.activeFrom !== definition.activeFrom
       || current.activeUntil !== definition.activeUntil;
-    const anchor = ruleChanged ? now.toISOString() : current.anchorAt;
+    const anchor = ruleChanged ? formatLocalTimestamp(now, definition.timeZone) : current.anchorAt;
     const job = this.#materialize(current.id, definition, current.source, new Date(current.createdAt), now, current.version + 1, anchor);
     job.scheduledRunCount = current.scheduledRunCount ?? 0;
     job.lastScheduledStartAt = current.lastScheduledStartAt ?? null;
@@ -350,7 +355,7 @@ export class ScheduleCatalog {
         job.status = parsed.action === "end" ? "ended" : parsed.action === "pause" ? "paused" : this.#isRunning(job) ? "running" : "active";
         job.endReason = parsed.action === "end" ? "manual" : null;
         job.version += 1;
-        job.updatedAt = now.toISOString();
+        job.updatedAt = formatLocalTimestamp(now, job.timeZone);
         job.nextRunAt = job.status === "active" || job.status === "running" ? this.#next(job, now) : null;
         if (parsed.action === "resume" && this.#limitReached(job)) this.#end(job, "limit");
         else if (parsed.action === "resume" && !job.nextRunAt && !this.#isRunning(job)) this.#end(job, "schedule");
@@ -393,11 +398,11 @@ export class ScheduleCatalog {
     if (input.phase === "accepted" || input.phase === "running") {
       if (run.status === "running") return false;
       run.status = "running";
-      run.startedAt ??= this.#now().toISOString();
+      run.startedAt ??= formatLocalTimestamp(this.#now(), job.timeZone);
       this.#revise(true);
       return true;
     }
-    const finishedAt = this.#now().toISOString();
+    const finishedAt = formatLocalTimestamp(this.#now(), job.timeZone);
     if (input.phase === "stop") {
       run.status = "completed";
       run.summary = input.summary;
@@ -448,8 +453,8 @@ export class ScheduleCatalog {
       scheduleName: job.name,
       status: "triggered",
       trigger,
-      triggeredAt: now.toISOString(),
-      scheduledAt: trigger === "scheduled" ? job.nextRunAt : null,
+      triggeredAt: formatLocalTimestamp(now, job.timeZone),
+      scheduledAt: trigger === "scheduled" && job.nextRunAt ? formatLocalTimestamp(new Date(job.nextRunAt), job.timeZone) : null,
       ordinal: null,
       startedAt: null,
       finishedAt: null,
@@ -464,7 +469,7 @@ export class ScheduleCatalog {
     // A manual execution of a paused job must not turn recurring scheduling back on.
     if (job.status !== "paused") job.status = "running";
     job.runningCount = 1;
-    job.updatedAt = now.toISOString();
+    job.updatedAt = formatLocalTimestamp(now, job.timeZone);
     if (job.status === "paused") job.nextRunAt = null;
     else if (trigger === "scheduled") job.nextRunAt = job.rule.kind === "once" || job.rule.kind === "at" ? null : this.#next(job, now);
     this.#state.runs.unshift(run);
@@ -488,11 +493,12 @@ export class ScheduleCatalog {
         permissionTier: this.#state.permissionTier,
         delivery: job.delivery,
         scheduledAt: run.scheduledAt ?? null,
+        timeZone: job.timeZone,
         ordinal: trigger === "scheduled" ? (job.scheduledRunCount ?? 0) + 1 : null,
         maxRuns: job.maxRuns ?? null
       });
       run.status = "running";
-      run.startedAt = this.#now().toISOString();
+      run.startedAt = formatLocalTimestamp(this.#now(), job.timeZone);
       if (trigger === "scheduled") {
         job.scheduledRunCount = (job.scheduledRunCount ?? 0) + 1;
         job.lastScheduledStartAt = run.startedAt;
@@ -517,7 +523,7 @@ export class ScheduleCatalog {
     run.status = "failed";
     run.errorCode = code;
     run.errorMessage = message;
-    run.finishedAt = this.#now().toISOString();
+    run.finishedAt = formatLocalTimestamp(this.#now(), job.timeZone);
     if (run.deliveryStatus === "pending") run.deliveryStatus = "not_requested";
     this.#release(job, run);
     this.#revise(true);
@@ -529,10 +535,11 @@ export class ScheduleCatalog {
       scheduleId: job.id,
       scheduleName: job.name,
       status: "skipped",
+      scheduledAt: job.nextRunAt ? formatLocalTimestamp(new Date(job.nextRunAt), job.timeZone) : null,
       trigger: "scheduled",
-      triggeredAt: now.toISOString(),
+      triggeredAt: formatLocalTimestamp(now, job.timeZone),
       startedAt: null,
-      finishedAt: now.toISOString(),
+      finishedAt: formatLocalTimestamp(now, job.timeZone),
       errorCode: "overlap",
       errorMessage: "上一次执行尚未结束。",
       artifacts: [],
@@ -542,7 +549,7 @@ export class ScheduleCatalog {
       deliveryStatus: "not_requested"
     });
     job.nextRunAt = (job.rule.kind === "once" || job.rule.kind === "at") ? null : this.#next(job, now);
-    job.updatedAt = now.toISOString();
+    job.updatedAt = formatLocalTimestamp(now, job.timeZone);
     this.#revise(true);
   }
 
@@ -563,7 +570,7 @@ export class ScheduleCatalog {
       job.nextRunAt = this.#next(job, now);
       if (!job.nextRunAt) this.#end(job, "schedule");
     }
-    job.updatedAt = now.toISOString();
+    job.updatedAt = formatLocalTimestamp(now, job.timeZone);
   }
 
   #limitReached(job: StoredJob): boolean {
@@ -591,8 +598,12 @@ export class ScheduleCatalog {
     anchorAt: string
   ): StoredJob {
     const anchor = new Date(anchorAt);
+    const rule = definition.rule.kind === "at"
+      ? { ...definition.rule, at: formatLocalTimestamp(new Date(definition.rule.at), definition.timeZone) }
+      : definition.rule;
     const job = StoredJobSchema.parse({
       ...definition,
+      rule,
       maxRuns: definition.maxRuns ?? null,
       scheduledRunCount: 0,
       lastScheduledStartAt: null,
@@ -602,7 +613,7 @@ export class ScheduleCatalog {
       status: "active",
       runningCount: 0,
       nextRunAt: nextScheduleRunAt({
-        rule: definition.rule,
+        rule,
         timeZone: definition.timeZone,
         activeFrom: (definition.rule.kind === "once" || definition.rule.kind === "at") ? null : definition.activeFrom,
         activeUntil: (definition.rule.kind === "once" || definition.rule.kind === "at") ? null : definition.activeUntil,
@@ -610,8 +621,8 @@ export class ScheduleCatalog {
         anchor
       }),
       source,
-      createdAt: createdAt.toISOString(),
-      updatedAt: updatedAt.toISOString(),
+      createdAt: formatLocalTimestamp(createdAt, definition.timeZone),
+      updatedAt: formatLocalTimestamp(updatedAt, definition.timeZone),
       anchorAt
     });
     if (!job.nextRunAt) this.#end(job, "schedule");
@@ -697,12 +708,15 @@ export function nextScheduleRunAt(input: {
   const after = input.after;
   // Memmy 1.2.4's tool accepts seconds, a five-field expression, or an exact
   // timestamp. Preserve those values in the same employee book used by the UI.
-  if (input.rule.kind === "at") return Date.parse(input.rule.at) > after.getTime() ? input.rule.at : null;
+  if (input.rule.kind === "at") {
+    const at = new Date(input.rule.at);
+    return at.getTime() > after.getTime() ? formatLocalTimestamp(at, input.timeZone) : null;
+  }
   if (input.rule.kind === "cron") {
     try {
       const cronAfter = input.activeFrom ? new Date(Math.max(after.getTime(), zonedLocalToUtc(input.activeFrom, "00:00", input.timeZone).getTime() - 1)) : after;
       const next = CronExpressionParser.parse(input.rule.expression, { currentDate: cronAfter, tz: input.timeZone }).next().toDate();
-      return input.activeUntil && localDate(zonedParts(next, input.timeZone)) > input.activeUntil ? null : next.toISOString();
+      return input.activeUntil && localDate(zonedParts(next, input.timeZone)) > input.activeUntil ? null : formatLocalTimestamp(next, input.timeZone);
     } catch { return null; }
   }
   if (input.rule.kind === "every") {
@@ -711,7 +725,7 @@ export function nextScheduleRunAt(input: {
     const index = Math.max(1, Math.floor((lower - anchor.getTime()) / step) + 1);
     const next = new Date(anchor.getTime() + index * step);
     if (!Number.isFinite(next.getTime())) return null;
-    return input.activeUntil && localDate(zonedParts(next, input.timeZone)) > input.activeUntil ? null : next.toISOString();
+    return input.activeUntil && localDate(zonedParts(next, input.timeZone)) > input.activeUntil ? null : formatLocalTimestamp(next, input.timeZone);
   }
   const from = input.rule.kind === "once" ? null : input.activeFrom;
   const until = input.rule.kind === "once" ? null : input.activeUntil;
@@ -722,7 +736,7 @@ export function nextScheduleRunAt(input: {
       : input.rule.kind === "monthly"
         ? nextMonthly(input.rule, input.timeZone, from, until, after)
         : nextClock(input.rule, input.timeZone, from, until, after);
-  return next ? next.toISOString() : null;
+  return next ? formatLocalTimestamp(next, input.timeZone) : null;
 }
 
 const WEEKDAY_INDEX: Record<string, number> = { Mon: 1, Tue: 2, Wed: 3, Thu: 4, Fri: 5, Sat: 6, Sun: 7 };

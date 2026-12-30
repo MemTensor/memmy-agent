@@ -38,12 +38,12 @@ function catalog(options: { now?: string; executor?: ScheduleExecutor | null; id
 describe("schedule clock", () => {
   it("places daily, weekly, monthly, once and interval runs in the job time zone", () => {
     const after = new Date("2026-09-09T02:00:00.000Z");
-    expect(nextScheduleRunAt({ rule: { kind: "daily", time: "18:30" }, timeZone: "Asia/Shanghai", activeFrom: null, activeUntil: null, after, anchor: after })).toBe("2026-09-09T10:30:00.000Z");
-    expect(nextScheduleRunAt({ rule: { kind: "daily", time: "18:30" }, timeZone: "Asia/Shanghai", activeFrom: null, activeUntil: null, after: new Date("2026-09-09T11:00:00.000Z"), anchor: after })).toBe("2026-09-10T10:30:00.000Z");
-    expect(nextScheduleRunAt({ rule: { kind: "weekly", time: "09:00", weekdays: [1] }, timeZone: "Asia/Shanghai", activeFrom: null, activeUntil: null, after, anchor: after })).toBe("2026-09-14T01:00:00.000Z");
-    expect(nextScheduleRunAt({ rule: { kind: "monthly", time: "09:30", day: 31 }, timeZone: "Asia/Shanghai", activeFrom: null, activeUntil: null, after: new Date("2026-01-31T02:00:00.000Z"), anchor: after })).toBe("2026-03-31T01:30:00.000Z");
-    expect(nextScheduleRunAt({ rule: { kind: "once", date: "2026-09-10", time: "09:15" }, timeZone: "Asia/Shanghai", activeFrom: null, activeUntil: null, after, anchor: after })).toBe("2026-09-10T01:15:00.000Z");
-    expect(nextScheduleRunAt({ rule: { kind: "interval", everyHours: 2, weekdays: [1, 2, 3, 4, 5, 6, 7] }, timeZone: "Asia/Shanghai", activeFrom: null, activeUntil: null, after: new Date("2026-09-09T00:30:00.000Z"), anchor: new Date("2026-09-09T00:00:00.000Z") })).toBe("2026-09-09T02:00:00.000Z");
+    expect(nextScheduleRunAt({ rule: { kind: "daily", time: "18:30" }, timeZone: "Asia/Shanghai", activeFrom: null, activeUntil: null, after, anchor: after })).toBe("2026-09-09T18:30:00.000+08:00");
+    expect(nextScheduleRunAt({ rule: { kind: "daily", time: "18:30" }, timeZone: "Asia/Shanghai", activeFrom: null, activeUntil: null, after: new Date("2026-09-09T11:00:00.000Z"), anchor: after })).toBe("2026-09-10T18:30:00.000+08:00");
+    expect(nextScheduleRunAt({ rule: { kind: "weekly", time: "09:00", weekdays: [1] }, timeZone: "Asia/Shanghai", activeFrom: null, activeUntil: null, after, anchor: after })).toBe("2026-09-14T09:00:00.000+08:00");
+    expect(nextScheduleRunAt({ rule: { kind: "monthly", time: "09:30", day: 31 }, timeZone: "Asia/Shanghai", activeFrom: null, activeUntil: null, after: new Date("2026-01-31T02:00:00.000Z"), anchor: after })).toBe("2026-03-31T09:30:00.000+08:00");
+    expect(nextScheduleRunAt({ rule: { kind: "once", date: "2026-09-10", time: "09:15" }, timeZone: "Asia/Shanghai", activeFrom: null, activeUntil: null, after, anchor: after })).toBe("2026-09-10T09:15:00.000+08:00");
+    expect(nextScheduleRunAt({ rule: { kind: "interval", everyHours: 2, weekdays: [1, 2, 3, 4, 5, 6, 7] }, timeZone: "Asia/Shanghai", activeFrom: null, activeUntil: null, after: new Date("2026-09-09T00:30:00.000Z"), anchor: new Date("2026-09-09T00:00:00.000Z") })).toBe("2026-09-09T10:00:00.000+08:00");
     expect(nextScheduleRunAt({ rule: { kind: "daily", time: "18:30" }, timeZone: "Asia/Shanghai", activeFrom: null, activeUntil: "2026-09-09", after: new Date("2026-09-09T11:00:00.000Z"), anchor: after })).toBeNull();
   });
 });
@@ -52,7 +52,7 @@ describe("ScheduleCatalog", () => {
   it("creates, edits, pauses and deletes without a cloud schedule service", () => {
     const book = catalog();
     const created = book.createJob(definition());
-    expect(created.job).toMatchObject({ id: "job-1", status: "active", source: { kind: "desktop" }, nextRunAt: "2026-09-09T10:30:00.000Z" });
+    expect(created.job).toMatchObject({ id: "job-1", status: "active", source: { kind: "desktop" }, nextRunAt: "2026-09-09T18:30:00.000+08:00" });
     expect(created.job).not.toHaveProperty("permissionTier");
     expect(book.createJob(definition()).job.id).toBe("job-1");
 
@@ -102,7 +102,7 @@ describe("ScheduleCatalog", () => {
   it("records engine failure without a 501 and catches up one missed slot", async () => {
     const book = catalog({ executor: null, now: "2026-09-09T11:00:00.000Z", ids: ["job-1", "run-1"] });
     book.createJob(definition());
-    expect(book.listJobs().jobs[0]?.nextRunAt).toBe("2026-09-10T10:30:00.000Z");
+    expect(book.listJobs().jobs[0]?.nextRunAt).toBe("2026-09-10T18:30:00.000+08:00");
     const failed = await book.runNow("job-1", { expectedVersion: 1, idempotencyKey: otherKey });
     expect(failed.run).toMatchObject({ status: "failed", errorCode: "engine_unavailable" });
     expect(failed.job.status).toBe("active");
@@ -114,11 +114,11 @@ describe("ScheduleCatalog", () => {
       executor: { async start() { return { sessionId: "sess", turnId: "turn", sessionKey: "websocket:host:local:s" }; } }
     });
     due.createJob(definition({ rule: { kind: "daily", time: "09:00" } }));
-    expect(due.listJobs().jobs[0]?.nextRunAt).toBe("2026-09-09T01:00:00.000Z");
+    expect(due.listJobs().jobs[0]?.nextRunAt).toBe("2026-09-09T09:00:00.000+08:00");
     clock = "2026-09-09T02:00:00.000Z";
     await due.tick();
     expect(due.listRuns().runs).toHaveLength(1);
-    expect(due.listJobs().jobs[0]).toMatchObject({ status: "running", nextRunAt: "2026-09-10T01:00:00.000Z" });
+    expect(due.listJobs().jobs[0]).toMatchObject({ status: "running", nextRunAt: "2026-09-10T09:00:00.000+08:00" });
     await due.tick();
     expect(due.listRuns().runs.filter((run) => run.status === "skipped")).toHaveLength(0);
   });

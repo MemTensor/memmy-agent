@@ -1,6 +1,6 @@
 import { randomUUID } from "node:crypto";
 import {
-  ScheduledTaskMutationSchema, type EnterpriseScheduleJob,
+  formatLocalTimestamp, getSystemTimeZone, ScheduledTaskMutationSchema, type EnterpriseScheduleJob,
   type EnterpriseScheduleRun, ScheduleCatalogError, EnterpriseScheduleJobSchema, type ScheduleCatalogState,
 } from "@memmy/local-api-contracts";
 import { nativeScheduleRule, type CronService } from "../../cron/service.js";
@@ -23,7 +23,7 @@ function describeJob(job: CronJob, running: boolean): EnterpriseScheduleJob {
   return {
     instanceId: "memmy", engineId: "memmy", projectId: null, attachments: [],
     modelMode: "auto", modelPresetId: null, model: null,
-    activeFrom: null, activeUntil: null, timeZone: job.schedule.tz ?? Intl.DateTimeFormat().resolvedOptions().timeZone,
+    activeFrom: null, activeUntil: null, timeZone: job.schedule.tz ?? getSystemTimeZone(),
     rule: definition?.rule ?? nativeScheduleRule(job.schedule),
     delivery: { enabled: deliver, channel: deliver ? channel : null, recipientLabel: null },
     ...definition,
@@ -69,7 +69,7 @@ export function migrateSchedules(cron: CronService, state: ScheduleCatalogState)
     state.runs.push(...legacyRuns(job));
     state.revision++;
   }
-  if (moved.length) state.runs.sort((a, b) => b.triggeredAt.localeCompare(a.triggeredAt));
+  if (moved.length) state.runs.sort((a, b) => Date.parse(b.triggeredAt) - Date.parse(a.triggeredAt));
   return moved;
 }
 
@@ -131,9 +131,9 @@ export async function handleScheduledTasks(
             }
             if (!state.jobs.some(job => job.id === target.id)) {
               const previous = describeJob(broken, false);
-              state.jobs.unshift({ ...previous, ...definition, anchorAt: new Date().toISOString() });
+              state.jobs.unshift({ ...previous, ...definition, anchorAt: formatLocalTimestamp(new Date(), definition.timeZone) });
               state.runs.push(...legacyRuns(broken));
-              state.runs.sort((a, b) => b.triggeredAt.localeCompare(a.triggeredAt));
+              state.runs.sort((a, b) => Date.parse(b.triggeredAt) - Date.parse(a.triggeredAt));
             }
             return [target.id];
           }, book => {
@@ -141,7 +141,7 @@ export async function handleScheduledTasks(
           });
           cron.removeJob(broken.id);
         } else if (target) await controller.updateJob(owner, target.id, { ...definition, expectedVersion: target.expectedVersion, idempotencyKey }, current);
-        else await controller.createJob(owner, { ...definition, idempotencyKey }, current);
+        else await controller.createJob(owner, { ...definition, timeZone: getSystemTimeZone(), idempotencyKey }, current);
       }
     }
     const page = Math.max(1, Math.floor(Number(params.get("page")) || 1));

@@ -2,7 +2,7 @@ import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
-import { ScheduledTaskListSchema, type EnterpriseScheduleJob, type EnterpriseScheduleDefinition } from "@memmy/local-api-contracts";
+import { formatLocalTimestamp, formatMessageTimestamp, getSystemTimeZone, ScheduledTaskListSchema, type EnterpriseScheduleJob, type EnterpriseScheduleDefinition } from "@memmy/local-api-contracts";
 import { AgentLoop } from "../../../src/core/agent-runtime/loop.js";
 import { AgentRunResult } from "../../../src/core/agent-runtime/runner.js";
 import { Config } from "../../../src/config/schema.js";
@@ -129,22 +129,22 @@ describe("scheduled task management", () => {
     expect(sessions.get(msg.sessionKey)).not.toBeNull();
   });
 
-  it.each([
-    ["+08:00", "2026/12/29 11:58"],
-    ["-05:00", "2026/12/28 22:58"],
-    ["+05:30", "2026/12/29 09:28"],
-  ])("shows the planned time in the user's %s zone and keeps the UTC run record", async (timezone, expected) => {
+  it("uses the desktop zone for the job, automatic prompt and run even with a different agent setting", async () => {
+    const timezone = getSystemTimeZone() === "Asia/Shanghai" ? "-05:00" : "+08:00";
     vi.useFakeTimers();
     vi.setSystemTime(new Date("2026-12-29T03:57:58.000Z"));
     const config = path.join(root, "config.yaml");
     fs.writeFileSync(config, JSON.stringify({ agents: { defaults: { timezone } } }));
     vi.stubEnv("MEMMY_CONFIG", config);
     const at = "2026-12-29T03:58:00.000Z";
-    await request(save(null, { rule: { kind: "at", at } }));
+    const expected = formatMessageTimestamp(new Date(at), getSystemTimeZone());
+    const localAt = formatLocalTimestamp(new Date(at), getSystemTimeZone());
+    const [saved] = await request(save(null, { rule: { kind: "at", at }, timeZone: "Pacific/Honolulu" }));
+    expect(saved).toMatchObject({ timeZone: getSystemTimeZone(), rule: { kind: "at", at: localAt }, nextRunAt: localAt });
     await vi.advanceTimersByTimeAsync(3000);
     const msg = await complete();
     expect(msg.content).toContain(`原计划时间：${expected}\n`);
-    expect((await snapshot()).runs[0].scheduledAt).toBe(at);
+    expect((await snapshot()).runs[0].scheduledAt).toBe(localAt);
   });
 
   it("does not consume the automatic limit on manual runs", async () => {

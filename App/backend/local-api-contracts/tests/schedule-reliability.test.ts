@@ -34,7 +34,7 @@ describe("persistent automatic execution limits", () => {
     for (let i = 1; i <= 25; i += 1) { await h.due(); h.finish(); if (i === 10) h.reload(); }
     expect(h.requests.map(request => request.ordinal)).toEqual(Array.from({ length: 25 }, (_, i) => i + 1));
     expect(h.requests.every(request => request.maxRuns === null)).toBe(true);
-    expect(h.book.listJobs().jobs[0]).toMatchObject({ maxRuns: null, scheduledRunCount: 25, status: "active", nextRunAt: "2026-11-04T13:18:00.000Z" });
+    expect(h.book.listJobs().jobs[0]).toMatchObject({ maxRuns: null, scheduledRunCount: 25, status: "active", nextRunAt: "2026-11-04T21:18:00.000+08:00" });
   });
 
   it("stops exactly at the configured limit, including across restart, and retains run history", async () => {
@@ -109,13 +109,13 @@ describe("elapsed intervals and calendar schedules without catch-up bursts", () 
   it("eliminates the observed 6.929-second second catch-up by timing the next interval from the actual start", async () => {
     const h = harness({ initial: "2026-11-03T12:18:45.953Z" });
     h.set("2026-11-03T12:39:45.769Z"); await h.book.tick();
-    expect(h.requests[0]).toMatchObject({ scheduledAt: "2026-11-03T12:21:45.953Z", ordinal: 1 });
-    expect(h.book.listJobs().jobs[0]?.nextRunAt).toBe("2026-11-03T12:42:45.769Z");
+    expect(h.requests[0]).toMatchObject({ scheduledAt: "2026-11-03T20:21:45.953+08:00", ordinal: 1 });
+    expect(h.book.listJobs().jobs[0]?.nextRunAt).toBe("2026-11-03T20:42:45.769+08:00");
     h.set("2026-11-03T12:39:52.694Z"); h.finish();
     h.set("2026-11-03T12:39:52.698Z"); await h.book.tick(); expect(h.requests).toHaveLength(1);
     await h.due(); expect(h.requests).toHaveLength(2);
-    expect(h.requests[1]?.scheduledAt).toBe("2026-11-03T12:42:45.769Z");
-    expect(h.book.getState().jobs[0]?.anchorAt).toBe("2026-11-03T12:18:45.953Z");
+    expect(h.requests[1]?.scheduledAt).toBe("2026-11-03T20:42:45.769+08:00");
+    expect(h.book.getState().jobs[0]?.anchorAt).toBe("2026-11-03T20:18:45.953+08:00");
   });
 
 
@@ -141,7 +141,7 @@ describe("elapsed intervals and calendar schedules without catch-up bursts", () 
   it("continues one interval after a delayed actual start instead of skipping toward an old grid", async () => {
     const h = harness({ acceptDelayMs: 70 });
     await h.due(65_000);
-    expect(h.book.listRuns().runs[0]?.startedAt).toBe("2026-11-04T12:04:05.070Z");
+    expect(h.book.listRuns().runs[0]?.startedAt).toBe("2026-11-04T20:04:05.070+08:00");
     h.finish();
     expect(h.book.nextWakeAt()?.toISOString()).toBe("2026-11-04T12:07:05.070Z");
     await h.due(); h.finish();
@@ -154,12 +154,12 @@ describe("elapsed intervals and calendar schedules without catch-up bursts", () 
     const last = h.book.listJobs().jobs[0]!.lastScheduledStartAt;
     h.set("2026-11-04T12:04:00.000Z");
     const edited = h.book.updateJob(h.job.id, { ...definition({ rule: { kind: "every", everySeconds: 90 } }), expectedVersion: 1, idempotencyKey: key(2) }).job;
-    expect(edited).toMatchObject({ scheduledRunCount: 1, lastScheduledStartAt: last, anchorAt: "2026-11-04T12:04:00.000Z", nextRunAt: "2026-11-04T12:05:30.000Z" });
+    expect(edited).toMatchObject({ scheduledRunCount: 1, lastScheduledStartAt: last, anchorAt: "2026-11-04T20:04:00.000+08:00", nextRunAt: "2026-11-04T20:05:30.000+08:00" });
   });
 
   it("coalesces slots missed by a long execution rather than immediately starting another on completion", async () => {
     const h = harness(); await h.due(); h.set("2026-11-04T12:07:00.000Z"); h.finish();
-    expect(h.book.listJobs().jobs[0]?.nextRunAt).toBe("2026-11-04T12:09:00.000Z");
+    expect(h.book.listJobs().jobs[0]?.nextRunAt).toBe("2026-11-04T20:09:00.000+08:00");
     await h.book.tick(); expect(h.requests).toHaveLength(1);
     await h.due(); expect(h.requests).toHaveLength(2);
   });
@@ -169,7 +169,7 @@ describe("elapsed intervals and calendar schedules without catch-up bursts", () 
       const h = harness({ initial: "2026-11-03T02:00:00.000Z", definition: { rule } });
       h.set("2026-11-04T02:59:59.900Z"); await h.book.tick();
       h.set("2026-11-04T03:00:06.000Z"); h.finish();
-      expect(h.book.listJobs().jobs[0]?.nextRunAt).toBe("2026-11-05T03:00:00.000Z");
+      expect(h.book.listJobs().jobs[0]?.nextRunAt).toBe("2026-11-05T11:00:00.000+08:00");
     }
   });
 
@@ -177,13 +177,66 @@ describe("elapsed intervals and calendar schedules without catch-up bursts", () 
     const h = harness(); await h.due(); h.finish(); const old = h.book.getState();
     old.jobs[0]!.nextRunAt = "2026-11-04T12:03:01.000Z"; h.reload(old);
     h.set("2026-11-04T12:03:01.000Z"); await h.book.tick(); expect(h.requests).toHaveLength(1);
-    expect(h.book.listJobs().jobs[0]?.nextRunAt).toBe("2026-11-04T12:06:00.000Z");
+    expect(h.book.listJobs().jobs[0]?.nextRunAt).toBe("2026-11-04T20:06:00.000+08:00");
   });
 
   it("does not consume a future one-time automatic run by testing it manually, and ends after the actual automatic run", async () => {
     const h = harness({ definition: { rule: { kind: "at", at: "2026-11-04T12:03:00.000Z" }, maxRuns: 4 } });
     await h.book.runNow(h.job.id, { expectedVersion: 1, idempotencyKey: key(2) }); h.finish();
-    expect(h.book.listJobs().jobs[0]).toMatchObject({ status: "active", scheduledRunCount: 0, nextRunAt: "2026-11-04T12:03:00.000Z" });
+    expect(h.book.listJobs().jobs[0]).toMatchObject({ status: "active", scheduledRunCount: 0, nextRunAt: "2026-11-04T20:03:00.000+08:00" });
     await h.due(); h.finish(); expect(h.book.listJobs().jobs[0]).toMatchObject({ status: "ended", endReason: "schedule", scheduledRunCount: 1 });
+  });
+});
+
+describe("offset timestamps and existing desktop schedules", () => {
+  it("restarts with a legacy UTC job and writes one local run without moving its deadline", async () => {
+    const at = "2026-11-04T12:03:00.123Z";
+    const h = harness({ definition: { rule: { kind: "at", at } } });
+    const old = h.book.getState();
+    Object.assign(old.jobs[0]!, {
+      rule: { kind: "at", at }, nextRunAt: at, createdAt: "2026-11-04T12:00:00.000Z",
+      updatedAt: "2026-11-04T12:00:00.000Z", anchorAt: "2026-11-04T12:00:00.000Z"
+    });
+    h.reload(old);
+    expect(h.book.nextWakeAt()?.toISOString()).toBe(at);
+    h.set("2026-11-04T12:03:00.122Z");
+    await h.book.tick();
+    expect(h.requests).toHaveLength(0);
+    await h.due(3);
+    h.set("2026-11-04T12:03:01.234Z");
+    h.finish();
+    h.reload();
+    await h.book.tick();
+    expect(h.requests).toHaveLength(1);
+    expect(h.requests[0]).toMatchObject({ timeZone: "Asia/Shanghai", scheduledAt: "2026-11-04T20:03:00.123+08:00" });
+    expect(h.book.listJobs().jobs[0]).toMatchObject({ status: "ended", nextRunAt: null, rule: { kind: "at", at } });
+    expect(h.book.listRuns().runs[0]).toMatchObject({
+      scheduledAt: "2026-11-04T20:03:00.123+08:00", triggeredAt: "2026-11-04T20:03:00.126+08:00",
+      startedAt: "2026-11-04T20:03:00.126+08:00", finishedAt: "2026-11-04T20:03:01.234+08:00"
+    });
+  });
+
+  it("keeps the original zone when edited and uses the offset on the day the task runs", () => {
+    const h = harness({ initial: "2026-10-31T14:00:00.000Z", definition: {
+      timeZone: "America/New_York", rule: { kind: "daily", time: "09:00" }
+    } });
+    expect(h.job).toMatchObject({
+      createdAt: "2026-10-31T10:00:00.000-04:00", nextRunAt: "2026-11-01T09:00:00.000-05:00"
+    });
+    const updated = h.book.updateJob(h.job.id, {
+      ...definition({ timeZone: "Asia/Shanghai", rule: { kind: "daily", time: "09:00" } }),
+      expectedVersion: 1, idempotencyKey: key(2)
+    });
+    expect(updated.job).toMatchObject({ timeZone: "America/New_York", nextRunAt: h.job.nextRunAt });
+  });
+
+  it("orders mixed UTC and offset run history by instant when rebuilding missing counters", async () => {
+    const h = harness();
+    await h.due(); h.finish(); await h.due(); h.finish();
+    const state = h.book.getState();
+    delete state.jobs[0]!.lastScheduledStartAt;
+    state.runs[0]!.startedAt = "2026-11-04T12:06:00.000Z";
+    h.reload(state);
+    expect(h.book.listJobs().jobs[0]!.lastScheduledStartAt).toBe("2026-11-04T12:06:00.000Z");
   });
 });
