@@ -1035,6 +1035,135 @@ it("validates retained turns using one index read, their original bindings and c
   expect(await validate()).toEqual([]);
 });
 
+async function expectAddBudget(bodies: unknown[]) {
+  const { get_encoding } = await import("tiktoken");
+  expect(bodies.length).toBeGreaterThan(0);
+  for (const encoding of ["o200k_base", "cl100k_base"] as const) {
+    const encoder = get_encoding(encoding);
+    try {
+      for (const body of bodies) {
+        const text = JSON.stringify(body, (key, value) => key === "image_url" ? { url: "" } : value);
+        expect(encoder.encode(text, [], []).length).toBeLessThanOrEqual(38_000);
+      }
+    } finally { encoder.free(); }
+  }
+}
+
+it("counts the entire live Add, preserving domains and complete tool pairs in order", async () => {
+  bind("A");
+  const source = "memmy-agent";
+  await post("search", { ...query, source });
+  gateway.mockClear();
+  const domains = ["example", "domain".repeat(160)];
+  const messages = [
+    { role: "user", content: "question" },
+    { role: "assistant", content: "", tool_calls: [
+      { id: "read", type: "function", function: { name: "read", arguments: "{}" } }
+    ] },
+    { role: "tool", tool_call_id: "read", content: "word" + " word".repeat(37_199) },
+    { role: "assistant", content: "done" + " done".repeat(449) }
+  ];
+  const input = { ...add, source, domains, messages };
+  const response = await post("add", input);
+  expect(response.statusCode).toBe(200);
+  const bodies = gateway.mock.calls.map(call => call[3]);
+  expect(bodies.map(body => body.messages.map(m => m.role))).toEqual([["user"], ["assistant", "tool"], ["assistant"]]);
+  expect(bodies.flatMap(body => body.messages)).toMatchObject(messages);
+  expect(bodies.every(body => body.conversation_id === "memmy-agent:s" && body.domains[1] === domains[1])).toBe(true);
+  await expectAddBudget(bodies);
+  expect((await post("add", input)).json()).toEqual(response.json());
+  expect((await post("add", { ...input, messages: [...messages, { role: "assistant", content: "extra" }] })).statusCode).toBe(409);
+  expect(gateway).toHaveBeenCalledTimes(3);
+});
+
+it("splits a manual Add below 40k without losing text, changing image order or repeating an attachment", async () => {
+  bind("A");
+  const text = "hello" + " hello".repeat(38_999);
+  const jpeg = imagePart("data:image/jpeg;base64,/9j/AAAA");
+  const input = { ...origin, memory_id: "manual-long", chat_time: "2026-11-01T00:00:00Z",
+    content: [{ type: "text", text }, png, { type: "text", text: "end" }, jpeg] };
+  const response = await post("add", input);
+  const bodies = gateway.mock.calls.map(call => call[3]);
+  expect(bodies.length).toBeGreaterThan(1);
+  expect(new Set(bodies.map(b => b.submission_id)).size).toBe(bodies.length);
+  expect(response.json().submissions.map(s => s.submission_id)).toEqual(bodies.map(b => b.submission_id));
+  const messages = bodies.flatMap(body => body.messages);
+  expect(new Set(messages.map(m => m.id)).size).toBe(messages.length);
+  expect(messages.every(m => m.role === "user" && m.chat_time === input.chat_time)).toBe(true);
+  const parts = messages.flatMap(m => Array.isArray(m.content) ? m.content : [{ type: "text", text: m.content }]);
+  expect(parts.map(p => p.text ?? p.image_url.url).join("")).toBe(text + png.image_url.url + "end" + jpeg.image_url.url);
+  await expectAddBudget(bodies);
+  expect((await post("add", input)).json()).toEqual(response.json());
+  expect(gateway).toHaveBeenCalledTimes(bodies.length);
+});
+
+it("keeps a fitting manual note together and respects backoff before sending the rest of a longer note", async () => {
+  bind("A");
+  const note = { ...origin, memory_id: "note", chat_time: "2026-11-01T00:00:00Z",
+    content: "hello" + " hello".repeat(37_499) };
+  expect((await post("add", note)).json().submissions).toHaveLength(1);
+  expect(gateway.mock.calls[0]![3].messages[0].content).toBe(note.content);
+  gateway.mockClear().mockRejectedValueOnce(Object.assign(new Error("busy"), { code: "rate_limited" }));
+  const longer = { ...note, memory_id: "longer", content: note.content + " hello".repeat(1_500) };
+  const result = await post("add", longer);
+  expect(result.json().submissions.map(s => s.status)).toEqual(["failed", "queued"]);
+  await post("add", longer);
+  expect(gateway).toHaveBeenCalledOnce();
+  await dueNow();
+  const bodies = gateway.mock.calls.map(c => c[3]);
+  expect(bodies[0]).toEqual(bodies[1]);
+  expect(bodies.slice(1).flatMap(b => b.messages).map(m => m.content).join("")).toBe(longer.content);
+  await expectAddBudget(bodies.slice(1));
+});
+
+it("keeps a split live Add in order across a lost receipt, a duplicate request and a restart", async () => {
+  bind("A");
+  await post("search", query);
+  gateway.mockClear().mockRejectedValueOnce(new Error("lost reply"));
+  const answer = "hello" + " hello".repeat(38_999);
+  const input = { ...add, messages: [add.messages[0], { role: "assistant", content: answer }] };
+  const result = await post("add", input);
+  expect(result.statusCode).toBe(202);
+  expect(result.json().submissions.map(s => s.status)).toEqual(["acceptance_unknown", "queued", "queued"]);
+  await post("add", input);
+  expect(gateway).toHaveBeenCalledOnce();
+  gateway.mockResolvedValueOnce({ status: "running", task_id: "recovered" });
+  svc = new ProjectMemoryService(db, () => ({ id: "alice", credential: "bearer-alice" }), { projectMemory: gateway });
+  await dueNow();
+  expect(gateway.mock.calls.map(call => call[1])).toEqual(["POST", "GET", "POST", "POST"]);
+  const bodies = gateway.mock.calls.filter(c => c[2] === "add").map(c => c[3]);
+  expect(bodies.slice(1).flatMap(b => b.messages).map(m => m.content).join("")).toBe(answer);
+  expect((await post("add", input)).json().submissions.map(s => s.task_id)).toEqual(["recovered", "task-A", "task-A"]);
+  expect(gateway).toHaveBeenCalledTimes(4);
+  await expectAddBudget(bodies);
+});
+
+it("applies the 38k budget to linked sessions and rejects oversized single history messages", async () => {
+  const content = "hello" + " hello".repeat(38_999);
+  const message = { role: "user" as const, content, chat_time: "2026-11-01T00:00:00Z", message_id: "m" };
+  bind("A");
+  const history = { ...origin, confirmed: true, submission_id: "history", project_ids: ["A"], messages: [message] };
+  const rejected = await post("import", history);
+  expect(rejected.statusCode).toBe(400);
+  expect(rejected.json().error.message).toContain("38000");
+  expect(gateway).not.toHaveBeenCalled();
+  // The message itself fits, but the gateway envelope pushes the Add over budget.
+  const nearLimit = { ...message, content: "hello" + " hello".repeat(37_919) };
+  const imported = await post("import", { ...history, messages: [nearLimit], domains: ["example.com"] });
+  expect(imported.statusCode).toBe(200);
+  expect(gateway).toHaveBeenCalledTimes(2);
+  await expectAddBudget(gateway.mock.calls.map(c => c[3]));
+  gateway.mockClear();
+  svc.setLinkedSessionAccess(async () => "linked");
+  await svc.queueLinkedTurns("A", "bearer-alice", origin, [{ id: "linked", messages: [
+    message, { role: "assistant", content: "done" }
+  ] }], null);
+  await svc.retryPending();
+  const bodies = gateway.mock.calls.map(c => c[3]);
+  expect(bodies).toHaveLength(3);
+  await expectAddBudget(bodies);
+});
+
 it("splits only over-budget linked turns into ordered query, whole tool groups and answer, resuming once", async () => {
   const { get_encoding } = await import("tiktoken");
   const encoder = get_encoding("cl100k_base");
@@ -1073,7 +1202,7 @@ it("splits only over-budget linked turns into ordered query, whole tool groups a
     expect(requests.at(-1).messages).toEqual([expect.objectContaining({ role: "assistant", content: "answer" })]);
     for (const body of requests) {
       expect(body.conversation_id).toBe("codex:s");
-      expect(encoder.encode(JSON.stringify(body), [], []).length).toBeLessThanOrEqual(40_000);
+      expect(encoder.encode(JSON.stringify(body), [], []).length).toBeLessThanOrEqual(38_000);
     }
     const middle = requests.slice(1, -1);
     for (const { messages } of middle) {
@@ -1099,7 +1228,7 @@ it("preserves a single oversized tool result and long Unicode answer without bre
     ] }], null);
     await svc.retryPending();
     const bodies = gateway.mock.calls.map(call => call[3]);
-    for (const body of bodies) expect(encoder.encode(JSON.stringify(body), [], []).length).toBeLessThanOrEqual(40_000);
+    for (const body of bodies) expect(encoder.encode(JSON.stringify(body), [], []).length).toBeLessThanOrEqual(38_000);
     const messages = bodies.flatMap(b => b.messages);
     expect(new Set(messages.map(m => m.id)).size).toBe(messages.length);
     expect(messages.filter(m => m.role === "tool").map(m => m.content).join("")).toBe(output.trim());
