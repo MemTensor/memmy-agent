@@ -3,7 +3,8 @@
   --wm-paper: var(--color-background-paper, #fff);
   --wm-line: color-mix(in srgb, var(--wm-ink) 9%, transparent);
   --wm-sub: color-mix(in srgb, var(--wm-ink) 66%, transparent);
-  --wm-body: color-mix(in srgb, var(--wm-ink) 82%, transparent);
+  --wm-primary: color-mix(in srgb, var(--wm-ink) 86%, transparent);
+  --wm-body: color-mix(in srgb, var(--wm-ink) 78%, transparent);
   --wm-green: var(--color-action-sky-hover, #087e71);
   --wm-wash: color-mix(in srgb, var(--wm-green) 7%, var(--wm-paper));
   --wm-soft: color-mix(in srgb, var(--wm-ink) 4%, var(--wm-paper));
@@ -11,6 +12,19 @@
   font-size: 13px;
   line-height: 1.65;
   overflow-wrap: anywhere;
+}
+/* Only the active memory subpage gets the available height. The board
+   absorbs changes to the project header and the surrounding window. */
+.memory-page-main .app-frame-page-content > div:has(> .wm) {
+  height: 100%;
+}
+.wm {
+  height: 100%;
+  display: flex;
+  flex-direction: column;
+}
+.wm > :not(.wm-workspace) {
+  flex-shrink: 0;
 }
 .wm :where(button, input) {
   font: inherit;
@@ -68,8 +82,12 @@
   min-height: 28px;
   flex-wrap: wrap;
 }
+.wm-top h3 {
+  font-size: 16px;
+}
 .wm-top > div {
   gap: 14px;
+  margin-left: auto;
 }
 .wm-top svg,
 .wm-project h2 > svg {
@@ -96,28 +114,6 @@
   position: relative;
   padding-left: 14px;
   border-left: 1px solid var(--wm-line);
-}
-.wm-help > div {
-  position: absolute;
-  right: 0;
-  top: calc(100% + 8px);
-  width: min(285px, 70vw);
-  padding: 14px;
-  background: var(--wm-paper);
-  box-shadow: var(--shadow-popover);
-  border: 1px solid var(--wm-line);
-  border-radius: 12px;
-  z-index: 5;
-}
-.wm-help p {
-  color: var(--wm-body);
-  margin-bottom: 8px;
-}
-.wm-help > div button {
-  width: 100%;
-  padding: 7px 6px;
-  text-align: left;
-  border-radius: 6px;
 }
 .wm-project,
 .wm-board,
@@ -192,14 +188,14 @@
   border-radius: 6px;
   color: var(--wm-sub);
 }
-.wm-project .wm-icon,
-.wm-pages .wm-icon {
+.wm-project .wm-icon {
   border: 1px solid var(--wm-line);
   border-radius: 8px;
 }
 .wm-icon:is(:hover, :focus-visible):not(:disabled),
 .wm-folders button:not(:disabled):hover,
-.wm-help > div button:hover,
+.wm-help nav button:hover,
+.wm-agents button:hover,
 .wm-results button:hover {
   background: var(--wm-soft);
   color: var(--wm-ink);
@@ -212,24 +208,11 @@
   background: #e0434312;
   color: #ca3838;
 }
-.wm-icon:is(:hover, :focus-visible):not(:disabled)::after {
-  content: attr(data-tip);
-  position: absolute;
-  right: 0;
-  top: calc(100% + 4px);
-  background: var(--wm-ink);
-  color: var(--wm-paper);
-  padding: 4px 8px;
-  z-index: 6;
-  border-radius: 6px;
-  pointer-events: none;
-  white-space: nowrap;
-  font-size: 12px;
-  font-weight: 400;
-}
-.wm-pages .wm-icon:is(:hover, :focus-visible)::after {
-  top: auto;
-  bottom: calc(100% + 4px);
+.wm-list-tip {
+  display: block;
+  max-width: 238px;
+  max-height: min(36vh, 160px);
+  overflow: hidden;
 }
 .wm-folders > div {
   display: flex;
@@ -253,15 +236,15 @@
 }
 .wm-folders button,
 .wm-profile-bar button,
-.wm-dialog footer button,
-.wm-agents button {
+.wm-dialog footer button {
   font-size: 12px;
   border: 1px solid var(--wm-line);
   border-radius: 8px;
   padding: 5px 10px;
 }
 .wm-board {
-  height: clamp(380px, calc(100dvh - 292px), 1040px);
+  flex: 1 0 385px;
+  min-height: 0;
   display: flex;
   container: wm / inline-size;
 }
@@ -336,7 +319,7 @@
   min-height: 42px;
   line-height: 20px;
   border-radius: 8px;
-  color: var(--wm-body);
+  color: var(--wm-primary);
   margin-bottom: 2px;
 }
 .wm-list button span {
@@ -354,7 +337,7 @@
   background: var(--wm-wash);
 }
 .wm-pages {
-  padding: 9px 14px;
+  padding: 6px 12px;
   flex: none;
   font-size: 12px;
   color: var(--wm-sub);
@@ -378,12 +361,13 @@
 .wm-grip::after {
   content: "";
   height: 28px;
-  width: 2px;
-  background: var(--wm-line);
+  width: 3px;
+  background: color-mix(in srgb, var(--wm-ink) 16%, transparent);
   border-radius: 2px;
 }
 .wm-grip:is(:hover, :active, :focus-visible)::after {
   background: var(--wm-green);
+  height: 100%;
 }
 .wm-reader {
   padding: 0 18px 20px 26px;
@@ -404,7 +388,7 @@
 }
 .wm-focus h2 {
   padding: 2px 0;
-  font-size: 15px;
+  font-size: 16px;
   line-height: 24px;
 }
 .wm-focus .wm-tools {
@@ -420,8 +404,8 @@
 }
 .wm-focus > p {
   font-size: 14px;
-  line-height: 1.7;
-  color: var(--wm-body);
+  line-height: 1.65;
+  color: var(--wm-primary);
 }
 .wm-raw {
   margin-top: 12px;
@@ -431,12 +415,12 @@
 }
 .wm-evidence {
   border-top: 1px solid var(--wm-line);
-  padding-top: 13px;
+  padding-top: 14px;
 }
 .wm-evidence > button {
   width: 100%;
   min-height: 28px;
-  font-size: 13px;
+  font-size: 14px;
   font-weight: 500;
   text-align: left;
 }
@@ -445,7 +429,7 @@
   color: var(--wm-sub);
 }
 .wm-source {
-  margin-top: 11px;
+  margin-top: 12px;
   container: source / inline-size;
 }
 .wm-source + .wm-source {
@@ -462,7 +446,7 @@
   justify-content: space-between;
   gap: 3px 10px;
   flex-wrap: wrap;
-  color: var(--wm-sub);
+  color: color-mix(in srgb, var(--wm-ink) 57%, transparent);
   font-size: 12px;
 }
 .wm-source .wm-agent {
@@ -560,48 +544,6 @@
 .wm-profile-bar p {
   width: 100%;
 }
-.wm-search {
-  display: flex;
-  align-items: center;
-  gap: 8px;
-  padding: 8px 12px;
-  border: 1px solid var(--wm-line);
-  border-radius: 9px;
-}
-.wm-search:focus-within {
-  border-color: var(--wm-green);
-}
-.wm-search input {
-  width: 100%;
-  outline: 0;
-}
-.wm-agents {
-  display: flex;
-  gap: 7px;
-  flex-wrap: wrap;
-  padding: 12px 0;
-}
-.wm-results button {
-  width: 100%;
-  padding: 10px 8px;
-  display: flex;
-  align-items: center;
-  text-align: left;
-  gap: 8px;
-  border-radius: 8px;
-}
-.wm-results button > span:last-child {
-  margin-left: auto;
-  font-size: 12px;
-  color: var(--wm-sub);
-  display: flex;
-  gap: 5px;
-  flex-wrap: wrap;
-}
-.wm-results small {
-  display: block;
-  color: var(--wm-sub);
-}
 .wm-message {
   font-size: 13px;
   padding: 15px 0;
@@ -610,54 +552,6 @@
 .wm-message button {
   display: inline-flex;
   color: var(--wm-green);
-}
-.wm-example {
-  text-align: center;
-  max-width: 610px;
-  margin: 48px auto;
-}
-.wm-example small {
-  color: var(--wm-sub);
-  font-size: 12px;
-}
-.wm-example h2 {
-  margin: 6px 0 20px;
-  font-size: 17px;
-}
-.wm-example > strong {
-  font-weight: 500;
-  display: inline-block;
-  background: var(--wm-wash);
-  border-radius: 14px;
-  padding: 10px 18px;
-}
-.wm-example > svg {
-  display: block;
-  margin: auto;
-  width: 55%;
-  color: var(--wm-sub);
-}
-.wm-example > div {
-  display: grid;
-  grid-template-columns: 1fr 1fr;
-  gap: 12px;
-  text-align: left;
-}
-.wm-example > div section {
-  padding: 15px;
-}
-.wm-example h3 {
-  font-size: 14px;
-  color: var(--wm-green);
-  margin-bottom: 8px;
-}
-.wm-example ul {
-  padding-left: 16px;
-  list-style: disc;
-  color: var(--wm-body);
-}
-.wm-dialog .wm-example {
-  margin: 0;
 }
 .wm-flash .wm-focus {
   animation: wm-highlight 3.5s ease both;
@@ -675,7 +569,7 @@
 }
 @container wm (max-width:750px) {
   .wm-reader {
-    padding-inline: 17px;
+    padding-inline: 20px 18px;
   }
 }
 @container wm (max-width:639px) {
@@ -710,11 +604,15 @@
 }
 .wm-workspace {
   container: workspace / inline-size;
+  flex: 1 0 385px;
+  display: flex;
+  flex-direction: column;
+  min-height: 0;
 }
 @container workspace (max-width:639px) {
   .wm-board {
     display: block;
-    height: auto;
+    flex: none;
   }
   .wm-reader {
     overflow: visible;
@@ -724,5 +622,465 @@
   }
   .wm-tabs {
     flex-wrap: wrap;
+  }
+}
+
+/* Keep the first visible project readable during the metadata pass. */
+.wm-progress {
+  display: grid;
+  grid-template-rows: 0fr;
+}
+.wm-progress[aria-hidden="false"] {
+  grid-template-rows: 1fr;
+}
+.wm-progress[aria-hidden="true"] {
+  visibility: hidden;
+}
+@media (prefers-reduced-motion: no-preference) {
+  .wm-progress {
+    transition: grid-template-rows 180ms ease;
+  }
+}
+.wm-progress > div {
+  min-height: 0;
+  overflow: hidden;
+}
+.wm-progress p {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  background: var(--wm-soft);
+  padding: 11px 13px;
+  border-radius: 10px;
+  margin-bottom: 14px;
+  color: var(--wm-body);
+}
+.wm-progress svg {
+  color: var(--wm-green);
+}
+.wm-placeholder {
+  border-radius: 11px;
+  border: 1px solid var(--wm-line);
+  padding: 22px 18px;
+}
+.wm-placeholder > div {
+  height: 14px;
+  width: 24%;
+  border-radius: 6px;
+  background: var(--wm-soft);
+}
+.wm-placeholder > div + div {
+  height: 10px;
+  width: 69%;
+  margin-top: 16px;
+}
+
+/* Project search shares its search bar and paging with the selected source. */
+.wm-layer:has(> .wm-picker) {
+  background: rgba(17, 29, 28, 0.15);
+  backdrop-filter: blur(2px);
+}
+.wm-picker {
+  display: flex;
+  flex-direction: column;
+  width: min(580px, calc(100vw - 32px));
+  height: min(440px, calc(100dvh - 40px));
+  background: var(--wm-paper);
+  border: 1px solid var(--wm-line);
+  border-radius: 12px;
+  box-shadow: var(--shadow-popover);
+  overflow: hidden;
+}
+.wm-search {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  padding: 0 14px 0 18px;
+  flex: none;
+  height: 52px;
+  color: var(--wm-sub);
+  border-bottom: 1px solid var(--wm-line);
+}
+.wm-search input {
+  flex: 1;
+  min-width: 0;
+  outline: 0;
+  font-size: 14px;
+  color: var(--wm-ink);
+  background: transparent;
+}
+.wm .wm-clear {
+  width: 20px;
+  height: 20px;
+  background: var(--wm-soft);
+  border-radius: 50%;
+}
+.wm-picker-body {
+  display: grid;
+  grid-template-columns: 154px minmax(0, 1fr);
+  flex: 1;
+  min-height: 0;
+}
+.wm-agents,
+.wm-results {
+  overflow: auto;
+  overscroll-behavior: contain;
+  scrollbar-width: thin;
+}
+.wm-agents {
+  padding: 12px 8px;
+  border-right: 1px solid var(--wm-line);
+}
+.wm-agents h3 {
+  margin: 0 10px 8px;
+  color: var(--wm-sub);
+  font-size: 12px;
+  line-height: 18px;
+  font-weight: 400;
+}
+.wm-agents button,
+.wm-result {
+  width: 100%;
+  display: flex;
+  align-items: center;
+  gap: 9px;
+  text-align: left;
+  padding: 8px 10px;
+  border-radius: 7px;
+  color: var(--wm-body);
+  min-height: 36px;
+  margin-bottom: 3px;
+  line-height: 18px;
+}
+.wm-agents .wm-agent {
+  gap: 9px;
+  color: inherit;
+}
+.wm-matches {
+  display: flex;
+  flex-direction: column;
+  min-height: 0;
+  min-width: 0;
+}
+.wm-results {
+  flex: 1;
+  padding: 8px;
+}
+.wm-results p {
+  padding: 20px;
+  text-align: center;
+  color: var(--wm-sub);
+}
+.wm-result-line {
+  position: relative;
+}
+.wm-result {
+  padding: 7px 10px;
+  min-height: 41px;
+  margin: 0;
+  color: var(--wm-ink);
+}
+.wm-result-name {
+  flex: 1;
+  min-width: 0;
+}
+.wm-result-name mark {
+  color: var(--wm-green);
+  background: transparent;
+  font-weight: 500;
+}
+.wm-result-name small:not(.wm-badge) {
+  display: block;
+  color: var(--wm-sub);
+  font-size: 12px;
+}
+.wm-logos {
+  display: flex;
+  align-items: center;
+  gap: 5px;
+}
+.wm-selected {
+  display: flex;
+  width: 14px;
+  color: var(--wm-green);
+}
+.wm-result-line:has(.wm-more) .wm-logos {
+  margin-right: 36px;
+}
+.wm-more {
+  position: absolute;
+  right: 32px;
+  top: 50%;
+  transform: translateY(-50%);
+  padding: 0 5px;
+  min-width: 29px;
+  height: 22px;
+  border-radius: 6px;
+  background: var(--wm-soft);
+  color: var(--wm-body);
+  font-size: 11px;
+}
+@media (max-width: 550px) {
+  .wm-picker-body {
+    grid-template-columns: 116px minmax(0, 1fr);
+  }
+  .wm-agents button {
+    font-size: 12px;
+    padding: 6px 4px;
+  }
+  .wm-result {
+    display: grid;
+    grid-template-columns: minmax(0, 1fr) 14px;
+    gap: 4px;
+  }
+  .wm-logos {
+    grid-area: 2/1;
+  }
+  .wm-selected {
+    grid-area: 1/2;
+  }
+  .wm-more {
+    top: auto;
+    bottom: 4px;
+    right: 12px;
+    transform: none;
+  }
+}
+
+/* Help and onboarding */
+.wm-help > div {
+  position: absolute;
+  right: 0;
+  top: calc(100% + 8px);
+  width: min(336px, calc(100vw - 52px));
+  padding: 16px 18px 12px;
+  background: var(--wm-paper);
+  box-shadow: var(--shadow-popover);
+  border: 1px solid var(--wm-line);
+  border-radius: 12px;
+  z-index: 5;
+}
+.wm-help h3 {
+  font-size: 14px;
+  line-height: 22px;
+}
+.wm-help .wm-icon {
+  width: 24px;
+  height: 24px;
+  margin-right: -4px;
+}
+.wm-help p {
+  color: var(--wm-body);
+  margin: 8px 0 14px;
+  line-height: 21px;
+  text-wrap: balance;
+}
+.wm-help nav {
+  padding-top: 8px;
+  border-top: 1px solid var(--wm-line);
+}
+.wm-help nav button,
+.wm-guide-projects button {
+  display: flex;
+  align-items: center;
+  text-align: left;
+  border-radius: 8px;
+  gap: 9px;
+}
+.wm-help nav button {
+  width: calc(100% + 16px);
+  padding: 8px;
+  margin-inline: -8px;
+  line-height: 20px;
+}
+.wm-help nav svg:last-child {
+  margin-left: auto;
+}
+.wm-guide {
+  position: relative;
+  width: min(464px, calc(100vw - 32px));
+  padding: 24px 26px;
+  border-radius: 10px;
+}
+.wm-guide .wm-guide-close {
+  position: absolute;
+  right: 10px;
+  top: 9px;
+  background: color-mix(in srgb, var(--wm-paper) 60%, transparent);
+}
+.wm-guide-banner {
+  display: flex;
+  align-items: center;
+  gap: 12px;
+  margin: -24px -26px 21px;
+  padding: 21px 45px 20px 25px;
+  background: var(--wm-soft);
+}
+.wm-guide-banner > svg {
+  color: var(--color-action-sky);
+}
+.wm-guide-banner .wm-agent {
+  margin: 4px 8px 0 0;
+  color: var(--wm-sub);
+  font-size: 12px;
+}
+.wm-guide-banner b,
+.wm-guide h2,
+.wm-example h2 {
+  font-size: 16px;
+  line-height: 1.4;
+  font-weight: 500;
+}
+.wm-guide > p {
+  margin: 8px 0 18px;
+  font-size: 14px;
+  line-height: 1.72;
+}
+.wm-guide .wm-primary {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  border: 0;
+  font-size: 13px;
+  font-weight: 500;
+  min-height: 37px;
+  padding: 8px 16px;
+}
+.wm-guide .wm-primary:hover {
+  background: color-mix(in srgb, var(--wm-green) 87%, var(--wm-ink));
+}
+.wm-guide-fact,
+.wm-guide-projects {
+  border-top: 1px solid var(--wm-line);
+  padding-top: 6px;
+}
+.wm-guide-fact > span {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  margin: 10px 0;
+  color: var(--wm-green);
+  font-weight: 500;
+}
+.wm-guide-fact p {
+  margin: 6px 0 0;
+  white-space: pre-wrap;
+  font-size: 14px;
+}
+.wm-guide-projects button {
+  width: 100%;
+  padding: 8px 5px;
+  min-height: 42px;
+  font-size: 14px;
+  font-weight: 500;
+}
+.wm-guide-projects button:hover {
+  background: var(--wm-soft);
+}
+.wm-guide-projects small {
+  margin-left: auto;
+  color: var(--wm-sub);
+  font-size: 12px;
+  font-weight: 400;
+  white-space: nowrap;
+}
+.wm-guide-projects svg {
+  color: var(--wm-sub);
+}
+.wm-example-dialog {
+  width: min(602px, calc(100vw - 32px));
+  padding: 27px 22px 20px;
+}
+.wm-example-dialog > footer {
+  justify-content: center;
+}
+.wm-example {
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  max-width: 680px;
+  text-align: center;
+  margin: 48px auto;
+}
+.wm-guide .wm-example {
+  margin: 0;
+}
+.wm-example small {
+  color: var(--wm-green);
+  font-weight: 500;
+  font-size: 12px;
+  margin-bottom: 9px;
+}
+.wm-example h2 {
+  margin-top: 7px;
+}
+.wm-example > strong {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  font-size: 16px;
+  font-weight: 500;
+  color: var(--wm-green);
+  background: var(--wm-wash);
+  border-radius: 20px 20px 20px 5px;
+  margin-top: 21px;
+  padding: 12px 20px;
+}
+.wm-example > svg {
+  width: 52%;
+  height: 35px;
+  color: color-mix(in srgb, var(--wm-green) 30%, transparent);
+}
+.wm-example > div {
+  width: 100%;
+  display: grid;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  gap: 16px;
+  text-align: left;
+}
+.wm-example > div section {
+  --accent: var(--wm-green);
+  padding: 14px 15px;
+}
+.wm-example > div section + section {
+  --accent: light-dark(#4064bc, #9fbaff);
+}
+.wm-example h3 {
+  gap: 8px;
+  font-size: 14px;
+  margin-bottom: 13px;
+}
+.wm-example h3 span {
+  display: grid;
+  place-items: center;
+  width: 30px;
+  height: 30px;
+  border-radius: 8px;
+  background: color-mix(in srgb, var(--accent) 10%, transparent);
+  color: var(--accent);
+}
+.wm-example li {
+  display: flex;
+  gap: 7px;
+  color: var(--wm-body);
+  margin-top: 7px;
+}
+.wm-example li svg {
+  color: var(--accent);
+  margin-top: 3px;
+}
+.wm-example > p {
+  max-width: 480px;
+  line-height: 1.7;
+  margin: 21px auto 0;
+  color: var(--wm-sub);
+}
+@media (max-width: 590px) {
+  .wm-example > div {
+    grid-template-columns: minmax(0, 1fr);
+    margin-top: 14px;
+  }
+  .wm-example > svg {
+    display: none;
   }
 }

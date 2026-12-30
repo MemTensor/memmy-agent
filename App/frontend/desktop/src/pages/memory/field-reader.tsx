@@ -9,6 +9,7 @@ import type {
   FieldRef
 } from "@memmy/local-api-contracts";
 import { userTimeZone } from "../../lib/user-time-zone.js";
+import { Tooltip } from "../../components/tooltip.js";
 import { Agent, IconButton, Pages } from "./field-controls.js";
 
 export type ReadFields = (input: FieldPanelInput, signal?: AbortSignal) => Promise<FieldPanelOutput>;
@@ -48,13 +49,28 @@ export function nextAfterRemoval(refs: FieldRef[], id: string, live: FieldRef[])
   if (remaining.has(id)) return id;
   const same = refs.filter((r) => r.kind === selected?.kind);
   const index = same.findIndex((r) => r.id === id);
-  return [...same.slice(index + 1), ...same.slice(0, index).reverse(), ...live].find((r) => remaining.has(r.id))
-    ?.id;
+  return [...same.slice(index + 1), ...same.slice(0, index).reverse(), ...live].find((r) =>
+    remaining.has(r.id)
+  )?.id;
 }
 export function fieldTitle(card: FieldCard, english: boolean) {
   return card.values?.[english ? 2 : 0] ?? card.raw;
 }
+// Layout belongs to the reading session. The selected item, source and
+// original text remain local to each project snapshot.
+export function useReaderLayout() {
+  const [width, setWidth] = useState(38);
+  const [folded, fold] = useState(false);
+  const [dirs, showDirs] = useState(false);
+  const [summaries, showSummaries] = useState(true);
+  return { width, setWidth, folded, fold, dirs, showDirs, summaries, showSummaries };
+}
+function titleClipped(button: HTMLElement) {
+  const text = button.firstElementChild;
+  return !!text && (text.scrollHeight > text.clientHeight || text.scrollWidth > text.clientWidth);
+}
 export function FieldReader(props: {
+  layout: ReturnType<typeof useReaderLayout>;
   refs: FieldRef[];
   id: string;
   cards: FieldCard[];
@@ -67,10 +83,8 @@ export function FieldReader(props: {
 }) {
   const { t, language } = useTranslation(),
     english = language === "en-US";
-  const [width, setWidth] = useState(38),
-    [folded, fold] = useState(false);
-  const [raw, showRaw] = useState(false),
-    [summaries, showSummaries] = useState(true);
+  const { width, setWidth, folded, fold, summaries, showSummaries } = props.layout;
+  const [raw, showRaw] = useState(false);
   const list = useRef<HTMLDivElement>(null),
     pane = useRef<HTMLElement>(null),
     board = useRef<HTMLDivElement>(null);
@@ -89,7 +103,6 @@ export function FieldReader(props: {
   useLayoutEffect(() => {
     if (pane.current) pane.current.scrollTop = 0;
     showRaw(false);
-    showSummaries(true);
   }, [props.id]);
   useLayoutEffect(() => {
     if (list.current) list.current.scrollTop = 0;
@@ -155,52 +168,59 @@ export function FieldReader(props: {
             const entry = props.cards.find((c) => c.id === r.id);
             const label = entry ? fieldTitle(entry, english) : "";
             return (
-              <button
-                type="button"
+              <Tooltip
                 key={r.id}
-                aria-pressed={r.id === props.id}
-                disabled={!entry}
-                title={label}
-                onClick={() => props.select(r.id)}
+                content={<span className="wm-list-tip">{label}</span>}
+                shouldShow={titleClipped}
               >
-                <span>{label}</span>
-              </button>
+                <button
+                  type="button"
+                  aria-pressed={r.id === props.id}
+                  disabled={!entry}
+                  onClick={() => props.select(r.id)}
+                >
+                  <span>{label}</span>
+                </button>
+              </Tooltip>
             );
           })}
         </div>
         <Pages total={group.length} size={10} page={page} select={(p) => props.select(group[p * 10]!.id)} />
-        <div
-          className="wm-grip"
-          role="separator"
-          aria-orientation="vertical"
-          tabIndex={0}
-          title={grip}
-          aria-label={grip}
-          aria-valuemin={25}
-          aria-valuemax={56}
-          aria-valuenow={Math.round(width)}
-          onKeyDown={(e) => {
-            if (["Enter", "ArrowLeft", "ArrowRight"].includes(e.key)) {
+        <Tooltip content={grip}>
+          <div
+            className="wm-grip"
+            role="separator"
+            aria-orientation="vertical"
+            tabIndex={0}
+            aria-label={grip}
+            aria-valuemin={25}
+            aria-valuemax={56}
+            aria-valuenow={Math.round(width)}
+            onKeyDown={(e) => {
+              if (["Enter", "ArrowLeft", "ArrowRight"].includes(e.key)) {
+                e.preventDefault();
+                if (e.key === "Enter") setWidth(38);
+                else resize(width + (e.key === "ArrowLeft" ? -2 : 2));
+              }
+            }}
+            onDoubleClick={() => setWidth(38)}
+            onPointerDown={(e) => {
+              if (e.button !== 0) return;
               e.preventDefault();
-              if (e.key === "Enter") setWidth(38);
-              else resize(width + (e.key === "ArrowLeft" ? -2 : 2));
-            }
-          }}
-          onDoubleClick={() => setWidth(38)}
-          onPointerDown={(e) => {
-            if (e.button !== 0) return;
-            e.preventDefault();
-            drag.current = { x: e.clientX, start: list.current!.clientWidth };
-            e.currentTarget.setPointerCapture(e.pointerId);
-          }}
-          onLostPointerCapture={() => {
-            drag.current = null;
-          }}
-          onPointerMove={(e) => {
-            if (drag.current)
-              resize((100 * (drag.current.start + e.clientX - drag.current.x)) / board.current!.clientWidth);
-          }}
-        />
+              drag.current = { x: e.clientX, start: list.current!.clientWidth };
+              e.currentTarget.setPointerCapture(e.pointerId);
+            }}
+            onLostPointerCapture={() => {
+              drag.current = null;
+            }}
+            onPointerMove={(e) => {
+              if (drag.current)
+                resize(
+                  (100 * (drag.current.start + e.clientX - drag.current.x)) / board.current!.clientWidth
+                );
+            }}
+          />
+        </Tooltip>
       </aside>
       <article className="wm-reader" ref={pane} data-item={card?.id}>
         {card && (

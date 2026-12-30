@@ -1,35 +1,23 @@
-import { useCallback, useEffect, useMemo, useRef, useState } from "react";
-import {
-  ArrowLeft,
-  X,
-  ChevronDown,
-  CircleHelp,
-  FileSpreadsheet,
-  Folder,
-  Globe2,
-  Monitor,
-  Search,
-  ChartColumn
-} from "lucide-react";
-import type { FieldCard, FieldDirectory, FieldPanelOutput, FieldRef, FieldView } from "@memmy/local-api-contracts";
+import { useCallback, useContext, useEffect, useMemo, useRef, useState } from "react";
+import { ArrowLeft, X, ChevronDown, CircleHelp, Clock3, Folder, Globe2, Monitor, Search } from "lucide-react";
+import type {
+  FieldCard,
+  FieldDirectory,
+  FieldPanelOutput,
+  FieldRef,
+  FieldView
+} from "@memmy/local-api-contracts";
 import type { MemoryRuntimeClient } from "../../api/memory-runtime-client.js";
 import { useTranslation } from "../../i18n/use-translation.js";
 import type { MemoryReferenceOpenRequest, OpenMemoryReference } from "./memory-reference-tags.js";
-import { usePanelVisible } from "./panel-visibility.js";
-import {
-  Agent,
-  Arrow,
-  Dialog,
-  disambiguate,
-  Folders,
-  Historical,
-  IconButton,
-  ProjectPicker
-} from "./field-controls.js";
+import { PanelVisibilityContext, usePanelVisible } from "./panel-visibility.js";
+import { Agent, Arrow, disambiguate, Folders, Historical, IconButton } from "./field-controls.js";
+import { ProjectPicker } from "./field-project-picker.js";
+import { Example, FirstGuide, GuideMenu, UpgradeGuide, type Guide } from "./field-guides.js";
 import { DeleteInsight, ProfileDrawer, SourceDrawer } from "./field-drawers.js";
 import {
   FieldReader,
-  fieldTitle,
+  useReaderLayout,
   itemRef,
   nextAfterRemoval,
   type ReadFields,
@@ -51,48 +39,6 @@ function preference(key: string, value?: string) {
     return null;
   }
 }
-function Example() {
-  const { t } = useTranslation();
-  return (
-    <section className="wm-example">
-      <small>{t("memory.field.example")}</small>
-      <h2>{t("memory.field.exampleIntro")}</h2>
-      <strong>{t("memory.field.exampleRequest")}</strong>
-      <svg viewBox="0 0 326 35" aria-hidden="true">
-        <path
-          d="M163 0v6q0 11-12 11H18Q2 17 2 32v3M163 0v6q0 11 12 11h133q16 0 16 15v3"
-          fill="none"
-          stroke="currentColor"
-        />
-      </svg>
-      <div>
-        <section>
-          <h3>
-            <FileSpreadsheet size={16} />
-            {t("memory.field.quote")}
-          </h3>
-          <ul>
-            <li>{t("memory.field.includeTax")}</li>
-            <li>{t("memory.field.validity")}</li>
-            <li>{t("memory.field.hideCosts")}</li>
-          </ul>
-        </section>
-        <section>
-          <h3>
-            <ChartColumn size={16} />
-            {t("memory.field.weekly")}
-          </h3>
-          <ul>
-            <li>{t("memory.field.cutoff")}</li>
-            <li>{t("memory.field.comparison")}</li>
-            <li>{t("memory.field.explain")}</li>
-          </ul>
-        </section>
-      </div>
-    </section>
-  );
-}
-type Guide = "first" | "upgrade" | "example";
 type Location = { scope: string; item?: string; serial: number };
 type Book = { view: FieldView; refs: FieldRef[]; directories: FieldDirectory[] };
 const preferred = (refs: FieldRef[]) => refs.find((r) => r.kind === "project_constraint") ?? refs[0];
@@ -115,9 +61,17 @@ function LoadError({ again }: { again: () => void }) {
   );
 }
 
-export function WorldModelSubPage({ client, openRequest, readerId = "local" }: WorldModelSubPageProps) {
+export function WorldModelSubPage(props: WorldModelSubPageProps) {
+  // Memory keeps visited tabs mounted. Only leaving the tab ends a reading
+  // session; minimizing the window should suspend polling without resetting it.
+  return useContext(PanelVisibilityContext) ? <FieldPanel {...props} /> : null;
+}
+
+function FieldPanel({ client, openRequest, readerId = "local" }: WorldModelSubPageProps) {
   const { t } = useTranslation();
   const visible = usePanelVisible();
+  const layout = useReaderLayout();
+  const displayed = useRef("");
   const [catalog, setCatalog] = useState<FieldPanelOutput>(),
     [where, go] = useState<Location>();
   const [filter, filterBy] = useState(""),
@@ -138,6 +92,7 @@ export function WorldModelSubPage({ client, openRequest, readerId = "local" }: W
   const machine = where?.scope === computer?.id && !!computer;
   const choices = projects.filter((p) => !filter || p.agents.includes(filter));
   const pos = choices.findIndex((p) => p.id === where?.scope);
+  const canStep = pos >= 0 && choices.length > 1;
   const open = (scope: string, item?: string) => {
     showPicker(false);
     setGuide(undefined);
@@ -208,16 +163,31 @@ export function WorldModelSubPage({ client, openRequest, readerId = "local" }: W
     };
   }, [help]);
   const overview = catalog?.upgrade ? "upgrade" : "first";
-  const guideLabel = overview === "upgrade" ? t("memory.field.changes") : t("memory.field.remembered");
-  const auto = !!catalog?.ready && !openRequest && !machine && !!where;
+  const available = !!catalog?.ready && !machine && !!where && !!projects.length;
   const guideKey = key + "." + catalog?.guideKey + ".guide";
   const onReady = useCallback(() => {
-    if (auto && !preference(guideKey)) {
-      preference(guideKey, "seen");
+    if (!available || !visible || openRequest || help || picker || guide === "example") return;
+    // Only consume the automatic tour once the matching dialog has mounted.
+    // A background catalog refresh must not replace a user-initiated guide.
+    if (guide === overview) {
+      if (displayed.current !== guideKey) {
+        displayed.current = guideKey;
+        preference(guideKey, "seen");
+      }
+    } else if (!guide && displayed.current !== guideKey && !preference(guideKey)) {
       setGuide(overview);
     }
-  }, [auto, guideKey, overview]);
-  const notice = t("memory.field.preparing");
+  }, [available, visible, openRequest, help, picker, guide, overview, guideKey]);
+  const pick = () => {
+    if (!openRequest) retry();
+    setGuide(undefined);
+    showPicker(true);
+  };
+  const preparing = !!catalog && !catalog.ready;
+  const closeHelp = () => {
+    showHelp(false);
+    menu.current?.querySelector("button")?.focus({ preventScroll: true });
+  };
   return (
     <section className="memory-panel wm">
       <header className="wm-row wm-top">
@@ -256,29 +226,14 @@ export function WorldModelSubPage({ client, openRequest, readerId = "local" }: W
               <ChevronDown size={13} />
             </button>
             {help && (
-              <div>
-                <p>{t("memory.field.description")}</p>
-                <button
-                  type="button"
-                  onClick={() => {
-                    showHelp(false);
-                    setGuide("example");
-                  }}
-                >
-                  {t("memory.field.sameRequest")}
-                </button>
-                {auto && (
-                  <button
-                    type="button"
-                    onClick={() => {
-                      showHelp(false);
-                      setGuide(overview);
-                    }}
-                  >
-                    {guideLabel}
-                  </button>
-                )}
-              </div>
+              <GuideMenu
+                available={available}
+                close={closeHelp}
+                choose={(kind) => {
+                  closeHelp();
+                  setGuide(kind);
+                }}
+              />
             )}
           </div>
         </div>
@@ -289,14 +244,19 @@ export function WorldModelSubPage({ client, openRequest, readerId = "local" }: W
         <p className="wm-message">{t("memory.field.loading")}</p>
       ) : (
         <>
-          {!catalog.ready && (
-            <p className="wm-message" role="status">
-              {notice}
-            </p>
-          )}
+          <div className="wm-progress" aria-hidden={!preparing} role="status">
+            <div>
+              <p>
+                <Clock3 size={16} />
+                {where ? t("memory.field.preparingReadable") : t("memory.field.preparing")}
+              </p>
+            </div>
+          </div>
           {where && client ? (
             <ProjectBook
-              key={where.scope + where.serial}
+              key={where.scope + ":" + where.serial}
+              layout={layout}
+              preparing={preparing}
               client={client}
               read={read}
               visible={visible}
@@ -304,12 +264,9 @@ export function WorldModelSubPage({ client, openRequest, readerId = "local" }: W
               projects={projects}
               filter={filter}
               clear={() => filterBy("")}
-              prev={pos > 0 ? () => open(choices[pos - 1]!.id) : undefined}
-              next={pos >= 0 && pos + 1 < choices.length ? () => open(choices[pos + 1]!.id) : undefined}
-              pick={() => {
-                if (!openRequest) retry();
-                showPicker(true);
-              }}
+              prev={canStep ? () => open(choices.at(pos - 1)!.id) : undefined}
+              next={canStep ? () => open(choices[(pos + 1) % choices.length]!.id) : undefined}
+              pick={pick}
               open={open}
               invalid={invalid}
               guide={guide}
@@ -318,7 +275,12 @@ export function WorldModelSubPage({ client, openRequest, readerId = "local" }: W
             />
           ) : catalog.ready ? (
             <Example />
-          ) : null}
+          ) : (
+            <div className="wm-placeholder" aria-hidden="true">
+              <div />
+              <div />
+            </div>
+          )}
         </>
       )}
       {picker && where && (
@@ -329,21 +291,18 @@ export function WorldModelSubPage({ client, openRequest, readerId = "local" }: W
           close={() => showPicker(false)}
           pick={(id, agent) => {
             filterBy(agent);
-            showPicker(false);
-            if (id !== where.scope) open(id);
+            open(id);
           }}
         />
       )}
-      {guide === "example" && (
-        <Dialog title={t("memory.field.sameRequest")} close={() => setGuide(undefined)}>
-          <Example />
-        </Dialog>
-      )}
+      {guide === "example" && <Example close={() => setGuide(undefined)} />}
     </section>
   );
 }
 
 function ProjectBook({
+  layout,
+  preparing,
   client,
   read,
   visible,
@@ -360,6 +319,8 @@ function ProjectBook({
   dismiss,
   onReady
 }: {
+  layout: ReturnType<typeof useReaderLayout>;
+  preparing: boolean;
   client: MemoryRuntimeClient;
   read: ReadFields;
   visible: boolean;
@@ -383,8 +344,8 @@ function ProjectBook({
     [id, select] = useState(""),
     [cards, setCards] = useState<FieldCard[]>([]);
   const [refresh, reload] = useState(0),
-    [error, fail] = useState(false),
-    [dirs, showDirs] = useState(false);
+    [error, fail] = useState(false);
+  const { dirs, showDirs } = layout;
   const [link, setLink] = useState<SourceLink>(),
     [remove, setRemoval] = useState<FieldCard>(),
     [profile, setProfile] = useState("");
@@ -503,8 +464,8 @@ function ProjectBook({
   }, [read, page, scope, visible, dirty, apply]);
   const active = cards.find((c) => c.id === id);
   useEffect(() => {
-    if (active) onReady();
-  }, [active, onReady]);
+    if (active && !error && !link && !profile && !remove) onReady();
+  }, [active, error, link, profile, remove, onReady]);
   const recheck = async (ref: FieldRef, source?: SourceLink) => {
     try {
       const card = (await read({ op: "page", scope, refs: [itemRef(ref)] })).cards?.[0];
@@ -549,7 +510,12 @@ function ProjectBook({
           {!computer && (
             <nav className="wm-tools">
               {filter && (
-                <button type="button" className="wm-link" onClick={clear}>
+                <button
+                  type="button"
+                  className="wm-link"
+                  onClick={clear}
+                  aria-label={t("memory.field.clearFilter")}
+                >
                   <Agent id={filter} />
                   <X size={12} />
                 </button>
@@ -557,8 +523,8 @@ function ProjectBook({
               <IconButton label={t("memory.field.search")} onClick={pick}>
                 <Search size={16} />
               </IconButton>
-              <Arrow label={t("memory.field.previousProject")} disabled={!prev} onClick={() => prev?.()} />
-              <Arrow next label={t("memory.field.nextProject")} disabled={!next} onClick={() => next?.()} />
+              {prev && <Arrow label={t("memory.field.previousProject")} disabled={false} onClick={prev} />}
+              {next && <Arrow next label={t("memory.field.nextProject")} disabled={false} onClick={next} />}
             </nav>
           )}
         </header>
@@ -566,7 +532,7 @@ function ProjectBook({
         <div className="wm-row wm-meta">
           <div>
             <span>
-              {t("memory.field.stats", {
+              {t(preparing ? "memory.field.preparedCount" : "memory.field.stats", {
                 count: view.count,
                 conversations: view.conversations,
                 insights: view.count === 1 ? "insight" : "insights",
@@ -589,7 +555,12 @@ function ProjectBook({
                 </button>
               )
             : !!directories.length && (
-                <button type="button" className="wm-link" aria-expanded={dirs} onClick={() => showDirs(!dirs)}>
+                <button
+                  type="button"
+                  className="wm-link"
+                  aria-expanded={dirs}
+                  onClick={() => showDirs(!dirs)}
+                >
                   <Folder size={15} />
                   {t("memory.field.folders")}
                   <small>{directories.length}</small>
@@ -602,6 +573,7 @@ function ProjectBook({
       {book.refs.length ? (
         <div className="wm-workspace">
           <FieldReader
+            layout={layout}
             refs={book.refs}
             id={id}
             cards={cards}
@@ -620,10 +592,22 @@ function ProjectBook({
         <p className="wm-message">{t("memory.field.noDiscoveries")}</p>
       )}
       {profile && (
-        <ProfileDrawer read={read} unit={profile} scope={scope} close={() => setProfile("")} changed={changed} />
+        <ProfileDrawer
+          read={read}
+          unit={profile}
+          scope={scope}
+          close={() => setProfile("")}
+          changed={changed}
+        />
       )}
       {link && visible && (
-        <SourceDrawer client={client} scope={scope} link={link} read={read} close={() => setLink(undefined)} />
+        <SourceDrawer
+          client={client}
+          scope={scope}
+          link={link}
+          read={read}
+          close={() => setLink(undefined)}
+        />
       )}
       {remove && (
         <DeleteInsight
@@ -648,54 +632,26 @@ function ProjectBook({
         />
       )}
       {guide === "first" && active && (
-        <Dialog close={dismiss} title={t("memory.field.firstTitle")}>
-          <h3>{name}</h3>
-          <p>{t("memory.field.firstBody")}</p>
-          <blockquote>
-            {active.values && <h3>{fieldTitle(active, english)}</h3>}
-            {active.values?.[english ? 3 : 1] ?? active.raw}
-          </blockquote>
-          <footer>
-            <button type="button" onClick={dismiss}>
-              {t("memory.field.skip")}
-            </button>
-            <button
-              type="button"
-              className="wm-primary"
-              onClick={async () => {
-                if ((await recheck(active)) && selectedId.current === active.id) highlight((n) => n + 1);
-                dismiss();
-              }}
-            >
-              {t("memory.field.seeMore")}
-            </button>
-          </footer>
-        </Dialog>
+        <FirstGuide
+          project={view}
+          card={active}
+          close={dismiss}
+          reveal={async () => {
+            if ((await recheck(active)) && selectedId.current === active.id) highlight((n) => n + 1);
+            dismiss();
+          }}
+        />
       )}
       {guide === "upgrade" && (
-        <Dialog close={dismiss} title={t("memory.field.upgradeTitle")}>
-          <h3>
-            {t("memory.field.upgradeStats", {
-              projects: projects.length,
-              count: projects.reduce((n, p) => n + p.count, 0)
-            })}
-          </h3>
-          <p>{t("memory.field.upgradeBody")}</p>
-          <div className="wm-results">
-            {projects.slice(0, 3).map((p) => (
-              <button type="button" key={p.id} onClick={() => open(p.id)}>
-                <Folder size={16} />
-                {p.name}
-                <span>{p.count}</span>
-              </button>
-            ))}
-          </div>
-          <footer>
-            <button type="button" className="wm-primary" onClick={dismiss}>
-              {t("memory.field.explore")}
-            </button>
-          </footer>
-        </Dialog>
+        <UpgradeGuide
+          projects={projects}
+          close={dismiss}
+          browse={pick}
+          open={(scope) => {
+            clear();
+            open(scope);
+          }}
+        />
       )}
     </>
   );

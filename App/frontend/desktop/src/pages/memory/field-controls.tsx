@@ -1,13 +1,24 @@
 import { useEffect, useLayoutEffect, useRef, useState, type ReactNode } from "react";
-import { ChevronLeft, ChevronRight, Folder, Search, X } from "lucide-react";
+import { ChevronLeft, ChevronRight, Folder, X } from "lucide-react";
 import type { FieldDirectory, FieldView } from "@memmy/local-api-contracts";
 import { agentSourceDisplayName, agentSourceLogoUrl } from "../agent-source-logos.js";
 import { useTranslation } from "../../i18n/use-translation.js";
+import { Tooltip } from "../../components/tooltip.js";
 import { isWindowsDesktopPlatform } from "../../utils/window-fullscreen.js";
 
-export function Agent({ id }: { id: string }) {
+export function Agent({ id, iconOnly }: { id: string; iconOnly?: boolean }) {
   const name = id === "memmy-agent" ? "memmy" : id;
   const icon = agentSourceLogoUrl(name);
+  if (iconOnly && icon) {
+    const label = agentSourceDisplayName(name);
+    return (
+      <Tooltip content={label}>
+        <span className="wm-agent">
+          <img src={icon} alt={label} />
+        </span>
+      </Tooltip>
+    );
+  }
   return (
     <span className="wm-agent">
       {icon && <img alt="" src={icon} />} {agentSourceDisplayName(name)}
@@ -30,17 +41,18 @@ export function IconButton({
   tone?: string;
 }) {
   return (
-    <button
-      type="button"
-      className={"wm-icon " + tone}
-      aria-label={label}
-      data-tip={label}
-      onClick={onClick}
-      disabled={disabled}
-      aria-expanded={expanded}
-    >
-      {children}
-    </button>
+    <Tooltip content={label} shouldShow={(button) => !button.matches(":disabled")}>
+      <button
+        type="button"
+        className={"wm-icon " + tone}
+        aria-label={label}
+        onClick={onClick}
+        disabled={disabled}
+        aria-expanded={expanded}
+      >
+        {children}
+      </button>
+    </Tooltip>
   );
 }
 export function Arrow({
@@ -137,7 +149,15 @@ export function Layer({ children, close }: { children: ReactNode; close: () => v
     </div>
   );
 }
-export function Dialog({ title, children, close }: { title: string; children: ReactNode; close: () => void }) {
+export function Dialog({
+  title,
+  children,
+  close
+}: {
+  title: string;
+  children: ReactNode;
+  close: () => void;
+}) {
   const { t } = useTranslation();
   return (
     <Layer close={close}>
@@ -166,90 +186,10 @@ export function disambiguate(project: FieldView, projects: FieldView[]) {
   const parts = path.split(/[\\/]/);
   for (let length = 1; length < parts.length; length++) {
     const tail = parts.slice(-length).join("/");
-    if (others.every((p) => p.roots.every((r) => r.split(/[\\/]/).slice(-length).join("/") !== tail))) return tail;
+    if (others.every((p) => p.roots.every((r) => r.split(/[\\/]/).slice(-length).join("/") !== tail)))
+      return tail;
   }
   return path;
-}
-export function ProjectPicker({
-  projects,
-  filter,
-  current,
-  pick,
-  close
-}: {
-  projects: FieldView[];
-  filter: string;
-  current: string;
-  pick: (id: string, filter: string) => void;
-  close: () => void;
-}) {
-  const { t } = useTranslation();
-  const [name, setName] = useState(""),
-    [agent, setAgent] = useState(filter),
-    [page, setPage] = useState(0);
-  const agents = [...new Set(projects.flatMap((p) => p.agents))].sort();
-  const matches = projects.filter(
-    (p) =>
-      (!agent || p.agents.includes(agent)) &&
-      [p.name, ...p.roots].some((s) => s.toLowerCase().includes(name.trim().toLowerCase()))
-  );
-  const label = t("memory.field.searchHint");
-  return (
-    <Dialog title={t("memory.field.switchProject")} close={close}>
-      <label className="wm-search">
-        <Search size={16} />
-        <input
-          data-first
-          type="search"
-          placeholder={label}
-          aria-label={label}
-          value={name}
-          onChange={(e) => {
-            setName(e.target.value);
-            setPage(0);
-          }}
-        />
-      </label>
-      <nav className="wm-agents">
-        {["", ...agents].map((a) => (
-          <button
-            key={a}
-            type="button"
-            aria-pressed={a === agent}
-            onClick={() => {
-              setAgent(a);
-              setPage(0);
-            }}
-          >
-            {a ? <Agent id={a} /> : t("memory.field.allAgents")}
-          </button>
-        ))}
-      </nav>
-      <div className="wm-results">
-        {matches.slice(page * 8, page * 8 + 8).map((p) => (
-          <button type="button" key={p.id} aria-pressed={p.id === current} onClick={() => pick(p.id, agent)}>
-            <Folder size={16} />
-            <span>
-              {p.name} <Historical project={p} />
-              <small>{disambiguate(p, projects)}</small>
-            </span>
-            <span>
-              {p.agents.map((a) => (
-                <Agent key={a} id={a} />
-              ))}
-            </span>
-          </button>
-        ))}
-        {!matches.length && <p>{t("memory.field.noMatch")}</p>}
-      </div>
-      <Pages size={8} page={page} total={matches.length} select={setPage} />
-      {filter && (
-        <button type="button" className="wm-link" onClick={() => pick(current, "")}>
-          {t("memory.field.clearFilter")}
-        </button>
-      )}
-    </Dialog>
-  );
 }
 export function Folders({ rows, profile }: { rows: FieldDirectory[]; profile: (unit: string) => void }) {
   const { t } = useTranslation();
@@ -273,18 +213,19 @@ export function Folders({ rows, profile }: { rows: FieldDirectory[]; profile: (u
             <small>{row.path}</small>
             {(!row.accessible || failed === row.path) && <small>{t("memory.field.unavailable")}</small>}
           </div>
-          <button
-            disabled={!row.accessible}
-            type="button"
-            title={tip}
-            onClick={async () => {
-              const ok = await window.memmy?.openFieldDirectory?.(row.path).catch(() => false);
-              setFailed(ok ? "" : row.path);
-            }}
-          >
-            {icon ? <img src={icon} alt="" /> : <Folder size={15} />}
-            {t("memory.field.open")}
-          </button>
+          <Tooltip content={tip}>
+            <button
+              disabled={!row.accessible}
+              type="button"
+              onClick={async () => {
+                const ok = await window.memmy?.openFieldDirectory?.(row.path).catch(() => false);
+                setFailed(ok ? "" : row.path);
+              }}
+            >
+              {icon ? <img src={icon} alt="" /> : <Folder size={15} />}
+              {t("memory.field.open")}
+            </button>
+          </Tooltip>
           {row.unit && (
             <button type="button" onClick={() => profile(row.unit!)}>
               {row.hasProfile ? t("memory.field.viewProfile") : t("memory.field.profile")}
