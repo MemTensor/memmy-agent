@@ -38,6 +38,7 @@ import { runningExternalBrowsers } from './running-external-browsers.js';
 import { wakeExternalBrowser } from './wake-external-browser.js';
 import { LockScreenRemoteController } from "./lock-screen-remote.js";
 import { createAcPowerSource, createSystemSleepBlock } from "./system-sleep-block.js";
+import { systemFileIcon } from "./system-file-icon.js";
 import { retireLockedMacConsent } from './retire-locked-mac-consent.js';
 import { hasFullDiskAccess } from './full-disk-access.js';
 import { isMacPermissionSystemQuit, isMacSystemSessionQuit, MacPermissionRestartIntent,
@@ -1952,12 +1953,7 @@ function registerIpcHandlers(): void {
     if (typeof filePath !== "string" || !isAbsolute(filePath) || !existsSync(filePath)) {
       return null;
     }
-    try {
-      const icon = await app.getFileIcon(filePath, { size: "large" });
-      return icon.isEmpty() ? null : icon.toDataURL();
-    } catch {
-      return null;
-    }
+    return systemFileIcon(filePath);
   });
 
   ipcMain.handle("memmy:get-system-folder-icon", async (_event, kind: DesktopSystemFolderIconKind): Promise<DesktopSystemFileIconResult> => {
