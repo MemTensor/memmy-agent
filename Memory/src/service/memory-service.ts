@@ -8,7 +8,7 @@ import { settleDisplay, matchesSkillJob, currentRule } from "../storage/skill-jo
 import { orderSkillJobs } from "../storage/skill-order.js";
 import { SkillCatalog } from "../storage/skill-catalog.js";
 import { skillPanelResource } from "./read-model/skill-panel.js";
-import { retrievalEmbeddingScope, retrievalEmbeddingWork } from "./embedding/retrieval-work.js";
+import { embeddingRecoveryKey, retrievalEmbeddingScope, retrievalEmbeddingWork } from "./embedding/retrieval-work.js";
 import { AccountModelGate } from "../model/account-gate.js";
 import { rawTurnIdFromMemory, traceMetaWithSource } from "./evolution/trace-meta-with-source.js";
 import { prunedTurnJudgeInput } from "./evolution/turn-judge.js";
@@ -4268,6 +4268,11 @@ export class MemoryService {
         );
         // Join an already running job without clearing its worker lease.
         if (existing?.status === "pending" || existing?.status === "in_progress") return existing.id;
+        if (existing?.status === "failed" && existing.sourceText === text &&
+            existing.embedRole === (memory.memoryLayer === "L1" ? "document" : "query")) {
+          const key = embeddingRecoveryKey(this.repos.runtime, existing, retrievalEmbeddingScope(this.embedder.config));
+          if (key && this.repos.runtime.resumeRejectedEmbeddingRetry(existing, key, Date.parse(at))) return existing.id;
+        }
         return this.workerHandlers.enqueueEmbeddingRetry(memory, text, at, vectorField).id;
       },
       enqueueUserMemory: (memory, at) => this.workerHandlers.enqueueJob({

@@ -1772,6 +1772,8 @@ export class WorkerRunner {
           ...claim,
           attempts: isInterruptedAccountCall(error) ? retry.attempts : attemptNo,
           blockedReason: block,
+          recoveryKey: block === "credit_risk" ? retrievalEmbeddingScope(this.deps.embedder.config).owner
+            : error instanceof ModelInputLimitError ? retrievalEmbeddingScope(this.deps.embedder.config).modelKey : undefined,
           error: message,
           now: this.nowMs()
         })

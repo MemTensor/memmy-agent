@@ -6475,6 +6475,18 @@ export class RuntimeRepository {
     return result.changes > 0 ? this.getEmbeddingRetry(id) : undefined;
   }
 
+  resumeRejectedEmbeddingRetry(retry: EmbeddingRetryRecord, recoveryKey: string, now: number): boolean {
+    // Compare the exact failed version. A later claim, a changed input, or a
+    // different outcome cannot be reset by a stale repair request.
+    const result = this.db.prepare(`UPDATE embedding_retry_queue
+      SET status='pending', blocked_reason=NULL, attempts=0, last_error=NULL, next_attempt_at=?, updated_at=?,
+          model_steps_json=json_remove(model_steps_json, '$.recoveryKey')
+      WHERE id=? AND status='failed' AND blocked_reason IN ('credit_risk','input_limit') AND blocked_reason=?
+        AND updated_at=? AND source_text=? AND embed_role=? AND json_extract(model_steps_json,'$.recoveryKey')=?`)
+      .run(now, now, retry.id, retry.blockedReason ?? null, retry.updatedAt, retry.sourceText, retry.embedRole, recoveryKey);
+    return result.changes === 1;
+  }
+
   markEmbeddingRetryFailedClaimed(id: string, input: {
     workerId: string;
     leaseUntil: number;
@@ -6482,12 +6494,14 @@ export class RuntimeRepository {
     attempts: number;
     error: string;
     blockedReason?: string;
+    recoveryKey?: string;
     now: number;
   }): EmbeddingRetryRecord | undefined {
     const result = this.db
       .prepare(
         `UPDATE embedding_retry_queue
          SET status = 'failed', blocked_reason = ?,
+             model_steps_json = json_patch(model_steps_json, json_object('recoveryKey', ?)),
              attempts = ?,
              claimed_by = NULL,
              lease_until = NULL,
@@ -6501,7 +6515,8 @@ export class RuntimeRepository {
            AND lease_token = ?
            AND lease_until > ?`
       )
-      .run(input.blockedReason ?? null, input.attempts, input.error, input.now, id, input.workerId, input.leaseUntil, input.leaseToken, input.now);
+      .run(input.blockedReason ?? null, input.recoveryKey ?? null,
+        input.attempts, input.error, input.now, id, input.workerId, input.leaseUntil, input.leaseToken, input.now);
     return result.changes > 0 ? this.getEmbeddingRetry(id) : undefined;
   }
 

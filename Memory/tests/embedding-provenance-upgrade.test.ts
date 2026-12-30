@@ -1,7 +1,9 @@
 import { localCalendarDate } from "@memmy/agent-source-core";
 import { MEMORY_BYOK_BUDGET_KV_KEY } from "../src/service/memory-token-budget-ledger.js";
 import { join } from "node:path";
-import { afterEach, describe, expect, it } from "vitest";
+import { afterEach, describe, expect, it, vi } from "vitest";
+import { createEmbedder } from "../src/model/embedder.js";
+import { MemoryDb } from "../src/storage/db.js";
 import { DEFAULT_MEMMY_CONFIG, type Embedder, type MemoryRow } from "../src/index.js";
 import { createMemoryHttpServer, closeMemoryHttpServer } from "../src/server/http.js";
 import { rememberEmbeddingIdentity } from "../src/model/embedding-identity.js";
@@ -11,6 +13,7 @@ import { accountRuntimeConfig, byokRuntimeConfig, createMemoryServiceFixture } f
 
 const fixture = createMemoryServiceFixture();
 afterEach(() => fixture.cleanup());
+afterEach(() => { vi.unstubAllGlobals(); vi.useRealTimers(); });
 const key = "embedding-provenance-upgrade:v1";
 const identity = { provider: "openai_compatible", model: "current" } as const;
 const at = "2026-10-01T00:00:00.000Z";
@@ -84,6 +87,68 @@ describe("PR689 feedback vector provenance", () => {
     expect(repos.vectors.exportRows().find(row => row.vector_field === "vec")).toMatchObject({ embedding_model: "current" });
     expect(repos.memories.searchVectorIds(rememberEmbeddingIdentity(vector(), { ...identity, model: "new-model" }), "vec")).toHaveLength(0);
   });
+});
+
+function riskRejected() {
+  return Response.json({ code: "CREDIT_METER_UNAVAILABLE", message: "待结算风险额度已达上限，请稍后重试" }, { status: 503 });
+}
+
+describe("manual repair of rejected embeddings", () => {
+  it.each(["recovered", "no-probe", "other-owner", "relaxed", "still-oversize", "uncertain", "remote-limit", "reserved"])(
+    "respects the existing outcome across restart (%s)", async mode => {
+      vi.useFakeTimers({ toFake: ["Date"] });
+      const config = accountRuntimeConfig();
+      const local = mode === "relaxed" || mode === "still-oversize";
+      config.embedding = { ...config.embedding, cache: false, extraBody: { dimensions: 3 }, maxInputBytes: local ? 3 : undefined };
+      const first = fixture.createTestService({ config, embedder: createEmbedder(config.embedding) });
+      const runtime = new Repositories(first.db.db);
+      runtime.memories.insert(record("manual", "L2"));
+      const repair = async (service: typeof first.service) => {
+        const request = await service.rebuildEmbeddings("repair");
+        await service.runWorkerOnce(5);
+        return service.embeddingMaintenanceProgress(request.runId);
+      };
+      let sends = 0;
+      let denied = true;
+      vi.stubGlobal("fetch", async (url: string | URL) => {
+        if (!String(url).endsWith("/embeddings")) return Response.json({ choices: [{ message: { content: "ok" } }] });
+        sends++;
+        if (!denied) return Response.json({ data: [{ embedding: vector() }] });
+        if (mode === "uncertain") return Response.json({}, { status: 503 });
+        if (mode === "remote-limit") return Response.json({ code: "CONTEXT_LENGTH_EXCEEDED" }, { status: 400 });
+        if (mode === "reserved") return Response.json({ code: "CREDIT_BALANCE_RESERVED" }, { status: 409 });
+        return riskRejected();
+      });
+      await repair(first.service);
+      if (mode === "reserved") {
+        for (const wait of [30_000, 120_000]) {
+          vi.setSystemTime(Date.now() + wait);
+          await first.service.runWorkerOnce(5);
+        }
+        await first.service.embeddingMaintenanceProgress();
+      }
+      const before = local ? 0 : mode === "reserved" ? 3 : 1;
+      expect(sends).toBe(before);
+      const row = runtime.runtime.listEmbeddingRetries()[0]!;
+      expect(row.status).toBe("failed");
+      denied = false;
+      vi.setSystemTime(Date.now() + 600_000);
+      if (mode !== "no-probe") await first.service["llm"].complete([{ role: "user", content: "probe" }], { operation: "test" });
+      const path = first.db.path;
+      await first.service.stop();
+      first.db.close();
+      config.embedding.maxInputBytes = mode === "still-oversize" ? 4 : 12_000;
+      if (mode === "other-owner") config.embedding.actualModelContext = { ...config.embedding.actualModelContext!, ownerAccountId: "different" };
+      const db = new MemoryDb({ path });
+      const service = fixture.createTestMemoryService({ db, mode: "dev", config, embedder: createEmbedder(config.embedding) });
+      service.reconcileWorkerStartup();
+      const result = await repair(service);
+      const resumes = mode === "recovered" || mode === "relaxed";
+      expect(result).toMatchObject({ updated: resumes ? 1 : 0, failed: resumes ? 0 : 1 });
+      expect(sends).toBe(before + Number(resumes));
+      expect(new Repositories(db.db).runtime.getEmbeddingRetry(row.id)?.status).toBe(resumes ? "succeeded" : "failed");
+    }
+  );
 });
 
 describe("one-time upgrade repair", () => {
