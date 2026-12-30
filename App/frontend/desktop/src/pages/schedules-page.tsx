@@ -12,7 +12,7 @@ import {
 import { createPortal } from "react-dom";
 import "./schedules-page.css";
 import { AGENT_IMAGE_TARGET_MAX_BYTES } from "../lib/agent-image-encode.js";
-import { formatScheduleExpression, parseScheduleExpression } from "@memmy/local-api-contracts";
+import { formatScheduleExpression, getSystemTimeZone, parseScheduleExpression } from "@memmy/local-api-contracts";
 import type {
   ScheduledTaskSnapshot, ScheduledTaskMutation,
   EnterpriseScheduleCapabilities,
@@ -606,7 +606,7 @@ export function SchedulesPage() {
             </div>
           )
         ) : (
-          <ScheduleRunList runs={runPage.items} onOpen={openRun} />
+          <ScheduleRunList jobs={jobs} runs={runPage.items} onOpen={openRun} />
         )}
         {!hasLoadedSnapshot || (tab === "jobs" && jobs.length === 0 && !query.trim()) ? null : (
           <ScheduleListPagination
@@ -821,7 +821,7 @@ export function ScheduleForm(props: ScheduleFormProps) {
                 </div>
               ) : null}
             </div>
-            {props.editingJob ? <p className="schedule-created">{t("createdMeta", { date: formatDateTime(props.editingJob.createdAt, language), source: props.editingJob.source.kind === "im" ? t("sourceIm", { channel: localizedImChannelName(language, props.editingJob.source.channel ?? "", "IM") }) : t("sourceDesktop") })}</p> : null}
+            {props.editingJob ? <p className="schedule-created">{t("createdMeta", { date: formatDateTime(props.editingJob.createdAt, language, props.editingJob.timeZone), source: props.editingJob.source.kind === "im" ? t("sourceIm", { channel: localizedImChannelName(language, props.editingJob.source.channel ?? "", "IM") }) : t("sourceDesktop") })}</p> : null}
           </FormMain>
           {props.editingJob ? <aside className="schedule-history"><h2>{t("history", { count: props.runs.length })}</h2><p className="schedule-field__hint">{props.editingJob.timeZone}</p>{props.runs.length ? <ul>{props.runs.map((run) => <li key={run.id}><button type="button" onClick={() => props.onOpenRun(run)}><span>{formatDateTime(run.triggeredAt, language, props.editingJob!.timeZone)}<small className="schedule-history__meta">{run.trigger === "scheduled" ? run.ordinal ? t("automaticOrdinal", { count: run.ordinal }) : t("scheduledTrigger") : t("manualRunNote")}</small></span><strong className={`schedule-run-status schedule-run-status--${run.status}`}>{scheduleRunStatusLabel(run.status, t)}</strong></button></li>)}</ul> : <p className="schedule-empty-copy">{t("noHistory")}</p>}</aside> : null}
         </div>
@@ -997,7 +997,7 @@ export function ScheduleSavedSummary(props: { job: EnterpriseScheduleJob; runs: 
   const { t } = useScheduleTranslation();
   const job = props.job, totals = scheduleRunTotals(job, props.runs);
   return <div className="schedule-saved-summary" aria-label={t("savedSchedule")}>
-    <strong>{t("savedSchedule")} · {scheduleRuleLabel(job.rule, t)}</strong>
+    <strong>{t("savedSchedule")} · {scheduleRuleLabel(job.rule, t, job.timeZone)}</strong>
     <span>{job.maxRuns != null ? t("maxAutomaticRuns", { count: job.maxRuns }) : t("unlimitedRuns")} · {job.timeZone}</span>
     <span>{job.maxRuns != null ? t("automaticProgress", { count: totals.started, limit: job.maxRuns }) : t("automaticStarted", { count: totals.started })} · {t("automaticResults", totals)}</span>
     <ScheduleJobTiming job={job} />
@@ -1057,7 +1057,7 @@ function ScheduleJobSection(props: { title: string; jobs: EnterpriseScheduleJob[
                 >
                   <strong>{job.name}{job.system ? " · " + t("protectedTask") : ""}</strong>
                   <span>
-                    {[project, scheduleRuleLabel(job.rule, t), job.maxRuns != null ? t("maxAutomaticRuns", { count: job.maxRuns }) : null, job.source.kind === "im" ? t("sourceChannel", { channel: localizedImChannelName(language, job.source.channel ?? "", "IM") }) : null].filter(Boolean).join(" · ")}
+                    {[project, scheduleRuleLabel(job.rule, t, job.timeZone), job.maxRuns != null ? t("maxAutomaticRuns", { count: job.maxRuns }) : null, job.source.kind === "im" ? t("sourceChannel", { channel: localizedImChannelName(language, job.source.channel ?? "", "IM") }) : null].filter(Boolean).join(" · ")}
                     <ScheduleJobDelivery delivery={job.delivery} capabilities={props.capabilities} />
                   </span>
                 </button>
@@ -1151,24 +1151,29 @@ function ScheduleRunFilter(props: { filters: ScheduleRunFilters; onChange: (filt
   );
 }
 
-export function ScheduleRunList(props: { runs: EnterpriseScheduleRun[]; onOpen: (run: EnterpriseScheduleRun) => void }) {
+export function ScheduleRunList(props: { jobs?: EnterpriseScheduleJob[]; runs: EnterpriseScheduleRun[]; onOpen: (run: EnterpriseScheduleRun) => void }) {
   const { language, t } = useScheduleTranslation();
   if (!props.runs.length) return <p className="schedule-empty-copy schedule-empty-copy--pad">{t("noMatchingRuns")}</p>;
   const today = new Date();
-  const groups = new Map<string, { date: Date; runs: EnterpriseScheduleRun[] }>();
+  const zones = new Map(props.jobs?.map(job => [job.id, job.timeZone]));
+  const fallback = getSystemTimeZone();
+  const groups = new Map<string, { label: string; runs: EnterpriseScheduleRun[] }>();
   for (const run of props.runs) {
+    const timeZone = zones.get(run.scheduleId) ?? fallback;
     const date = new Date(run.triggeredAt);
-    const key = date.toDateString();
-    const group = groups.get(key) ?? { date, runs: [] };
+    const day = date.toLocaleDateString(language, { timeZone });
+    const isToday = day === today.toLocaleDateString(language, { timeZone });
+    const key = isToday ? "today" : day;
+    const group = groups.get(key) ?? { label: isToday ? t("today") : day, runs: [] };
     group.runs.push(run);
     groups.set(key, group);
   }
   return <div className="schedule-list-wrap">{[...groups].map(([key, group]) => (
     <section key={key} className="schedule-section">
-      <h2>{key === today.toDateString() ? t("today") : group.date.toLocaleDateString(language, { month: "numeric", day: "numeric", ...(group.date.getFullYear() !== today.getFullYear() ? { year: "numeric" } as const : {}) })}</h2>
+      <h2>{group.label}</h2>
       <ul>{group.runs.map((run) => <li key={run.id}><button type="button" className="schedule-run-row" onClick={() => props.onOpen(run)}>
         <span className="schedule-run-row__name">{run.scheduleName}<span className={`schedule-run-status schedule-run-status--${run.status}`}>{scheduleRunStatusLabel(run.status, t)}</span></span>
-        <span className="schedule-run-row__time">{new Date(run.triggeredAt).toLocaleTimeString(language, { hour: "2-digit", minute: "2-digit", hour12: false })}{run.status === "completed" ? <CheckCheck size={14} aria-hidden="true" /> : null}</span>
+        <span className="schedule-run-row__time">{new Date(run.triggeredAt).toLocaleTimeString(language, { timeZone: zones.get(run.scheduleId) ?? fallback, hour: "2-digit", minute: "2-digit", hour12: false })}{run.status === "completed" ? <CheckCheck size={14} aria-hidden="true" /> : null}</span>
       </button></li>)}</ul>
     </section>
   ))}</div>;
@@ -1220,7 +1225,7 @@ export function RunDetail(props: { run: EnterpriseScheduleRun | null; timeZone?:
               : run.ordinal ? <span>{t("automaticOrdinal", { count: run.ordinal })}</span> : null}
           </div>
         </div>
-        <div><span>{t("timeZone")}</span><strong>{props.timeZone ?? Intl.DateTimeFormat().resolvedOptions().timeZone}</strong></div>
+        <div><span>{t("timeZone")}</span><strong>{props.timeZone ?? getSystemTimeZone()}</strong></div>
         <div><span>{t("plannedAt")}</span><strong>{run.trigger === "scheduled" ? run.scheduledAt ? formatDateTime(run.scheduledAt, language, props.timeZone) : "—" : t("noPlannedManual")}</strong></div>
         <div><span>{t("triggeredAt")}</span><strong>{formatDateTime(run.triggeredAt, language, props.timeZone)}</strong></div>
         <div><span>{t("startedAt")}</span><strong>{run.startedAt ? formatDateTime(run.startedAt, language, props.timeZone) : t("noStart")}</strong></div>

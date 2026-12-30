@@ -1,4 +1,4 @@
-import type { EnterpriseScheduleAttachment } from "@memmy/local-api-contracts";
+import { formatLocalTimestamp, getSystemTimeZone, type EnterpriseScheduleAttachment } from "@memmy/local-api-contracts";
 import type { EnterpriseScheduleDraft } from "./enterprise-schedule-model.js";
 
 /** Unsaved schedule form kept while the user binds an IM channel in Settings. */
@@ -108,7 +108,7 @@ function draftFromUnknown(value: unknown): EnterpriseScheduleDraft | null {
     customFrequency: oneOf(draft.customFrequency, ["every", "cron", "at"]) ?? "every",
     everySeconds: typeof draft.everySeconds === "number" && Number.isFinite(draft.everySeconds) ? draft.everySeconds : 60,
     cronExpression: typeof draft.cronExpression === "string" ? draft.cronExpression : "0 9 * * *",
-    at: typeof draft.at === "string" ? draft.at : new Date().toISOString(),
+    at: typeof draft.at === "string" ? draft.at : formatLocalTimestamp(new Date(), getSystemTimeZone()),
     onceDate: draft.onceDate,
     activeFrom: draft.activeFrom,
     activeUntil: draft.activeUntil,
