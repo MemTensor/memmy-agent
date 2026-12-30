@@ -155,6 +155,7 @@ function panel() {
     id(name).title = label;
     id(name).setAttribute("aria-label", label);
   }
+  const warning = id("networkWarning");
   let lastSurface = "";
   const actionGap = 8;
   launcher.style.setProperty("--action-gap", actionGap + "px");
@@ -172,10 +173,14 @@ function panel() {
       bar.hidden ? statusWidth : controls.getBoundingClientRect().width,
       bar.hidden ? 0 : statusWidth, space,
     );
-    for (const [key, offset] of [["--surface-offset", offsets.input], ["--caption-offset", offsets.caption]] as const)
+    // Keep the input and Stop fixed even if the warning is wider than the status.
+    const warningShift = warning.hidden ? 0 : inputOffsets(bounds.position, window.innerWidth,
+      bar.hidden ? statusWidth : controls.getBoundingClientRect().width, warning.getBoundingClientRect().width, space).caption;
+    for (const [key, offset] of [["--surface-offset", offsets.input], ["--caption-offset", offsets.caption],
+      ["--warning-offset", warningShift]] as const)
       if (launcher.style.getPropertyValue(key) !== offset + "px")
         launcher.style.setProperty(key, offset + "px");
-    const boxes = [bar, answer, clear].flatMap((el) => {
+    const boxes = [bar, answer, clear, warning].flatMap((el) => {
       if (el.hidden || el.classList.contains("progress")) return [0, 0, 0, 0];
       const r = el.getBoundingClientRect();
       return [Math.max(0, r.x), Math.max(0, r.y), r.width, r.height];
@@ -187,7 +192,7 @@ function panel() {
   }
   ipc.on("side-dive:glass", (_e, enabled: boolean) => launcher.classList.toggle("native", enabled === true));
   const layout = new ResizeObserver(updateSurface);
-  for (const el of [launcher, controls, bar, answer, clear]) layout.observe(el);
+  for (const el of [launcher, controls, bar, answer, clear, warning]) layout.observe(el);
   window.addEventListener("resize", render);
   ipc.on("side-dive:layout", (_e, value: PanelLayout) => {
     if (!value || !["left", "center", "right"].includes(value.position)) return;
@@ -306,6 +311,10 @@ function panel() {
         (showConnecting ? l.starting : "") ||
         state.partial || (state.memoryStatus && state.caption) || (!state.reviewId && state.listening && state.heard) || (repeat ? repeatPrompt : hiddenCaption ? "" : state.caption) ||
         (working ? (state.en ? "Working…" : "正在处理…") : state.listening ? l.listening : "");
+    warning.hidden = !state.networkUnstable || pending || connecting || recovering || reconnecting || repeat ||
+      state.reviewId != null || state.controlPermissionId != null || state.canResume ||
+      ["waiting", "paused", "error"].includes(state.phase) || window.innerWidth < (state.en ? 175 : 140) || bounds.maxHeight < 145;
+    id("networkLabel").textContent = state.en ? "Slow connection" : "网络不稳定";
     answer.hidden = !content && !voice && !state.canResume && state.reviewId == null;
     if (!visible || state.phase !== "ready" || state.listening || state.busy || state.hasMarks ||
         !answer.hidden || draft.value || composing || menuOpen) dismissInputHint();
@@ -321,7 +330,7 @@ function panel() {
       bar.classList.toggle("multiline", expanded);
       if (expanded) {
         // Keep room for the controls and one line of the reply on a short display.
-        const limit = Math.max(20, Math.min(bounds.editorHeight, bounds.maxHeight - (answer.hidden ? 70 : 104)));
+        const limit = Math.max(20, Math.min(bounds.editorHeight, bounds.maxHeight - (answer.hidden ? 70 : 104) - (warning.hidden ? 0 : 34)));
         draft.style.height = Math.min(limit, Math.max(draft.scrollHeight, 20)) + "px";
       } else if (wide) draft.scrollTop = 0;
     }
@@ -358,7 +367,7 @@ function panel() {
     id("approve").hidden = id("decline").hidden = !state.reviewId;
     id("approve").textContent = l.approve;
     id("decline").textContent = l.decline;
-    const room = bounds.maxHeight - controls.offsetHeight - 46;
+    const room = bounds.maxHeight - controls.offsetHeight - 46 - (warning.hidden ? 0 : 34);
     launcher.style.setProperty("--caption-limit", Math.max(16, Math.min(98, room)) + "px");
     updateHeight();
     updateSurface();

@@ -742,13 +742,13 @@ export class LiveWindows {
       this.panel.isDestroyed() ||
       process.platform !== "darwin" ||
       !Array.isArray(rects) ||
-      rects.length !== 12 ||
+      rects.length !== 16 ||
       !rects.every((n) => typeof n === "number" && n >= 0 && n <= 1024)
     )
       return;
     // Follow the visible editor or folded transcript, including when the
     // caption is wider than the editor or the action is on its own side.
-    const visible = [0, 4, 8].filter(i => rects[i + 2] > 0);
+    const visible = [0, 4, 8, 12].filter(i => rects[i + 2] > 0);
     const previousWidth = this.content, previousCenter = this.contentCenter;
     if (visible.length) {
       const left = Math.min(...visible.map(i => rects[i]));

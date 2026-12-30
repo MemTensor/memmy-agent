@@ -59,8 +59,8 @@ static napi_value OrderCanvas(napi_env env, napi_callback_info info) {
   }
 }
 
-// Input, status and clear action, in the order sent by the panel preload.
-static constexpr unsigned surfaceCount = 3;
+// Input, status, clear action and network warning, in the order sent by the panel preload.
+static constexpr unsigned surfaceCount = 4;
 static char glassKeys[surfaceCount];
 
 static bool UpdateSurface(napi_env env, napi_callback_info info) {

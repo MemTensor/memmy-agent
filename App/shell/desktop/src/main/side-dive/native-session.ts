@@ -17,6 +17,7 @@ import { progressPosition, replyPicture } from "./reply-picture.js";
 import { NativeCommands, oldestCaptureAgeMs } from "./native-commands.js";
 import { NativeContext, type NativeContextStream } from "./native-context.js";
 import type { MemoryWriter } from "./memory.js";
+import { NetworkQuality } from "./network-quality.js";
 import { NativePeer } from "./native-peer.js";
 import { applicationName } from "./display-application.js";
 import type { ApplicationResult } from "./memory-evidence.js";
@@ -141,6 +142,13 @@ class NativeChannel {
   private maxPollGap = 0;
   private maxPollMs = 0;
   private lastTransport = 0;
+  private readonly quality = new NetworkQuality();
+
+  private reportQuality(change: ReturnType<NetworkQuality["sample" | "end"]>) {
+    if (!change) return;
+    this.recall?.trace("network_quality", { diskOnly: true, metrics: change });
+    this.recall?.feedback("network_quality", { reason: change.action });
+  }
   private lastControlLog = 0;
   private disconnected = false;
   private admitted = false;
@@ -224,6 +232,7 @@ class NativeChannel {
   }
   close(error?: unknown) {
     if (this.life.signal.aborted) return;
+    this.reportQuality(this.quality.end(performance.now()));
     this.observation?.ended();
     this.recall?.trace(error ? "peer_error" : "peer_closed", {
       reason: this.closeReason ?? (error instanceof ModelError ? error.reason : error ? "failure" : "closed"),
@@ -468,7 +477,8 @@ class NativeChannel {
       if (this.ready && this.peer.transportStats && received - this.lastTransport > 2000) {
         this.lastTransport = received;
         void this.peer.transportStats().then(stats => {
-          if (this.life.signal.aborted) return;
+          if (this.life.signal.aborted || this.lastTransport !== received) return;
+          this.reportQuality(this.quality.sample(stats, received));
           const previous = this.lastStats;
           const metrics: Record<string, number> = {};
           for (const key of ["audioPackets", "videoFrames", "videoPackets", "audioLoss", "videoLoss", "rttMs"] as const)
@@ -477,7 +487,10 @@ class NativeChannel {
             if (stats[key] != null && previous?.[key] != null) metrics[key + "Delta"] = stats[key] - previous[key];
           this.lastStats = stats;
           this.recall?.trace("network", { diskOnly: true, metrics });
-        }).catch(() => {});
+        }).catch(() => {
+          if (!this.life.signal.aborted && this.lastTransport === received)
+            this.reportQuality(this.quality.sample({}, received));
+        });
       }
     }
     this.check();

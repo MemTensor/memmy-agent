@@ -68,6 +68,19 @@ it("keeps a microphone generation separate from typed text, and stops only on tw
       busy: true, hasMarks: false, usage: 0, en, canResume: true, repeatSpeech: true };
     const state = (extra: object) => handlers.get("side-dive:state")!({}, { ...base, ...extra });
     const clear = document.getElementById("clear")!;
+    const warning = document.getElementById("networkWarning")!;
+    const network = { phase: "acting", canResume: false, repeatSpeech: false, memoryStatus: "acting",
+      networkUnstable: true, caption: en ? "Working" : "正在操作" };
+    state(network);
+    expect(warning.hidden).toBe(false);
+    expect(warning.previousElementSibling).toBe(document.getElementById("answer"));
+    expect(warning.textContent?.trim()).toBe(en ? "Slow connection" : "网络不稳定");
+    expect(document.getElementById("caption")!.textContent).toBe(network.caption);
+    for (const higher of [{ phase: "paused" }, { reviewId: 1 }, { phase: "error" }, { reconnecting: true },
+      { repeatSpeech: true }, { canResume: true }, { networkUnstable: false }]) {
+      state({ ...network, ...higher });
+      expect(warning.hidden).toBe(true);
+    }
     state({ hasMarks: true });
     expect(clear.hidden).toBe(false);
     state({ phase: "acting", hasMarks: true, canResume: false });

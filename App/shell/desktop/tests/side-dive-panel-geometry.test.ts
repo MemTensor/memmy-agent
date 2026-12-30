@@ -12,7 +12,7 @@ afterEach(() => {
 });
 
 describe("SideDive panel on simulated displays", () => {
-  it.runIf(process.platform === "darwin")("includes the side action when aligning all three glass surfaces", async () => {
+  it.runIf(process.platform === "darwin")("includes the side action and standalone network pill when aligning glass surfaces", async () => {
     vi.doMock("electron", () => ({}));
     const { LiveWindows } = await import("../src/main/side-dive/windows.js");
     const update = vi.fn(() => true);
@@ -21,20 +21,25 @@ describe("SideDive panel on simulated displays", () => {
     };
     const windows = Object.assign(Object.create(LiveWindows.prototype), { panel, surface: { update }, ready: true });
     const bar = [20, 9, 240, 36], clear = [268, 9, 154, 36], empty = [0, 0, 0, 0];
-    const rects = [...bar, ...empty, ...clear];
+    const rects = [...bar, ...empty, ...clear, ...empty];
     windows.glass(rects);
     expect(update).toHaveBeenCalledWith("panel", rects);
     expect(windows.content).toBe(402);
-    windows.glass([...bar, ...empty, ...empty]);
+    windows.glass([...bar, ...empty, ...empty, ...empty]);
     expect(windows.content).toBe(240);
-    windows.glass([...empty, 20, 55, 110, 36, 138, 55, 154, 36]);
+    windows.glass([...empty, 20, 55, 110, 36, 138, 55, 154, 36, ...empty]);
     expect(windows.content).toBe(272);
     expect(windows.contentCenter).toBe(156);
-    windows.glass([...bar, 20, 51, 448, 28, ...clear]);
+    windows.glass([...bar, 20, 51, 448, 28, ...clear, ...empty]);
     expect(windows.content).toBe(448);
-    windows.glass([...bar, ...empty, 10, 10, -1, 36]);
+    windows.presentation = {};
+    windows.glass([...empty, 170, 55, 110, 28, ...empty, 160, 89, 130, 28]);
+    expect(windows.content).toBe(130);
+    expect(windows.contentCenter).toBe(225);
+    expect(windows.surfaceBottom).toBe(117);
+    windows.glass([...bar, ...empty, 10, 10, -1, 36, ...empty]);
     windows.glass(rects.slice(0, 11));
-    expect(update).toHaveBeenCalledTimes(4);
+    expect(update).toHaveBeenCalledTimes(5);
   });
   it("keeps the input and its icon centred as the action appears, even with the longest transcript", () => {
     for (const panel of [primary, smaller, { ...primary, width: 533 }]) {

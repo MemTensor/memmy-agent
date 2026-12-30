@@ -33,6 +33,23 @@ describe("memory-only reply projection", () => {
     emit("voice_quiet");
     return { ui, emit, view: () => ui.project(state) };
   }
+  it("keeps warnings scoped to a peer and independent of tasks and the reply", () => {
+    const { emit, view, ui } = start();
+    emit("lookup", { progress: "已知信息", call: "p1" });
+    const reply = view().reply;
+    emit("network_quality", { reason: "show" });
+    expect(view()).toMatchObject({ networkUnstable: true, memoryStatus: "thinking" });
+    expect(ui.project({ ...state, reviewId: 42 }).networkUnstable).toBeUndefined();
+    emit("task_finished");
+    expect(view().networkUnstable).toBe(true);
+    emit("network_quality", { reason: "hide" });
+    expect(view().networkUnstable).toBeUndefined();
+    emit("network_quality", { reason: "show" });
+    emit("registering", { peer: "q" });
+    emit("network_quality", { reason: "show" });
+    expect(view().networkUnstable).toBeUndefined();
+    expect(view().reply).toBe(reply);
+  });
   it("keeps retrieval details out of the launcher and never fabricates progress", () => {
     const { ui, emit, view } = start();
     expect(view().memoryStatus).toBe("thinking");

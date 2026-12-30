@@ -19,7 +19,7 @@ function scrub(text: string): string {
   return text.slice(0, 256).replace(/https?:\/\/\S+|\S+@\S+|\d{7,}|[a-zA-Z0-9_-]{24,}/g, "•••");
 }
 const textMetrics = new Set(["mode", "status", "fallback", "action", "transportState", "blockedReason", "dateKind",
-  "lastBusiness", "inputKind", "inputSource"]);
+  "lastBusiness", "inputKind", "inputSource", "networkQuality", "triggerType", "triggerMetric"]);
 const fields = new Set(["combined", "firstGuidance", "receiptBytes", "deferred", "partial", "localMs", "applicationMs", "before", "concurrent", "peak", "rejected", "revision", "admittedAt", "executed", "mode",
   "complete", "entries", "apps", "parsed", "changed", "removed", "scanMs", "matchUs", "verifyUs", "lookupMs",
   "targetMs", "accessMs", "dispatchMs", "launchMs", "foregroundMs", "foreground", "launched",
@@ -36,6 +36,7 @@ const fields = new Set(["combined", "firstGuidance", "receiptBytes", "deferred",
   "queuedMs", "packets", "maxPollGapMs", "maxPollMs", "captureAgeMs", "dispatchDelayMs", "batch", "rttMs",
   "fresh", "redelivered", "revalidated", "pendingWrites", "pendingAudioBytes", "businessGapMs", "controlGapMs", "pollGapMs",
   "controlMessageCount", "physicalInputChanged", "transportState", "wouldRecover", "blockedReason", "action", "recoveredNaturally",
+  "networkQuality", "triggerType", "triggerMetric", "abnormalSamples", "normalSamples", "warningDurationMs",
   "audioPackets", "audioPacketsDelta", "videoFrames", "videoFramesDelta", "videoPackets", "audioLoss", "videoLoss",
   "disconnected", "bufferedAmount", "merged", "retained", "durationMs", "line", "lines", "status", "remaining", "noGain", "reused", "page", "candidates", "initialCandidates", "relativeDate",
   "dateKind", "dateNormalized", "dateExpanded", "dateConflict", "dateCandidateConflicts", "dateMs",

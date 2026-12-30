@@ -86,6 +86,7 @@ export type PanelState = {
   previewReply?: true;
   reply?: { text: string; stream?: number; pending?: true; anchor?: Point; display?: number; voiceTurn?: number; source?: "progress" | "desktop"; drawing?: number };
   memoryStatus?: string;
+  networkUnstable?: boolean;
   target?: string;
   // Capture starts before a native peer can accept microphone audio.
   listening: boolean;

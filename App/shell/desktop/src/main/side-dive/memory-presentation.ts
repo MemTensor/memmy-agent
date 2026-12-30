@@ -15,6 +15,7 @@ export class MemoryPresentation {
   // wait for a fresh input or task assignment before accepting more.
   private active?: boolean;
   private speaking = false;
+  private networkUnstable = false;
   private status?: "thinking" | "acting";
   private dismissed = false;
   private closedTasks = new Set<number>();
@@ -77,7 +78,11 @@ export class MemoryPresentation {
   receive(e: FeedbackEvent) {
     if (e.stage === "registering" || this.peer == null) this.peer = e.peer;
     if (e.peer && this.peer !== e.peer) return;
+    if (["registering", "peer_closed", "peer_error"].includes(e.stage)) this.networkUnstable = false;
     switch (e.stage) {
+      case "network_quality":
+        this.networkUnstable = e.reason === "show";
+        break;
       case "new_history": case "invalidated":
         this.clear();
         break;
@@ -187,6 +192,6 @@ export class MemoryPresentation {
     const status = !this.speaking && !base.partial && !base.reconnecting && !base.repeatSpeech &&
       !base.canResume && !["waiting", "paused", "error"].includes(base.phase) ? this.status : undefined;
     const caption = status === "acting" ? (base.en ? "Working" : "正在操作") : (base.en ? "Thinking" : "正在思考");
-    return { ...base, reply: this.shown, ...(status && { memoryStatus: status, caption }) };
+    return { ...base, reply: this.shown, ...(this.networkUnstable && { networkUnstable: true }), ...(status && { memoryStatus: status, caption }) };
   }
 }
