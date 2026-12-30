@@ -34,6 +34,7 @@ function setup(language = "zh-CN", argv: string[] = []) {
   writeFileSync(marker, JSON.stringify(prepared));
   const attempt = marker + ".attempt";
   const openInstaller = vi.fn(async () => ({ willQuit: true }));
+  const installWindows = vi.fn(async () => ({ background: true, willQuit: true }));
   const prompt = vi.fn(async () => ({ response: 0 }));
   const progress = vi.fn(async () => true);
   const persist = vi.fn(rename);
@@ -46,7 +47,7 @@ function setup(language = "zh-CN", argv: string[] = []) {
     setTimeout, clearTimeout, stageMacDmgUpdatePackageOrDiscard: vi.fn(),
     shouldManageRequiredUpdates: () => true, resolvePreparedRequiredUpdateLockPath: () => marker + ".lock",
     localTestProfile: null, validateWindowsDownloadedUpdate: async () => ({ version: prepared.latestVersion }), shouldInstallMacDmgUpdateInBackground: () => false,
-    shouldInstallWindowsUpdateInBackground: () => true, installWindowsUpdateInBackground: async () => ({ background: true, willQuit: true }),
+    shouldInstallWindowsUpdateInBackground: () => true, installWindowsUpdateInBackground: installWindows,
     resolvePreparedRequiredUpdatePath: () => marker, resolvePreparedRequiredUpdateAttemptPath: () => attempt,
     resolveDownloadedUpdatePath: (path: string) => path, clearPreparedRequiredUpdate: () => rm(marker, { force: true }),
     WindowsUpdateHandoffError, openBackgroundUpdateInstaller: openInstaller, dialog: { showMessageBox: prompt },
@@ -54,7 +55,7 @@ function setup(language = "zh-CN", argv: string[] = []) {
     isRecord: (value: unknown) => value !== null && typeof value === "object", fsConstants: constants,
     access, dirname, existsSync, mkdir, randomUUID, readFile, rename: persist, rm, unlink, writeFile
   }) as { boot: () => Promise<boolean>; quit: () => Promise<void>; armQuitDeadline: () => void; manual: (path: string) => Promise<{ willQuit?: boolean }> };
-  return { ...actions, marker, attempt, prepared, openInstaller, prompt, progress, persist, exit };
+  return { ...actions, marker, attempt, prepared, openInstaller, installWindows, prompt, progress, persist, exit };
 }
 
 afterEach(async () => {
@@ -63,11 +64,13 @@ afterEach(async () => {
 });
 
 describe("Windows update handoff recovery at startup", () => {
-  it("shows progress after a manual handoff and keeps the restart independent of UI failures", async () => {
+  it("hands the progress window to the install helper before the old desktop exits", async () => {
     const run = setup();
-    run.progress.mockRejectedValueOnce(new Error("progress window unavailable"));
     await expect(run.manual(run.prepared.filePath)).resolves.toMatchObject({ willQuit: true });
-    expect(run.progress).toHaveBeenCalledWith(true, run.prepared.latestVersion);
+    expect(run.installWindows).toHaveBeenCalledWith(run.prepared.filePath, {
+      quitCurrentApp: true, openAfterInstall: true, startInstallWindow: true
+    });
+    expect(run.progress).not.toHaveBeenCalled();
     expect(run.prompt).not.toHaveBeenCalled();
   });
 

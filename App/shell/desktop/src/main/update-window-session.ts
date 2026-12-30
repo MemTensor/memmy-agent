@@ -50,7 +50,14 @@ export async function beginWindowsUpdateSession(localAppData: string | undefined
     const current = normalizeWindowsUpdateVersion(version);
     if (!current || normalizeWindowsUpdateVersion(targetVersion) !== current) return null;
     const reply = async (status: "ready" | "failed") => {
-      if (await readFile(request, "utf8") !== raw) throw new Error("Windows update request changed");
+      const active = await readFile(request, "utf8").catch((error: NodeJS.ErrnoException) => {
+        // The hidden prompt may have stopped listening during a slow startup.
+        // Keep failures observable so the desktop can show its own error.
+        if (status === "ready" && error.code === "ENOENT") return null;
+        throw error;
+      });
+      if (active === null) return;
+      if (active !== raw) throw new Error("Windows update request changed");
       await writeFile(join(root, token + ".result"), status, { flag: "wx" });
     };
     return createUpdateWindowSession(() => reply("ready"), () => reply("failed"));

@@ -333,6 +333,47 @@ describe("Windows Script Host shortcut routing", () => {
 
 const testShell = process.platform === "win32" ? windowsUpdatePowerShellExecutable() : process.env.MEMMY_TEST_PWSH;
 
+it.runIf(Boolean(testShell))("ends a slow startup observation quietly but still reports explicit failures", () => {
+  const root = mkdtempSync(join(tmpdir(), "memmy-update-observer-"));
+  roots.push(root);
+  const prompt = readFileSync(new URL("../build/MemmyUpdatePrompt.ps1", import.meta.url), "utf8");
+  // Exercise the actual timer callback without a WPF desktop or a two-minute sleep.
+  const tick = prompt.split("$timer.Add_Tick({")[1]!.split("\n  })")[0]!;
+  const script = join(root, "check.ps1");
+  writeFileSync(script, windowsUpdatePowerShellFile(`$tick = {${tick}
+}
+$ErrorActionPreference = 'Stop'
+function Test-MemmyUpdatePromptDone { return $true }
+function Show-MemmyUpdateFailure { $script:outcome = 'failed' }
+$timer = [Diagnostics.Stopwatch]::new()
+$window = [PSCustomObject]@{ IsVisible = $false }
+$window | Add-Member ScriptMethod Close { $script:outcome = 'closed' }
+$script:request = $true
+$script:resultPath = Join-Path $PSScriptRoot 'test.result'
+$failure = [Threading.ManualResetEvent]::new($false)
+function Check($seconds, $status, $expected) {
+  $readyWait = @{ IsRunning = $true; Elapsed = [TimeSpan]::FromSeconds($seconds) }
+  $script:outcome = 'waiting'
+  [IO.File]::WriteAllText($script:resultPath, $status)
+  & $tick
+  if ($script:outcome -ne $expected) { throw "At $seconds s, got $script:outcome instead of $expected" }
+}
+Check 119 '' 'waiting'
+Check 120 '' 'closed'
+Check 150 '' 'closed'
+Check 1 'ready' 'closed'
+Check 120 'failed' 'failed'
+[void]$failure.Set()
+Check 120 '' 'failed'
+$failure.Dispose()
+Write-Output 'passed'
+`));
+  const run = spawnSync(testShell!, ["-NoProfile", "-NonInteractive", "-ExecutionPolicy", "Bypass", "-File", script],
+    { encoding: "utf8", timeout: 30_000, windowsHide: true });
+  expect(run.status, run.stderr).toBe(0);
+  expect(run.stdout).toContain("passed");
+}, 35_000);
+
 describe.runIf(Boolean(testShell))("shortcut behavior during Windows updates", () => {
   function fixture() {
     const root = mkdtempSync(join(tmpdir(), "memmy-shortcut-"));

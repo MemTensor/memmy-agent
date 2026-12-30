@@ -50,6 +50,20 @@ describe("Windows update window handoff", () => {
     expect(readFileSync(result, "utf8")).toBe("ready");
   });
 
+  it("allows late readiness after the hidden prompt exits without creating an orphan receipt", async () => {
+    const session = await beginWindowsUpdateSession(root, version);
+    rmSync(active);
+    await expect(session!.confirm(window, new Set([7]))).resolves.toBe(true);
+    expect(existsSync(result)).toBe(false);
+  });
+
+  it("keeps the desktop error fallback when the prompt has exited before startup fails", async () => {
+    const session = await beginWindowsUpdateSession(root, version);
+    rmSync(active);
+    await expect(session!.fail!()).rejects.toMatchObject({ code: "ENOENT" });
+    expect(existsSync(result)).toBe(false);
+  });
+
   it("never confirms a replaced attempt", async () => {
     const session = await beginWindowsUpdateSession(root, version);
     writeFileSync(active, JSON.stringify({ token: "b".repeat(32), targetVersion: version }));

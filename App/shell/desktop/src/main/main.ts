@@ -3451,7 +3451,7 @@ async function removeFileIfExists(filePath: string): Promise<void> {
 async function openUpdateInstaller(filePath: string): Promise<DesktopUpdateInstallResult> {
   if (localTestProfile) throw new Error('Updates are disabled in the isolated test profile');
   const safeFilePath = resolveDownloadedUpdatePath(filePath);
-  const windowsUpdate = await validateWindowsDownloadedUpdate(safeFilePath);
+  await validateWindowsDownloadedUpdate(safeFilePath);
   if (shouldInstallMacDmgUpdateInBackground(safeFilePath)) {
     const result = await installMacDmgUpdateInBackground(safeFilePath);
     if (!result.background) {
@@ -3461,16 +3461,11 @@ async function openUpdateInstaller(filePath: string): Promise<DesktopUpdateInsta
   }
 
   if (shouldInstallWindowsUpdateInBackground(safeFilePath)) {
-    const result = await installWindowsUpdateInBackground(safeFilePath);
-    // The Windows helper has acknowledged ownership of this install's lock.
-    // Prompt failures must not change a successful installer handoff.
-    if (result.background) {
-      void showWindowsUpdateInProgressMessage(true, windowsUpdate?.version)
-        .catch(error => console.warn("Windows update progress unavailable:", error));
-    } else {
-      await clearPreparedRequiredUpdate().catch(() => undefined);
-    }
-    return result;
+    return installWindowsUpdateInBackground(safeFilePath, {
+      quitCurrentApp: true,
+      openAfterInstall: true,
+      startInstallWindow: true
+    });
   }
 
   const openError = await shell.openPath(safeFilePath);
@@ -3777,7 +3772,7 @@ class WindowsUpdateHandoffError extends Error {}
  */
 async function installWindowsUpdateInBackground(
   filePath: string,
-  options: BackgroundUpdateInstallOptions = { quitCurrentApp: true, openAfterInstall: true }
+  options: BackgroundUpdateInstallOptions & { startInstallWindow?: boolean }
 ): Promise<DesktopUpdateInstallResult> {
   const verification = await validateWindowsDownloadedUpdate(filePath, options.expectedVersion);
   if (!verification) throw new Error("Cannot validate the Windows update installer");
@@ -3806,7 +3801,8 @@ async function installWindowsUpdateInBackground(
       String(process.pid),
       options.openAfterInstall ? "1" : "0",
       resolvePreparedRequiredUpdatePath(),
-      verification.version
+      verification.version,
+      ...(options.startInstallWindow ? ["-ShowProgressWindow"] : [])
     ]));
     await appendFile(logPath, `[${new Date().toISOString()}] queued Memmy Windows update helper "${helperPath}"\n`).catch(() => undefined);
     await writeFile(pendingPath, "", { flag: "wx", mode: 0o600 });
@@ -3846,7 +3842,8 @@ function createWindowsUpdateInstallScript(verification: WindowsUpdateVerificatio
   [string]$AppPid,
   [string]$OpenAfterInstall,
   [string]$MarkerPath,
-  [string]$ExpectedVersion
+  [string]$ExpectedVersion,
+  [switch]$ShowProgressWindow
 )
 
 $ErrorActionPreference = 'Continue'
@@ -3866,12 +3863,19 @@ function Write-MemmyUpdateLog([string]$Message) {
   Add-Content -LiteralPath $LogPath -Value ("[{0}] {1}" -f (Get-Date), $Message)
 }
 
+function Send-MemmyUpdateFailure {
+  try {
+    $signal = [Threading.EventWaitHandle]::OpenExisting('Local\\MemmyUpdateFailed')
+    try { [void]$signal.Set() } finally { $signal.Dispose() }
+  } catch { }
+}
+
 function Start-MemmyAfterUpdate([string]$ExePath, [string]$WorkingDir) {
   for ($attempt = 1; $attempt -le 12; $attempt++) {
     if (Test-Path -LiteralPath $ExePath) {
       try {
         Write-MemmyUpdateLog ('starting app attempt ' + $attempt)
-        Start-Process -FilePath $ExePath -WorkingDirectory $WorkingDir -WindowStyle Normal
+        Start-Process -FilePath $ExePath -WorkingDirectory $WorkingDir -WindowStyle Normal -ErrorAction Stop
         return $true
       } catch {
         Write-MemmyUpdateLog ('start app failed: ' + ($_ | Out-String))
@@ -3927,6 +3931,23 @@ try {
   if (-not [System.IO.File]::Exists($acceptedPath)) { throw 'Memmy did not confirm this update handoff' }
   $handoffAccepted = $true
   [System.IO.File]::Delete($acceptedPath)
+
+  # Launch from the helper that outlives Electron. A detached PowerShell
+  # spawned by the old desktop can exit successfully without running the script.
+  if ($ShowProgressWindow -and $OpenAfterInstall -eq '1') {
+    try {
+      $prompt = Join-Path $env:LOCALAPPDATA 'Memmy\\launcher\\MemmyUpdatePrompt.ps1'
+      $language = Join-Path (Split-Path -Parent $MarkerPath) 'update-prompt-language.txt'
+      if (-not (Test-Path -LiteralPath $prompt -PathType Leaf)) { throw 'update prompt script missing' }
+      $promptArgs = @('-STA', '-NoProfile', '-ExecutionPolicy', 'Bypass', '-WindowStyle', 'Hidden',
+        '-File', ('"' + $prompt + '"'), '-Mode', 'Reopening', '-LockPath', ('"' + $lockPath + '"'),
+        '-LanguagePath', ('"' + $language + '"'), '-TargetVersion', $MemmyVerifiedUpdateVersion)
+      $progress = Start-Process -FilePath (Join-Path $PSHOME 'powershell.exe') -ArgumentList $promptArgs -WindowStyle Hidden -PassThru -ErrorAction Stop
+      Write-MemmyUpdateLog ('started update prompt pid=' + $progress.Id)
+    } catch {
+      Write-MemmyUpdateLog ('update prompt unavailable: ' + $_.Exception.Message)
+    }
+  }
 
   $appDir = Split-Path -Parent $AppExe
   Write-MemmyUpdateLog "install dir $appDir"
@@ -4044,10 +4065,7 @@ try {
     # NSIS returns 1602 when it hands the install to the compatibility relay.
     # Only that relay knows the final result. A silent install has no listener.
     if ($handoffAccepted -and $installExit -notin @(0, 1602)) {
-      try {
-        $signal = [Threading.EventWaitHandle]::OpenExisting('Local\\MemmyUpdateFailed')
-        try { [void]$signal.Set() } finally { $signal.Dispose() }
-      } catch { }
+      Send-MemmyUpdateFailure
     }
     Remove-Item -LiteralPath $lockPath -Force -ErrorAction SilentlyContinue
   }
@@ -4056,7 +4074,10 @@ try {
 
 if ($installExit -eq 0 -and $OpenAfterInstall -eq '1') {
   $started = Start-MemmyAfterUpdate -ExePath $AppExe -WorkingDir $appDir
-  if (-not $started) { Write-MemmyUpdateLog 'failed to start app after install' }
+  if (-not $started) {
+    Write-MemmyUpdateLog 'failed to start app after install'
+    Send-MemmyUpdateFailure
+  }
 }
 exit $installExit
 `;
