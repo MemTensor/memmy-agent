@@ -1,9 +1,11 @@
-import { existsSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
+import { existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { dirname, join, resolve } from 'node:path';
 import { createRequire } from 'node:module';
 import { spawnSync } from 'node:child_process';
 import { fileURLToPath } from 'node:url';
+import { Window } from 'happy-dom';
+import { parse } from 'postcss';
 import { afterEach, describe, expect, it } from 'vitest';
 
 const require = createRequire(import.meta.url);
@@ -77,16 +79,19 @@ function localStylesheetPath(reference, baseDirectory, rendererRoot) {
   return path.startsWith('/') ? join(rendererRoot, path.slice(1)) : resolve(baseDirectory, path);
 }
 
-function stylesheetImports(css) {
+function stylesheetImports(css, path) {
   const imports = [];
-  const pattern = /@import\s+(?:url\(\s*)?(?:"([^"]+)"|'([^']+)'|([^\s);]+))\s*\)?/gi;
-  for (const match of css.matchAll(pattern)) imports.push(match[1] ?? match[2] ?? match[3]);
+  const pattern = /^(?:url\(\s*)?(?:"([^"]+)"|'([^']+)'|([^\s);]+))/i;
+  parse(css, { from: path }).walkAtRules(/^import$/i, rule => {
+    const match = rule.params.match(pattern);
+    if (match) imports.push(match[1] ?? match[2] ?? match[3]);
+  });
   return imports;
 }
 
-function remoteStartupStylesheets() {
-  const stylesheet = fileURLToPath(new URL('../App/frontend/desktop/src/styles.css', import.meta.url));
-  const rendererRoot = dirname(dirname(stylesheet));
+function remoteStartupStylesheets(rendererRoot = fileURLToPath(new URL('../App/frontend/desktop/', import.meta.url))) {
+  const sourceRoot = join(rendererRoot, 'src');
+  const stylesheet = join(sourceRoot, 'styles.css');
   const index = join(rendererRoot, 'index.html');
   const offenders = [];
   const visited = new Set();
@@ -95,7 +100,7 @@ function remoteStartupStylesheets() {
     if (visited.has(path) || !existsSync(path)) return;
     visited.add(path);
     const css = readFileSync(path, 'utf8');
-    for (const reference of stylesheetImports(css)) {
+    for (const reference of stylesheetImports(css, path)) {
       if (isRemoteStylesheetReference(reference)) {
         offenders.push(`${path}: ${reference}`);
       } else {
@@ -104,14 +109,35 @@ function remoteStartupStylesheets() {
     }
   }
 
+  function scanSourceStylesheets(directory) {
+    for (const entry of readdirSync(directory, { withFileTypes: true })) {
+      const path = join(directory, entry.name);
+      if (entry.isDirectory()) {
+        scanSourceStylesheets(path);
+      } else if (entry.isFile() && entry.name.endsWith('.css')) {
+        scanStylesheet(path);
+      }
+    }
+  }
+
+  if (!existsSync(stylesheet)) throw new Error(`Entry stylesheet not found: ${stylesheet}`);
   scanStylesheet(stylesheet);
-  const linkPattern = /<link\b[^>]*>/gi;
-  const hrefPattern = /\bhref\s*=\s*["']([^"']+)["']/i;
-  const html = readFileSync(index, 'utf8');
-  for (const match of html.matchAll(linkPattern)) {
-    const tag = match[0];
-    const reference = tag.match(hrefPattern)?.[1];
-    if (!reference || !(/\bstylesheet\b|\bas\s*=\s*["']style["']|\.css(?:[?#]|$)/i.test(tag))) continue;
+  scanSourceStylesheets(sourceRoot);
+  const window = new Window({
+    settings: {
+      enableJavaScriptEvaluation: false,
+      disableJavaScriptFileLoading: true,
+      disableCSSFileLoading: true,
+      disableIframePageLoading: true,
+      enableImageFileLoading: false,
+    },
+  });
+  const document = new window.DOMParser().parseFromString(readFileSync(index, 'utf8'), 'text/html');
+  for (const link of document.querySelectorAll('link[href]')) {
+    const reference = link.getAttribute('href')?.trim();
+    const rel = link.getAttribute('rel')?.toLowerCase().split(/\s+/);
+    const preloadAs = link.getAttribute('as')?.toLowerCase();
+    if (!reference || !(rel?.includes('stylesheet') || preloadAs === 'style' || /\.css(?:[?#]|$)/i.test(reference))) continue;
     if (isRemoteStylesheetReference(reference)) {
       offenders.push(`${index}: ${reference}`);
     } else {
@@ -120,6 +146,42 @@ function remoteStartupStylesheets() {
   }
   return offenders;
 }
+
+describe('renderer stylesheet guard', () => {
+  const remote = 'https://example.test/startup.css';
+
+  function stylesheetFixture(css = '') {
+    const root = fixture('');
+    mkdirSync(join(root, 'src', 'pages'), { recursive: true });
+    writeFileSync(join(root, 'src', 'styles.css'), css);
+    return root;
+  }
+
+  it('ignores commented-out stylesheet imports', () => {
+    const root = stylesheetFixture(`/* @import url(${remote}); */`);
+    expect(remoteStartupStylesheets(root)).toEqual([]);
+  });
+
+  it('reports a missing entry stylesheet', () => {
+    const root = stylesheetFixture();
+    rmSync(join(root, 'src', 'styles.css'));
+    expect(() => remoteStartupStylesheets(root)).toThrow('Entry stylesheet not found');
+  });
+
+  it('finds a remote stylesheet link with unquoted attributes', () => {
+    const root = stylesheetFixture();
+    const index = join(root, 'index.html');
+    writeFileSync(index, `<link rel=stylesheet href=${remote}>`);
+    expect(remoteStartupStylesheets(root)).toEqual([`${index}: ${remote}`]);
+  });
+
+  it('finds remote imports in nested source stylesheets', () => {
+    const root = stylesheetFixture();
+    const stylesheet = join(root, 'src', 'pages', 'startup.module.css');
+    writeFileSync(stylesheet, `@import url(${remote});`);
+    expect(remoteStartupStylesheets(root)).toEqual([`${stylesheet}: ${remote}`]);
+  });
+});
 
 // The child probe has its own 15-second deadline; allow it to finish and report
 // the expected rejection before the outer test times out on a busy build host.
