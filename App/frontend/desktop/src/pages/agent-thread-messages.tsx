@@ -56,7 +56,7 @@ import { userTimeZone } from "../lib/user-time-zone.js";
 import type { MessageKey, MessageValues, ResolvedLanguage } from "../i18n/messages.js";
 import { WINDOW_CONTROLS_OVERLAY_SAFE_TOP_STYLE } from "../theme/window-controls-overlay.js";
 import type { AgentChatMediaAttachment, AgentChatMessage, AgentCompactionStatus, AgentRetryWaitStatus, AgentState } from "../state/agent-chat-slice.js";
-import type { RecallEvidenceOutput, RecallHit } from "@memmy/local-api-contracts";
+import { formatMessageTimestamp, type RecallEvidenceOutput, type RecallHit } from "@memmy/local-api-contracts";
 import type { MemoryRuntimeClient } from "../api/memory-runtime-client.js";
 import type { AgentTaskPlanState, AgentSubagentTask } from "../api/memmy-agent-client.js";
 import {
@@ -848,7 +848,7 @@ function ProactiveMessageDivider(props: { message: AgentChatMessage }) {
   if (message.role !== "assistant" || message.proactiveDelivery !== "cron") return null;
   const name = message.proactiveTaskName?.trim() || t("home.agent.scheduledUpdate");
   const timestamp = messageTimestamp(message.createdAt);
-  const today = formatMessageTimestamp(new Date()).split(" ")[0] ?? "";
+  const today = formatMessageTimestamp(new Date(), userTimeZone()).split(" ")[0] ?? "";
   const timeLabel = timestamp?.label.startsWith(`${today} `)
     ? timestamp.label.slice(today.length + 1) : timestamp?.label;
   return (
@@ -1384,23 +1384,9 @@ function messageTimestamp(createdAt: number | undefined): MessageTimestamp | nul
     return null;
   }
   return {
-    label: formatMessageTimestamp(date),
+    label: formatMessageTimestamp(date, userTimeZone()),
     dateTime: date.toISOString()
   };
-}
-
-function formatMessageTimestamp(date: Date): string {
-  const parts = new Intl.DateTimeFormat("en-US", {
-    timeZone: userTimeZone(),
-    year: "numeric",
-    month: "numeric",
-    day: "numeric",
-    hour: "2-digit",
-    minute: "2-digit",
-    hourCycle: "h23"
-  }).formatToParts(date);
-  const part = (type: Intl.DateTimeFormatPartTypes) => parts.find((item) => item.type === type)?.value ?? "";
-  return `${part("year")}/${Number(part("month"))}/${Number(part("day"))} ${part("hour")}:${part("minute")}`;
 }
 
 function areSingleMessagePropsEqual(previous: SingleMessageProps, next: SingleMessageProps): boolean {
