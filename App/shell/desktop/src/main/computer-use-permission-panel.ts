@@ -1,5 +1,7 @@
 import { app, BrowserWindow, clipboard, ipcMain, nativeImage, screen, type IpcMainEvent, type NativeImage } from 'electron';
 import { createGuideMarker } from './permission-guide/marker.js';
+import { permissionGuideForMacOS } from './mac-permission-policy.js';
+export { permissionGuideForMacOS } from './mac-permission-policy.js';
 import { usesSideDiveFullControl } from './side-dive/permission-policy.js';
 import { randomUUID } from 'node:crypto';
 import { stat } from 'node:fs/promises';
@@ -19,13 +21,6 @@ export function permissionDragTarget(helperApp: string, executable = process.exe
   const index = helperApp.indexOf(marker);
   if (index <= 0) return helperApp;
   return helperApp.slice(0, index + '/Memmy.app'.length);
-}
-
-export function permissionGuideForMacOS(version = process.getSystemVersion?.()) {
-  const [major = 0, minor = 0] = (version ?? '').split('.').map(Number);
-  const appPicker = major > 27 || (major === 27 && minor >= 3);
-  const deviceControlPane = appPicker ? '系统与 App 保护覆盖' : major === 27 ? '设备控制与数据访问' : '辅助功能';
-  return { appPicker, deviceControlPane };
 }
 
 let current: BrowserWindow | null = null;

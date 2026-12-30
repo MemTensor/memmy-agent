@@ -1,16 +1,23 @@
+import { permissionGuideForMacOS } from './mac-permission-policy.js';
 import { SCREEN_CAPTURE_PREFIX, SCREEN_CAPTURE_PROTOCOL, isScreenCaptureMessage, isScreenCaptureRequest, SCREEN_CAPTURE_MAX_BYTES, SCREEN_CAPTURE_MAX_EDGE, type ScreenCaptureResult } from '@memmy/local-api-contracts';
 
 type Display = { id: number; bounds: { x: number; y: number; width: number; height: number } };
 export type ScreenCaptureHandler = (displayId?: string, signal?: AbortSignal) => Promise<ScreenCaptureResult>;
 export type HelperScreenShot = { ok: true; png: Buffer; width: number; height: number; displayId: string }
   | { ok: false; code: 'permission_required' | 'capture_failed' | 'unavailable'; message?: string };
-export const memmyPermissionMessage = [
-  'Memmy 需要同一套权限才能查看屏幕并操作其他应用。',
-  '请在引导里把 **Memmy** 拖进系统设置并打开开关：\n**系统设置 → 隐私与安全性 → 屏幕与系统音频录制（屏幕录制）**\n如果辅助功能还没打开，也请一并打开。',
-  '不需要再单独授权另一个程序。完成后请重新发送消息。此次没有向模型返回屏幕图片。',
-].join('\n\n');
+export function memmyPermissionMessage(version = process.getSystemVersion?.()): string {
+  const { appPicker, deviceControlPane } = permissionGuideForMacOS(version);
+  const instructions = appPicker
+    ? '请在 **系统设置 → 隐私与安全 → 录屏与系统录音** 中打开 **Memmy** 的开关。列表里没有 Memmy 时，点列表下方的「＋」添加。'
+    : '请在引导里把 **Memmy** 拖进系统设置并打开开关。\n**系统设置 → 隐私与安全性 → 屏幕与系统音频录制（屏幕录制）**\n如果' + deviceControlPane + '还没打开，也请一并打开。';
+  return [
+    appPicker ? 'Memmy 需要屏幕录制权限才能查看屏幕。' : 'Memmy 需要同一套权限才能查看屏幕并操作其他应用。',
+    instructions,
+    '不需要再单独授权另一个程序。完成后请重新发送消息。此次没有向模型返回屏幕图片。',
+  ].join('\n\n');
+}
 
-/** Seeing the screen and operating other apps use one Memmy permission. */
+/** The native helper and desktop app share the same Memmy identity. */
 export function createDesktopScreenCapture(deps: {
   capture(displayId: string | undefined, signal?: AbortSignal): Promise<HelperScreenShot>;
   guide(): Promise<void>;
@@ -33,7 +40,7 @@ export function createDesktopScreenCapture(deps: {
           guidanceShown = true;
           void deps.guide().catch(() => undefined);
         }
-        return { ok: false, code: 'permission_required', message: memmyPermissionMessage };
+        return { ok: false, code: 'permission_required', message: memmyPermissionMessage() };
       }
       guidanceShown = false;
       const display = deps.getDisplays().find(item => String(item.id) === shot.displayId) ?? (displayId ? undefined : deps.getPrimaryDisplay());

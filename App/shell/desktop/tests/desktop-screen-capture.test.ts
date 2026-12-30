@@ -1,8 +1,15 @@
 import { EventEmitter } from 'node:events';
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import os from 'node:os';
+import { DesktopScreenCaptureTool, DesktopScreenClient } from '../../../memmy-agent/src/tools/computer-use/desktop-screen-capture.js';
 import { bindScreenCaptureIpc, createDesktopScreenCapture, memmyPermissionMessage, type HelperScreenShot } from '../src/main/desktop-screen-capture.js';
 import { captureMemmyScreen, computerUseAgentEnvironment, computerUseApp, memmyPermissionSnapshot, parseHelperScreenCapture, permissionsFromDoctor, resolveComputerUseBinary } from '../src/main/memmy-screen-permission.js';
+
+// The desktop suite does not install the gateway's model adapters. A denial
+// must never reach its successful-image conversion path.
+vi.mock('../../../memmy-agent/src/core/agent-runtime/tools/mcp.js', () => ({
+  convertMcpToolContent: () => { throw new Error('Unexpected image conversion'); },
+}));
 afterEach(() => vi.restoreAllMocks());
 
 const displays = () => [{ id: 7, bounds: { x: 0, y: 0, width: 100, height: 80 } }];
@@ -39,17 +46,31 @@ describe('one Memmy screen permission', () => {
     expect(guide).not.toHaveBeenCalled();
   });
 
+  it.each(['27.3', '27.3.1', '27.4', '28.0'])('matches the Settings picker on macOS %s', version => {
+    const message = memmyPermissionMessage(version);
+    expect(message).toContain('Memmy 需要屏幕录制权限才能查看屏幕。');
+    expect(message).toContain('录屏与系统录音');
+    expect(message).toContain('「＋」');
+    expect(message).not.toMatch(/拖|辅助功能/);
+  });
+
+  it.each([['26.4', '辅助功能'], ['27.0', '设备控制与数据访问'], ['27.2.9', '设备控制与数据访问']])(
+    'retains the pre-picker guidance on macOS %s', (version, pane) => {
+      expect(memmyPermissionMessage(version)).toContain('同一套权限');
+      expect(memmyPermissionMessage(version)).toContain('拖进系统设置');
+      expect(memmyPermissionMessage(version)).toContain(pane);
+    });
+
   it('opens the same Memmy guide once when that permission is missing', async () => {
     const { screen, guide, capture } = fixture({ ok: false, code: 'permission_required' });
     const first = await screen();
     const second = await screen();
-    expect(first).toMatchObject({ ok: false, code: 'permission_required', message: memmyPermissionMessage });
+    expect(first).toMatchObject({ ok: false, code: 'permission_required', message: memmyPermissionMessage() });
     expect(second).toMatchObject({ ok: false, code: 'permission_required' });
     expect(guide).toHaveBeenCalledOnce();
     expect(capture).toHaveBeenCalledTimes(2);
-    expect(memmyPermissionMessage).toContain('同一套权限');
-    expect(memmyPermissionMessage).toContain('不需要再单独授权另一个程序');
-    expect(memmyPermissionMessage).not.toContain('Electron');
+    expect(memmyPermissionMessage()).toContain('不需要再单独授权另一个程序');
+    expect(memmyPermissionMessage()).not.toContain('Electron');
   });
 
   it('asks again after a successful capture if permission is removed', async () => {
@@ -103,6 +124,40 @@ describe('helper screen capture', () => {
 });
 
 function child() { return Object.assign(new EventEmitter(), { connected: true, send: vi.fn((_message: any, cb: any) => cb?.(null)) }); }
+it.each(['27.2.9', '27.3.1'])('returns version-specific recording guidance to get_screen_state and stopTurn on macOS %s', async version => {
+  const desktop = child(), gateway = child();
+  desktop.send.mockImplementation((message, done) => { gateway.emit('message', message); done?.(null); });
+  gateway.send.mockImplementation((message, done) => { desktop.emit('message', message); done?.(null); });
+  const { screen, guide } = fixture({ ok: false, code: 'permission_required' });
+  const dispose = bindScreenCaptureIpc(desktop as any, () => true, screen);
+  const descriptor = Object.getOwnPropertyDescriptor(process, 'getSystemVersion');
+  try {
+    Object.defineProperty(process, 'getSystemVersion', { configurable: true, value: () => version });
+    const client = new DesktopScreenClient(gateway as any);
+    await client.initialize();
+    const tool = new DesktopScreenCaptureTool(() => true, client);
+    const stopTurn = vi.fn();
+    const reply = await tool.execute({ display_id: 7 }, { stopTurn });
+    expect(stopTurn).toHaveBeenCalledExactlyOnceWith(reply);
+    expect(reply).toContain('此次没有向模型返回屏幕图片');
+    expect(reply).toContain('完成后请重新发送消息');
+    expect(guide).toHaveBeenCalledOnce();
+    if (version === '27.3.1') {
+      expect(reply).toContain('录屏与系统录音');
+      expect(reply).toContain('打开 **Memmy** 的开关');
+      expect(reply).toContain('「＋」');
+      expect(reply).not.toMatch(/拖|辅助功能|设备控制|同一套权限/);
+    } else {
+      expect(reply).toContain('拖进系统设置');
+      expect(reply).toContain('设备控制与数据访问');
+    }
+  } finally {
+    gateway.emit('disconnect');
+    dispose();
+    if (descriptor) Object.defineProperty(process, 'getSystemVersion', descriptor);
+    else Reflect.deleteProperty(process, 'getSystemVersion');
+  }
+});
 it('private IPC only handles its protocol and discards responses from an old generation', async () => {
   const process = child(); let live = true; let finish!: (value: any) => void;
   const handler = vi.fn(() => new Promise<any>(resolve => { finish = resolve; }));
