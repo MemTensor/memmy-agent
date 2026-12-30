@@ -1,6 +1,6 @@
 <p align="center"><img src="docs/media/sidedive/sidedive-en.png" width="1120" alt="SideDive · Memmy 2.0 Experimental · macOS 14 or later"></p>
 
-<p align="center"><strong>English</strong> · <a href="README.zh-CN.md">简体中文</a> · <a href="https://memmy.bot/sidedive/?utm_source=github&amp;utm_medium=referral&amp;utm_campaign=sidedive&amp;utm_content=experimental_en">SideDive website</a> · <a href="docs/sidedive-faq.md">FAQ</a> · <a href="#memory">Real-time memory</a> · <a href="#start">Quick start</a> · <a href="docs/sidedive-mac.en.md">Developer guide</a> · <a href="#how-to-contribute">Contribute</a> · <a href="https://x.com/MemTensor">X</a></p>
+<p align="center"><strong>English</strong> · <a href="README.zh-CN.md">简体中文</a> · <a href="https://memmy.bot/sidedive/?utm_source=github&amp;utm_medium=referral&amp;utm_campaign=sidedive&amp;utm_content=experimental_en">SideDive website</a> · <a href="docs/sidedive-faq.md">FAQ</a> · <a href="#start">Quick start</a> · <a href="docs/sidedive-mac.en.md">Developer guide</a> · <a href="#how-to-contribute">Contribute</a> · <a href="https://x.com/MemTensor">X</a></p>
 
 # Meet SideDive
 
@@ -9,8 +9,6 @@ SideDive is Memmy’s experimental open-source computer use agent for macOS. Spe
 What struck us when we first tried ChatGPT’s [Skydive](https://openai.com/index/meet-skydive/) was how naturally we could talk while it worked. You look at the screen, tell it what you want, and it gets started. If you change your mind halfway through, you can interrupt. It knows how far it got and can pick up from there.
 
 We built SideDive so you can work that way with a model you already use. Choose [OpenAI sd-fast, Qwen Omni, Memmy Cloud or your own model](#models).
-
-When you say “pick up where we left off,” you might mean something you worked on days ago with a different AI. With Local Codex, SideDive can use Memmy to [recall what you discussed and what you got done](#memory). When that gives it enough context, neither you nor SideDive has to hunt through old conversations across several apps.
 
 <p align="center">
   <a href="https://memos-file.oss-cn-shanghai.aliyuncs.com/memmy/sidedive-experimental/Memmy-SideDive-2.0.0-Experimental.dmg"><img width="212" alt="Download for Mac" src="docs/media/sidedive/mac-en.png"></a><br>
@@ -46,8 +44,6 @@ During development we connected SideDive to OpenAI’s sd-fast real-time service
 
 We want to make it easier to connect more models. Developers can reuse the Mac tools for capturing screens, locating windows and controlling the keyboard and mouse. A fix to those tools can help every model that uses them. As models get better at understanding instructions and reading screens, the same tools can take on more complex tasks.
 
-We also want you to be free to choose the right model for each task. That’s why we brought Memmy’s memory into SideDive. When you switch AI assistants, you can pick up where you left off without explaining past decisions and progress all over again.
-
 <a name="models"></a>
 
 ## <img src="docs/media/sidedive/chapter-models.svg" width="30" align="absmiddle" alt=""> Choosing a model
@@ -59,8 +55,6 @@ There are four ways to connect and two ways to process voice and screen input.
 ### Real-time multimodal models
 
 **OpenAI sd-fast** uses your existing Codex sign-in and quota. Choose **Local Codex** to connect SideDive to OpenAI’s real-time service. The model runs on OpenAI’s servers, where it processes audio and screen images. SideDive carries out the clicks, drags and keystrokes on your Mac.
-
-With this setup, SideDive can search your memories in real time as it works. The other three options use Memmy’s standard memory search.
 
 **Qwen Omni** is available through Alibaba Cloud Model Studio. We chose [Qwen3.8-Omni-Flash-Realtime](https://help.aliyun.com/zh/model-studio/qwen3-8-omni-flash-realtime) because it can receive audio and screen images throughout a session, handle interruptions and call tools. If you change your instructions, the model can use the new request and the latest screen to decide what to do next.
 
@@ -93,8 +87,6 @@ Open the [disk image](https://memos-file.oss-cn-shanghai.aliyuncs.com/memmy/side
 
 1. Sign in with email or configure your own model. After setup, open **SideDive** in the sidebar and [choose a service](#models) for computer control.
 2. Follow the prompts for Screen Recording, device control and microphone access. Restart Memmy if macOS asks. Return to SideDive, recheck any outstanding permissions and open SideDive.
-
-With Local Codex, you may see “Checking existing memories” or “Organizing memories in the background.” **No need to wait. You can use SideDive now.** The progress bar shows how much of your history Memmy has organized. This happens on your Mac without using your model quota.
 
 <details>
 <summary>Permissions and SideDive settings</summary>
@@ -134,9 +126,9 @@ Memmy opens when the build finishes. For subsequent runs, double-click **启动 
 
 All models use the same set of Mac tools. The session manager tracks progress, calls native components and sends the results back to the model. To add a model, start at the adapter. It formats the instructions and screen images for the provider and turns responses into actions SideDive can perform.
 
-![SideDive connects to OpenAI sd-fast through Local Codex. When the model requests a lookup, Memmy searches on your Mac and returns relevant excerpts and their sources.](docs/media/sidedive/memory-recall-en.svg)
+![Session manager, native Mac tools, model adapters and Memmy memory](docs/media/sidedive/architecture-sketch-en.svg)
 
-*Figure 3. SideDive connects to OpenAI sd-fast through Local Codex. The model uses past work and the current screen to decide whether to look further, answer, or act on your Mac.*
+*Figure 3. A task uses one of the two routes at the bottom. Dashed arrows show task summaries going into memory and relevant preferences coming back.*
 
 ### Matching speech to the screen
 
@@ -146,17 +138,11 @@ SideDive can capture screen images as you speak so that the model can identify w
 
 You can add instructions while SideDive is working. It sends your latest request, the original task and recent action results to the model so it can decide what is done, what to change and when to stop.
 
-<a name="memory"></a>
-
 ### Memmy memory
 
 You can tell SideDive which date format you prefer in spreadsheets. Under the same account, a later session can use that preference even if you switch models. You can ask for a different format for a specific task.
 
-After a task, SideDive can add text instructions or a summary of a spoken request to Memmy memory. At the start of a new task it looks up relevant preferences. Memories are stored locally. Memmy may use remote models to process the original records and run standard memory searches.
-
-With Local Codex, SideDive can also recall past work as it goes. Conversations with assistants such as Codex and Claude Code, task summaries, and the results of earlier work can all provide clues. If Computer History was on at the time, SideDive can also find work you did in other apps. It only searches what Memmy has recorded and processed.
-
-When the model needs context from past work, it can call `recall_memory`. Memmy searches on your Mac by keyword and meaning, then sends relevant excerpts and their sources to OpenAI’s real-time model. The model can follow new leads and tell you what it has found while it keeps looking. You can jump in at any time. SideDive uses what you say and what’s on the screen to decide what to do next.
+After a task, SideDive can add text instructions or a summary of a spoken request to Memmy memory. At the start of a new task it looks up relevant preferences. Memory is stored locally. Processing and retrieval may use remote models.
 
 ## <img src="docs/media/sidedive/chapter-contribute.svg" width="30" align="absmiddle" alt=""> Improving SideDive together
 
@@ -169,7 +155,6 @@ If you have tried SideDive, tell us where it worked and where you had to take ov
 | **Responsiveness** | Reduce the delay from the end of a spoken request to the first action and the pauses between steps. |
 | **Accuracy** | Hit the right control when targets are close together, even after a window moves or changes displays. |
 | **Continuity** | Continue without repeating work when instructions change, you switch apps or the connection drops. |
-| **Real-time recall** | Find past work relevant to the task and adjust the search when you add a new clue. |
 
 ### How to contribute
 

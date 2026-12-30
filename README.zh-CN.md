@@ -1,6 +1,6 @@
 <p align="center"><img src="docs/media/sidedive/sidedive-zh.png" width="1120" alt="SideDive · Memmy 2.0 实验版 · macOS 14 及以上"></p>
 
-<p align="center"><strong>简体中文</strong> · <a href="README.md">English</a> · <a href="https://memmy.bot/cn/sidedive/?utm_source=github&amp;utm_medium=referral&amp;utm_campaign=sidedive&amp;utm_content=experimental_zh">SideDive 官网</a> · <a href="docs/sidedive-faq.zh-CN.md">常见问题</a> · <a href="#memory">实时记忆</a> · <a href="#start">快速开始</a> · <a href="docs/sidedive-mac.md">开发指南</a> · <a href="#参与贡献">参与贡献</a> · <a href="https://x.com/MemTensor">X</a></p>
+<p align="center"><strong>简体中文</strong> · <a href="README.md">English</a> · <a href="https://memmy.bot/cn/sidedive/?utm_source=github&amp;utm_medium=referral&amp;utm_campaign=sidedive&amp;utm_content=experimental_zh">SideDive 官网</a> · <a href="docs/sidedive-faq.zh-CN.md">常见问题</a> · <a href="#start">快速开始</a> · <a href="docs/sidedive-mac.md">开发指南</a> · <a href="#参与贡献">参与贡献</a> · <a href="https://x.com/MemTensor">X</a></p>
 
 # 认识 SideDive
 
@@ -9,8 +9,6 @@ SideDive 是 Memmy 的一项开源实验。用语音或文字告诉它你想做�
 第一次用 ChatGPT 的 [Skydive](https://openai.com/zh-Hans-CN/index/meet-skydive/) 时，最让我们惊艳的是它能跟上人说话的节奏。你看着屏幕告诉它想做什么，它就开始操作。中途改了主意，随时可以打断它。它知道刚才做到了哪一步，能按你的新要求接着做。
 
 我们做 SideDive，是希望你用自己熟悉的模型，也能这样和 AI 一起工作。你可以选择[OpenAI sd-fast、千问 Omni、Memmy 云服务或自定义模型](#models)。
-
-有时，你说的「接着上次做」，指的是几天前和另一个 AI 一起做的事。选择「本机 Codex」时，SideDive 可以借助 [Memmy 记忆](#memory)，回忆起当时的讨论和工作成果。如果这些信息已经够用，你不用在几个应用里来回翻找，SideDive 也不用。
 
 <p align="center">
   <a href="https://memos-file.oss-cn-shanghai.aliyuncs.com/memmy/sidedive-experimental/Memmy-SideDive-2.0.0-Experimental.dmg"><img width="212" alt="下载 Mac 体验包" src="docs/media/sidedive/mac-zh.png"></a><br>
@@ -46,8 +44,6 @@ SideDive 分别接入 OpenAI sd-fast、千问 Omni 和 DeepSeek 1214。打开[�
 
 我们把这套工具开源，希望和大家一起接入更多模型。开发者可以直接复用屏幕采集、窗口定位和键鼠控制等功能。大家对这些功能的改进，能让不同的模型受益。随着模型理解指令和辨认屏幕内容的能力提升，同一套工具也能帮你完成更复杂的操作。
 
-我们也希望，你可以根据手头的工作选择合适的模型。即使换了 AI 助手，之前讨论过什么、做到了哪一步，也不用每次都从头讲一遍。这是我们把 Memmy 记忆接入 SideDive 的初衷。
-
 <a name="models"></a>
 
 ## <img src="docs/media/sidedive/chapter-models.svg" width="30" align="absmiddle" alt=""> 模型接入与体验建议
@@ -59,8 +55,6 @@ SideDive 的四种接入方式分为两种模式。使用 OpenAI sd-fast 或千�
 ### 模式一　实时多模态模型
 
 **OpenAI sd-fast**　选择「本机 Codex」时，SideDive 通过本机 Codex 获取登录授权，使用你的账号额度连接 OpenAI 的实时服务。实时模型运行在 OpenAI 的服务器上，负责理解你的语音和屏幕画面。SideDive 根据模型返回的指令，在你的 Mac 上执行点击、拖动和输入等操作。
-
-通过这种方式接入，SideDive 还可以在操作过程中实时查找记忆。其他三种接入方式使用 Memmy 的通用记忆检索。
 
 **千问 Omni** 是阿里云百炼提供的实时模型。我们选择 [Qwen3.8-Omni-Flash-Realtime](https://help.aliyun.com/zh/model-studio/qwen3-8-omni-flash-realtime)，看重的是它能在同一次会话中持续接收语音和画面，支持语音打断，还能调用工具。你在操作中途改了主意，模型可以结合新的要求和最新画面，调整下一步操作。
 
@@ -93,8 +87,6 @@ SideDive 的四种接入方式分为两种模式。使用 OpenAI sd-fast 或千�
 
 1. 使用邮箱登录或配置自定义模型。完成首次设置后，在左侧打开 **SideDive**，选择电脑操作使用的[模型服务](#models)。
 2. 按提示允许屏幕录制、设备控制和麦克风访问。如果 macOS 要求重启应用，请重新打开 Memmy，回到 SideDive。如果仍提示缺少权限，点击 **重新检测**。三项权限就绪后，点击 **打开 SideDive**。
-
-选择「本机 Codex」后，如果你看到「正在检查已有记忆」或「正在后台整理记忆」，**无需等待，现在就可以使用 SideDive**。进度条显示的是 Memmy 在本机整理记忆的进度，整理过程不消耗模型额度。
 
 <details>
 <summary>查看授权面板和 SideDive 设置</summary>
@@ -134,9 +126,9 @@ node scripts/internal/mac/side-dive-local.mjs --build
 
 不同模型共用一套 Mac 端的桌面操作工具。会话管理模块记录任务进度，调用 Mac 原生组件执行操作，并将结果反馈给模型。接入新模型时，开发者可以从图中的「模型适配层」入手，按模型要求的格式发送指令和画面，再将模型返回的动作转换为 SideDive 能执行的指令。
 
-![SideDive 通过本机 Codex 接入 OpenAI sd-fast。模型按需发起查询，Memmy 在 Mac 上查找记忆，返回相关片段和来源。](docs/media/sidedive/memory-recall-zh.svg)
+![SideDive 系统架构。会话管理模块通过模型适配层连接选定的模型服务，调用 Mac 原生组件执行操作，并向 Memmy 记忆服务写入任务摘要、读取相关偏好。](docs/media/sidedive/architecture-sketch-zh.svg)
 
-*图 3　SideDive 通过本机 Codex 接入 OpenAI sd-fast。模型结合记忆和当前画面，决定继续查找、回答问题还是操作 Mac。*
+*图 3　SideDive 系统架构。每次任务使用下方两种模式中的一种。虚线表示任务摘要的写入和相关偏好的读取。*
 
 ### 语音与画面同步
 
@@ -146,17 +138,11 @@ SideDive 可在语音输入期间采集屏幕画面，供模型识别指令中�
 
 你可以在操作过程中随时补充要求。SideDive 会把你刚说的话、原来的任务和最近几步的执行结果一起交给模型。模型据此判断哪些步骤已经完成，接下来该继续、调整还是停下来。
 
-<a name="memory"></a>
-
 ### Memmy 记忆
 
 你可以告诉 SideDive，以后处理表格时用哪种日期格式。在同一账号下，即使换了模型，新会话也可以沿用这项偏好。如果这次指定了其他格式，就以这次的要求为准。
 
-任务结束后，SideDive 可以把文字指令或语音任务摘要写入 Memmy 记忆。开始新任务时，SideDive 会查找相关偏好，供当前模型参考。记忆保存在本机，Memmy 处理原始记录和检索通用记忆时可能调用远程模型。
-
-使用「本机 Codex」时，SideDive 还可以在任务进行中主动回忆。你和 Codex、Claude Code 等 AI 助手的对话、任务摘要和工作成果，都可以成为线索。如果当时开启了「电脑历史记录」，SideDive 也能查找你自己在其他应用里做过的工作。它只查找 Memmy 已经记录并处理的内容。
-
-需要了解之前的工作时，模型可以调用 `recall_memory`。Memmy 在 Mac 上按关键词和语义查找，把相关片段和来源发给 OpenAI 的实时模型。模型可以顺着线索继续查，也可以边查边告诉你找到了什么。你随时可以补充要求，SideDive 会结合你刚说的话和当前画面接着做。
+任务结束后，SideDive 可以把文字指令或语音任务摘要写入 Memmy 记忆。开始新任务时，SideDive 会查找相关偏好，供当前模型参考。记忆保存在本机，整理和检索时可能调用远程模型。
 
 ## <img src="docs/media/sidedive/chapter-contribute.svg" width="30" align="absmiddle" alt=""> 一起改进 SideDive
 
@@ -169,7 +155,6 @@ SideDive 可在语音输入期间采集屏幕画面，供模型识别指令中�
 | **响应速度** | 缩短从语音指令结束到执行首个动作的等待时间，减少连续操作中的停顿。 |
 | **操作准确性** | 提高相邻控件的定位精度，减少窗口移动或切换显示器后的误点。 |
 | **连续操作的稳定性** | 在用户修改指令、切换应用或网络重连后，根据当前任务进度继续执行，避免重复操作。 |
-| **实时回忆** | 根据任务找到相关的历史记录。用户补充线索时，能及时调整查找方向。 |
 
 ### 参与贡献
 
