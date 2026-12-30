@@ -145,7 +145,7 @@ export class LiveWindows {
   private ready = false;
   private closed = false;
   private state?: PanelState;
-  private replyFrame?: { display: number; bounds: Rectangle; light?: boolean; anchor?: Origin };
+  private replyFrame?: { display: number; bounds: Rectangle; light?: boolean; anchor?: Origin; editor?: Rectangle };
   private replyReceived = 0;
   private firstPaint = false;
   private replyId = 0;
@@ -933,6 +933,16 @@ export class LiveWindows {
     }
     this.syncPanel();
   }
+  avoidEditor([x, y, width, height]: readonly [number, number, number, number]) {
+    const frame = this.replyFrame;
+    if (!frame?.light || !this.state?.reply || this.closed || width <= 0 || height <= 0) return;
+    const area = frame.bounds;
+    if (x >= area.x + area.width || y >= area.y + area.height || x + width <= area.x || y + height <= area.y) return;
+    frame.editor = { x: Math.floor(x), y: Math.floor(y),
+      width: Math.ceil(x + width) - Math.floor(x), height: Math.ceil(y + height) - Math.floor(y) };
+    this.paintReply();
+  }
+
   private replyZone(frame: NonNullable<LiveWindows["replyFrame"]>, layer: Rectangle): ReplyZone {
     const b = this.panel.getBounds();
     const center = this.contentCenter ?? b.width / 2;
@@ -940,7 +950,8 @@ export class LiveWindows {
       width: Math.ceil(this.content), height: this.surfaceBottom };
     const area = { ...frame.bounds, x: frame.bounds.x - layer.x, y: frame.bounds.y - layer.y };
     const anchor = frame.anchor && { x: frame.anchor.x - layer.x, y: frame.anchor.y - layer.y };
-    return { area, panel, anchor };
+    const editor = frame.editor && { ...frame.editor, x: frame.editor.x - layer.x, y: frame.editor.y - layer.y };
+    return { area, panel, anchor, editor };
   }
 
   private paintReply() {

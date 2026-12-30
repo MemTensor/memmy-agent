@@ -168,6 +168,23 @@ describe("memory-only reply projection", () => {
     expect(view().reply?.text).toBe("正式回答");
     ui.clear();
   });
+  it("keeps a retired reply plate hidden after label replacement, without hiding a new spatial mark", () => {
+    const { ui, view } = start();
+    const plate: DisplayMark = { window: 0, display: 5, drawingId: "7", label: "", kind: "fill", speed: "fast", rect: [30, 50, 350, 70] };
+    const label: DisplayMark = { window: 0, display: 5, drawingId: "8", kind: "note", speed: "fast", rect: [32, 54, 24, 24],
+      textStyle: "body", label: "初次回答", replyId: 1 };
+    ui.draw([plate, label]);
+    expect(ui.suppressed.has(0)).toBe(true);
+    ui.draw([plate, { ...label, rect: [500, 300, 24, 24], replyId: 2, label: "另一条回复" }]);
+    expect(ui.suppressed.has(0)).toBe(true);
+    ui.dismiss();
+    ui.draw([plate]);
+    expect(view().reply).toBeUndefined();
+    expect(ui.suppressed.has(0)).toBe(true);
+    ui.draw([{ ...plate }]);
+    expect(ui.suppressed.has(0)).toBe(false);
+    ui.clear();
+  });
   it("appends across speech, deduplicates consecutive text and accepts further progress after a formal answer", () => {
     const { ui, emit, view } = start();
     emit("task_active", { task: 4 });

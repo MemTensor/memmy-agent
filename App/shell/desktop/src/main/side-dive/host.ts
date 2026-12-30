@@ -507,6 +507,7 @@ export class SideDiveHost {
         current, feed, controls: o.controls, owner: { ...id.employee, sessionId: session },
         next: desktop.next, followForeground: desktop.followForeground,
         speed: () => this.settings.speed,
+        avoidEditor: bounds => windows.avoidEditor(bounds),
         pointerScope: (input, send) => windows.pointerScope(input, send),
         beforeInput: () => windows.prepareDesktopInput(this.editorBlocked || !!this.draftText),
       }),

@@ -1,6 +1,6 @@
 import type { PanelState } from "./contract.js";
 import type { FeedbackEvent } from "./realtime-memory.js";
-import { isDesktopReply, isReplyBackdrop, type DisplayMark } from "./finished-marks.js";
+import { isDesktopReply, isReplyBackdrop, originalMark, type DisplayMark } from "./finished-marks.js";
 
 type Reply = NonNullable<PanelState["reply"]>;
 type Source = Reply["source"];
@@ -26,6 +26,7 @@ export class MemoryPresentation {
   private fresh = true;
   private shown?: Reply;
   private messages: { text: string; source: Source }[] = [];
+  private readonly backdrops = new WeakSet<DisplayMark>();
   readonly suppressed = new Set<number>();
 
   constructor(private refresh: () => void,
@@ -156,11 +157,17 @@ export class MemoryPresentation {
   draw(marks: readonly DisplayMark[]) {
     this.suppressed.clear();
     for (const [i, m] of marks.entries()) {
+      // Replacing/erasing the label must not uncover its old blank plate.
+      // A new drawing with the same provider ID is independent.
+      if (this.backdrops.has(originalMark(m))) this.suppressed.add(i);
       if (!isDesktopReply(m) || m.replyId == null) continue;
       this.suppressed.add(i);
       let prior = i - 1;
       while (prior >= 0 && marks[prior].display != null && marks[prior].display !== m.display) prior--;
-      if (prior >= 0 && isReplyBackdrop(marks[prior], m)) this.suppressed.add(prior);
+      if (prior >= 0 && isReplyBackdrop(marks[prior], m)) {
+        this.backdrops.add(originalMark(marks[prior]));
+        this.suppressed.add(prior);
+      }
       if (m.replyId > this.lastDesktop) {
         this.lastDesktop = m.replyId;
         if (this.active === false) continue;

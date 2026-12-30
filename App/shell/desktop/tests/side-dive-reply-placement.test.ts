@@ -68,6 +68,23 @@ describe("one work area per visible card", () => {
     expect(lower).toEqual({ x: 822, y: 606 });
     expect(placeReply(zone, 136, 64, lower)).toEqual(lower);
   });
+  it("moves out of the active editor by the shortest clear translation and stays there", () => {
+    const locked = { x: 752, y: 48 };
+    const zone = { area, panel, editor: { x: 700, y: 45, width: 260, height: 125 } };
+    const moved = placeReply(zone, 200, 88, locked);
+    expect(moved).toEqual({ x: 752, y: 182 });
+    expect(placeReply(zone, 200, 88, moved)).toEqual(moved);
+    expect(placeReply({ area, panel }, 136, 64, moved)).toEqual(moved);
+    expect(placeReply(zone, 200, 88, { x: 90, y: 48 })).toEqual({ x: 90, y: 48 });
+  });
+  it("protects the first lines of a full-screen editor without leaving the work area", () => {
+    const zone = { area, panel, editor: area };
+    const moved = placeReply(zone, 354, 148, { x: 520, y: 112 });
+    expect(moved.x).toBe(520);
+    expect(moved.y).toBeGreaterThan(160);
+    expect(moved.y + 148).toBeLessThan(730);
+    expect(placeReply(zone, 354, 590, { x: 520, y: 112 })).toEqual({ x: 520, y: 112 });
+  });
   it("fits negative origins, vertical arrangements, menu bars and docks on any edge", () => {
     for (const x of [-1440, 0, 1200]) for (const y of [-800, 0, 85]) for (const dock of ["left", "right", "bottom"]) {
       const area = { x: x + (dock === "left" ? 70 : 0), y: y + 25, width: dock === "bottom" ? 1200 : 1130,

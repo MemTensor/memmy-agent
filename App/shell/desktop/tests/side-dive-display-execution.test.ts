@@ -60,6 +60,8 @@ type Options = {
   readVisible?: DesktopObservation["readVisible"];
   shortcuts?: DesktopObservation["shortcuts"];
   controlHints?: DesktopObservation["controlHints"];
+  editorBounds?: DesktopObservation["editorBounds"];
+  avoidEditor?: Parameters<typeof displayPort>[0]["avoidEditor"];
   keyboardFocus?: (inputs: readonly DesktopInput[]) => DesktopObservation["keyboardFocus"];
   instructions?: string;
   locateScene?: import("../src/main/side-dive/speech-picture.js").PreparePicture;
@@ -120,7 +122,7 @@ function fixture(replies: (ModelReply | ((request: Request) => { op: "click"; at
       layout: at, inspection: inspect, launcherItems: options.launcherItems, boundary: { inputRevision, keysDown: false, buttonsDown: false }, image: pixels,
       current: () => currentLayout() != null, currentLayout,
       readVisible: options.readVisible, shortcuts: options.shortcuts,
-      keyboardFocus: options.keyboardFocus?.(inputs), controlHints: options.controlHints,
+      editorBounds: options.editorBounds, keyboardFocus: options.keyboardFocus?.(inputs), controlHints: options.controlHints,
       unchanged: (fresh) => fresh.image === pixels,
     };
   });
@@ -164,7 +166,7 @@ function fixture(replies: (ModelReply | ((request: Request) => { op: "click"; at
         layout = undefined;
       }
     },
-    current: () => true, beforeInput: options.beforeInput ?? vi.fn(),
+    current: () => true, beforeInput: options.beforeInput ?? vi.fn(), avoidEditor: options.avoidEditor,
   });
   const forbidden = (operation: string) => vi.fn(() => { throw Error(`Display path attempted ${operation}`); });
   const windowCalls = {
@@ -3041,6 +3043,17 @@ describe("SideDive display execution", () => {
       expect(ui.next.mock.calls[1]?.slice(2)).toEqual([undefined, false, undefined, 100]);
     });
 
+  it("avoids a verified editor on authorized input only, keeping display failures outside execution", async () => {
+    const avoidEditor = vi.fn(() => { throw Error("overlay closed"); });
+    const ui = fixture([{ op: "type", text: "North" }, { op: "ask", text: "Next?" }], {
+      editorBounds: [20, 60, 220, 120], avoidEditor,
+    });
+    await ui.panel.submit("Write this");
+    expect(avoidEditor).toHaveBeenCalledWith([20, 60, 220, 120]);
+    expect(ui.inputs).toMatchObject([{ action: "type", text: "North" }]);
+    expect(JSON.stringify(ui.wireMessages)).not.toContain("editorBounds");
+  });
+
   it("rejects an actual physical input during panel release before lookup", async () => {
     const ui = fixture([{ op: "type", text: "North" }, { op: "ask", text: "Next?" }], {
       beforeInput() { ui.userInput(); return "released"; },
@@ -3052,9 +3065,11 @@ describe("SideDive display execution", () => {
   });
 
   it("does not send keys into a launcher that failed to relinquish focus", async () => {
+    const avoidEditor = vi.fn();
     const ui = fixture([{ op: "key", key: "enter" }, { op: "ask", text: "Next?" }],
-      { beforeInput: () => "retained" });
+      { beforeInput: () => "retained", editorBounds: [20, 60, 220, 120], avoidEditor });
     await ui.panel.submit("Use the focused item");
+    expect(avoidEditor).not.toHaveBeenCalled();
     expect(ui.desktopTarget).not.toHaveBeenCalled();
     expect(ui.inputs).toHaveLength(0);
   });

@@ -91,6 +91,7 @@ export function displayPort(o: {
   current(): boolean;
   beforeInput(): "released" | "retained" | void;
   speed?(): SideDiveSpeed;
+  avoidEditor?(bounds: NonNullable<DesktopObservation["editorBounds"]>): void;
   pointerScope?<T>(input: DesktopInput, send: () => Promise<T>): Promise<T>;
   next: DisplayPort["next"];
   followForeground?(displayID: number, origin: DesktopObservation): void;
@@ -233,6 +234,10 @@ export function displayPort(o: {
                 ((serial || targetPresent) && o.feed.currentDesktopInput?.(input.inputRevision) === false) ||
                 !authorize()) return { ...stale, ok: false as const };
             admitted = true;
+            if (keyboard && fresh.editorBounds) {
+              try { o.avoidEditor?.(fresh.editorBounds); }
+              catch { /* A closing overlay cannot change an admitted input. */ }
+            }
             sideDiveDiagnostic("desktop.input_admitted", {
               targetMs: Math.round(targeted - started), accessMs: Math.round(authorized - targeted),
               boundToObservedFrame: serial, captureMs: Math.round(captured - authorized), checkMs: Math.round(checkedAt - captured),

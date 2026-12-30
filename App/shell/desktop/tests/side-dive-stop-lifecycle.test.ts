@@ -1075,6 +1075,10 @@ it("keeps a scaled second display across producer changes, operation avoidance a
     const id = latest(overlay)![1].id;
     const sender = { sender: overlay.webContents, senderFrame: overlay.webContents.mainFrame } as unknown as import("electron").IpcMainEvent;
     windows.overlayRendered(sender, "reply", id, true, undefined, [824, 64, 180, 88]);
+    windows.avoidEditor([50, 90, 940, 220]);
+    expect(latest(overlay)![1].zone.editor).toBeUndefined();
+    windows.avoidEditor([-615, -850, 350, 130]);
+    expect(latest(overlay)![1]).toMatchObject({ id, zone: { editor: { x: 785, y: 50, width: 350, height: 130 } } });
     await windows.pointerScope({ displayID: 2, x: -555, y: -810, action: "move", generation: 1, revision: 1,
       inputRevision: 1 }, async () => {
       expect(latest(overlay)).toEqual(["side-dive:reply", null, true]);
