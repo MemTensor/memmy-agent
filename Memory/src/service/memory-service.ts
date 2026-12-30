@@ -872,7 +872,10 @@ export class MemoryService {
       embeddingRetryWorkerId: this.embeddingRetryWorkerId,
       memoryAddEnabled: this.memoryAddEnabled.bind(this),
       memoryBudgetPaused: () => this.isMemoryBudgetPaused(),
-      memoryBudgetJobConsumes: (jobType) => this.memoryBudgetJobConsumes(jobType),
+      // Admission passes the fill's config. Once leased, use that same routed
+      // snapshot even if the reload notification was missed. Usage stays live.
+      memoryBudgetJobConsumes: (jobType, config = this.modelTasks.currentOrResolve().config) =>
+        this.memoryBudgetJobConsumes(jobType, config),
       modelConfig: () => this.effectiveModelConfig(),
       memoryBudgetModelSources: config => this.budgetModelSources(config),
       memoryBudgetNextWakeAtMs: () => this.tokenBudgetLedger.nextWakeAtMs(),
@@ -1224,8 +1227,8 @@ export class MemoryService {
     };
   }
 
-  private memoryBudgetJobConsumes(jobType: string): boolean {
-    return jobTypeConsumesMemoryBudget(jobType, this.budgetModelSources());
+  private memoryBudgetJobConsumes(jobType: string, config = this.config): boolean {
+    return jobTypeConsumesMemoryBudget(jobType, this.budgetModelSources(config));
   }
 
   private shouldDeferBudgetedEmbedding(config = this.effectiveModelConfig()): boolean {

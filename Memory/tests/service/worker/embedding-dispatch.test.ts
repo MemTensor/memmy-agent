@@ -1,6 +1,8 @@
 import { createHash } from "node:crypto";
 import { afterEach, describe, expect, it, vi } from "vitest";
-import { MemoryDb, type MemoryService } from "../../../src/index.js";
+import { MemoryDb, MemoryService } from "../../../src/index.js";
+import { localCalendarDate } from "@memmy/agent-source-core";
+import { MEMORY_BYOK_BUDGET_KV_KEY } from "../../../src/service/memory-token-budget-ledger.js";
 import { createEmbedder } from "../../../src/model/embedder.js";
 import { Repositories } from "../../../src/storage/repositories.js";
 import { stableHash } from "../../../src/utils/id.js";
@@ -154,4 +156,63 @@ it.each([true, false])("requires the durable pre-send write only for platform em
   await service.runWorkerOnce(1, { targetMemoryIds: [id] });
   expect(send).toHaveBeenCalledTimes(account ? 0 : 1);
   expect(rows("embedding", db, id)).toEqual([{ status: account ? "failed" : "succeeded", blocked_reason: null }]);
+});
+
+describe.each(["user_memory_embedding", "embedding_retry"] as const)("%s with no reload notification", queue => {
+  it.each(["to platform", "to BYOK", "BYOK exhausted after claim"] as const)(
+    "uses the admitted model and live daily usage when switching %s", async scenario => {
+      const root = fixture.createTestRoot();
+      const db = new MemoryDb({ path: root + "/budget.sqlite" });
+      const account = accountRuntimeConfig();
+      const byok = byokRuntimeConfig();
+      for (const config of [account, byok]) {
+        config.tokenBudget = { dailyLimitM: 1, totalLimitM: 500 };
+        config.embedding.cache = false;
+      }
+      const toPlatform = scenario === "to platform";
+      const afterClaim = scenario === "BYOK exhausted after claim";
+      let current = toPlatform ? byok : account;
+      // Resolve real model delegates per fill instead of injecting a fixed fixture embedder.
+      const service = new MemoryService({
+        db, mode: "dev", config: current, configLoader: () => ({ config: current }),
+        fetchAppMemoryBudget: async () => null, l3MachineProbe: () => new Promise(() => undefined),
+        l3FieldEnvironment: () => ({ machineId: "f".repeat(64), homeDir: root, tempRoots: [] })
+      });
+      try {
+        const repos = new Repositories(db.db);
+        const id = seed(queue, service, repos);
+        current = toPlatform ? account : byok;
+        repos.runtime.setKv(MEMORY_BYOK_BUDGET_KV_KEY, {
+          dailyUsed: afterClaim ? 0 : 1_000_000, lifetimeUsed: 1_000_000, dailyDate: localCalendarDate()
+        });
+        const table = queue === "embedding_retry" ? "embedding_retry_queue" : "evolution_jobs";
+        if (afterClaim) {
+          db.db.exec(`CREATE TEMP TRIGGER exhaust_budget AFTER UPDATE OF lease_count ON ${table}
+            WHEN NEW.lease_count > OLD.lease_count BEGIN
+              UPDATE runtime_kv SET value_json=json_set(value_json,'$.dailyUsed',1000000)
+                WHERE key='${MEMORY_BYOK_BUDGET_KV_KEY}';
+            END`);
+        }
+        const sends: string[] = [];
+        vi.stubGlobal("fetch", async (url: string) => {
+          if (!String(url).endsWith("/embeddings")) return Response.json({ code: 0 });
+          sends.push(String(url));
+          return ok();
+        });
+        const signal = AbortSignal.timeout(3000);
+        await service.runWorkerOnce(4, { targetMemoryIds: [id], priorityCohortOnly: true }, { continuous: true, signal });
+        expect(signal.aborted).toBe(false);
+        expect(db.db.prepare(`SELECT lease_count FROM ${table} WHERE id=?`).pluck().get(id))
+          .toBe(toPlatform || afterClaim ? 1 : 0);
+        expect(sends).toEqual(toPlatform ? [account.embedding.endpoint + "/embeddings"] : []);
+        expect(rows(queue, db, id)).toEqual([{
+          status: toPlatform ? "succeeded" : queue === "embedding_retry" ? "pending" : "queued", blocked_reason: null
+        }]);
+        if (!toPlatform) expect(service.nextWorkerRunAt()).toBeGreaterThan(Date.now());
+      } finally {
+        await service.stop();
+        db.close();
+      }
+    }
+  );
 });

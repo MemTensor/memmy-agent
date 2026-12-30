@@ -172,7 +172,7 @@ export interface WorkerRunnerDeps {
   embeddingRetryWorkerId: string;
   memoryAddEnabled: () => boolean;
   memoryBudgetPaused: () => boolean;
-  memoryBudgetJobConsumes: (jobType: string) => boolean;
+  memoryBudgetJobConsumes: (jobType: string, config?: MemmyConfig) => boolean;
   modelConfig?: () => MemmyConfig;
   memoryBudgetModelSources: (config?: MemmyConfig) => Parameters<typeof allowedMemoryBudgetJobTypes>[0];
   memoryBudgetNextWakeAtMs: () => number;
@@ -277,7 +277,7 @@ export class WorkerRunner {
       const allowedAt = this.deps.repos.runtime.nextWorkerRunAt({
         jobTypes: allowed,
         ...(heldJobs ? { excludedJobTypes: heldJobs } : {}),
-        includeEmbeddingRetries: !heldJobs?.includes("embedding_retry") && !this.deps.memoryBudgetJobConsumes("embedding")
+        includeEmbeddingRetries: !heldJobs?.includes("embedding_retry") && !this.deps.memoryBudgetJobConsumes("embedding", config)
       });
       const midnight = this.deps.memoryBudgetNextWakeAtMs();
       const times = [allowedAt, midnight, reconcileAt, creditCheckAt, accountAt].filter((time): time is number => Number.isFinite(time));
@@ -683,7 +683,7 @@ export class WorkerRunner {
     this.refreshObservationModelConfiguration();
     const pausedAtLease = this.deps.memoryBudgetPaused();
     const allowedWhenPaused = pausedAtLease
-      ? allowedMemoryBudgetJobTypes(this.deps.memoryBudgetModelSources())
+      ? allowedMemoryBudgetJobTypes(this.deps.memoryBudgetModelSources(this.deps.modelConfig?.()))
       : undefined;
     if (pausedAtLease) {
       const expiredBudgeted = this.deps.repos.runtime.requeueExpiredLeasedJobsExcept(
@@ -780,7 +780,7 @@ export class WorkerRunner {
         const sources = this.deps.memoryBudgetModelSources(config);
         const filters = JSON.stringify([retryOnly, paused, sources, excluded, this.deps.configurationFingerprint?.(config)]);
         const allowed = retryOnly ? [] : paused ? allowedMemoryBudgetJobTypes(sources) : undefined;
-        const includeRetries = !excluded?.includes("embedding_retry") && !(paused && this.deps.memoryBudgetJobConsumes("embedding"));
+        const includeRetries = !excluded?.includes("embedding_retry") && !(paused && this.deps.memoryBudgetJobConsumes("embedding", config));
         if (!scan.more) scanDenied = scan.waiting.size > 0;
         const revision = this.deps.repos.runtime.scheduling.getDeadlineRevision();
         const filtersChanged = scanFilters !== filters;
