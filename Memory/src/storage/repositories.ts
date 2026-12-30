@@ -5212,7 +5212,7 @@ export class RuntimeRepository {
   }
 
   retrievalEmbeddingOutcome(target: string, user: string, hash: string, generation?: string,
-    modelKey?: string, requestKey?: string, legacyContentHash?: string | null) {
+    modelKey?: string, requestKey?: string, legacyContentHash?: string | null, dimension?: number) {
     // Older external Skill jobs predate retrievalSourceHash. Only the exact
     // same content AND external generation can stand in for that fingerprint.
     return cachedStatement(this.db, `SELECT id, status, blocked_reason, updated_at FROM evolution_jobs
@@ -5220,11 +5220,12 @@ export class RuntimeRepository {
         AND (json_extract(payload_json,'$.retrievalSourceHash')=? OR
              (json_extract(payload_json,'$.retrievalSourceHash') IS NULL AND json_extract(payload_json,'$.contentHash')=?))
         AND json_extract(payload_json,'$.externalSkillGeneration') IS ?
+        AND (json_extract(payload_json,'$.retrievalDimension') IS NULL OR json_extract(payload_json,'$.retrievalDimension')=?)
         AND (json_extract(payload_json,'$.retrievalModelKey') IS NULL OR
              json_extract(payload_json,'$.retrievalModelKey') IS ? OR
              (blocked_reason IS NOT 'input_limit' AND json_extract(payload_json,'$.retrievalRequestKey')=?))
       ORDER BY rowid DESC LIMIT 1`).get(target, user, hash, legacyContentHash || null,
-        generation ?? null, modelKey ?? null, requestKey ?? null) as
+        generation ?? null, dimension ?? null, modelKey ?? null, requestKey ?? null) as
       { id: string; status: JobStatus; blocked_reason: string | null; updated_at: string } | undefined;
   }
 
@@ -6497,13 +6498,15 @@ export class RuntimeRepository {
     error: string;
     blockedReason?: string;
     recoveryKey?: string;
+    skillKey?: string;
     now: number;
   }): EmbeddingRetryRecord | undefined {
     const result = this.db
       .prepare(
         `UPDATE embedding_retry_queue
          SET status = 'failed', blocked_reason = ?,
-             model_steps_json = json_patch(model_steps_json, json_object('recoveryKey', ?)),
+             model_steps_json = json_patch(model_steps_json, json_object('recoveryKey', ?,
+               'skillRetryKey', COALESCE(?, json_extract(model_steps_json, '$.skillRetryKey')))),
              attempts = ?,
              claimed_by = NULL,
              lease_until = NULL,
@@ -6517,7 +6520,7 @@ export class RuntimeRepository {
            AND lease_token = ?
            AND lease_until > ?`
       )
-      .run(input.blockedReason ?? null, input.recoveryKey ?? null,
+      .run(input.blockedReason ?? null, input.recoveryKey ?? null, input.skillKey ?? null,
         input.attempts, input.error, input.now, id, input.workerId, input.leaseUntil, input.leaseToken, input.now);
     return result.changes > 0 ? this.getEmbeddingRetry(id) : undefined;
   }

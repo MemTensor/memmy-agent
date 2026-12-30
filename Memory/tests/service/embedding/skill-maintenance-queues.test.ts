@@ -4,7 +4,7 @@ import { afterEach, describe, expect, it, vi } from "vitest";
 import { MemoryDb, type MemoryService } from "../../../src/index.js";
 import { createEmbedder } from "../../../src/model/embedder.js";
 import { Repositories } from "../../../src/storage/repositories.js";
-import { accountRuntimeConfig, createMemoryServiceFixture } from "../../fixtures/memory-service-fixture.js";
+import { accountRuntimeConfig, byokRuntimeConfig, createMemoryServiceFixture } from "../../fixtures/memory-service-fixture.js";
 
 const fixture = createMemoryServiceFixture();
 afterEach(async () => {
@@ -24,10 +24,9 @@ function scan(service: MemoryService, content = "Review the diff.") {
   }).skills[0]!.memoryId!;
 }
 
-function setup() {
+function setup(config = accountRuntimeConfig(), dimensions = 2) {
   vi.useFakeTimers({ toFake: ["Date"] });
-  const config = accountRuntimeConfig();
-  config.embedding = { ...config.embedding, extraBody: { dimensions: 2 }, cache: false };
+  config.embedding = { ...config.embedding, extraBody: { dimensions }, cache: false };
   const first = fixture.createTestService({ config, embedder: createEmbedder(config.embedding) });
   const id = scan(first.service);
   const repos = new Repositories(first.db.db);
@@ -248,4 +247,64 @@ it("stays on the original failed job until its scheduled retry", async () => {
   await drain();
   expect(send).toHaveBeenCalledOnce();
   expect(await service.embeddingMaintenanceProgress(run.runId)).toMatchObject({ updated: 1, done: true });
+});
+
+describe.each(["repair", "rebuild"] as const)("Skill %s after a dimension correction", mode => {
+  it("sends the corrected request once and persists a vector of the requested size", async () => {
+    const { service, config, drain, id, db, reopen } = setup(byokRuntimeConfig(), 2048);
+    const dimensions: number[] = [];
+    vi.stubGlobal("fetch", async (url: string | URL, init: RequestInit) => {
+      if (!String(url).endsWith("/embeddings")) return Response.json({ code: 0 });
+      const { dimensions: n } = JSON.parse(String(init.body));
+      dimensions.push(n);
+      return n === 2048 ? Response.json({ error: { message: "unsupported dimensions" } }, { status: 400 })
+        : Response.json({ data: [{ embedding: Array(n).fill(0.1) }] });
+    });
+    await drain();
+    expect(await service.rebuildEmbeddings(mode)).toMatchObject({ failed: 1 });
+    config.embedding.extraBody = { dimensions: 1024 };
+    const run = await service.rebuildEmbeddings(mode);
+    await drain();
+    expect(dimensions).toEqual([2048, 1024]);
+    expect(await service.embeddingMaintenanceProgress(run.runId)).toMatchObject({ updated: 1, failed: 0, done: true });
+    expect(db.db.prepare("SELECT embedding_dim FROM memory_vector_entries WHERE memory_id=?").get(id))
+      .toMatchObject({ embedding_dim: 1024 });
+    const restarted = await reopen();
+    restarted.reconcileWorkerStartup();
+    scan(restarted);
+    await drain(restarted);
+    expect(dimensions).toEqual([2048, 1024]);
+  });
+
+  it("keeps an uncertain legacy result with no proof of a different dimension", async () => {
+    const { service, config, drain, job, db } = setup();
+    const send = vi.fn(async () => uncertain());
+    mockEmbeddings(send);
+    await drain();
+    db.db.prepare("UPDATE evolution_jobs SET payload_json=json_remove(payload_json,'$.retrievalDimension') WHERE id=?").run(job.id);
+    config.embedding.maxInputBytes = 64000;
+    config.embedding.apiKey = "refreshed";
+    config.embedding.extraBody = { dimensions: 3 };
+    await service.rebuildEmbeddings(mode);
+    scan(service);
+    await drain();
+    expect(send).toHaveBeenCalledOnce();
+  });
+});
+
+it("can replace a BYOK repair rejected at a different dimension", async () => {
+  const { service, config, drain } = setup(byokRuntimeConfig());
+  const send = vi.fn(async () => Response.json({ data: [{ embedding: [1, 0, 0] }] }))
+    .mockImplementationOnce(async () => ok())
+    .mockImplementationOnce(async () => Response.json({ error: { message: "unsupported dimensions" } }, { status: 400 }));
+  mockEmbeddings(send);
+  await drain();
+  const failed = await service.rebuildEmbeddings("rebuild");
+  await drain();
+  expect(await service.embeddingMaintenanceProgress(failed.runId)).toMatchObject({ failed: 1 });
+  config.embedding.extraBody = { dimensions: 3 };
+  const next = await service.rebuildEmbeddings("repair");
+  await drain();
+  expect(await service.embeddingMaintenanceProgress(next.runId)).toMatchObject({ updated: 1 });
+  expect(send).toHaveBeenCalledTimes(3);
 });

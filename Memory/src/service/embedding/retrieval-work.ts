@@ -15,7 +15,12 @@ export function retrievalEmbeddingScope(config: EmbeddingConfig) {
   // Changing a local input budget can make an unsent input eligible. It
   // cannot settle a previously dispatched request for the very same model.
   const modelKey = stableHash([...identity, config.maxInputTokens, config.maxInputBytes]);
-  return { owner, modelKey, requestKey: stableHash(identity),
+  // Keep both old hashes comparable. Zero means no explicit dimension was sent,
+  // unlike an absent field on an older job, whose request shape is unknown.
+  const requested = config.extraBody?.dimensions;
+  const dimension = config.provider !== "local" && typeof requested === "number" &&
+    Number.isSafeInteger(requested) && requested > 0 ? requested : 0;
+  return { owner, modelKey, requestKey: stableHash(identity), dimension,
     model: config.model, maxInputTokens: config.maxInputTokens, maxInputBytes: config.maxInputBytes };
 }
 
@@ -60,7 +65,7 @@ function retainedRetrievalJob(
   sourceHash = retrievalDocumentSourceHash(memory), generation = externalSkillGeneration(memory)
 ) {
   const previous = runtime.retrievalEmbeddingOutcome(memory.id, memory.userId, sourceHash, generation,
-    scope?.modelKey, scope?.requestKey, generation ? memory.contentHash : undefined);
+    scope?.modelKey, scope?.requestKey, generation ? memory.contentHash : undefined, scope?.dimension);
   if (!previous || previous.status === "succeeded") return;
   // Only a confirmed risk rejection is cleared by a later healthy probe.
   if (previous.status === "dead_letter" && previous.blocked_reason === "credit_risk" && scope?.owner) {
@@ -83,7 +88,7 @@ export function skillMaintenanceJob(runtime: Repositories["runtime"], memory: Me
 // The retry queue already stores the target, vector field, role and full text.
 // Save just the missing destination and generation with its paid dispatch.
 export function skillRetryKey(scope: RetrievalEmbeddingScope, memory: MemoryRow) {
-  return stableHash([scope.requestKey, externalSkillGeneration(memory)]);
+  return stableHash([scope.requestKey, externalSkillGeneration(memory), scope.dimension]);
 }
 
 export function sameSkillRetry(
@@ -93,7 +98,8 @@ export function sameSkillRetry(
   if (!scope || retry.status !== "failed") return true;
   const key = runtime.getEmbeddingRetryModelSteps(retry.id)?.skillRetryKey;
   // Legacy rows have no proof that the destination was different.
-  return typeof key !== "string" || key === skillRetryKey(scope, memory);
+  return typeof key !== "string" || key === skillRetryKey(scope, memory) ||
+    key === stableHash([scope.requestKey, externalSkillGeneration(memory)]);
 }
 
 /** The scan, cold upgrade and worker startup must consult the same history,
@@ -116,6 +122,7 @@ export function retrievalEmbeddingWork(
     payload: {
       retrievalSourceHash: sourceHash,
       ...(generation ? { externalSkillGeneration: generation } : {}),
+      ...(scope && memory.memoryLayer === "Skill" ? { retrievalDimension: scope.dimension } : {}),
       ...(scope ? { retrievalModelKey: scope.modelKey, retrievalRequestKey: scope.requestKey } : {})
     }
   };

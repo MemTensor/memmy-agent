@@ -1165,7 +1165,7 @@ export class WorkerRunner {
       let retrieval: Record<string, unknown> | undefined;
       if (checkpointed && item.memory.memoryLayer === "Skill") {
         const scope = retrievalEmbeddingScope(this.deps.embedder.config);
-        if (scope.modelKey !== item.job.payload.retrievalModelKey) {
+        if (scope.modelKey !== item.job.payload.retrievalModelKey || scope.dimension !== item.job.payload.retrievalDimension) {
           const work = retrievalEmbeddingWork(this.deps.repos.runtime, item.memory, scope, true);
           if (!work) return this.completeLeasedWorkerJob(item.job);
           retrieval = work.payload;
@@ -1768,6 +1768,10 @@ export class WorkerRunner {
         !isQuotaProcessingErrorCode(classification.code);
       const block = terminalBlock(classification.code);
       const terminal = Boolean(block) || classification.retryAction !== "retry" || attemptNo >= retry.maxAttempts;
+      // A BYOK batch has no account dispatch marker. Record the actual rejected
+      // request on failure only, so queued work remains eligible for batching.
+      const skill = terminal && error instanceof ModelHttpError && retry.targetKind === "skill" && retry.vectorField === "vec"
+        ? this.deps.repos.memories.getWithoutVectors(retry.targetId) : undefined;
       const updated = configurationBlocked
         ? this.deps.repos.runtime.markEmbeddingRetryConfigurationBlockedClaimed(retry.id, {
           ...claim, error: message, now: this.nowMs()
@@ -1777,6 +1781,7 @@ export class WorkerRunner {
           ...claim,
           attempts: isInterruptedAccountCall(error) ? retry.attempts : attemptNo,
           blockedReason: block,
+          skillKey: skill && skillRetryKey(retrievalEmbeddingScope(this.deps.embedder.config), skill),
           recoveryKey: block === "credit_risk" ? retrievalEmbeddingScope(this.deps.embedder.config).owner
             : error instanceof ModelInputLimitError ? retrievalEmbeddingScope(this.deps.embedder.config).modelKey : undefined,
           error: message,
