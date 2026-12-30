@@ -23,7 +23,7 @@ import { applicationName } from "./display-application.js";
 import type { ApplicationResult } from "./memory-evidence.js";
 import { RecallHistory, RealtimeMemory, recallRequest, type RealtimeMemoryPort } from "./realtime-memory.js";
 import { controlCounts, NativeObservation } from "./native-observation.js";
-import { NativeVoiceWork } from "./native-work.js";
+import { NativeVoiceWork, sameWorkDesktop } from "./native-work.js";
 import { inputConflicts, inputScope, type InputKind } from "./input-boundary.js";
 import { VoiceLink, type SpeechBreak } from "./voice-link.js";
 import { shortEndpointMs } from "./voice-buffer.js";
@@ -401,9 +401,18 @@ class NativeChannel {
     if (this.last && !sameVideoDesktop(this.last.layout, view.layout)) {
       sideDiveDiagnostic("native.desktop_changed", { previous: this.last.layout.activeDisplayID,
         active: view.layout.activeDisplayID, displays: view.layout.displays.length });
-      // A different coordinate system invalidates every queued command.
-      // A still-authorized microphone can start again with new audio only.
-      if (this.voice) return this.retireUnfinished();
+      // A changed raster always retires this command queue. Only a clean,
+      // idle replacement on the same physical desktop can keep the task.
+      if (this.recall && this.voice?.work.single && this.ready && !this.active && !this.notifying &&
+          !this.offered && !this.betweenTurns && !this.speechActive && !this.pendingAudioBytes &&
+          this.commands?.complete && !this.commands.available && !this.commands.ended && !this.commands.awaitingBoundary &&
+          !this.recall.pendingCount && !this.applications.size && sameWorkDesktop(this.last.layout, view.layout) &&
+          view.boundary?.inputRevision != null && view.boundary.inputRevision === this.last.boundary?.inputRevision &&
+          view.boundary.keysDown === false && view.boundary.buttonsDown === false) {
+        this.closeReason = "video_grid_replaced";
+        return this.close(new ModelError("connection"));
+      }
+      if (this.voice) return this.retireUnfinished("desktop_changed");
       throw new ModelError("connection");
     }
     if (this.last && view.layout.captureTime < this.last.layout.captureTime) return;
@@ -543,7 +552,26 @@ class NativeChannel {
           if (this.ready || !packet.session?.id) throw new ModelError("format");
           if (this.stream) this.stream.created(packet.session, this.sessionID!);
           if (this.stream && this.voice && this.last) {
-            this.continuing = this.voice.work.resume(this.stream.offer, this.last);
+            // Authentication may take seconds. Revalidate against a new
+            // observation before admitting even a first-poll tool call.
+            const work = this.voice.work;
+            const pending = work.pending;
+            const resumed = this.stream.offer.history.resume;
+            let blockedReason = "no_live_task";
+            if (pending && resumed) {
+              const fresh = await freshPicture(this.sample, () => !this.life.signal.aborted && this.voice!.current());
+              this.check();
+              if (fresh && sameVideoDesktop(this.last.layout, fresh.layout) && work.unchanged(fresh) &&
+                  this.voice.canContinue(false)) {
+                await this.picture(fresh, true);
+                this.continuing = this.last === fresh && work.resume(this.stream.offer, fresh);
+                blockedReason = "task_changed";
+              } else blockedReason = "boundary_changed";
+            }
+            if (!this.continuing) {
+              work.clear();
+              if (resumed) this.recall?.trace("continuation_blocked", { diskOnly: true, reason: blockedReason });
+            }
             if (this.continuing) {
               this.betweenTurns = false;
               sideDiveDiagnostic("native.task_resumed", { revision: this.stream.offer.state_snapshot.revision });
@@ -767,7 +795,7 @@ class NativeChannel {
         if (this.life.signal.aborted) return;
         // A failed preflight may finish before the planner consumed even
         // one command. Never feed that first command back as new speech.
-        if (this.commands?.first === first) this.retireUnfinished();
+        if (this.commands?.first === first) this.retireUnfinished("preflight_failed");
         else this.notify();
       })
       .catch((e) => this.close(e));
@@ -1065,7 +1093,7 @@ class NativeChannel {
     // outcome is not evidence of a broken signaling socket.
     if (this.offered) {
       sideDiveDiagnostic("native.missing_receipt", { command: this.offered.command.op });
-      if (this.voice) return this.retireUnfinished();
+      if (this.voice) return this.retireUnfinished("missing_receipt");
       throw new ModelError("format");
     }
     await this.picture(view);
@@ -1181,9 +1209,10 @@ class NativeChannel {
   private recoverTransport() {
     if (this.stream && this.voice?.work.pending && !this.speechActive)
       return this.close(new ModelError("connection"));
-    return this.retireUnfinished();
+    return this.retireUnfinished("invalid_stream");
   }
-  private retireUnfinished() {
+  private retireUnfinished(reason: string) {
+    this.closeReason = reason;
     this.close();
     this.voice?.renew();
   }
@@ -1196,7 +1225,7 @@ class NativeChannel {
     // notify() will dispatch it once this local run has retired.
     if (this.offered || (!this.idle && (!this.commands?.complete || this.commands.available || this.commands.ended))) {
       // Never transfer gesture state, old microphone samples or input grants.
-      return this.retireUnfinished();
+      return this.retireUnfinished("unfinished_turn");
     }
     this.received = 0;
     this.idle = false;

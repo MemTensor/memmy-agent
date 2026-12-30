@@ -821,6 +821,16 @@ export class LiveWindows {
     }
     return this.position;
   }
+  workAreaChanged() {
+    if (this.closed || this.panel.isDestroyed()) return;
+    const frame = this.replyFrame;
+    if (frame?.light) {
+      const display = screen.getAllDisplays().find(d => d.id === frame.display);
+      if (!display) return this.reconfigureDisplays();
+      frame.bounds = display.workArea;
+    }
+    this.snap(this.position);
+  }
   reconfigureDisplays() {
     if (this.closed || this.panel.isDestroyed()) return;
     this.marks = [];

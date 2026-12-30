@@ -1062,6 +1062,13 @@ it("keeps a scaled second display across producer changes, operation avoidance a
     const zone = { anchor: { x: 824, y: 64 }, area: { x: 30, y: 25, width: 1370, height: 800 } };
     expect(latest(overlay)![1].zone).toMatchObject(zone);
     expect(latest(overlay)![1].zone.panel.x).toBeGreaterThan(side.bounds.width);
+    const firstID = latest(overlay)![1].id;
+    side.workArea = { ...side.workArea, height: 801 };
+    windows.workAreaChanged();
+    expect(latest(overlay)![1]).toMatchObject({ id: firstID, zone: { ...zone, area: { ...zone.area, height: 801 } } });
+    side.workArea = { ...side.workArea, height: 800 };
+    windows.workAreaChanged();
+    expect(overlay.isDestroyed()).toBe(false);
     windows.draw([{ display: 1, kind: "note", textStyle: "body", window: 0,
       speed: "fast", rect: [34, 162, 24, 24], label: "正式回答", replyId: 1 }]);
     expect(latest(overlay)![1]).toMatchObject({ zone, text: "正式回答" });

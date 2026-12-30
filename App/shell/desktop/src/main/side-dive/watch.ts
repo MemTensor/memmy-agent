@@ -172,7 +172,7 @@ function recordingFailureReply(reply: unknown) {
   };
 }
 export type Probe = z.infer<typeof probeSchema>;
-export type WatchEvent = "frame" | InputKind | "stop" | "locked" | "displays" | "lost" | "active" | "recording-interrupted";
+export type WatchEvent = "frame" | InputKind | "stop" | "locked" | "displays" | "work-area" | "lost" | "active" | "recording-interrupted";
 export interface Target {
   app: string;
   name: string;
@@ -370,6 +370,8 @@ export class WindowWatch implements ScreenFeed {
             this.target = { app: message.app, name: message.name, pid: message.pid };
             if (changed) this.event("active");
           }
+        } else if (message?.kind === "work-area") {
+          this.event("work-area");
         } else if (["stop", "locked", "displays"].includes(message?.kind)) {
           sideDiveDiagnostic("capture.system_event", { event: message.kind });
           if (message.kind === "locked") {

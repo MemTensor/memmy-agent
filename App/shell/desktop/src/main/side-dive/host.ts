@@ -679,7 +679,13 @@ export class SideDiveHost {
       void this.finishDeveloperRecording(this.watch);
       return;
     }
+    if (name === "work-area") {
+      this.windows?.workAreaChanged();
+      this.memorySession?.visual("display_change", "work_area", {});
+      return;
+    }
     if (name === "displays") {
+      this.memorySession?.visual("display_change", "reconfigured", {});
       void this.finishDeveloperRecording(this.watch);
       this.desktop?.reset();
       this.runner?.displaysChanged();

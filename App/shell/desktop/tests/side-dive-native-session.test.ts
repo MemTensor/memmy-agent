@@ -1205,6 +1205,52 @@ describe("continuous native speech and desktop observation", () => {
     } finally { control.abort(); panel.close(); session.close(); }
   });
 
+  it.each(["resolution", "input_during_handshake", "topology", "held"])(
+    "rechecks the original live task across a video grid replacement (%s)", async mode => {
+      const recall = vi.fn(async () => ["reference"]);
+      const trace = vi.fn();
+      const { open, panel, session, control, peers, sample, offers, renew, execute } =
+        directTest({}, defaults, { lifetime: new AbortController().signal, recall, trace });
+      let resized = false;
+      sample.mockImplementation(async () => {
+        const size = (resized ? [720, 480] : [960, 640]) as [number, number];
+        const layout = { ...frame.layout, topology: resized && mode === "topology" ? 2 : 1, size,
+          displays: frame.layout.displays.map(d => ({ ...d, imageRect: [0, 0, ...size] as const })),
+          captureTime: performance.now() };
+        return { ...frame, layout, currentLayout: () => layout, boundary: {
+          inputRevision: mode === "input_during_handshake" && offers.length > 1 ? 6 : 5,
+          buttonsDown: resized && mode === "held", keysDown: false,
+        } };
+      });
+      try {
+        const mic = (await open())!;
+        mic.push(Buffer.alloc(2560, 8));
+        for (let i = 0; i < 15; i++) mic.push(Buffer.alloc(1280));
+        peers[0].events.push({ type: "memory.update", update: { update_id: "live", base_revision: 0,
+          next_task_id: 2, upsert_tasks: [{ id: 1, state: "active", title: "Task", source: "spoken_summary" }] } });
+        await vi.waitFor(() => expect(panel.state.caption).toBe("Task"));
+        resized = true;
+        await vi.waitFor(() => expect(peers[0].close).toHaveBeenCalled());
+        if (mode === "topology" || mode === "held") {
+          expect(renew).toHaveBeenCalledOnce();
+          expect(offers).toHaveLength(1);
+          return;
+        }
+        await vi.waitFor(() => expect(offers).toHaveLength(2));
+        const ok = mode === "resolution";
+        await vi.waitFor(() => expect(trace).toHaveBeenCalledWith(expect.objectContaining({ stage: "registered",
+          metrics: expect.objectContaining({ resumed: 1, continuing: Number(ok) }) })));
+        peers[1].events.push(standalone("resume-query"), ...Array.from({ length: 7 }, (_, i) =>
+          batch(i + 1, ready("fresh-" + i, { type: "computer.clear" }))));
+        await vi.waitFor(() => expect(peers[1].send).toHaveBeenCalledWith(expect.objectContaining({
+          results: [expect.objectContaining({ command_id: "fresh-6", status: ok ? "succeeded" : "failed" })],
+        })));
+        expect(recall).toHaveBeenCalledTimes(Number(ok));
+        expect(execute).not.toHaveBeenCalled();
+        expect(renew).not.toHaveBeenCalled();
+      } finally { control.abort(); panel.close(); session.close(); }
+    });
+
   it.each(["physical", "stopped", "hidden", "deleted", "unknown", "held"])(
     "does not inherit authority or a work label across a %s boundary", async mode => {
       const { panel, session, open, peers, control, execute, offers, sample } = directTest();

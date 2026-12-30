@@ -959,6 +959,13 @@ private final class SideDiveDesktopCapture {
         generation == epoch && selected != nil && Self.captureRefusal() == nil && Self.displays() == layout
     }
 
+    // Menu bar and Dock changes also post the screen-parameters notification.
+    // Retain a live full-desktop stream only with exactly the same displays,
+    // physical pixels, rotation, bounds and capture permissions.
+    var unchangedDisplayGrid: Bool {
+        unified && canvasWindows != nil && sink?.failed == false && stream != nil && current(generation)
+    }
+
     func stop() {
         generation &+= 1
         selected = nil
@@ -2413,6 +2420,11 @@ final class SideDiveWatch: NSObject {
         })
         observers.append(NotificationCenter.default.addObserver(forName: NSApplication.didChangeScreenParametersNotification, object: nil, queue: .main) { [weak self] _ in
             MainActor.assumeIsolated {
+                if let self, self.desktopGesture == nil, self.desktopApproval == nil,
+                   self.desktopReview == nil, self.desktop.unchangedDisplayGrid {
+                    self.send(["kind": "work-area"])
+                    return
+                }
                 self?.releaseWindow()
                 self?.cancelDesktopInput()
                 self?.desktop.stop()

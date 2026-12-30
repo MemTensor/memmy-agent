@@ -1,11 +1,22 @@
 import type { DesktopObservation } from "./desktop-vision.js";
 import type { NativeBootstrap, NativeTaskChanges } from "./native-context.js";
 
+// A transport may need a new raster. It can never transfer a gesture or
+// an authorization across a different physical grid or input revision.
+export function sameWorkDesktop(a: DesktopObservation["layout"], b: DesktopObservation["layout"]) {
+  return a.topology === b.topology && (a.topology != null || a.generation === b.generation) &&
+    a.activeDisplayID === b.activeDisplayID && a.displays.length === b.displays.length &&
+    a.displays.every(d => {
+      const other = b.displays.find(t => t.displayID === d.displayID);
+      return d.available && other?.available && d.bounds.every((v, i) => v === other.bounds[i]);
+    });
+}
+
 // Scoped to one uninterrupted microphone lease. The archive can outlive
 // Stop, but the ability to continue work without more input cannot.
 export class NativeVoiceWork {
   private readonly active = new Map<number, string>();
-  private boundary?: { input: number; display: number };
+  private boundary?: { input: number; layout: DesktopObservation["layout"] };
   constructor(private show: (title?: string) => void) {}
 
   get pending() { return !!this.active.size; }
@@ -36,13 +47,13 @@ export class NativeVoiceWork {
     const edge = view?.boundary;
     if (!this.pending || !view || edge?.inputRevision == null || edge.keysDown !== false || edge.buttonsDown !== false)
       return this.clear();
-    this.boundary = { input: edge.inputRevision, display: view.layout.topology ?? view.layout.generation };
+    this.boundary = { input: edge.inputRevision, layout: view.layout };
   }
 
   unchanged(view: DesktopObservation) {
     return !!this.boundary && view.boundary?.inputRevision === this.boundary.input &&
       view.boundary.keysDown === false && view.boundary.buttonsDown === false &&
-      (view.layout.topology ?? view.layout.generation) === this.boundary.display;
+      sameWorkDesktop(this.boundary.layout, view.layout);
   }
 
   // Called only after matching the session, history ID and state revision.
