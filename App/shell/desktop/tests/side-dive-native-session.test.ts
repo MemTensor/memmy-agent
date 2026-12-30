@@ -1078,6 +1078,40 @@ describe("continuous native speech and desktop observation", () => {
     } finally { clock.mockRestore(); control.abort(); session.close(); release?.(); }
   });
 
+  it("keeps the same voice task, input grant and delivered evidence through an actual quality warning", async () => {
+    const recall = vi.fn(async () => ["代号 M76"]);
+    const { peer, speak, offers, results, execute, failed, feedback, trace, close } = await openCombined(recall);
+    const clock = vi.spyOn(performance, "now");
+    const changes = () => feedback.mock.calls.flatMap(([e]) => e.stage === "network_quality" ? [e.reason] : []);
+    try {
+      await speak();
+      const stats = vi.fn(async () => ({ audioLoss: 0.24 }));
+      Object.assign(peer, { transportStats: stats });
+      const start = performance.now();
+      clock.mockReturnValue(start + 2100);
+      await vi.waitFor(() => expect(changes()).toEqual(["show"]));
+      execute.mockResolvedValueOnce({ dispatch: "sent", foreground: true, afterMs: 50 });
+      peer.events.push(pair("parallel"));
+      await vi.waitFor(() => expect(results("parallel")[0]?.output.status).toBe("found"));
+      peer.events.push({ type: "input.accepted", client_event_id: results("parallel")[0].event });
+      for (const [i, audioLoss] of [0.7, 0.02, 0].entries()) {
+        stats.mockResolvedValue({ audioLoss });
+        const count = stats.mock.calls.length;
+        clock.mockReturnValue(start + (i + 2) * 2100);
+        await vi.waitFor(() => expect(stats.mock.calls.length).toBe(count + 1));
+        expect(changes()).toEqual(i === 2 ? ["show", "hide"] : ["show"]);
+      }
+      peer.events.push(standalone("again"));
+      await vi.waitFor(() => expect(results("again")[0]?.output.historicalReference).toBeNull());
+      expect(trace.mock.calls.filter(([row]) => row.stage === "network_quality")).toHaveLength(2);
+      expect(recall).toHaveBeenCalledOnce();
+      expect(execute).toHaveBeenCalledOnce();
+      expect(failed).not.toHaveBeenCalled();
+      expect(peer.close).not.toHaveBeenCalled();
+      expect(offers).toHaveLength(1);
+    } finally { clock.mockRestore(); close(); }
+  });
+
   it.each(["silent", "receipt", "physical", "speaking", "paused", "live_control"])(
     "only observes silence, without interrupting work, replaying or replacing the peer (%s)", async mode => {
       const trace = vi.fn();
