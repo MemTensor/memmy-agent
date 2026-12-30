@@ -95,7 +95,7 @@ import { newId, stableHash } from "../utils/id.js";
 import { asStringArray, isRecord, parseJson, toJson } from "../utils/json.js";
 import { firstSemanticUserLine, semanticUserText } from "../utils/text.js";
 import { nowIso } from "../utils/time.js";
-import { assertCurrentJobLease, withoutJobLeaseGuard } from "./job-lease-context.js";
+import { assertCurrentJobLease, JobLeaseLostError, withoutJobLeaseGuard } from "./job-lease-context.js";
 import {
   attachMemoryVectors,
   dirtyMemoryVectorEntries,
@@ -4602,6 +4602,7 @@ export class RuntimeRepository {
   } {
     this.invalidateImportedSkillResponseCopies(memoryId);
     const retries = this.deleteEmbeddingRetriesForMemory(memoryId);
+    this.db.prepare("DELETE FROM runtime_kv WHERE key GLOB ?").run(`skill-vec:${stableHash(memoryId)}:*`);
     let changeLogs = 0;
     // Embedding retry changes are logged under the retry id with the skill id
     // as targetId and the embedded text as sourceText.
@@ -4686,6 +4687,10 @@ export class RuntimeRepository {
       recallEvents += 1;
     }
     return { retries, changeLogs, auditLogs, apiLogs, recallEvents };
+  }
+
+  clearSkillVectorGuard(key: string): void {
+    cachedStatement(this.db, "DELETE FROM runtime_kv WHERE key=?").run(key);
   }
 
   deleteEmbeddingRetriesForMemory(memoryId: string): number {
@@ -5212,11 +5217,12 @@ export class RuntimeRepository {
   }
 
   retrievalEmbeddingOutcome(target: string, user: string, hash: string, generation?: string,
-    modelKey?: string, requestKey?: string, legacyContentHash?: string | null, dimension?: number) {
+    modelKey?: string, requestKey?: string, legacyContentHash?: string | null, dimension?: number, excludeId?: string) {
     // Older external Skill jobs predate retrievalSourceHash. Only the exact
     // same content AND external generation can stand in for that fingerprint.
     return cachedStatement(this.db, `SELECT id, status, blocked_reason, updated_at FROM evolution_jobs
       WHERE target_memory_id=? AND job_type='embedding' AND user_id=?
+        AND id IS NOT ? AND blocked_reason IS NOT 'skill_covered'
         AND (json_extract(payload_json,'$.retrievalSourceHash')=? OR
              (json_extract(payload_json,'$.retrievalSourceHash') IS NULL AND json_extract(payload_json,'$.contentHash')=?))
         AND json_extract(payload_json,'$.externalSkillGeneration') IS ?
@@ -5224,7 +5230,7 @@ export class RuntimeRepository {
         AND (json_extract(payload_json,'$.retrievalModelKey') IS NULL OR
              json_extract(payload_json,'$.retrievalModelKey') IS ? OR
              (blocked_reason IS NOT 'input_limit' AND json_extract(payload_json,'$.retrievalRequestKey')=?))
-      ORDER BY rowid DESC LIMIT 1`).get(target, user, hash, legacyContentHash || null,
+      ORDER BY rowid DESC LIMIT 1`).get(target, user, excludeId ?? null, hash, legacyContentHash || null,
         generation ?? null, dimension ?? null, modelKey ?? null, requestKey ?? null) as
       { id: string; status: JobStatus; blocked_reason: string | null; updated_at: string } | undefined;
   }
@@ -5539,6 +5545,13 @@ export class RuntimeRepository {
       WHERE id=? AND job_type IN ('embedding','user_memory_embedding') AND blocked_reason IS NULL AND ${where.sql}`)
       .run(at, ...(retrieval ? [toJson(retrieval)] : []), job.id, ...where.params);
     if (!result.changes) throw new Error("CREDIT_CALL_UNCERTAIN");
+  }
+
+  updateLeasedSkillRequest(job: EvolutionJobRecord, at: string, retrieval: Record<string, unknown>): void {
+    const where = this.jobClaimWhere(job, at);
+    const result = cachedStatement(this.db, `UPDATE evolution_jobs SET payload_json=json_patch(payload_json, ?)
+      WHERE id=? AND job_type='embedding' AND ${where.sql}`).run(toJson(retrieval), job.id, ...where.params);
+    if (!result.changes) throw new JobLeaseLostError(job.id);
   }
 
   saveModelStep(id: string, key: string, value: unknown, at = nowIso(), claim?: EvolutionJobRecord): void {
@@ -5955,11 +5968,21 @@ export class RuntimeRepository {
     return rows.map(embeddingRetryFromSql);
   }
 
+  // A BYOK batch has no paid checkpoint. Identify its active owner without
+  // turning normal batched rows into individually checkpointed calls.
+  markSkillBatch(id: string, claim: { workerId: string; leaseToken: string; leaseUntil: number }, now: number): void {
+    const result = cachedStatement(this.db, `UPDATE embedding_retry_queue SET blocked_reason='skill_batch'
+      WHERE id=? AND status='in_progress' AND blocked_reason IS NOT 'embedding_dispatch'
+        AND claimed_by=? AND lease_token=? AND lease_until=? AND lease_until>?`)
+      .run(id, claim.workerId, claim.leaseToken, claim.leaseUntil, now);
+    if (!result.changes) throw new JobLeaseLostError(id);
+  }
+
   markEmbeddingRetryDispatch(id: string, claim: { workerId: string; leaseUntil: number; leaseToken: string },
     now: number, skillKey?: string): void {
     const result = cachedStatement(this.db, `UPDATE embedding_retry_queue SET blocked_reason='embedding_dispatch', updated_at=?
       ${skillKey ? ", model_steps_json=json_set(model_steps_json, '$.skillRetryKey', ?)" : ""}
-      WHERE id=? AND blocked_reason IS NULL AND status='in_progress' AND claimed_by=? AND lease_until=? AND lease_token=? AND lease_until>?`)
+      WHERE id=? AND (blocked_reason IS NULL OR blocked_reason='skill_batch') AND status='in_progress' AND claimed_by=? AND lease_until=? AND lease_token=? AND lease_until>?`)
       .run(now, ...(skillKey ? [skillKey] : []), id, claim.workerId, claim.leaseUntil, claim.leaseToken, now);
     if (!result.changes) throw new Error("CREDIT_CALL_UNCERTAIN");
   }
@@ -6062,7 +6085,7 @@ export class RuntimeRepository {
     const retryPage = this.db.prepare(
       `SELECT id, target_id, vector_field, source_text, status, claimed_by, lease_until, updated_at
        FROM embedding_retry_queue
-       WHERE status != 'succeeded' AND id > ? ORDER BY id LIMIT ?`
+       WHERE status != 'succeeded' AND blocked_reason IS NOT 'skill_covered' AND id > ? ORDER BY id LIMIT ?`
     );
     let afterId = "";
     while (true) {
@@ -6079,7 +6102,7 @@ export class RuntimeRepository {
       `SELECT j.id, j.target_memory_id, j.job_type, j.payload_json, j.status, j.leased_until, j.updated_at,
          m.memory_layer
        FROM evolution_jobs j LEFT JOIN memories m ON m.id = j.target_memory_id
-       WHERE j.id > ? AND j.status != 'succeeded' AND (
+       WHERE j.id > ? AND j.status != 'succeeded' AND j.blocked_reason IS NOT 'skill_covered' AND (
          j.job_type = 'embedding' OR j.job_type = 'user_memory_embedding')
        ORDER BY j.id LIMIT ?`
     );
@@ -6113,7 +6136,7 @@ export class RuntimeRepository {
     const retryStatement = this.db.prepare(
       `SELECT target_id, vector_field, source_text, status, claimed_by, lease_until, updated_at
        FROM embedding_retry_queue
-       WHERE status != 'succeeded'
+       WHERE status != 'succeeded' AND blocked_reason IS NOT 'skill_covered'
          AND target_id IN (SELECT CAST(value AS TEXT) FROM json_each(?))`
     );
     for (let offset = 0; offset < memoryIds.length; offset += 500) {
@@ -6127,7 +6150,7 @@ export class RuntimeRepository {
       `SELECT j.target_memory_id, j.job_type, j.payload_json, j.status, j.leased_until, j.updated_at,
          m.memory_layer
        FROM evolution_jobs j LEFT JOIN memories m ON m.id = j.target_memory_id
-       WHERE j.status != 'succeeded' AND j.job_type = ?
+       WHERE j.status != 'succeeded' AND j.blocked_reason IS NOT 'skill_covered' AND j.job_type = ?
          AND j.target_memory_id IN (SELECT CAST(value AS TEXT) FROM json_each(?))`
     );
     for (const [jobType, ids] of [["embedding", memoryIds], ["user_memory_embedding", userMemoryIds]] as const) {

@@ -62,10 +62,10 @@ export function retrievalJobSourceCurrent(job: EvolutionJobRecord, memory: Memor
 
 function retainedRetrievalJob(
   runtime: Repositories["runtime"], memory: MemoryRow, scope?: RetrievalEmbeddingScope,
-  sourceHash = retrievalDocumentSourceHash(memory), generation = externalSkillGeneration(memory)
+  sourceHash = retrievalDocumentSourceHash(memory), generation = externalSkillGeneration(memory), excludeId?: string
 ) {
   const previous = runtime.retrievalEmbeddingOutcome(memory.id, memory.userId, sourceHash, generation,
-    scope?.modelKey, scope?.requestKey, generation ? memory.contentHash : undefined, scope?.dimension);
+    scope?.modelKey, scope?.requestKey, generation ? memory.contentHash : undefined, scope?.dimension, excludeId);
   if (!previous || previous.status === "succeeded") return;
   // Only a confirmed risk rejection is cleared by a later healthy probe.
   if (previous.status === "dead_letter" && previous.blocked_reason === "credit_risk" && scope?.owner) {
@@ -94,6 +94,7 @@ export function skillRetryKey(scope: RetrievalEmbeddingScope, memory: MemoryRow)
 export function sameSkillRetry(
   runtime: Repositories["runtime"], retry: EmbeddingRetryRecord, memory: MemoryRow, scope?: RetrievalEmbeddingScope
 ): boolean {
+  if (retry.blockedReason === "skill_covered") return false;
   if (retry.embedRole !== "query" || retry.sourceText !== retrievalDocumentForMemory(memory)) return false;
   if (!scope || retry.status !== "failed") return true;
   const key = runtime.getEmbeddingRetryModelSteps(retry.id)?.skillRetryKey;
@@ -102,16 +103,81 @@ export function sameSkillRetry(
     key === stableHash([scope.requestKey, externalSkillGeneration(memory)]);
 }
 
+type Runtime = Repositories["runtime"];
+export type SkillVectorOwner = { queue: "main" | "embedding_retry"; jobId: string };
+export type SkillVectorRequest = { key: string; failures: number };
+type Protection = { failures: number; retryAt?: number; stopped?: string };
+
+// This is a decision about the current lease, never a new model failure.
+export class SkillVectorCovered extends Error {
+  constructor(reason: string, readonly follow?: SkillVectorOwner, readonly retryAt?: number) {
+    super(reason);
+  }
+}
+
+function protection(runtime: Runtime, memory: MemoryRow, scope: RetrievalEmbeddingScope, hash: string) {
+  const key = `skill-vec:${stableHash(memory.id)}:${stableHash([hash, skillRetryKey(scope, memory)])}`;
+  return { key, previous: runtime.getKv(key)?.value as Protection | undefined };
+}
+
+export function skillRequestStopped(runtime: Runtime, memory: MemoryRow, scope: RetrievalEmbeddingScope,
+  hash = retrievalDocumentSourceHash(memory)) {
+  return protection(runtime, memory, scope, hash).previous?.stopped;
+}
+
+// The retry row is unique by target/field and the main job can change its
+// destination. Neither is a reliable place for an earlier destination's budget.
+export function rememberSkillFailure(runtime: Runtime, request: SkillVectorRequest | undefined,
+  code: string, retryAt?: number) {
+  if (!request || (code !== "CREDIT_BALANCE_RESERVED" && code !== "CREDIT_CALL_UNCERTAIN")) return;
+  const state: Protection = retryAt !== undefined
+    ? { failures: request.failures + 1, retryAt }
+    : { failures: request.failures, stopped: code === "CREDIT_CALL_UNCERTAIN" ? "credit_uncertain" : "credit_reserved_exhausted" };
+  runtime.setKv(request.key, state);
+}
+
+/** Use the execution snapshot. An unstarted lease follows the current destination.
+ * An existing dispatch takes precedence, otherwise the main queue wins a tie. */
+export function checkSkillVector(runtime: Runtime, memory: MemoryRow, scope: RetrievalEmbeddingScope,
+  self: SkillVectorOwner, now: number): SkillVectorRequest {
+  const hash = retrievalDocumentSourceHash(memory);
+  const { key, previous } = protection(runtime, memory, scope, hash);
+  if (previous?.stopped) throw new SkillVectorCovered(previous.stopped);
+  const main = retainedRetrievalJob(runtime, memory, scope, hash, externalSkillGeneration(memory),
+    self.queue === "main" ? self.jobId : undefined);
+  if (main?.status === "dead_letter") throw new SkillVectorCovered(main.blocked_reason ?? "embedding_failed");
+  if (self.queue === "main") {
+    const retry = runtime.getEmbeddingRetryByTarget("skill", memory.id, "vec");
+    if (retry && sameSkillRetry(runtime, retry, memory, scope)) {
+      if (retry.status === "failed" && !embeddingRecoveryKey(runtime, retry, scope)) {
+        throw new SkillVectorCovered(retry.blockedReason ?? "embedding_failed");
+      }
+      if (retry.blockedReason === "embedding_dispatch" ||
+          (retry.status === "in_progress" && retry.blockedReason === "skill_batch")) {
+        throw new SkillVectorCovered("embedding_in_progress", { queue: "embedding_retry", jobId: retry.id });
+      }
+    }
+  }
+  if (main && (self.queue !== "main" || main.status !== "leased" || main.blocked_reason === "embedding_dispatch" || main.id < self.jobId)) {
+    throw new SkillVectorCovered("embedding_in_progress", { queue: "main", jobId: main.id });
+  }
+  if (previous?.retryAt && previous.retryAt > now) {
+    throw new SkillVectorCovered("CREDIT_BALANCE_RESERVED", undefined, previous.retryAt);
+  }
+  return { key, failures: previous?.failures ?? 0 };
+}
+
 /** The scan, cold upgrade and worker startup must consult the same history,
  * even if an older build used different dedupe keys for the same work. */
 export function retrievalEmbeddingWork(
-  runtime: Repositories["runtime"], memory: MemoryRow, scope?: RetrievalEmbeddingScope, leased = false
+  runtime: Repositories["runtime"], memory: MemoryRow, scope?: RetrievalEmbeddingScope
 ) {
   const generation = externalSkillGeneration(memory);
-  if (!leased && runtime.getPendingJob(memory.id, "embedding", undefined, undefined, generation)) return;
+  if (runtime.getPendingJob(memory.id, "embedding", undefined, undefined, generation)) return;
   const sourceHash = retrievalDocumentSourceHash(memory);
   if (memory.memoryLayer === "Skill") {
     const retry = runtime.getEmbeddingRetryByTarget("skill", memory.id, "vec");
+    if (scope && skillRequestStopped(runtime, memory, scope, sourceHash)) return;
     if (retry && retry.status !== "succeeded" && sameSkillRetry(runtime, retry, memory, scope)
       && !embeddingRecoveryKey(runtime, retry, scope)) return;
   }

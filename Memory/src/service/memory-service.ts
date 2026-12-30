@@ -8,7 +8,7 @@ import { settleDisplay, matchesSkillJob, currentRule } from "../storage/skill-jo
 import { orderSkillJobs } from "../storage/skill-order.js";
 import { SkillCatalog } from "../storage/skill-catalog.js";
 import { skillPanelResource } from "./read-model/skill-panel.js";
-import { embeddingRecoveryKey, retrievalEmbeddingScope, retrievalEmbeddingWork, sameSkillRetry, skillMaintenanceJob } from "./embedding/retrieval-work.js";
+import { embeddingRecoveryKey, retrievalEmbeddingScope, retrievalEmbeddingWork, sameSkillRetry, skillMaintenanceJob, skillRequestStopped } from "./embedding/retrieval-work.js";
 import { AccountModelGate } from "../model/account-gate.js";
 import { rawTurnIdFromMemory, traceMetaWithSource } from "./evolution/trace-meta-with-source.js";
 import { prunedTurnJudgeInput } from "./evolution/turn-judge.js";
@@ -4274,6 +4274,7 @@ export class MemoryService {
           const original = skillMaintenanceJob(runtime, memory, scope);
           if (original) return { jobId: original.id, queue: "main",
             ...(original.status === "dead_letter" ? { result: "failed" as const } : {}) };
+          if (skillRequestStopped(runtime, memory, scope)) return { result: "failed" };
           if (existing?.status === "failed" && !sameSkillRetry(runtime, existing, memory, scope)) {
             // There is only one retry row per target/field. Keep the older
             // outcome intact if a different account, model or revision needs work.

@@ -4,7 +4,8 @@ import { withCreditCheckpoints } from "../../model/credit-checkpoint.js";
 import { reservationDelay } from "../../model/credit-failure.js";
 import { accountFailureReason, ModelHttpError, ModelInputLimitError } from "../../model/http.js";
 import { classifyProcessingError } from "../worker/job-handlers.js";
-import { retrievalEmbeddingScope } from "./retrieval-work.js";
+import { DEVICE_MEMORY_OWNER } from "../namespace/memory-owner.js";
+import { retrievalEmbeddingScope, type SkillVectorOwner } from "./retrieval-work.js";
 import { embeddingIdentity, type EmbeddingIdentity } from "../../model/embedding-identity.js";
 import type { EmbeddingRetryVectorField, Repositories } from "../../storage/repositories.js";
 import type { MemoryRow, UserMemoryRecord } from "../../types.js";
@@ -48,6 +49,21 @@ interface Run {
   probes?: Record<string, DimensionProbe>;
   pendingProbe?: string;
 }
+
+// A duplicate discovered after enqueue must follow the original job, not
+// complete when the losing lease is retired. sameRunReadScope fences stale reads.
+export function followSkillVector(runtime: Repositories["runtime"], from: SkillVectorOwner, to: SkillVectorOwner) {
+  const key = `embedding-maintenance:${DEVICE_MEMORY_OWNER}`;
+  const run = runtime.getKv(key)?.value as Run | undefined;
+  if (!run || run.completedAt) return;
+  const target = run.targets.find(item => !item.result && item.jobId === from.jobId &&
+    (item.queue ?? "embedding_retry") === from.queue);
+  if (target) {
+    Object.assign(target, to);
+    runtime.setKv(key, run);
+  }
+}
+
 interface CachedStats {
   stats: EmbeddingMaintenanceStats;
   readAt: string;
@@ -80,7 +96,7 @@ interface Dependencies {
   userId: string;
   enqueueMemory(memory: MemoryRow, text: string, at: string, vectorField?: EmbeddingRetryVectorField): {
     jobId: string; queue: "main" | "embedding_retry"; result?: "failed";
-  };
+  } | { result: "failed" };
   enqueueUserMemory(memory: UserMemoryRecord, at: string): string;
 }
 

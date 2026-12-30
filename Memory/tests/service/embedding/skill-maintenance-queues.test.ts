@@ -308,3 +308,215 @@ it("can replace a BYOK repair rejected at a different dimension", async () => {
   expect(await service.embeddingMaintenanceProgress(next.runId)).toMatchObject({ updated: 1 });
   expect(send).toHaveBeenCalledTimes(3);
 });
+
+const reserved = () => Response.json({ code: "CREDIT_BALANCE_RESERVED" }, { status: 409 });
+
+describe.each(["account", "model"] as const)("Skill repair switching %s", change => {
+  it.each(["queued", "backoff", "exhausted", "restart", "rebuild"] as const)(
+    "does not spend a second budget on the original destination (%s)", async mode => {
+      const { service, config, drain, reopen, id, repos } = setup();
+      const first = config.embedding.actualModelContext!;
+      const model = config.embedding.model;
+      const start = Date.now();
+      const set = (seconds: number) => vi.setSystemTime(start + seconds * 1000);
+      const calls: number[] = [];
+      const exhausted = mode === "exhausted";
+      const select = (other: boolean) => {
+        if (change === "account") config.embedding.actualModelContext = other ? { ...first, ownerAccountId: "other" } : first;
+        else config.embedding.model = other ? "second" : model;
+      };
+      mockEmbeddings(async () => {
+        const at = (Date.now() - start) / 1000;
+        calls.push(at);
+        return exhausted || at === 160 ? reserved() : uncertain();
+      });
+      await drain();
+      if (exhausted) {
+        set(30); await drain();
+        set(150); await drain();
+      }
+      select(true);
+      set(160);
+      const run = await service.rebuildEmbeddings(mode === "rebuild" ? "rebuild" : "repair");
+      const retry = repos.runtime.getEmbeddingRetryByTarget("skill", id, "vec");
+      expect(retry?.status).toBe("pending");
+      const attempted = mode !== "queued" && mode !== "rebuild";
+      if (attempted) await drain();
+      select(false);
+      set(175);
+      const current = mode === "restart" || exhausted ? await reopen() : service;
+      current.reconcileWorkerStartup();
+      for (const t of [175, 189, 190, 310, 1200]) {
+        set(t);
+        await drain(current);
+      }
+      expect(calls).toEqual([...(exhausted ? [0, 30, 150] : [0]), ...(attempted ? [160] : [])]);
+      const progress = await current.embeddingMaintenanceProgress(run.runId);
+      expect(progress).toMatchObject({ done: true, updated: 0 });
+      if (change === "account") expect(progress?.failed).toBe(1);
+      expect(await drain(current)).toMatchObject({ leased: 0, embeddingRetries: { leased: 0 } });
+      await current.rebuildEmbeddings("repair");
+      scan(current);
+      await drain(current);
+      expect(calls.at(-1)).toBe(attempted ? 160 : 0);
+    });
+});
+
+it("carries the task deadline across a switch and lets an unrestricted account finish", async () => {
+  const { service, config, drain } = setup();
+  const start = Date.now();
+  const send = vi.fn(async () => ok()).mockImplementationOnce(async () => uncertain())
+    .mockImplementationOnce(async () => reserved());
+  mockEmbeddings(send);
+  await drain();
+  config.embedding.actualModelContext = { ...config.embedding.actualModelContext!, ownerAccountId: "other" };
+  const run = await service.rebuildEmbeddings("repair");
+  await drain();
+  config.embedding.actualModelContext = { ...config.embedding.actualModelContext!, ownerAccountId: "third" };
+  vi.setSystemTime(start + 29_000);
+  await drain();
+  expect(send).toHaveBeenCalledTimes(2);
+  vi.setSystemTime(start + 30_000);
+  await drain();
+  expect(send).toHaveBeenCalledTimes(3);
+  expect(await service.embeddingMaintenanceProgress(run.runId)).toMatchObject({ updated: 1, done: true });
+});
+
+it("preserves B's own remaining attempts after returning to a protected A, including after restart", async () => {
+  const { service, config, drain, reopen } = setup();
+  const start = Date.now();
+  const original = config.embedding.actualModelContext!;
+  const other = { ...original, ownerAccountId: "other" };
+  const calls: number[] = [];
+  mockEmbeddings(async () => {
+    calls.push((Date.now() - start) / 1000);
+    return config.embedding.actualModelContext === original ? uncertain() : reserved();
+  });
+  await drain();
+  config.embedding.actualModelContext = other;
+  const run = await service.rebuildEmbeddings("repair");
+  await drain();
+  config.embedding.actualModelContext = original;
+  vi.setSystemTime(start + 30_000);
+  await drain();
+  expect(await service.embeddingMaintenanceProgress(run.runId)).toMatchObject({ done: true, failed: 1 });
+  config.embedding.actualModelContext = other;
+  const current = await reopen();
+  const next = await current.rebuildEmbeddings("repair");
+  for (const t of [30, 60, 149, 150, 300]) {
+    vi.setSystemTime(start + t * 1000);
+    await drain(current);
+  }
+  expect(calls).toEqual([0, 0, 30, 150]);
+  expect(await current.embeddingMaintenanceProgress(next.runId)).toMatchObject({ done: true, failed: 1 });
+});
+
+it("redirects an already queued repair to the in-flight scan and checks its final vector", async () => {
+  const { service, repos, drain, job, id } = setup();
+  const send = vi.fn(async () => ok());
+  mockEmbeddings(send);
+  await drain();
+  const run = await service.rebuildEmbeddings("rebuild");
+  const pending = repos.runtime.enqueueJob({ ...job, id: "late-scan" });
+  const [leased] = repos.runtime.leaseQueuedJobs(1);
+  expect(leased?.id).toBe(pending.id);
+  let release!: () => void;
+  const gate = new Promise<void>(resolve => { release = resolve; });
+  send.mockImplementationOnce(async () => { await gate; return ok(); });
+  const running = service["workerRunner"].runLeasedEmbeddingJobs([leased!]);
+  try {
+    await vi.waitFor(() => expect(send).toHaveBeenCalledTimes(2));
+    await service["workerRunner"].runEmbeddingRetryOnce(5, [id]);
+    expect(await service.embeddingMaintenanceProgress(run.runId)).toMatchObject({ pending: 1, updated: 0, failed: 0 });
+    expect(await service["workerRunner"].runEmbeddingRetryOnce(5, [id])).toMatchObject({ leased: 0 });
+  } finally {
+    release();
+    await running;
+  }
+  expect(await service.embeddingMaintenanceProgress(run.runId)).toMatchObject({ updated: 1, failed: 0, done: true });
+  expect(send).toHaveBeenCalledTimes(2);
+});
+
+it("filters protected work out of a BYOK batch and sends the remaining inputs together", async () => {
+  const { service, config, drain, repos, id, job } = setup(byokRuntimeConfig());
+  const batches: number[] = [];
+  vi.stubGlobal("fetch", async (url: string | URL, init: RequestInit) => {
+    if (!String(url).endsWith("/embeddings")) return Response.json({ code: 0 });
+    const { input } = JSON.parse(String(init.body));
+    batches.push(input.length);
+    return Response.json({ data: input.map(() => ({ embedding: [1, 0] })) });
+  });
+  // Simulate an older protected destination without injecting transport policy into BYOK.
+  const [lease] = repos.runtime.leaseQueuedJobs(1);
+  repos.runtime.failJob(job.id, "uncertain", new Date().toISOString(), true, lease, { blockedReason: "credit_uncertain" });
+  const model = config.embedding.model;
+  config.embedding.model = "other";
+  await service.rebuildEmbeddings("repair");
+  config.embedding.model = model;
+  const memory = repos.memories.get(id)!;
+  const ids = [id];
+  for (const name of ["one", "two"]) {
+    const copy = { ...memory, id: name, memoryValue: name, properties: { internal_info: { memory_layer: "Skill" as const } } };
+    repos.memories.insert(copy);
+    repos.runtime.enqueueEmbeddingRetry({ targetId: name, targetKind: "skill", vectorField: "vec",
+      embedRole: "query", sourceText: name });
+    ids.push(name);
+  }
+  const result = await service["workerRunner"].runEmbeddingRetryOnce(8, ids);
+  expect(batches).toEqual([2]);
+  expect(result.succeeded).toBe(2);
+  expect(await drain()).toMatchObject({ embeddingRetries: { leased: 0 } });
+});
+
+it("waits out a previous destination deadline after the retry slot was replaced, then clears just that backoff", async () => {
+  const { service, config, repos, drain, id } = setup();
+  const start = Date.now();
+  const original = config.embedding.actualModelContext!;
+  const send = vi.fn(async () => ok())
+    .mockImplementationOnce(async () => uncertain()).mockImplementationOnce(async () => reserved());
+  mockEmbeddings(send);
+  await drain();
+  config.embedding.actualModelContext = { ...original, ownerAccountId: "other" };
+  const first = await service.rebuildEmbeddings("repair");
+  await drain();
+  repos.runtime.deleteEmbeddingRetriesForMemory(id);
+  expect(await service.embeddingMaintenanceProgress(first.runId)).toMatchObject({ done: true, failed: 1 });
+  const next = await service.rebuildEmbeddings("repair");
+  await drain();
+  expect(repos.runtime.getEmbeddingRetryByTarget("skill", id, "vec")).toMatchObject({
+    status: "pending", nextAttemptAt: start + 30_000, attempts: 0
+  });
+  vi.setSystemTime(start + 29_000);
+  expect(await drain()).toMatchObject({ embeddingRetries: { leased: 0 } });
+  vi.setSystemTime(start + 30_000);
+  await drain();
+  expect(await service.embeddingMaintenanceProgress(next.runId)).toMatchObject({ updated: 1, done: true });
+  config.embedding.actualModelContext = original;
+  await service.rebuildEmbeddings("rebuild");
+  await drain();
+  expect(send).toHaveBeenCalledTimes(3);
+  const guards = repos.runtime.listKv("skill-vec:");
+  expect(guards.map(row => row.value)).toEqual([expect.objectContaining({ stopped: "credit_uncertain" })]);
+  expect(JSON.stringify(guards)).not.toContain("Review the diff.");
+  repos.runtime.scrubImportedSkillCopies(id);
+  expect(repos.runtime.listKv("skill-vec:")).toEqual([]);
+});
+
+it("keeps the job limit and its second backoff when each attempt uses a fresh destination", async () => {
+  const { service, config, drain } = setup();
+  const start = Date.now();
+  const calls: number[] = [];
+  mockEmbeddings(async () => {
+    calls.push((Date.now() - start) / 1000);
+    return calls.length === 1 ? ok() : reserved();
+  });
+  await drain();
+  const run = await service.rebuildEmbeddings("rebuild");
+  for (const t of [0, 29, 30, 60, 149, 150, 300]) {
+    config.embedding.actualModelContext = { ...config.embedding.actualModelContext!, ownerAccountId: String(t) };
+    vi.setSystemTime(start + t * 1000);
+    await drain();
+  }
+  expect(calls).toEqual([0, 0, 30, 150]);
+  expect(await service.embeddingMaintenanceProgress(run.runId)).toMatchObject({ done: true, failed: 1 });
+});
