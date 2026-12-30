@@ -1,4 +1,5 @@
 import { installedApplication } from "./display-application.js";
+import { parseSideDiveApp } from "../native-controls/native-app-resolution.js";
 import { panelWindowId } from "./binding.js";
 import { receiverSchema, dispatchSchema, type DesktopInput, type Receiver } from "./display-input.js";
 import { liveHelperEnvironment } from "./helper-environment.js";
@@ -171,7 +172,7 @@ function recordingFailureReply(reply: unknown) {
   };
 }
 export type Probe = z.infer<typeof probeSchema>;
-export type WatchEvent = "frame" | InputKind | "stop" | "locked" | "displays" | "lost" | "active" | "recording-interrupted";
+export type WatchEvent = "frame" | InputKind | "stop" | "locked" | "displays" | "work-area" | "lost" | "active" | "recording-interrupted";
 export interface Target {
   app: string;
   name: string;
@@ -214,6 +215,18 @@ export interface ScreenFeed {
 
 export type ModelPointer = { x: number; y: number; displayID: number; phase: "move" | "down" | "drag" | "up" };
 export class WindowWatch implements ScreenFeed {
+  appTrace?: (stage: string, reason: string, metrics: Record<string, number>) => void;
+  private directoryStats(value: unknown) {
+    const result: Record<string, number> = {};
+    if (value && typeof value === "object") {
+      for (const key of ["complete", "entries", "apps", "reused", "parsed", "changed", "removed", "scanMs", "matchUs", "verifyUs",
+        "launchMs", "foregroundMs", "launched", "foreground"]) {
+        const n = (value as Record<string, unknown>)[key];
+        if (typeof n === "number" && Number.isSafeInteger(n) && n >= 0) result[key] = n;
+      }
+    }
+    return result;
+  }
   modelPointer?: (sample: ModelPointer) => void;
   private readonly gestures = new Map<number, number>();
   private readonly inputProgress = new Map<number, (units: number) => void>();
@@ -306,6 +319,15 @@ export class WindowWatch implements ScreenFeed {
           continue;
         }
         if (message?.id) this.requests.get(message.id)?.(message);
+        else if (message?.kind === "appLaunch") {
+          const stats = this.directoryStats(message.metrics);
+          this.appTrace?.("app_launch", stats.foreground ? "confirmed" : "unconfirmed", stats);
+        }
+        else if (message?.kind === "appDirectory" && (message.phase === "warm" || message.phase === "waiting")) {
+          const stats = this.directoryStats(message.metrics);
+          this.appTrace?.("app_directory", message.phase, stats);
+          sideDiveDiagnostic("desktop.app_directory", { phase: message.phase, ...stats });
+        }
         else if (message?.kind === "desktopReadingPrepared" && Number.isSafeInteger(message.elapsedMs))
           sideDiveDiagnostic("capture.reading_prepared", { prepared: message.ok === true, elapsedMs: message.elapsedMs });
         else if (message?.kind === "desktopProgress") this.inputProgress.get(message.ref)?.(message.units);
@@ -348,6 +370,8 @@ export class WindowWatch implements ScreenFeed {
             this.target = { app: message.app, name: message.name, pid: message.pid };
             if (changed) this.event("active");
           }
+        } else if (message?.kind === "work-area") {
+          this.event("work-area");
         } else if (["stop", "locked", "displays"].includes(message?.kind)) {
           sideDiveDiagnostic("capture.system_event", { event: message.kind });
           if (message.kind === "locked") {
@@ -547,12 +571,28 @@ export class WindowWatch implements ScreenFeed {
   }
   async desktopTarget(input: DesktopInput, signal: AbortSignal, trace: string):
       Promise<Receiver | { ok: false; reason: string } | undefined> {
-    const selected = input.action === "open_app" ? await installedApplication(this.binary, input.name, signal) : undefined;
+    const started = performance.now();
+    let stats: Record<string, number> = {};
+    const selected = input.action === "open_app" ? await installedApplication(async name => {
+      // The only consequence of missing this deadline is a failed read.
+      // The watch never receives a launch request from an expired lookup.
+      const result = await this.request("resolveApplication", { name }, 500, signal, trace);
+      stats = this.directoryStats((result as { metrics?: unknown } | undefined)?.metrics);
+      return parseSideDiveApp(result);
+    }, input.name, signal) : undefined;
+    if (selected) {
+      const lookupMs = Math.round(performance.now() - started);
+      const reason = signal.aborted ? "cancelled" : selected.ok ? "resolved" :
+        selected.reason === "application_unavailable" && lookupMs >= 500 ? "timeout" : selected.reason;
+      this.appTrace?.("app_lookup", reason, { ...stats, lookupMs });
+      sideDiveDiagnostic("desktop.app_lookup", { ...stats, lookupMs, reason }, trace);
+    }
     if (signal.aborted) return;
     if (selected && !selected.ok) {
       sideDiveDiagnostic("desktop.target_refused", { reason: selected.reason, command: input.action }, trace);
       return selected;
     }
+    if (selected && !this.currentDesktopInput(input.inputRevision)) return { ok: false, reason: "user_input_changed" };
     const args = selected ? { ...input, app: selected.app, executable: selected.executable } : input;
     const raw = await this.request("desktopTarget", args, 1400, signal, trace);
     const target = receiverSchema.safeParse(raw).data;

@@ -976,14 +976,17 @@ async function routeRequest(
       return status;
     }
     if (!body || typeof body !== "object" || !("query" in body) || typeof body.query !== "string" ||
-        Object.keys(body).some(key => key !== "query" && key !== "recheck") || body.query.trim().length < 2 || body.query.length > 256 ||
+        Object.keys(body).some(key => key !== "query" && key !== "recheck" && key !== "inputSource") || body.query.trim().length < 2 || body.query.length > 256 ||
         /[\u0000-\u001f]/.test(body.query)) {
       throw new MemoryServiceError("invalid_argument", "Expected one short SideDive query");
     }
+    const inputSource = "inputSource" in body ? body.inputSource : undefined;
+    if (inputSource !== undefined && inputSource !== "typed" && inputSource !== "spoken_summary")
+      throw new MemoryServiceError("invalid_argument", "Invalid SideDive input source");
     autoWorker.reserveSideDive();
     const recheck = "recheck" in body ? body.recheck : undefined;
     if (recheck !== undefined && !validRecheck(recheck)) throw new MemoryServiceError("invalid_argument", "Invalid SideDive page");
-    return service.sideDiveRecall(body.query.trim(), signal, recheck);
+    return service.sideDiveRecall(body.query.trim(), signal, recheck, inputSource);
   }
 
   if (method === "POST" && path === "/api/v1/memory/search") {

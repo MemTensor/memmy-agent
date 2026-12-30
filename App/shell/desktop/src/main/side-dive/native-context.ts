@@ -19,6 +19,8 @@ type Parts = { id: string; count: number; size: number; buffers: Buffer[] };
 type Write = (packet: Message | Buffer) => Promise<void>;
 
 export type NativeBootstrap = {
+  // Local tool-description hints only. Never part of history or state_snapshot.
+  replyPicture?: { width: number; height: number; cardWidth: number; cardHeight: number };
   history: {
     id: string; number: number; resume: boolean; retention_days: number;
     remaining_items: number; last_item_sequence?: number;

@@ -1,8 +1,8 @@
 import { afterEach, describe, expect, it, vi } from "vitest";
 import type { PanelState } from "../src/main/side-dive/contract.js";
 import type { DisplayMark } from "../src/main/side-dive/finished-marks.js";
-import { MemoryPresentation, memoryReplyBounds } from "../src/main/side-dive/memory-presentation.js";
-import { MemoryEvidence, type RecallResult } from "../src/main/side-dive/memory-evidence.js";
+import { MemoryPresentation } from "../src/main/side-dive/memory-presentation.js";
+import { firstAction, maxReceiptBytes, MemoryEvidence, type RecallResult } from "../src/main/side-dive/memory-evidence.js";
 import { RecallHistory, RealtimeMemory, recallRequest, type FeedbackEvent } from "../src/main/side-dive/realtime-memory.js";
 
 function paged(data: (query: string) => string[]) {
@@ -33,6 +33,23 @@ describe("memory-only reply projection", () => {
     emit("voice_quiet");
     return { ui, emit, view: () => ui.project(state) };
   }
+  it("keeps warnings scoped to a peer and independent of tasks and the reply", () => {
+    const { emit, view, ui } = start();
+    emit("lookup", { progress: "已知信息", call: "p1" });
+    const reply = view().reply;
+    emit("network_quality", { reason: "show" });
+    expect(view()).toMatchObject({ networkUnstable: true, memoryStatus: "thinking" });
+    expect(ui.project({ ...state, reviewId: 42 }).networkUnstable).toBeUndefined();
+    emit("task_finished");
+    expect(view().networkUnstable).toBe(true);
+    emit("network_quality", { reason: "hide" });
+    expect(view().networkUnstable).toBeUndefined();
+    emit("network_quality", { reason: "show" });
+    emit("registering", { peer: "q" });
+    emit("network_quality", { reason: "show" });
+    expect(view().networkUnstable).toBeUndefined();
+    expect(view().reply).toBe(reply);
+  });
   it("keeps retrieval details out of the launcher and never fabricates progress", () => {
     const { ui, emit, view } = start();
     expect(view().memoryStatus).toBe("thinking");
@@ -89,6 +106,30 @@ describe("memory-only reply projection", () => {
     expect(view().memoryStatus).toBe("thinking");
     ui.clear();
   });
+  it("keeps six desktop labels visible when another queued task ends during two active tasks", async () => {
+    const life = new AbortController().signal;
+    const ui = new MemoryPresentation(vi.fn());
+    const memory = new RealtimeMemory({ lifetime: life, recall: paged(() => ["依据"]), feedback: e => ui.receive(e) }, life);
+    memory.trace("voice");
+    memory.trace("voice_quiet");
+    memory.task("task_active", 4);
+    memory.task("task_queued", 5);
+    memory.task("task_queued", 6);
+    memory.task("task_active", 5);
+    memory.task("task_done", 6);
+    await memory.lookup("版本", async () => {}, "a", { query: "版本", progress: "核对中" });
+    expect(ui.project(state).reply?.text).toBe("核对中");
+    const marks: DisplayMark[] = [];
+    for (let i = 1; i <= 6; i++) {
+      marks.push({ kind: "note", window: 0, textStyle: "body", speed: "fast", rect: [10, 10, 20, 20],
+        label: "段落 " + i, replyId: i });
+      ui.draw(marks);
+      expect(ui.project(state).reply?.text).toBe(marks.map(m => m.label).join("\n"));
+    }
+    memory.task("task_done", 5);
+    memory.task("task_removed", 4);
+    expect(ui.unplacedLabel("迟到")).toBe(false);
+  });
   it("dismisses subsequent progress but always shows native answers and confirmations", () => {
     const { ui, emit, view } = start();
     emit("lookup", { call: "a", progress: "第一项" });
@@ -127,6 +168,23 @@ describe("memory-only reply projection", () => {
     expect(view().reply?.text).toBe("正式回答");
     ui.clear();
   });
+  it("keeps a retired reply plate hidden after label replacement, without hiding a new spatial mark", () => {
+    const { ui, view } = start();
+    const plate: DisplayMark = { window: 0, display: 5, drawingId: "7", label: "", kind: "fill", speed: "fast", rect: [30, 50, 350, 70] };
+    const label: DisplayMark = { window: 0, display: 5, drawingId: "8", kind: "note", speed: "fast", rect: [32, 54, 24, 24],
+      textStyle: "body", label: "初次回答", replyId: 1 };
+    ui.draw([plate, label]);
+    expect(ui.suppressed.has(0)).toBe(true);
+    ui.draw([plate, { ...label, rect: [500, 300, 24, 24], replyId: 2, label: "另一条回复" }]);
+    expect(ui.suppressed.has(0)).toBe(true);
+    ui.dismiss();
+    ui.draw([plate]);
+    expect(view().reply).toBeUndefined();
+    expect(ui.suppressed.has(0)).toBe(true);
+    ui.draw([{ ...plate }]);
+    expect(ui.suppressed.has(0)).toBe(false);
+    ui.clear();
+  });
   it("appends across speech, deduplicates consecutive text and accepts further progress after a formal answer", () => {
     const { ui, emit, view } = start();
     emit("task_active", { task: 4 });
@@ -149,7 +207,7 @@ describe("memory-only reply projection", () => {
     expect(view().reply?.text).toBe("完整答复\n继续核对");
     ui.clear();
   });
-  it("keeps the first label readable through an eight-label burst, coalescing duplicates and prefixes", () => {
+  it("immediately extends the first label through a burst, coalescing duplicates and prefixes", () => {
     const { ui, view } = start();
     const labels = ["第一", "第二", "第二", "第三", "第三句", "第四", "第五", "第六"];
     const times = [0, 73, 61, 53, 48, 63, 112, 57];
@@ -158,7 +216,8 @@ describe("memory-only reply projection", () => {
       ui.draw([{ kind: "note", speed: "fast", rect: [0, 0, 300, 80], window: 0,
         textStyle: "body", label, replyId: i + 1 }]);
       ui.draw([]);
-      expect(view().reply?.text).toBe("第一");
+      expect(view().reply?.text).toMatch(/^第一/);
+      expect(view().reply?.text.endsWith(label)).toBe(true);
     }
     vi.advanceTimersByTime(151);
     expect(view().reply?.text).toBe("第一\n第二\n第三句\n第四\n第五\n第六");
@@ -166,7 +225,7 @@ describe("memory-only reply projection", () => {
     expect(vi.getTimerCount()).toBe(0);
   });
 
-  it("retains eight independent facts over 513ms without eight replacements, even with fresh drawing IDs", () => {
+  it("keeps eight independent facts over 513ms on one stream, with no deferred playback", () => {
     const { ui, view } = start();
     const replies = new Set();
     const text: string[] = [];
@@ -175,11 +234,12 @@ describe("memory-only reply projection", () => {
       text.push("事实 " + i);
       ui.draw([{ kind: "note", speed: "fast", rect: [0, 0, 300, 80], window: 0,
         textStyle: "body", label: text[i], replyId: i + 1 }]);
-      replies.add(view().reply);
+      replies.add(view().reply?.stream);
+      expect(view().reply?.text).toBe(text.join("\n"));
     }
     vi.advanceTimersByTime(151);
-    replies.add(view().reply);
-    expect(replies.size).toBe(2);
+    expect(replies.size).toBe(1);
+    expect(vi.getTimerCount()).toBe(0);
     expect(view().reply?.text).toBe(text.join("\n"));
     ui.clear();
   });
@@ -194,15 +254,26 @@ describe("memory-only reply projection", () => {
     ui.clear();
   });
 
-  it("centers on the panel display, accounting for side and bottom docks and negative origins", () => {
-    for (const x of [-1440, 0, 1200]) for (const y of [-800, 0, 85]) for (const dock of ["left", "right", "bottom"]) {
-      const area = { x: x + (dock === "left" ? 70 : 0), y: y + 25, width: dock === "bottom" ? 1200 : 1130,
-        height: dock === "bottom" ? 385 : 455 };
-      const r = memoryReplyBounds(area, { ...area, y: area.y + 1 }, 83);
-      expect(r.x + r.width / 2).toBe(area.x + area.width / 2);
-      expect(r.y).toBe(area.y + 98);
-      expect(r.y + r.height).toBeLessThanOrEqual(area.y + area.height - 20);
-    }
+  it("carries DIP hints across producers and rejects late contributions to retired work", () => {
+    const { ui, emit, view } = start();
+    emit("task_active", { task: 8 });
+    emit("lookup", { call: "a", progress: "查找", display: 5, anchor: [-200, 100] });
+    const initial = view().reply;
+    expect(initial).toMatchObject({ anchor: [-200, 100], display: 5 });
+    emit("lookup", { call: "a", progress: "重复事件" });
+    expect(view().reply).toBe(initial);
+    const label: DisplayMark = { kind: "note", window: 0, speed: "fast", textStyle: "body", label: "结论",
+      rect: [34, 162, 24, 24], display: 7, replyId: 1 };
+    ui.draw([label]);
+    expect(view().reply).toMatchObject({ text: "结论", anchor: [46, 174], display: 7 });
+    emit("lookup", { call: "b", progress: "补查" });
+    const final = ui.project({ ...state, reply: { text: "补充", anchor: [11, 12] } }).reply;
+    expect(final).toMatchObject({ text: "结论\n补充", anchor: [11, 12] });
+    emit("task_done", { task: 8 });
+    emit("lookup", { call: "c", task: 8, progress: "失效" });
+    ui.draw([{ ...label, replyId: 2, label: "迟到" }]);
+    expect(ui.unplacedLabel("迟到")).toBe(false);
+    expect(view().reply).toBe(final);
   });
 });
 
@@ -256,6 +327,74 @@ describe("scoped evidence and exit policy", () => {
     expect(rows[4]?.historicalReference).toMatchObject([{ content: "新的结论" }]);
     expect(JSON.stringify(rows)).not.toContain("score");
   });
+  it("runs a differently segmented refine after a project-filtered miss and keeps its verified page", async () => {
+    const original = "白云周报 代号", corrected = "白云 周报 代号";
+    const recall = paged(() => ["标题", "要求", "记录", "决定", "补充"]);
+    recall.mockImplementationOnce(async (_q, _s, report) => { report?.({ filtered_project: 20 }); return []; });
+    const trace = vi.fn();
+    const memory = new RealtimeMemory({ lifetime: life, recall, trace }, life);
+    memory.task("task_active", 7);
+    const collect = vi.fn(async (_r: RecallResult) => {});
+    const ask = (query: string, mode: "search" | "refine" | "more") =>
+      memory.lookup(query, collect, String(collect.mock.calls.length), { query, mode });
+    await ask(original, "search");
+    expect(collect.mock.calls[0][0].status).toBe("empty");
+    await ask(original, "refine");
+    await ask("白云周报   代号", "refine");
+    await ask("白云周报，代号", "refine");
+    await ask(corrected, "search");
+    expect(recall).toHaveBeenCalledOnce();
+    await ask(corrected, "refine");
+    expect(collect.mock.calls.at(-1)?.[0]).toMatchObject({ newEvidenceCount: 4, remainingRelevantCount: 1 });
+    expect(trace).toHaveBeenCalledWith(expect.objectContaining({ stage: "retrieved", task: 7,
+      metrics: expect.objectContaining({ executed: 1, segmentationRetry: 1 }) }));
+    await ask(original, "refine");
+    await ask(corrected, "refine");
+    await ask("白云周报代号", "refine");
+    expect(recall).toHaveBeenCalledTimes(2);
+    await ask(corrected, "more");
+    expect(collect.mock.calls.at(-1)?.[0].historicalReference).toEqual([{ content: "补充", fieldType: "summary" }]);
+    expect(recall).toHaveBeenCalledTimes(3);
+    expect(recall.mock.calls[2][3]).toHaveLength(1);
+  });
+
+  it.each(["unfiltered", "hit", "miss"])("bounds segmentation corrections after a %s result", async kind => {
+    const recall = vi.fn(async (_q: string, _s: AbortSignal, report?: (metrics: Record<string, number | string>) => void) => {
+      report?.({ filtered_project: kind === "unfiltered" ? 0 : 3 });
+      return kind === "hit" ? ["正确结果"] : [];
+    });
+    const memory = new RealtimeMemory({ lifetime: life, recall }, life);
+    const send = vi.fn(async (_r: RecallResult) => {});
+    for (const query of ["海风包装 代号", "海风 包装 代号", "海风包装 代号", "海风 包装 代号", "海风 包装代号"])
+      await memory.lookup(query, send, undefined, { query, mode: "refine" });
+    expect(recall).toHaveBeenCalledTimes(kind === "miss" ? 2 : 1);
+    if (kind === "miss") expect(send.mock.calls[1][0]).toMatchObject({ status: "exhausted", retryable: false });
+    expect(send.mock.calls.at(-1)?.[0]).toMatchObject({ status: "exhausted", retryable: false });
+  });
+
+  it("keeps a correction exclusive in flight and restores it if the transport rejects the result", async () => {
+    const original = "海风包装 代号", corrected = "海风 包装 代号";
+    const recall = paged(() => ["代号 ZP45"]);
+    let finish!: (rows: string[]) => void;
+    recall.mockImplementationOnce(async (_q, _s, report) => { report?.({ filtered_project: 2 }); return []; })
+      .mockImplementationOnce(() => new Promise(resolve => { finish = resolve; }));
+    const send = vi.fn(async (_r: RecallResult) => {});
+    const memory = new RealtimeMemory({ lifetime: life, recall }, life);
+    const request = { query: corrected, mode: "refine" } as const;
+    await memory.lookup(original, send);
+    const pending = memory.lookup(corrected, async () => false as const, undefined, request);
+    await memory.lookup(corrected, send, undefined, request);
+    expect(recall).toHaveBeenCalledTimes(2);
+    expect(send.mock.calls.at(-1)?.[0].status).toBe("unavailable");
+    finish(["代号 ZP45"]);
+    await pending;
+    await memory.lookup(corrected, send, undefined, request);
+    expect(recall).toHaveBeenCalledTimes(3);
+    expect(send.mock.calls.at(-1)?.[0]).toMatchObject({ newEvidenceCount: 1, status: "found" });
+    await memory.lookup(original, send, undefined, { query: original, mode: "refine" });
+    expect(recall).toHaveBeenCalledTimes(3);
+  });
+
   it("does not let late pages consume the wrong candidates or merge distinct English terms", () => {
     const state = new MemoryEvidence();
     const texts = ["1", "2", "3", "4", "5"];
@@ -343,6 +482,123 @@ describe("scoped evidence and exit policy", () => {
     expect(send.mock.calls[1][0].historicalReference).toMatchObject([{ content: "可再次提供" }]);
   });
 
+  it("grants the first-step hint to the first deliverable hit, shared by normal and combined lookups", async () => {
+    const recall = paged(q => q === "查空" ? [] : [q, "共同事实"]);
+    const history = new RecallHistory(), trace = vi.fn();
+    const m = new RealtimeMemory({ lifetime: life, recall, trace }, life, history);
+    m.task("task_active", 1, undefined, undefined, "spoken_summary");
+    const rows: RecallResult[] = [];
+    const send = async (r: RecallResult) => { rows.push(r); };
+    await m.lookup("查空", send);
+    let done!: (value: { foreground: true }) => void;
+    const pending = m.lookup("慢启动", send, "combined", { query: "慢启动" }, undefined,
+      new Promise(resolve => { done = resolve; }));
+    await vi.waitFor(() => expect(history.slots.size).toBe(0));
+    await m.lookup("另一个线索", send);
+    m.inputConflict();
+    m.trace("voice_quiet");
+    done({ foreground: true });
+    await pending;
+    expect(rows.map(r => r.nextAction.startsWith(firstAction))).toEqual([false, true, false]);
+    expect(rows[2]).toMatchObject({ application: { foreground: true }, historicalReference: [{ content: "慢启动" }] });
+    await m.lookup("替换", send, "replace", { query: "替换", mode: "replace" });
+    expect(rows[3].nextAction.startsWith(firstAction)).toBe(true);
+    expect(recall.mock.calls[1]).toHaveLength(5);
+    expect(trace).toHaveBeenCalledWith(expect.objectContaining({ stage: "lookup", call: "combined", query: undefined }));
+  });
+
+  it("rolls back only the identified rejected receipt, including first guidance, and ignores late errors", async () => {
+    const m = new RealtimeMemory({ lifetime: life, recall: paged(q => [q]) }, life);
+    const rows: RecallResult[] = [];
+    const submit = (id: string) => async (r: RecallResult) => {
+      rows.push(r);
+      m.trackResult("event-" + id, id, 1);
+    };
+    await m.lookup("一号", submit("a"), "a");
+    await m.lookup("二号", submit("b"), "b");
+    m.limitExceeded(undefined);
+    m.accepted("event-b");
+    m.limitExceeded("event-b");
+    m.limitExceeded("event-a");
+    await m.lookup("一号", submit("c"), "c");
+    await m.lookup("二号", submit("d"), "d");
+    expect(rows.map(r => r.nextAction.startsWith(firstAction))).toEqual([true, false, true, false]);
+    expect(rows[2].newEvidenceCount).toBe(1);
+    expect(rows[3].historicalReference).toBeNull();
+    const evidence = new MemoryEvidence();
+    evidence.connect("old");
+    const old = evidence.select({ query: "线索" }, ["确认"], {}, false);
+    evidence.connect("new");
+    expect(evidence.select({ query: "线索" }, ["确认"], {}, false).result.nextAction.startsWith(firstAction)).toBe(true);
+    old.rollback();
+    expect(evidence.select({ query: "线索二" }, ["新增"], {}, false).result.nextAction.startsWith(firstAction)).toBe(false);
+  });
+
+  it("checks the entire UTF-8 result, returns intact references to the pool and revalidates them on more", async () => {
+    const data = [0, 1, 2, 3].map(i => "项".repeat(495) + "不采用 M171X" + i);
+    const fetch = paged(() => data);
+    const name = "附件".repeat(58) + ".txt";
+    const m = new RealtimeMemory({ lifetime: life, recall: (q, signal, report, page) =>
+      fetch(q, signal, metrics => {
+        for (let i = 1; i <= 4; i++) metrics["hit" + i + "AttachmentName"] = name;
+        report?.(metrics);
+      }, page) }, life);
+    const rows: RecallResult[] = [];
+    const send = async (r: RecallResult) => { rows.push(r); };
+    await m.lookup("方案", send, "combined", { query: "方案" }, undefined, Promise.resolve({ foreground: true }));
+    expect(rows[0].hasMoreRelevantEvidence).toBe(true);
+    expect(rows[0].remainingRelevantCount).toBe(4 - rows[0].newEvidenceCount);
+    await m.lookup("方案", send, "page", { mode: "more", query: "方案" });
+    expect(fetch.mock.calls[1][3]).toHaveLength(rows[0].remainingRelevantCount);
+    expect(rows[1].nextAction.startsWith(firstAction)).toBe(false);
+    expect(rows.flatMap(r => r.historicalReference?.map(v => v.content))).toEqual(data);
+    for (const r of rows) {
+      expect(Buffer.byteLength(JSON.stringify(r))).toBeLessThanOrEqual(maxReceiptBytes);
+      expect(r.historicalReference?.every(v => v.attachmentName === name)).toBe(true);
+    }
+  });
+
+  it("never consumes the hint or loops on an oversized single reference, with a standalone fallback when possible", () => {
+    const meta = { hit1Id: "passage", hit1Start: 0, hit1End: 1024, hit1FieldType: "userText", hit1Fingerprint: "a".repeat(64) };
+    const request = { query: "编号" };
+    const huge = "\u0001".repeat(1024);
+    const e = new MemoryEvidence();
+    const oversized = e.select(request, [huge], { ...meta }, false, { foreground: true });
+    expect(oversized.result).toMatchObject({ status: "unavailable", reason: "receipt_too_large", retryable: false,
+      historicalReference: null, application: { foreground: true } });
+    expect(e.page(request.query)).toEqual([]);
+    const safe = new MemoryEvidence().select(request, ["a"], {}, false).result;
+    const overhead = Buffer.byteLength(JSON.stringify(safe)) - 1 + Buffer.byteLength(',"fieldType":"userText"');
+    const body = huge.slice(0, Math.floor((maxReceiptBytes - overhead) / 6));
+    const fallback = e.select(request, [body], { ...meta }, false, { reason: "application_not_found" });
+    expect(fallback.result).toMatchObject({ historicalReference: null, retryable: true, hasMoreRelevantEvidence: true });
+    expect(e.page(request.query)).toHaveLength(1);
+    const more = e.select({ ...request, mode: "more" }, [body], { ...meta }, false);
+    expect(more.out).toEqual([body]);
+    expect(more.result.nextAction.startsWith(firstAction)).toBe(true);
+  });
+
+  it.each(["withdrawn", "replace", "permission", "failure", "timeout"])("closes a combined call on %s", async test => {
+    const owner = new AbortController();
+    const recall = vi.fn(async () => ["旧证据"]);
+    if (test === "failure") recall.mockRejectedValueOnce(Error("offline"));
+    if (test === "timeout") recall.mockImplementationOnce(() => new Promise(() => {}));
+    const trace = vi.fn();
+    const m = new RealtimeMemory({ lifetime: owner.signal, recall, trace }, life);
+    const send = vi.fn(async (_r: RecallResult) => {});
+    let done!: (value?: { foreground: true }) => void;
+    const pending = m.lookup("交付", send, "one", { query: "交付" }, undefined, new Promise(resolve => { done = resolve; }));
+    await vi.waitFor(() => expect(trace).toHaveBeenCalledWith(expect.objectContaining({ stage: "lookup_ready" })));
+    if (test === "permission") owner.abort();
+    if (test === "replace") m.reset();
+    done(test === "withdrawn" ? undefined : { foreground: true });
+    await pending;
+    expect(m.pendingCount).toBe(0);
+    if (test === "withdrawn") expect(send).not.toHaveBeenCalled();
+    else expect(send.mock.calls[0][0]).toMatchObject({ application: { foreground: true }, historicalReference: null,
+      reason: ({ permission: "invalidated", replace: "correction", failure: "service_error", timeout: "timeout" })[test] });
+  });
+
   it("does not compare positions between unrelated fields or field versions", () => {
     const e = new MemoryEvidence();
     const take = (query: string, field: string, version: string, text: string) =>
@@ -392,6 +648,26 @@ describe("history, task, direction and delivery", () => {
   const life = new AbortController().signal;
   const page = ["主图配色确认使用浅棕。", "2", "3", "4", "5"];
   const collect = () => vi.fn(async (_r: RecallResult) => {});
+  it("keeps the verified task page across repeated input conflicts and isolates ambiguous work", async () => {
+    const recall = paged(() => page);
+    const m = new RealtimeMemory({ lifetime: life, recall }, life);
+    const send = collect();
+    const more = () => m.lookup("产品", send, "page", { query: "产品", mode: "more" });
+    m.task("task_active", 4);
+    await m.lookup("产品", send);
+    m.inputConflict();
+    m.inputConflict();
+    await m.lookup("产品", send);
+    expect(recall).toHaveBeenCalledOnce();
+    expect(send.mock.calls.at(-1)?.[0].newEvidenceCount).toBe(0);
+    m.task("task_active", 5);
+    m.inputConflict();
+    await more();
+    expect(send.mock.calls.at(-1)?.[0].historicalReference).toBeNull();
+    m.task("task_removed", 5);
+    await more();
+    expect(send.mock.calls.at(-1)?.[0].historicalReference).toMatchObject([{ content: "5" }]);
+  });
   it("keeps separate pages across voice, queued, multiple active and bounded reactivation", async () => {
     const recall = paged(query => query === "产品" ? page : ["a", "b", "c", "d", "e"]);
     const m = new RealtimeMemory({ lifetime: life, recall }, life);
@@ -483,6 +759,48 @@ describe("history, task, direction and delivery", () => {
     await m.lookup("产品", send, "page", { query: "产品", mode: "more" });
     expect(send.mock.calls[1][0].historicalReference).toEqual(match ? [{ content: "5", fieldType: "summary" }] : null);
   });
+  it("continues a temporary voice page after a brief speech pause and late task assignment", async () => {
+    vi.useFakeTimers();
+    const recall = paged(() => [...page, "6", "7", "8"]);
+    const send = collect();
+    const m = new RealtimeMemory({ lifetime: life, recall }, life);
+    m.trace("voice");
+    await m.lookup("版本", send);
+    m.trace("voice_quiet");
+    vi.advanceTimersByTime(162);
+    m.trace("voice");
+    m.trace("voice_quiet");
+    vi.advanceTimersByTime(12_000);
+    m.task("task_active", 3, undefined, undefined, "spoken_summary");
+    await m.lookup("版本", send, "next", { query: "版本", mode: "more" });
+    expect(send.mock.calls[1][0].historicalReference?.map(x => x.content)).toEqual(["5", "6", "7", "8"]);
+    expect(recall.mock.calls[1][3]).toHaveLength(4);
+    expect(send.mock.calls[1][0].nextAction).not.toContain(firstAction);
+    await m.lookup("版本", send);
+    expect(recall).toHaveBeenCalledTimes(2);
+    await m.lookup("另一个方向", send);
+    expect(send.mock.calls[3][0].newEvidenceCount).toBe(0);
+  });
+  it.each(["typed", "other", "stop", "changed", "ambiguous", "conflict", "late", "new_voice", "expired"])
+    ("does not bind a provisional page across %s", async mode => {
+      vi.useFakeTimers();
+      const recall = paged(() => page);
+      const m = new RealtimeMemory({ lifetime: life, recall }, life);
+      const send = collect();
+      m.trace("voice");
+      await m.lookup("版本", send);
+      if (mode === "stop") m.finish();
+      if (mode === "conflict") m.inputConflict();
+      if (mode === "late") { m.trace("voice_quiet"); vi.advanceTimersByTime(3000); m.trace("voice"); }
+      if (mode === "expired") vi.advanceTimersByTime(31_000);
+      m.task("task_active", 1, undefined, undefined, ["typed", "other"].includes(mode) ? mode : "spoken_summary");
+      if (mode === "ambiguous") { m.task("task_active", 2); m.task("task_done", 2); }
+      if (mode === "new_voice") m.trace("voice");
+      if (mode === "changed") await m.lookup("另一方向", send, "new", { query: "另一方向", mode: "more" });
+      await m.lookup("版本", send, "page", { query: "版本", mode: "more" });
+      expect(send.mock.calls.at(-1)?.[0].historicalReference).toBeNull();
+      expect(recall).toHaveBeenCalledOnce();
+    });
   it("invalidates an in-flight page on a task switch without cancelling ordinary speech", async () => {
     let resolve!: (value: string[]) => void;
     const m = new RealtimeMemory({ lifetime: life, recall: () => new Promise(r => { resolve = r; }) }, life);

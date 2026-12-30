@@ -124,13 +124,21 @@ done
     expect(resumed.offer.history.resume).toBe(true);
     const legacy = vi.fn(() => "legacy preference");
     for (const offer of [undefined, initial.offer, resumed.offer]) {
-      if (offer) Object.assign(offer, { readMemory: legacy, realtimeMemory: false });
+      if (offer) Object.assign(offer, { readMemory: legacy, realtimeMemory: false,
+        replyPicture: { width: 1520, height: 950, cardWidth: 177, cardHeight: 44 } });
       await exchange(sdp, grant, signal(), async (_, init) => {
         const { session } = JSON.parse(String(init?.body));
-        expect(session.tools.map((tool: { name: string }) => tool.name)).toEqual(["open_app", "recall_memory"]);
+        expect(session.tools.map((tool: { name: string }) => tool.name)).toEqual(["open_app", "recall_memory", "open_app_and_recall_memory"]);
         const args = session.tools[1].parameters;
+        const { query, progress, progressAnchor } = args.properties;
+        expect(session.tools[2].parameters).toEqual({ type: "object", required: ["name", "query"],
+          properties: { name: session.tools[0].parameters.properties.name, query, progress, progressAnchor } });
+        expect(session.tools[2].description).toContain("If history determines the app, call recall_memory first.");
         expect(args.required).toEqual(["query"]);
-        expect(Object.keys(args.properties).sort()).toEqual(["mode", "progress", "query"]);
+        expect(Object.keys(args.properties).sort()).toEqual(["mode", "progress", "progressAnchor", "query"]);
+        expect(args.properties.progressAnchor.description).toContain('"x,y"');
+        if (offer) expect(args.properties.progressAnchor.description).toContain("1520 by 950, origin top left). Reserve 177 by 44 pixels.");
+        expect(session).not.toHaveProperty("replyPicture");
         for (const field of Object.values(args.properties))
           expect(field).toEqual({ type: "string", description: expect.any(String) });
         expect(session).not.toHaveProperty("context");

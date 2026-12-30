@@ -3,9 +3,18 @@ import { recordedDay } from "./calendar-day.js";
 import type { RecallEvent } from "./realtime-memory.js";
 
 type Metrics = NonNullable<RecallEvent["metrics"]>;
-export type RecallRequest = { query: string; mode?: "search" | "more" | "refine" | "replace"; progress?: string };
+export type RecallRequest = {
+  query: string;
+  mode?: "search" | "more" | "refine" | "replace";
+  progress?: string;
+  progressAnchor?: [number, number];
+};
 type Reference = { content: string; source?: string; fieldType?: string; recordedAt?: string; attachmentName?: string };
+export type ApplicationResult = { foreground: true; foregroundDisplay?: { imageRect: readonly number[]; primary: boolean } }
+  | { reason: string; foreground?: false; launchMayHaveOccurred?: true };
+
 export type RecallResult = {
+  application?: ApplicationResult;
   historicalReference: Reference[] | null;
   status: "found" | "empty" | "no_new_evidence" | "exhausted" | "unavailable";
   newEvidenceCount: number;
@@ -18,16 +27,34 @@ export type RecallResult = {
   expanded?: boolean;
 };
 
+// A local serialized size guard, not a claim about the provider tokenizer.
+// Count UTF-8 JSON including escaping, provenance, guidance and application.
+export const maxReceiptBytes = 6144;
+export const firstAction = "For an action request, if you know a safe next step, take that one step now before another lookup. " +
+  "Do not wait to plan the whole task. If the next step depends on missing information, look it up first. Continue with the rest of the request.";
+
+export function attachApplication(result: RecallResult, application: ApplicationResult) {
+  result.application = application;
+  if (!application.foreground) result.nextAction += application.launchMayHaveOccurred
+    ? " Launch may have occurred. Do not replay or assume focus. Check the screen."
+    : " Application action failed. Do not claim it opened or bypass a denial. Address the rest of the request.";
+  return result;
+}
+
 const normalized = (s: string) => s.normalize("NFKC").toLowerCase().replace(/[\s，。；、！？,;!?]+/gu, "");
 const hash = (value: string) => createHash("sha256").update(value).digest("hex");
+const joinHan = (s: string) => s.replace(/(?<=\p{Script=Han}) (?=\p{Script=Han})/gu, "");
 export function queryKey(query: string) {
   // Retain numbers, negation, entity spelling and direction. Only discard
   // punctuation and requests to run the same search again.
-  return query.normalize("NFKC").toLowerCase()
+  return joinHan(query.normalize("NFKC").toLowerCase()
     .replace(/^(?:麻烦|请|帮我|再查一下|查一下|找一下|搜索一下|please\s+)+/iu, "")
-    .replace(/[\s，。；、！？,;!?]+/gu, " ").trim()
-    .replace(/(?<=\p{Script=Han}) (?=\p{Script=Han})/gu, "");
+    .replace(/[\s，。；、！？,;!?]+/gu, " ").trim());
 }
+
+// A retry may move Han word boundaries only. Keep punctuation and request
+// prefixes here so that other changes folded by queryKey cannot open a retry.
+const segmentation = (query: string) => query.normalize("NFKC").toLowerCase().trim().replace(/\s+/gu, " ");
 
 export type PageRef = { id: string; fieldType: string; fingerprint: string; start: number; end: number };
 type Token = { digest: string; fieldType?: string; fingerprint?: string; id?: string; start?: number; end?: number };
@@ -93,7 +120,7 @@ function topics(pool: Hit[]) {
   return labels.filter(label => pool.some(p => p.text.includes(label))).slice(0, 3);
 }
 
-type Direction = { pool: Hit[]; until: number; misses: number; pageOnly?: boolean };
+type Direction = { pool: Hit[]; until: number; misses: number; pageOnly?: boolean; filteredMiss?: string; ambiguous?: boolean };
 
 // A page is a shortlist, never proof of current access. Only the local
 // service may rehydrate it. A new peer can also ask for the first page again.
@@ -103,10 +130,12 @@ export class MemoryEvidence {
   private readonly searched = new Set<string>();
   private readonly directions = new Map<string, Direction>();
   private connection?: string;
+  private guided?: symbol;
 
   connect(peer: string) {
     if (this.connection === peer) return;
     this.connection = peer;
+    this.guided = undefined;
     this.seen.length = 0;
     for (const entry of this.directions.values()) {
       entry.pageOnly = true;
@@ -117,7 +146,26 @@ export class MemoryEvidence {
     const entry = this.directions.get(queryKey(query));
     return !!entry && !entry.pageOnly;
   }
+  canResegment(query: string) {
+    const entry = this.directions.get(queryKey(query));
+    if (!entry?.filteredMiss || entry.pageOnly) return false;
+    const next = segmentation(query);
+    return next !== entry.filteredMiss && joinHan(next) === joinHan(entry.filteredMiss);
+  }
   previouslySearched(query: string) { return this.searched.has(hash(queryKey(query))); }
+
+  // Only the explicitly resumed direction is eligible. Its text must still
+  // survive the normal PageRef recheck in the local service.
+  continuePage(previous: MemoryEvidence, query: string) {
+    if (this.searched.size || this.directions.size || !previous.page(query).length) return false;
+    const key = queryKey(query);
+    this.directions.set(key, previous.directions.get(key)!);
+    this.searched.add(hash(key));
+    this.seen.push(...previous.seen);
+    this.known.push(...previous.known);
+    this.guided = previous.guided;
+    return true;
+  }
 
   page(query: string): PageRef[] {
     const entry = this.directions.get(queryKey(query));
@@ -130,7 +178,7 @@ export class MemoryEvidence {
     });
   }
 
-  select(request: RecallRequest, references: string[], metrics: Metrics, duplicate: boolean) {
+  select(request: RecallRequest, references: string[], metrics: Metrics, duplicate: boolean, application?: ApplicationResult) {
     const more = request.mode === "more";
     const now = performance.now();
     const query = queryKey(request.query);
@@ -139,12 +187,18 @@ export class MemoryEvidence {
       Object.assign(metrics, { remaining: 0, reused: 1, page: Number(more) });
       const result: RecallResult = { ...blocked("stale_query"), status: "exhausted",
         nextAction: "No page for this direction. Use existing facts or ask for a specific missing detail." };
+      if (application) attachApplication(result, application);
       return { result, out: [], rollback: () => {} };
     }
     for (const entry of this.directions.values()) if (now >= entry.until) entry.pool = [];
     const direction: Direction = (duplicate || more) && prior
       ? { ...prior, pool: [...prior.pool] }
-      : { pool: [], until: now + 30_000, misses: 0 };
+      : { pool: [], until: now + 30_000, misses: prior?.filteredMiss ? prior.misses : 0 };
+    if (metrics.ambiguousProject === 1) direction.ambiguous = true;
+    // One correction per empty project-filtered direction. A successful
+    // dispatch replaces the direction, even if the correction also misses.
+    if (!direction.ambiguous && !more && !duplicate && (!prior || prior.pageOnly) && !references.length && Number(metrics.filtered_project) > 0)
+      direction.filteredMiss = segmentation(request.query);
     if (!duplicate) {
       const pool: Hit[] = [];
       for (const hit of windows(references, metrics)) {
@@ -159,70 +213,114 @@ export class MemoryEvidence {
     this.directions.delete(query);
     if (this.directions.size >= 128) this.directions.delete(this.directions.keys().next().value!);
     this.directions.set(query, direction);
-    const pool = direction.pool = direction.pool.filter(hit => !this.seen.some(old => same(hit, old)));
-    const reserved: Token[] = [];
-    const peer = this.connection;
-    let redelivered = 0;
-    const out: string[] = [];
-    // Don't turn a repeated search into an implicit request for another page.
+    // Select by the existing body limits first. Only reserve the final
+    // whole passages, keeping every deferred candidate in its original order.
+    const eligible = direction.pool.filter(hit => !this.seen.some(old => same(hit, old)));
+    const selected: Hit[] = [];
     let budget = 2048;
-    for (const key of Object.keys(metrics)) if (/^hit\d/.test(key)) delete metrics[key];
-    while (!duplicate && pool.length && out.length < 4) {
-      const hit = pool[0];
-      if (hit.text.length > budget) {
-        const next = pool.findIndex(item => item.text.length <= budget);
-        if (next < 0) break;
-        pool.unshift(...pool.splice(next, 1));
-        continue;
-      }
-      pool.shift();
+    if (!duplicate) for (const hit of eligible) {
+      if (hit.text.length > budget) continue;
+      selected.push(hit);
       budget -= hit.text.length;
-      out.push(hit.text);
-      for (const [k, v] of Object.entries(hit.meta)) metrics[k.replace(/^hit\d+/, "hit" + out.length)] = v;
-      const token = { id: hit.id, fieldType: hit.fieldType, fingerprint: hit.fingerprint, start: hit.start, end: hit.end, digest: hit.digest };
+      if (selected.length === 4) break;
+    }
+    const peer = this.connection;
+    const first = !this.guided;
+    const project = (app?: ApplicationResult) => {
+      const metadata: Metrics = { expansion: metrics.expansion ?? 0 };
+      const out = selected.map(hit => hit.text);
+      selected.forEach((hit, i) => {
+        for (const [k, v] of Object.entries(hit.meta)) metadata[k.replace(/^hit\d+/, "hit" + (i + 1))] = v;
+      });
+      const redelivered = selected.filter(hit => this.known.some(old => same(old, hit))).length;
+      const pool = eligible.filter(hit => !selected.includes(hit));
+      const misses = out.length ? 0 : direction.misses + 1;
+      const left = pool.length;
+      const fresh = out.length - redelivered;
+      const status = out.length ? "found" : !left && (misses >= 2 || more) ? "exhausted" :
+        this.seen.length || duplicate ? "no_new_evidence" : "empty";
+      const nextAction = out.length
+        ? (first ? firstAction : "If sufficient, answer or act now.") + " Do not verify the same facts again. " +
+          "recordedAt is the record date, not necessarily the event date. An attachment name is a clue, not its contents."
+        : "Use any fallback the user specified now. Do not open or search apps for this history unless the user requested a source. " +
+          (status === "empty"
+            ? "Only with a specific new clue, rephrase once. Otherwise clarify or continue what you can."
+            : "Stop this direction. Use available evidence, clarify, or continue what you can. Only an independent new lead justifies another search.");
+      const result: RecallResult = {
+        historicalReference: out.length ? out.map((text, i) => reference(text, i, metadata)) : null,
+        status, newEvidenceCount: fresh, hasMoreRelevantEvidence: left > 0, remainingRelevantCount: left,
+        ...(left && { remainingTopics: topics(pool) }),
+        ...(Number(metadata.expansion) > 0 && { expanded: true }),
+        retryable: status !== "exhausted" && !duplicate && (status !== "no_new_evidence" || !!left),
+        nextAction: nextAction + " Progress may not have been shown. Give one self-contained final answer including all requested facts, preferably in one label." +
+          (out.length ? " You may share findings or uncertainties in progress during a needed lookup. Never call only to give progress." : "") +
+          (left ? " Use more only for a specific missing fact from this result set." : ""),
+      };
+      if (direction.ambiguous) {
+        result.reason = "ambiguous_project";
+        const clarify = "Project unclear. Do not use unconfirmed codes or repeat this query. Refine with an independent clue from the current request or authorized screen, or ask for the branch or spelling. Do not list other projects or codes.";
+        if (!out.length) {
+          result.status = "empty";
+          result.retryable = false;
+          result.nextAction = clarify;
+        } else result.nextAction += " " + clarify;
+      }
+      if (app) attachApplication(result, app);
+      const bytes = Buffer.byteLength(JSON.stringify(result));
+      return { result, out, pool, metadata, redelivered, misses, bytes };
+    };
+    let final = project(application);
+    while (selected.length && final.bytes > maxReceiptBytes) {
+      if (selected.length === 1) {
+        const canPage = !!application && project().bytes <= maxReceiptBytes && !!selected[0].fingerprint;
+        selected.pop();
+        final = project(application);
+        const fallback = blocked("receipt_too_large");
+        if (canPage) {
+          fallback.retryable = fallback.hasMoreRelevantEvidence = true;
+          fallback.remainingRelevantCount = eligible.length;
+          fallback.nextAction = "No references delivered. Use recall_memory with more for this query. Do not launch again.";
+        } else final.pool = [];
+        if (application) attachApplication(fallback, application);
+        final.result = fallback;
+        final.bytes = Buffer.byteLength(JSON.stringify(fallback));
+        break;
+      }
+      selected.pop();
+      final = project(application);
+    }
+    const { result, out, pool, redelivered } = final;
+    direction.pool = pool;
+    direction.misses = final.misses;
+    const guide = first && out.length ? Symbol() : undefined;
+    if (guide) this.guided = guide;
+    const reserved: Token[] = [];
+    for (const { id, fieldType, fingerprint, start, end, digest } of selected) {
+      const token = { id, fieldType, fingerprint, start, end, digest };
       reserved.push(token);
       this.seen.push(token);
-      if (this.known.some(old => same(old, token))) redelivered++;
-      else this.known.push(token);
+      if (!this.known.some(old => same(old, token))) this.known.push(token);
       if (this.known.length > 128) this.known.shift();
     }
     if (this.seen.length > 128) this.seen.splice(0, this.seen.length - 128);
-    if (out.length) direction.misses = 0;
-    else direction.misses++;
-    const left = pool.length;
-    const fresh = out.length - redelivered;
-    const status = out.length ? "found" : !left && (direction.misses >= 2 || more) ? "exhausted" :
-      this.seen.length || duplicate ? "no_new_evidence" : "empty";
-    const nextAction = out.length
-      ? "If sufficient, answer or act now. Do not verify the same facts again. " +
-        "recordedAt is the record date, not necessarily the event date. An attachment name is a clue, not its contents."
-      : "Use any fallback the user specified now. Do not open or search apps for this history unless the user requested a source. " +
-        (status === "empty"
-          ? "Only with a specific new clue, rephrase once. Otherwise clarify or continue what you can."
-          : "Stop this direction. Use available evidence, clarify, or continue what you can. Only an independent new lead justifies another search.");
-    const result: RecallResult = {
-      historicalReference: out.length ? out.map((text, i) => reference(text, i, metrics)) : null,
-      status, newEvidenceCount: fresh, hasMoreRelevantEvidence: left > 0, remainingRelevantCount: left,
-      ...(left && { remainingTopics: topics(pool) }),
-      ...(Number(metrics.expansion) > 0 && { expanded: true }),
-      retryable: status !== "exhausted" && !duplicate && (status !== "no_new_evidence" || !!left),
-      nextAction: nextAction + " Progress may not have been shown. Give one self-contained final answer including all requested facts, preferably in one label." +
-        (out.length ? " You may share findings or uncertainties in progress during a needed lookup. Never call only to give progress." : "") +
-        (left ? " Use more only for a specific missing fact from this result set." : ""),
-    };
-    Object.assign(metrics, { remaining: left, noGain: direction.misses, redelivered, fresh, reused: Number(more || duplicate), page: Number(more),
-      candidates: references.length });
+    for (const key of Object.keys(metrics)) if (/^hit\d/.test(key)) delete metrics[key];
+    Object.assign(metrics, final.metadata, { remaining: pool.length, noGain: direction.misses, redelivered,
+      fresh: result.newEvidenceCount, reused: Number(more || duplicate), page: Number(more), candidates: references.length,
+      firstGuidance: Number(!!guide), receiptBytes: final.bytes, deferred: eligible.length - selected.length });
     metrics.returnedUnits = out.reduce((n, text) => n + text.length, 0);
     // A rejected transport releases this call only. Parallel receipts and
     // the next connection retain their own reservations.
+    let released = false;
     const rollback = () => {
-      if (this.connection !== peer) return;
+      if (this.connection !== peer || released) return;
+      released = true;
+      if (guide && this.guided === guide) this.guided = undefined;
       for (const token of reserved) for (const entries of [this.seen, this.known]) {
         const i = entries.indexOf(token);
         if (i >= 0) entries.splice(i, 1);
       }
-      if (this.directions.get(query) === direction || reserved.length) {
-        if (more && prior) this.directions.set(query, prior);
+      if (this.directions.get(query) === direction) {
+        if (prior && (more || prior.filteredMiss)) this.directions.set(query, prior);
         else this.directions.delete(query);
       }
     };

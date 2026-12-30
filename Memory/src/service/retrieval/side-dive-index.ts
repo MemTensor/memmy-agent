@@ -324,9 +324,9 @@ export class SideDiveIndex {
     }
   }
 
-  keywords(terms: string[]) {
-    const hits = this.cache!.keywords(terms);
-    this.cache!.prioritize(hits.map(hit => hit.id));
+  keywords(terms: string[], limit = 24) {
+    const hits = this.cache!.keywords(terms, limit);
+    this.cache!.prioritize(hits.slice(0, 24).map(hit => hit.id));
     return hits;
   }
 

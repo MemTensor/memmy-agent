@@ -9,20 +9,36 @@ import { ModelError, type Request, type StreamItem } from "./model-protocol.js";
 import type { DuplexFailure } from "./live-input.js";
 import type { SideDiveSession } from "./session.js";
 import type { desktopVision, DesktopObservation } from "./desktop-vision.js";
+import type { DispatchObserved } from "./display-input.js";
 import type { DisplayCommand } from "./display-command.js";
 import type { CanvasResult } from "./canvas-protocol.js";
 import { sameVideoDesktop } from "./desktop-picture.js";
+import { progressPosition, replyPicture } from "./reply-picture.js";
 import { NativeCommands, oldestCaptureAgeMs } from "./native-commands.js";
 import { NativeContext, type NativeContextStream } from "./native-context.js";
 import type { MemoryWriter } from "./memory.js";
+import { NetworkQuality } from "./network-quality.js";
 import { NativePeer } from "./native-peer.js";
+import { applicationName } from "./display-application.js";
+import type { ApplicationResult } from "./memory-evidence.js";
 import { RecallHistory, RealtimeMemory, recallRequest, type RealtimeMemoryPort } from "./realtime-memory.js";
-import { NativeObservation } from "./native-observation.js";
-import { NativeVoiceWork } from "./native-work.js";
+import { controlCounts, NativeObservation } from "./native-observation.js";
+import { NativeVoiceWork, sameWorkDesktop } from "./native-work.js";
+import { inputConflicts, inputScope, type InputKind } from "./input-boundary.js";
 import { VoiceLink, type SpeechBreak } from "./voice-link.js";
 import { shortEndpointMs } from "./voice-buffer.js";
 import { sideDiveDiagnostic, sideDiveErrorFields } from "./diagnostics.js";
 
+function combinedRequest(args: unknown) {
+  if (!args || typeof args !== "object" || Array.isArray(args) || !("name" in args) || "mode" in args ||
+      ("progress" in args && typeof args.progress !== "string")) return;
+  const { name, ...fields } = args;
+  const app = applicationName.safeParse(name);
+  const request = recallRequest(fields);
+  if (app.success && request) return { name: app.data, request };
+}
+
+type NativeReceipt = boolean | CanvasResult | { dragReleasedAt: number };
 type Sample = ReturnType<typeof desktopVision>["sample"];
 type Peer = Pick<NativePeer, "offer" | "answer" | "image" | "audio" | "send" | "poll" | "close"> &
   Partial<Pick<NativePeer, "history" | "pauseMedia" | "transportStats">>;
@@ -115,6 +131,10 @@ class NativeChannel {
   private openApp = false;
   private readonly recall?: RealtimeMemory;
   private recallEnabled = false;
+  private combinedEnabled = false;
+  private readonly applications = new Map<string, {
+    resolve: (result?: ApplicationResult) => void;
+  }>();
   private lastPoll = 0;
   private observation?: NativeObservation;
   private readonly pendingWrites = new Map<symbol, number>();
@@ -123,6 +143,14 @@ class NativeChannel {
   private maxPollGap = 0;
   private maxPollMs = 0;
   private lastTransport = 0;
+  private readonly quality = new NetworkQuality();
+
+  private reportQuality(change: ReturnType<NetworkQuality["sample" | "end"]>) {
+    if (!change) return;
+    this.recall?.trace("network_quality", { diskOnly: true, metrics: change });
+    this.recall?.feedback("network_quality", { reason: change.action });
+  }
+  private lastControlLog = 0;
   private disconnected = false;
   private admitted = false;
   private continuing = false;
@@ -140,6 +168,8 @@ class NativeChannel {
   private last?: DesktopObservation;
   private publishing: Promise<void> = Promise.resolve();
   private offered?: Entry;
+  private interruptedTask?: number;
+  private lastInput?: InputKind;
   private confirmedUnsent?: Entry;
   private received = 0;
   private idle = false;
@@ -203,6 +233,7 @@ class NativeChannel {
   }
   close(error?: unknown) {
     if (this.life.signal.aborted) return;
+    this.reportQuality(this.quality.end(performance.now()));
     this.observation?.ended();
     this.recall?.trace(error ? "peer_error" : "peer_closed", {
       reason: this.closeReason ?? (error instanceof ModelError ? error.reason : error ? "failure" : "closed"),
@@ -222,11 +253,13 @@ class NativeChannel {
     }
     if (this.voice && !this.settingUp && error) {
       const eligible = !this.pendingWrites.size && this.stream && (this.admitted || this.continuing) && !interrupted &&
+        !this.commands?.needsPicture && this.sameTask &&
         !this.paused && !this.takeover && !this.pendingText && !this.draining &&
         this.voice.canContinue(!!this.offered && this.offered !== this.confirmedUnsent);
       this.voice.work.suspend(eligible ? this.last : undefined);
     }
     this.life.abort();
+    this.withdrawApplications();
     this.stream?.close();
     this.stream = undefined;
     this.socket?.terminate();
@@ -252,7 +285,8 @@ class NativeChannel {
         } else await this.peer.send(packet);
       }, error => this.close(error));
       this.recall?.trace("registering");
-      const answer = await this.connection.negotiate(sdp, signal, stream.offer);
+      const offer = this.recall && this.last ? { ...stream.offer, replyPicture: replyPicture(this.last.layout) } : stream.offer;
+      const answer = await this.connection.negotiate(sdp, signal, offer);
       this.check();
       this.sessionID = answer.sessionID;
       await this.peer.answer(answer.sdp);
@@ -298,7 +332,7 @@ class NativeChannel {
     const timer = setTimeout(() => this.close(new ModelError("timeout")), 25000);
     try {
       this.check();
-      this.commands = new NativeCommands(first);
+      this.commands = new NativeCommands(first, !!this.recall);
       const sdp = await this.peer.offer(first.layout.size);
       await this.picture(first);
       await this.negotiate(sdp);
@@ -331,6 +365,7 @@ class NativeChannel {
     this.check();
     if (!this.ready || this.paused || this.pendingText) throw new ModelError("connection");
     this.recall?.typed(request.submissionID);
+    this.interruptedTask = undefined;
     this.recall?.trace("typing");
     this.active = true;
     this.betweenTurns = false;
@@ -366,9 +401,18 @@ class NativeChannel {
     if (this.last && !sameVideoDesktop(this.last.layout, view.layout)) {
       sideDiveDiagnostic("native.desktop_changed", { previous: this.last.layout.activeDisplayID,
         active: view.layout.activeDisplayID, displays: view.layout.displays.length });
-      // A different coordinate system invalidates every queued command.
-      // A still-authorized microphone can start again with new audio only.
-      if (this.voice) return this.retireUnfinished();
+      // A changed raster always retires this command queue. Only a clean,
+      // idle replacement on the same physical desktop can keep the task.
+      if (this.recall && this.voice?.work.single && this.ready && !this.active && !this.notifying &&
+          !this.offered && !this.betweenTurns && !this.speechActive && !this.pendingAudioBytes &&
+          this.commands?.complete && !this.commands.available && !this.commands.ended && !this.commands.awaitingBoundary &&
+          !this.recall.pendingCount && !this.applications.size && sameWorkDesktop(this.last.layout, view.layout) &&
+          view.boundary?.inputRevision != null && view.boundary.inputRevision === this.last.boundary?.inputRevision &&
+          view.boundary.keysDown === false && view.boundary.buttonsDown === false) {
+        this.closeReason = "video_grid_replaced";
+        return this.close(new ModelError("connection"));
+      }
+      if (this.voice) return this.retireUnfinished("desktop_changed");
       throw new ModelError("connection");
     }
     if (this.last && view.layout.captureTime < this.last.layout.captureTime) return;
@@ -378,19 +422,21 @@ class NativeChannel {
       sideDiveDiagnostic("native.desktop", { generation: layout.generation, topology: layout.topology,
         active: layout.activeDisplayID, width: layout.size[0], height: layout.size[1], displays: layout.displays.length });
     }
-    if (this.needsFrame || refresh || view.image !== this.last?.image) await this.peer.image(view.image);
+    const sentAt = Date.now();
+    const send = this.needsFrame || refresh || this.commands!.needsPicture || view.image !== this.last?.image;
+    if (send) await this.peer.image(view.image);
     this.check();
     if (this.paused || epoch !== this.mediaEpoch) return;
     this.needsFrame = false;
     this.last = view;
-    if (this.continuing && !this.voice!.work.unchanged(view)) this.revokeInput();
-    // A cancelled reservation has no planner left to drain its tail.
-    // Wait for the full group and a released, newer physical input boundary.
+    if (send) this.commands!.published(view, sentAt);
+    if (this.continuing && !this.voice!.work.unchanged(view, "following")) this.revokeInput();
+    // A cancelled reservation has no planner left to drain a fragmented tail.
     if (this.draining && !this.active && !this.offered) {
       const expired = this.commands!.expired(view);
       this.draining = this.commands!.awaitingBoundary;
       if (expired) {
-        const count = await this.respond(expired.entries, false, expired.reason);
+        const count = await this.decline(expired);
         sideDiveDiagnostic("native.expired", { count, reason: expired.reason });
       }
       this.notify();
@@ -404,6 +450,7 @@ class NativeChannel {
     const speaking = this.onset.active;
     this.onset.sample(pcm, false);
     if (!speaking && this.onset.active) {
+      this.interruptedTask = undefined;
       this.recall?.trace("voice");
     }
     if (this.onset.quiet >= shortEndpointMs) {
@@ -437,18 +484,11 @@ class NativeChannel {
       this.maxPollGap = Math.max(this.maxPollGap, this.lastPoll ? poll - this.lastPoll : 0);
       this.lastPoll = poll;
       this.maxPollMs = Math.max(this.maxPollMs, received - poll);
-      if (messages.length || received - this.lastTransport > 2000) {
-        this.recall.trace("transport", { diskOnly: true, metrics: {
-          queuedMs: queuedMs ?? 0, packets: messages.length, bufferedAmount: bufferedAmount ?? 0,
-          disconnected: Number(!!disconnected),
-          maxPollGapMs: Math.round(this.maxPollGap), maxPollMs: Math.round(this.maxPollMs),
-        } });
-        this.maxPollGap = this.maxPollMs = 0;
-      }
       if (this.ready && this.peer.transportStats && received - this.lastTransport > 2000) {
         this.lastTransport = received;
         void this.peer.transportStats().then(stats => {
-          if (this.life.signal.aborted) return;
+          if (this.life.signal.aborted || this.lastTransport !== received) return;
+          this.reportQuality(this.quality.sample(stats, received));
           const previous = this.lastStats;
           const metrics: Record<string, number> = {};
           for (const key of ["audioPackets", "videoFrames", "videoPackets", "audioLoss", "videoLoss", "rttMs"] as const)
@@ -457,7 +497,10 @@ class NativeChannel {
             if (stats[key] != null && previous?.[key] != null) metrics[key + "Delta"] = stats[key] - previous[key];
           this.lastStats = stats;
           this.recall?.trace("network", { diskOnly: true, metrics });
-        }).catch(() => {});
+        }).catch(() => {
+          if (!this.life.signal.aborted && this.lastTransport === received)
+            this.reportQuality(this.quality.sample({}, received));
+        });
       }
     }
     this.check();
@@ -470,6 +513,10 @@ class NativeChannel {
       try {
         const packet = JSON.parse(message);
         if (packet?.type === "error") {
+          if (this.ready && this.recall && packet.error?.code === "limit_exceeded") {
+            packets.push({ type: "receipt.limit", client_event_id: packet.client_event_id ?? packet.error.event_id ?? packet.error.client_event_id });
+            continue;
+          }
           rejection = nativeFailure(packet.error);
           if (this.stream && packet.error && (rejection.reason === "connection" || rejection.reason === "history"))
             rejection = this.context.rejected(this.stream, packet.error) ?? rejection;
@@ -483,7 +530,16 @@ class NativeChannel {
         break;
       }
     }
-    if (messages.length && !failed && !rejection) this.observation?.received(received, messages.length);
+    if (this.recall && (messages.length || this.maxPollGap >= 2000 || received - this.lastControlLog >= 2000)) {
+      const counts = controlCounts(packets);
+      if (messages.length && !failed && !rejection) this.observation?.received(received, messages.length, counts);
+      this.recall.trace("transport", { diskOnly: true, metrics: {
+        ...counts, queuedMs: queuedMs ?? 0, packets: messages.length, bufferedAmount: bufferedAmount ?? 0,
+        disconnected: Number(!!disconnected), maxPollGapMs: Math.round(this.maxPollGap), maxPollMs: Math.round(this.maxPollMs),
+      } });
+      this.lastControlLog = received;
+      this.maxPollGap = this.maxPollMs = 0;
+    }
     // Keep the storage queue independent of the command decoder. A poll
     // can contain both a malformed gesture and a complete task update.
     // Install verified updates in order before an action can retire the
@@ -496,7 +552,26 @@ class NativeChannel {
           if (this.ready || !packet.session?.id) throw new ModelError("format");
           if (this.stream) this.stream.created(packet.session, this.sessionID!);
           if (this.stream && this.voice && this.last) {
-            this.continuing = this.voice.work.resume(this.stream.offer, this.last);
+            // Authentication may take seconds. Revalidate against a new
+            // observation before admitting even a first-poll tool call.
+            const work = this.voice.work;
+            const pending = work.pending;
+            const resumed = this.stream.offer.history.resume;
+            let blockedReason = "no_live_task";
+            if (pending && resumed) {
+              const fresh = await freshPicture(this.sample, () => !this.life.signal.aborted && this.voice!.current());
+              this.check();
+              if (fresh && sameVideoDesktop(this.last.layout, fresh.layout) && work.unchanged(fresh) &&
+                  this.voice.canContinue(false)) {
+                await this.picture(fresh, true);
+                this.continuing = this.last === fresh && work.resume(this.stream.offer, fresh);
+                blockedReason = "task_changed";
+              } else blockedReason = "boundary_changed";
+            }
+            if (!this.continuing) {
+              work.clear();
+              if (resumed) this.recall?.trace("continuation_blocked", { diskOnly: true, reason: blockedReason });
+            }
             if (this.continuing) {
               this.betweenTurns = false;
               sideDiveDiagnostic("native.task_resumed", { revision: this.stream.offer.state_snapshot.revision });
@@ -508,8 +583,9 @@ class NativeChannel {
           }
           this.openApp = Array.isArray(packet.session.tools) && packet.session.tools.includes("open_app");
           this.recallEnabled = !!this.recall && Array.isArray(packet.session.tools) && packet.session.tools.includes("recall_memory");
+          this.combinedEnabled = this.openApp && this.recallEnabled && packet.session.tools.includes("open_app_and_recall_memory");
           this.recall?.trace(this.recallEnabled ? "registered" : "tool_unavailable",
-            { metrics: { resumed: Number(!!this.stream?.offer.history.resume), continuing: Number(this.continuing) } });
+            { metrics: { combined: Number(this.combinedEnabled), resumed: Number(!!this.stream?.offer.history.resume), continuing: Number(this.continuing) } });
           sideDiveDiagnostic("native.capabilities", { openApp: this.openApp, recall: this.recallEnabled });
           this.ready = true;
           break;
@@ -522,7 +598,7 @@ class NativeChannel {
             if (changes && this.voice) {
               const before = this.voice.work.taskKey;
               this.voice.work.update(changes, this.admitted);
-              if (this.recall && before !== this.voice.work.taskKey) this.observation?.progress(this.last);
+              if (this.recall && before !== this.voice.work.taskKey) this.observation?.progress(this.last, "task_change");
             }
             if (changes && this.recall) {
               for (const id of changes.removed) {
@@ -532,7 +608,7 @@ class NativeChannel {
               for (const task of changes.tasks) {
                 const stage = task.state === "done" ? "task_done" : task.hidden ? "task_hidden" :
                   task.state === "active" ? "task_active" : task.state === "queued" ? "task_queued" : "task_inactive";
-                this.recall.task(stage, Number(task.id), typeof task.title === "string" ? task.title : undefined, task.submission_id);
+                this.recall.task(stage, Number(task.id), typeof task.title === "string" ? task.title : undefined, task.submission_id, task.source);
                 this.recall.trace(stage, {
                   diskOnly: true, reason: task.source === "spoken_summary" ? "spoken_summary" :
                     task.source === "typed" ? "typed" : "other",
@@ -548,6 +624,7 @@ class NativeChannel {
           actions.push(packet);
           break;
         case "computer.input.nack":
+        case "receipt.limit":
         case "input.accepted":
           actions.push(packet);
           break;
@@ -563,6 +640,9 @@ class NativeChannel {
     for (const packet of actions) {
       this.check();
       switch (packet.type) {
+        case "receipt.limit":
+          this.recall?.limitExceeded(packet.client_event_id);
+          break;
         case "computer.input.nack":
           throw new ModelError("connection");
         case "input.accepted":
@@ -575,11 +655,14 @@ class NativeChannel {
           break;
         case "tool.call": {
           if (!this.ready || !this.last) throw new ModelError("format");
-          if (packet.name === "recall_memory" && this.recallEnabled && this.recall) {
+          const combined = packet.name === "open_app_and_recall_memory" && this.combinedEnabled;
+          if ((packet.name === "recall_memory" || combined) && this.recallEnabled && this.recall) {
             const reason = this.commands!.reserveTool(packet.call_id,
-              this.inputAllowed && !this.betweenTurns && !this.pendingText && !this.paused);
+              this.inputAllowed && !this.betweenTurns && !this.pendingText && !this.paused &&
+              (!combined || (this.sameTask && !this.commands!.ended && this.recall.acceptsApplication)));
             if (reason === "duplicate") { this.recall.trace("duplicate", { call: packet.call_id }); break; }
-            const request = recallRequest(packet.arguments);
+            const pair = combined ? combinedRequest(packet.arguments) : undefined;
+            const request = combined ? pair?.request : recallRequest(packet.arguments);
             if (reason || !request) {
               this.recall.trace("rejected", { call: packet.call_id, reason: reason ?? "invalid_arguments",
                 metrics: this.recallState() });
@@ -600,20 +683,23 @@ class NativeChannel {
               break;
             }
             // Leave the media pump free to observe corrections and disconnects.
-            this.observation?.progress(this.last);
-            const recall = this.recall, turn = recall.currentTurn;
+            this.observation?.progress(this.last, "recall");
+            const recall = this.recall, turn = recall.currentTurn, task = recall.currentTask;
+            const application = pair ? this.startApplication(packet.call_id, pair.name, packet.input_video_capture_ntp_ms) : undefined;
             void recall.lookup(request.query, async receipt => {
-              if (!this.connected || !this.connection.current() || this.voice?.current() === false) return false as const;
+              if (!this.connected || !this.connection.current() || this.voice?.current() === false ||
+                  (combined && this.commands?.ended)) return false as const;
               const event_id = randomUUID();
-              recall.trackResult(event_id, packet.call_id, turn);
-              await this.sendResult("recall", {
+              recall.trackResult(event_id, packet.call_id, turn, { task });
+              await this.sendResult(combined ? "combined" : "recall", {
                 type: "tool.result.submit", event_id, call_id: packet.call_id,
-                status: receipt.status === "unavailable" ? "failed" : "succeeded", output: JSON.stringify(receipt),
+                status: receipt.status === "unavailable" && !receipt.application?.foreground ? "failed" : "succeeded",
+                output: JSON.stringify(receipt),
               });
-            }, packet.call_id, request).catch(error => this.close(error));
+            }, packet.call_id, request, progressPosition(this.last, request.progressAnchor), application).catch(error => this.close(error));
             break;
           }
-          const reason = this.commands!.acceptTool(packet, this.last, this.inputAllowed, this.openApp);
+          const reason = this.commands!.acceptTool(packet, this.last, this.inputAllowed && this.sameTask, this.openApp);
           if (packet.name === "open_app") this.recall?.trace("open_app_requested", {
             diskOnly: true, call: packet.call_id, reason: reason ?? "queued",
           });
@@ -626,11 +712,15 @@ class NativeChannel {
         case "computer.commands":
           if (!this.ready || !this.last) throw new ModelError("format");
           // The final task update can precede its stop in the same poll.
-          const finishing = this.continuing && Array.isArray(packet.updates) && packet.updates.length === 1 &&
-            packet.updates[0]?.op === "ready" && packet.updates[0]?.command?.type === "computer.stop";
-          if (!this.inputAllowed && !finishing && !this.commands!.awaitingBoundary) {
-            if (!this.voice && !this.stream?.offer.history.resume) throw new ModelError("format");
+          const single = Array.isArray(packet.updates) && packet.updates.length === 1 && packet.updates[0]?.op === "ready"
+            ? packet.updates[0]?.command?.type : undefined;
+          const finishing = this.continuing && single === "computer.stop";
+          const inactive = !this.sameTask && single !== "computer.stop" && single !== "computer.hangup";
+          if ((!this.inputAllowed || inactive) && !finishing && !this.commands!.awaitingBoundary) {
+            if (!this.inputAllowed && !this.voice && !this.stream?.offer.history.resume) throw new ModelError("format");
             const ids = this.commands!.declineBeforeInput(packet);
+            this.recall?.trace("command_declined", { diskOnly: true, reason: inactive ? "task_inactive" : "before_input",
+              metrics: { ...this.recallState(), batch: packet.batch_seq, rejected: ids.length } });
             if (ids.length) await this.results(ids, false);
             sideDiveDiagnostic("native.before_input", { count: ids.length, batch: packet.batch_seq });
             break;
@@ -638,15 +728,22 @@ class NativeChannel {
           this.recall?.trace("first_action");
           if (this.recall && Array.isArray(packet.updates)) this.recall.trace("command_received", {
             diskOnly: true, metrics: { batch: packet.batch_seq, queuedMs: queuedMs ?? 0,
+              labels: packet.updates.filter((u: { command?: { type?: unknown } }) => u?.command?.type === "computer.label").length,
+              entries: packet.updates.length,
               captureAgeMs: oldestCaptureAgeMs(packet.updates) ?? 0, dispatchDelayMs: Math.round(performance.now() - received) },
           });
           let declined: ReturnType<NativeCommands["accept"]>, finished: string | undefined;
           try {
             const finishTask = this.voice && !this.offered ? (id: string) => { finished = id; } : undefined;
             declined = this.commands!.accept(packet, this.last, grid, !this.offered, finishTask);
+            if (this.commands!.ended || this.commands!.first?.command.op === "stop") {
+              this.withdrawApplications();
+              this.recall?.finish();
+            }
           } catch (error) {
             // Sequence or gesture corruption cannot be skipped. Retire
             // all dependent commands and use only newly captured audio.
+            this.recall?.trace("invalid_batch", { diskOnly: true, reason: batchIssue(error), metrics: this.recallState() });
             if (!this.voice || this.settingUp) throw error;
             sideDiveDiagnostic("native.invalid_batch", { ...sideDiveErrorFields(error), outstanding: !!this.offered,
               batch: Number.isSafeInteger(packet.batch_seq) ? packet.batch_seq : undefined,
@@ -672,6 +769,8 @@ class NativeChannel {
             break;
           }
           if (declined) {
+            this.recall?.trace("command_declined", { diskOnly: true, reason: "invalid_command",
+              metrics: { batch: packet.batch_seq, rejected: declined.ids.length } });
             await this.results(declined.ids, false, declined.invalid);
             sideDiveDiagnostic("native.unsupported", { batch: packet.batch_seq, count: declined.ids.length });
             break;
@@ -684,6 +783,7 @@ class NativeChannel {
     }
   }
   private notify() {
+    if (this.recall) this.commands?.bindOrigin(this.recall.currentTurn, this.recall.currentTask);
     const first = this.commands?.first;
     if (!this.voice || this.paused || this.active || this.notifying || !first || this.life.signal.aborted ||
         this.draining) return;
@@ -695,7 +795,7 @@ class NativeChannel {
         if (this.life.signal.aborted) return;
         // A failed preflight may finish before the planner consumed even
         // one command. Never feed that first command back as new speech.
-        if (this.commands?.first === first) this.retireUnfinished();
+        if (this.commands?.first === first) this.retireUnfinished("preflight_failed");
         else this.notify();
       })
       .catch((e) => this.close(e));
@@ -740,8 +840,50 @@ class NativeChannel {
       this.commands!.current(this.offered)
     );
   }
+  observeDispatch(command: DisplayCommand): DispatchObserved | undefined {
+    const entry = this.offered, recall = this.recall;
+    if (!recall || !entry || entry.command !== command) return;
+    const origin = entry.origin ?? { turn: recall.currentTurn, task: recall.currentTask };
+    return (dispatchAt, status, blockedReason) => recall.trace("dispatch_observed", {
+      ...origin, call: entry.toolCallID, diskOnly: true, reason: command.op, dispatchAt,
+      metrics: { status, ...(blockedReason && { blockedReason }), dispatchMs: Math.max(0, Date.now() - dispatchAt) },
+    });
+  }
+  combinedApplication(command: DisplayCommand) {
+    const entry = this.offered;
+    return !!entry?.combinedScope && entry.command === command;
+  }
   valid(command: DisplayCommand) {
-    return this.current(command) && !this.commands!.tooOld(this.offered!);
+    const entry = this.offered;
+    if (!entry || !this.current(command) || this.commands!.tooOld(entry)) return false;
+    if (command.op === "stop" || command.op === "hangup") return true;
+    if (entry.combinedScope?.aborted) return false;
+    return this.sameTask && (!!entry.independent || !entry.blocked);
+  }
+  private get sameTask() {
+    return this.interruptedTask == null || this.interruptedTask === this.recall?.currentTask;
+  }
+  physicalInput(kind: InputKind, revision: number) {
+    const commands = this.commands, view = this.last;
+    if (!this.recall || !commands || !view || this.life.signal.aborted || !this.inputAllowed ||
+        revision <= (view.boundary?.inputRevision ?? -1)) return;
+    this.lastInput = kind;
+    if (this.offered && !this.offered.independent && inputConflicts(inputScope(this.offered.command), kind)) {
+      this.offered.blocked = true;
+      this.interruptedTask ??= this.recall.currentTask;
+    }
+    if (commands.available || !commands.complete || commands.needsPicture || this.offered?.blocked)
+      commands.requirePicture(view, revision);
+  }
+  private preserveTask() {
+    this.recall!.inputConflict();
+    this.interruptedTask ??= this.recall!.currentTask;
+  }
+  private async decline(expired: { reason: string; entries: Entry[] }) {
+    if (this.recall && expired.reason === "user_input_changed") this.preserveTask();
+    this.recall?.trace("command_declined", { diskOnly: true, reason: expired.reason,
+      metrics: { rejected: expired.entries.length, inputKind: this.lastInput ?? "unknown" } });
+    return this.respond(expired.entries, false, expired.reason);
   }
   private async results(ids: string[], sent: boolean, invalid?: string, canvas?: CanvasResult) {
     await this.sendResult("command", {
@@ -757,37 +899,75 @@ class NativeChannel {
       })),
     });
   }
+  private withdrawApplications() {
+    for (const pending of this.applications.values()) pending.resolve();
+    this.applications.clear();
+  }
+
+  // A combined call owns exactly one queue entry and one outgoing result.
+  // Settle the application side even on preflight rejection or withdrawal.
+  private startApplication(id: string, name: string, capture: unknown) {
+    const recall = this.recall!, scope = recall.requestScope, turn = recall.currentTurn, task = recall.currentTask;
+    const started = performance.now();
+    const reason = this.commands!.enqueueApplication(id, { name }, capture, this.last!, scope);
+    recall.trace("open_app_requested", { diskOnly: true, call: id, reason: reason ?? "queued", metrics: { combined: 1 } });
+    const promise = new Promise<ApplicationResult | undefined>(resolve => {
+      if (reason) resolve({ reason });
+      else {
+        this.applications.set(id, { resolve });
+        this.notify();
+      }
+    });
+    return promise.then(result => {
+      recall.trace("application_ready", { diskOnly: true, turn, task, call: id,
+        reason: result?.foreground ? "foreground" : result?.reason ?? "withdrawn",
+        metrics: { applicationMs: Math.round(performance.now() - started) } });
+      return result;
+    });
+  }
+
   private async toolResult(call_id: string, sent: boolean, reason = "execution_failed", foregroundDisplayID?: number) {
     const layout = this.last?.layout;
     const tile = sent && foregroundDisplayID != null && layout?.topology != null
       ? layout.displays.find(d => d.displayID === foregroundDisplayID && d.available) : undefined;
     // Give the operator the observed location in its own video pixels.
     // Window titles, app identity and user content stay out of this receipt.
-    const output = sent ? { foreground: true, ...(tile && { foregroundDisplay: {
+    const output: ApplicationResult = sent ? { foreground: true, ...(tile && { foregroundDisplay: {
       imageRect: tile.imageRect, primary: tile.bounds[0] === 0 && tile.bounds[1] === 0,
     } }) } : { reason, ...(reason === "application_not_frontmost" &&
       { foreground: false, launchMayHaveOccurred: true }) };
+    const combined = this.applications.get(call_id);
+    if (combined) {
+      this.applications.delete(call_id);
+      combined.resolve(output);
+      return;
+    }
     await this.sendResult("application", {
       type: "tool.result.submit", event_id: randomUUID(), call_id,
       status: sent ? "succeeded" : "failed",
       output: JSON.stringify(output),
     });
   }
-  private async refreshAfterMiss(entry: Entry) {
+  private async refreshAfterMiss(entry: Entry, releasedAt?: number) {
     const before = this.last;
     if (!before || !this.current(entry.command)) return;
     // Keep polling withdrawals during capture. Publish a new observation
     // even if the screen is visually unchanged. Never resend the gesture.
+    const after = Math.max(before.layout.captureTime, releasedAt ?? 0);
     const fresh = await freshPicture(
-      () => this.sample(undefined, false, undefined, before.layout.captureTime),
+      () => this.sample(undefined, false, undefined, after),
       () => this.current(entry.command),
     ).catch(() => undefined);
     if (!fresh || !this.current(entry.command) || !sameVideoDesktop(before.layout, fresh.layout) ||
-        fresh.layout.captureTime <= before.layout.captureTime ||
+        fresh.layout.captureTime <= after ||
         fresh.boundary?.inputRevision !== entry.inputRevision) return;
+    if (releasedAt != null && ((fresh.layout.displays.find(d => d.role === "main")?.captureTime ?? 0) <= releasedAt ||
+        fresh.boundary?.buttonsDown !== false || fresh.boundary.keysDown !== false || !this.valid(entry.command))) return;
+    const publishedAt = Date.now();
     await this.picture(fresh, true);
     if (!this.current(entry.command) || this.last !== fresh) return;
-    return this.commands!.discardFollowing(entry, fresh);
+    if (releasedAt != null && !this.valid(entry.command)) return;
+    return this.commands!.discardFollowing(entry, fresh, releasedAt != null ? publishedAt : undefined);
   }
   private revokeInput() {
     this.recall?.reset();
@@ -804,23 +984,39 @@ class NativeChannel {
     this.active = false;
     this.received = 0;
     this.idle = false;
-    this.revokeInput();
-    this.commands.invalidate("user_input_changed", this.last?.layout.captureTime);
-    this.draining = true;
+    let tail: Entry[] = [];
+    if (this.recall) {
+      this.preserveTask();
+      tail = this.commands.conflict(this.last!);
+    } else {
+      this.revokeInput();
+      this.commands.invalidate("user_input_changed", this.last?.layout.captureTime);
+    }
+    this.draining = this.commands.awaitingBoundary;
     const withdrawn = !this.commands.current(entry);
-    if (!withdrawn) void this.respond([entry], false, "user_input_changed").catch(e => this.close(e));
+    const rejected = withdrawn ? tail : [entry, ...tail];
+    this.recall?.trace("preflight_cancelled", { diskOnly: true, reason: entry.command.op, call: entry.toolCallID,
+      metrics: { rejected: rejected.length, inputKind: this.lastInput ?? "unknown" } });
+    if (rejected.length) void this.respond(rejected, false, "user_input_changed").catch(e => this.close(e));
     sideDiveDiagnostic("native.preflight_cancelled", { command: entry.command.op, withdrawn });
     return true;
   }
-  async receipt(command: DisplayCommand, result: boolean | CanvasResult, reason?: string, foregroundDisplayID?: number) {
-    const canvas = typeof result === "object" ? result : undefined;
-    const sent = typeof result === "boolean" ? result : !result.code;
+  async receipt(command: DisplayCommand, result: NativeReceipt, reason?: string, foregroundDisplayID?: number) {
+    const releasedAt = typeof result === "object" && "dragReleasedAt" in result ? result.dragReleasedAt : undefined;
+    const canvas = typeof result === "object" && !("dragReleasedAt" in result) ? result : undefined;
+    const sent = typeof result === "boolean" ? result : !!canvas && !canvas.code;
     const entry = this.offered;
     if (!entry || entry.command !== command) throw new ModelError("format");
     this.check();
-    if (command.op !== "move" && command.op !== "wait") {
+    if (releasedAt != null && (!this.recall || command.op !== "drag" || reason !== "drag_destination_changed" ||
+        !Number.isSafeInteger(releasedAt) || releasedAt <= 0 || !this.valid(command))) return false;
+    if (!sent && !entry.independent && entry.blocked && this.current(command) && reason !== "application_not_frontmost")
+      reason = "user_input_changed";
+    if (command.op !== "move" && command.op !== "wait" || !sent) {
       this.recall?.trace(sent ? "action_dispatched" : "action_declined", {
-        diskOnly: true, reason: command.op, call: entry.toolCallID,
+        ...entry.origin, diskOnly: true, reason: command.op, call: entry.toolCallID,
+        metrics: { ...this.recallState(), status: sent ? "sent" : reason ?? "not_sent",
+          labels: Number(command.op === "mark" && command.shape.type === "computer.label") },
       });
     }
     // A provider withdrawal between planning and dispatch is terminal.
@@ -837,24 +1033,29 @@ class NativeChannel {
       return true;
     }
     if ((stale || cancelled) && !this.current(command)) return false;
-    // The host explicitly confirmed that the user's input won this
-    // race. Fail this offer once, then drain any dependent commands on
-    // the next released frame, including fragments still in flight.
+    // Only a known miss can fail this offer and discard speculative
+    // actions. Never turn an unknown delivery into a retry.
     const takeover = cancelled || (!sent && reason === "user_input_changed" && this.current(command));
-    if (takeover || stale) {
+    let tail: Entry[] = [];
+    if (takeover && this.recall) {
+      this.preserveTask();
+      tail = this.commands!.conflict(this.last!);
+    } else if (takeover || stale) {
       if (stale) this.confirmedUnsent = entry;
       this.commands!.invalidate(takeover ? "user_input_changed" : "stale_observation", this.last?.layout.captureTime);
+      if (takeover) this.revokeInput();
     }
-    if (takeover) {
-      // A physical takeover ends authority for this instruction. Keep
-      // the microphone, but accept no new actions until new speech.
-      this.revokeInput();
+    const discarded = sent || takeover || stale ? tail : await this.refreshAfterMiss(entry, releasedAt);
+    if (releasedAt != null) {
+      this.recall?.trace("drag_released", { diskOnly: true, reason: discarded ? "fresh_picture" : "unsafe_boundary",
+        metrics: { rejected: discarded?.length ?? 0 } });
+      if (!discarded) return false;
     }
-    const discarded = sent || takeover || stale ? [] : await this.refreshAfterMiss(entry);
     const recoverable = discarded !== undefined;
     this.check();
     const count = await this.respond([entry, ...(discarded ?? [])], sent, reason, foregroundDisplayID, canvas);
-    if (sent && command.op !== "wait" && command.op !== "move") this.observation?.progress(this.last);
+    if (sent && command.op !== "wait" && command.op !== "move")
+      this.observation?.progress(this.last, command.op === "mark" && command.shape.type === "computer.label" ? "label" : command.op);
     sideDiveDiagnostic("native.receipt", { count, command: command.op, sent, recoverable, takeover,
       ...(!sent && { discarded: discarded?.length, revision: this.last?.layout.revision }) });
     if (!recoverable) return false;
@@ -872,6 +1073,7 @@ class NativeChannel {
         if (ids.length) await this.results(ids, sent, undefined, canvas);
         canvas = undefined;
         ids = [];
+        if (item.combinedScope && !this.applications.has(item.toolCallID)) continue;
         await this.toolResult(item.toolCallID, sent, item === entries[0] ? reason : "prior_action_failed", foregroundDisplayID);
         count++;
       } else {
@@ -891,7 +1093,7 @@ class NativeChannel {
     // outcome is not evidence of a broken signaling socket.
     if (this.offered) {
       sideDiveDiagnostic("native.missing_receipt", { command: this.offered.command.op });
-      if (this.voice) return this.retireUnfinished();
+      if (this.voice) return this.retireUnfinished("missing_receipt");
       throw new ModelError("format");
     }
     await this.picture(view);
@@ -911,7 +1113,7 @@ class NativeChannel {
         const now = Date.now();
         const expired = this.commands!.expired(current, now);
         if (expired) {
-          const count = await this.respond(expired.entries, false, expired.reason);
+          const count = await this.decline(expired);
           sideDiveDiagnostic("native.expired", { count, reason: expired.reason });
           waiting = false;
           this.received++;
@@ -931,7 +1133,9 @@ class NativeChannel {
         }
         const entry = this.commands!.take(current, now)!;
         this.offered = entry;
-        this.recall?.trace("command_offered", { diskOnly: true, reason: entry.command.op });
+        this.recall?.trace("command_offered", { ...entry.origin, diskOnly: true, reason: entry.command.op,
+          call: entry.toolCallID, metrics: { ...this.recallState(), queuedMs: Math.max(0, now - entry.created),
+            labels: Number(entry.command.op === "mark" && entry.command.shape.type === "computer.label") } });
         this.recall?.feedback("command_offered", { reason: entry.command.op });
         yield { displayCommand: entry.command, nativeView: current };
         return;
@@ -957,7 +1161,7 @@ class NativeChannel {
       takeover: !!this.takeover, speaking: this.speechActive, offered: !!this.offered,
       authorized: !!this.stream && !!this.commands?.complete && !this.commands.available && !this.commands.awaitingBoundary &&
         !this.paused && !this.pendingText && !this.draining &&
-        this.inputAllowed && !this.betweenTurns && voice.canContinue(false),
+        this.inputAllowed && this.sameTask && !this.commands.needsPicture && !this.betweenTurns && voice.canContinue(false),
       disconnected: this.disconnected, lastPoll: this.lastPoll, pendingWrites: this.pendingWrites,
       pendingAudioBytes: this.pendingAudioBytes });
   }
@@ -967,7 +1171,8 @@ class NativeChannel {
     const started = performance.now();
     const key = Symbol();
     this.pendingWrites.set(key, started);
-    this.recall.trace("receipt_started", { diskOnly: true, reason: kind });
+    const call = "call_id" in packet && typeof packet.call_id === "string" ? packet.call_id : undefined;
+    this.recall.trace("receipt_started", { diskOnly: true, reason: kind, call });
     const signal = this.voice ? this.life.signal : AbortSignal.any([this.life.signal, AbortSignal.timeout(15_000)]);
     let cancel!: () => void;
     const closed = new Promise<never>((_, reject) => {
@@ -977,9 +1182,9 @@ class NativeChannel {
     try {
       this.check();
       await Promise.race([this.peer.send(packet), closed]);
-      this.recall.trace("receipt_sent", { diskOnly: true, reason: kind, elapsedMs: Math.round(performance.now() - started) });
+      this.recall.trace("receipt_sent", { diskOnly: true, call, reason: kind, elapsedMs: Math.round(performance.now() - started) });
     } catch (error) {
-      this.recall.trace("receipt_failed", { diskOnly: true, reason: kind, elapsedMs: Math.round(performance.now() - started) });
+      this.recall.trace("receipt_failed", { diskOnly: true, call, reason: kind, elapsedMs: Math.round(performance.now() - started) });
       throw error;
     } finally {
       this.pendingWrites.delete(key);
@@ -992,6 +1197,10 @@ class NativeChannel {
   }
   private recallState() {
     return {
+      inputKind: this.lastInput ?? "unknown", activeTasks: this.voice?.work.count ?? 0,
+      pendingCommands: this.commands?.pendingCount ?? 0, pendingLookups: this.recall?.pendingCount ?? 0,
+      awaitingFrame: Number(!!this.commands?.needsPicture), offered: Number(!!this.offered),
+      incompleteGroup: Number(this.commands?.complete === false), draining: Number(this.draining),
       admitted: Number(this.admitted), betweenTurns: Number(this.betweenTurns), pendingText: Number(!!this.pendingText),
       paused: Number(this.paused), continuing: Number(this.continuing), pendingTask: Number(!!this.voice?.work.pending),
       speaking: Number(this.speechActive),
@@ -1000,9 +1209,10 @@ class NativeChannel {
   private recoverTransport() {
     if (this.stream && this.voice?.work.pending && !this.speechActive)
       return this.close(new ModelError("connection"));
-    return this.retireUnfinished();
+    return this.retireUnfinished("invalid_stream");
   }
-  private retireUnfinished() {
+  private retireUnfinished(reason: string) {
+    this.closeReason = reason;
     this.close();
     this.voice?.renew();
   }
@@ -1015,7 +1225,7 @@ class NativeChannel {
     // notify() will dispatch it once this local run has retired.
     if (this.offered || (!this.idle && (!this.commands?.complete || this.commands.available || this.commands.ended))) {
       // Never transfer gesture state, old microphone samples or input grants.
-      return this.retireUnfinished();
+      return this.retireUnfinished("unfinished_turn");
     }
     this.received = 0;
     this.idle = false;
@@ -1024,6 +1234,10 @@ class NativeChannel {
 }
 
 export class NativeSession {
+  get separateInput() { return !!this.realtimeMemory && !!this.connection.negotiate; }
+  physicalInput(kind: InputKind, revision: number) {
+    (this.active ?? this.microphone)?.physicalInput(kind, revision);
+  }
   private readonly context: NativeContext;
   private active?: NativeChannel;
   private microphone?: NativeChannel;
@@ -1174,6 +1388,12 @@ export class NativeSession {
     if (!this.active) throw new ModelError("connection");
     yield* this.active.next(request, signal);
   }
+  observeDispatch(command: DisplayCommand) {
+    return this.active?.observeDispatch(command);
+  }
+  combinedApplication(command: DisplayCommand) {
+    return this.active?.combinedApplication(command) === true;
+  }
   valid(command: DisplayCommand) {
     return this.active?.valid(command) === true;
   }
@@ -1181,7 +1401,7 @@ export class NativeSession {
     return this.owner === submissionID && this.active === this.microphone &&
       this.active?.interruptBeforeInput() === true;
   }
-  async receipt(command: DisplayCommand, result: boolean | CanvasResult, reason?: string, foregroundDisplayID?: number) {
+  async receipt(command: DisplayCommand, result: NativeReceipt, reason?: string, foregroundDisplayID?: number) {
     if (!this.active) throw new ModelError("connection");
     return this.active.receipt(command, result, reason, foregroundDisplayID);
   }

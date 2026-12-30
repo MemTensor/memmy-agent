@@ -10,6 +10,7 @@ import {
 } from "../main/side-dive/motion.js";
 import { drawInkPath, svg, type InkPlayback } from "../main/side-dive/canvas-svg.js";
 import type { Box, Point } from "../main/side-dive/contract.js";
+import type { ReplyZone } from "../main/side-dive/reply-placement.js";
 import { ReplyView } from "./side-dive-reply.js";
 import { isDesktopReply, isReplyBackdrop, type DisplayMark } from "../main/side-dive/finished-marks.js";
 const { ipcRenderer }: typeof import("electron") = require("electron");
@@ -33,9 +34,7 @@ function onScreen(l: number, t: number, r: number, b: number, clip?: Box[]) {
 
 type ReplyOverlay = {
   stream?: number;
-  retain?: number;
-  centered?: boolean;
-  rolling?: boolean;
+  zone?: ReplyZone;
   id: number;
   keepOpen: boolean;
   voiceTurn?: number;
@@ -105,14 +104,17 @@ export function setupMarks(root: HTMLElement, reply?: HTMLElement) {
       ipcRenderer.send("side-dive:overlay-rendered", "reply-painted", id, true, [r.left, r.top, r.width, r.height]);
     }));
   }
-  const answer = reply && new ReplyView(reply, (id, line, lines) => {
-    if (!reply.hidden && reply.isConnected) {
+  const answer: ReplyView | undefined = reply && new ReplyView(reply, id => {
+    observePaint(id);
+    requestAnimationFrame(() => requestAnimationFrame(() => {
+      if (reply.hidden || !reply.isConnected || !answer || currentId !== id) return;
       const rect = reply.getBoundingClientRect();
-      ipcRenderer.send("side-dive:overlay-rendered", "reply-rolled", id, true,
-        [rect.left, rect.top, rect.width, rect.height, line, lines]);
-      observePaint(id);
-    }
+      if (onScreen(rect.left, rect.top, rect.right, rect.bottom))
+        ipcRenderer.send("side-dive:overlay-rendered", "reply-expanded", id, true,
+          [rect.left, rect.top, rect.width, rect.height, Number(answer.message.scrollHeight > answer.message.clientHeight + 1)]);
+    }));
   });
+  let currentId: number | undefined;
   let replies = new Map<number, ReplyView>();
   let animation: number | undefined;
   let ink = new Map<string, InkPlayback>();
@@ -174,16 +176,19 @@ export function setupMarks(root: HTMLElement, reply?: HTMLElement) {
   }
   if (reply && answer) ipcRenderer.on("side-dive:reply", (_event, payload: ReplyOverlay | null, suspended?: boolean) => {
     reply.hidden = !payload;
-    pendingPaint = payload?.centered ? payload.id : undefined;
+    const changed = currentId !== payload?.id;
+    currentId = payload?.id;
+    if (changed) pendingPaint = payload?.zone ? payload.id : undefined;
     if (payload) {
       const { x, y, width, height } = payload.bounds;
-      Object.assign(reply.style, { left: x + "px", top: y + "px", maxWidth: width + "px", maxHeight: height + "px" });
+      if (!payload.zone) Object.assign(reply.style, { left: x + "px", top: y + "px", maxWidth: width + "px", maxHeight: height + "px" });
       document.documentElement.lang = payload.en ? "en" : "zh-CN";
-      if (payload.centered) reply.style.width = width + "px";
-      answer.show(payload, automatic => automatic && payload.rolling ? closeReply(payload.id, "expired") : closeReply(payload.id));
+      answer.show(payload, automatic => automatic && payload.zone ? closeReply(payload.id, "expired") : closeReply(payload.id));
       const rect = reply.getBoundingClientRect();
+      const box = answer.footprint;
       ipcRenderer.send("side-dive:overlay-rendered", "reply", payload.id,
-        !!payload.text.trim() && onScreen(rect.left, rect.top, rect.right, rect.bottom));
+        !!payload.text.trim() && onScreen(rect.left, rect.top, rect.right, rect.bottom),
+        ...(box ? [[box.x, box.y, box.width, box.height]] : []));
       observePaint(payload.id);
     } else if (suspended) answer.suspend();
     else answer.clear();

@@ -808,6 +808,7 @@ async function createAsarFixture(
       "main/side-dive/diagnostics.js", "main/side-dive/dev-recording.js", "main/side-dive/dev-microphone.js",
       "main/side-dive/calendar-day.js", "main/side-dive/memory-session.js", "main/side-dive/memory-debug.js", "main/side-dive/memory-trace.js", "main/side-dive/rotating-log-file.js",
       "main/side-dive/memory-evidence.js", "main/side-dive/memory-presentation.js",
+      "main/side-dive/reply-picture.js", "main/side-dive/reply-placement.js",
       "main/side-dive/realtime-memory.js", "main/side-dive-memory.html", "preload/side-dive-memory.bundle.cjs",
       "main/side-dive.html", "main/side-dive-canvas.html", "main/side-dive-pcm.js",
       "preload/side-dive-preload.bundle.cjs", "preload/side-dive-canvas.bundle.cjs",

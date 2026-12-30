@@ -959,6 +959,13 @@ private final class SideDiveDesktopCapture {
         generation == epoch && selected != nil && Self.captureRefusal() == nil && Self.displays() == layout
     }
 
+    // Menu bar and Dock changes also post the screen-parameters notification.
+    // Retain a live full-desktop stream only with exactly the same displays,
+    // physical pixels, rotation, bounds and capture permissions.
+    var unchangedDisplayGrid: Bool {
+        unified && canvasWindows != nil && sink?.failed == false && stream != nil && current(generation)
+    }
+
     func stop() {
         generation &+= 1
         selected = nil
@@ -2298,6 +2305,10 @@ private final class SideDiveDesktopDelivery {
 
 @MainActor
 final class SideDiveWatch: NSObject {
+    private let applications = SideDiveAppDirectory()
+    private var warmup: Task<Void, Never>?
+    private var lookups: [Int: Task<Void, Never>] = [:]
+    private var scanProgress: Int?
     private let pacing = ClickPacing()
     private var pacingID: Int?
     private var input = Data()
@@ -2357,6 +2368,8 @@ final class SideDiveWatch: NSObject {
 
     private func finishAndExit(_ status: Int32) {
         guard !exiting else { return }
+        warmup?.cancel()
+        for task in lookups.values { task.cancel() }
         cancelDesktopInput()
         #if MEMMY_SIDE_DIVE_DEVELOPMENT
         if !developerRecording.isActive { exit(status) }
@@ -2382,6 +2395,7 @@ final class SideDiveWatch: NSObject {
     }
 
     private func begin() {
+        preheatApplications()
         #if MEMMY_SIDE_DIVE_DEVELOPMENT
         // A disconnected development host should still let the writer finish
         // closing files. The normal helper retains its existing signal path.
@@ -2406,6 +2420,11 @@ final class SideDiveWatch: NSObject {
         })
         observers.append(NotificationCenter.default.addObserver(forName: NSApplication.didChangeScreenParametersNotification, object: nil, queue: .main) { [weak self] _ in
             MainActor.assumeIsolated {
+                if let self, self.desktopGesture == nil, self.desktopApproval == nil,
+                   self.desktopReview == nil, self.desktop.unchangedDisplayGrid {
+                    self.send(["kind": "work-area"])
+                    return
+                }
                 self?.releaseWindow()
                 self?.cancelDesktopInput()
                 self?.desktop.stop()
@@ -2565,6 +2584,51 @@ final class SideDiveWatch: NSObject {
         send(["id": id, "ok": true, "pid": Int(pid), "app": bundle, "launch": launch, "window": Int(window)])
     }
 
+    private func preheatApplications() {
+        scanProgress = 0
+        let update: @Sendable (Int) -> Void = { [weak self] count in
+            Task { @MainActor [weak self] in
+                if self?.scanProgress != nil { self?.scanProgress = count }
+            }
+        }
+        warmup = Task(priority: .utility) { [weak self, applications] in
+            let metrics = await applications.warm(progress: update)
+            guard !Task.isCancelled else { return }
+            self?.scanProgress = nil
+            self?.send(["kind": "appDirectory", "phase": "warm", "metrics": metrics])
+        }
+        Task { [weak self] in
+            var previous = 0
+            while let count = self?.scanProgress {
+                try? await Task.sleep(for: .seconds(10))
+                guard let current = self?.scanProgress else { return }
+                if current == count && current == previous {
+                    self?.send(["kind": "appDirectory", "phase": "waiting", "metrics": ["entries": current]])
+                }
+                previous = current
+            }
+        }
+    }
+
+    private func resolveApplication(_ id: Int, _ item: [String: Any]) {
+        guard let name = item["name"] as? String, !name.isEmpty, name.count <= 256,
+              lookups[id] == nil, lookups.count < 12 else {
+            send(["id": id, "status": "unavailable", "platform": "darwin"])
+            return
+        }
+        lookups[id] = Task { [weak self, applications] in
+            let result = await applications.resolve(name)
+            self?.lookups[id] = nil
+            guard !Task.isCancelled else { return }
+            let data = result.json.map { Data($0.utf8) }
+            var response = data.flatMap { try? JSONSerialization.jsonObject(with: $0) as? [String: Any] }
+                ?? ["status": "unavailable", "platform": "darwin"]
+            response["id"] = id
+            response["metrics"] = result.metrics
+            self?.send(response)
+        }
+    }
+
     private func receive(_ data: Data) {
         guard !exiting else { return }
         input.append(data)
@@ -2586,6 +2650,7 @@ final class SideDiveWatch: NSObject {
             case "probe": probe(id, item["app"] as? String ?? "")
             case "referenceWindow": referenceWindow(id, item)
             case "desktopEditor": desktopEditor(id, item)
+            case "resolveApplication": resolveApplication(id, item)
             case "desktopTarget": desktopTarget(id, item)
             case "desktopInput": desktopInput(id, item)
             case "desktopCancel":
@@ -4418,12 +4483,18 @@ private extension SideDiveWatch {
                 } catch {
                     reason = "dispatch_failed"
                 }
+                // A changed drop receiver can be the moving window itself.
+                // Report only the release we actually post, never a successful drop.
+                let interruptedDrag = command.action == .drag && reason == "drag_destination_changed" &&
+                    delivery.releases.count == 1 && delivery.releases.first?.type == command.button.events.up
                 delivery.release()
                 if self.desktopGesture?.id == id { self.desktopGesture = nil }
                 let complete = reason == nil && delivery.emitted
                 var response: [String: Any] = ["id": id, "ok": complete,
                     "dispatch": complete ? "sent" : delivery.emitted ? "uncertain" : "not_sent"]
                 if !complete { response["reason"] = reason ?? "dispatch_failed" }
+                if interruptedDrag, command.inputRevision == self.activity.revision, !self.activity.held,
+                   !Task.isCancelled { response["dragReleased"] = true }
                 if complete, command.action == .openApp {
                     response["foreground"] = true
                     if let display = delivery.foregroundDisplayID { response["foregroundDisplayID"] = Int(display) }
@@ -4807,7 +4878,7 @@ private extension SideDiveWatch {
         guard let url = ws.urlForApplication(withBundleIdentifier: id)?.resolvingSymlinksInPath().standardizedFileURL,
               url.isFileURL, url.pathExtension.lowercased() == "app", let bundle = Bundle(url: url), bundle.bundleIdentifier == id,
               let file = bundle.executableURL?.resolvingSymlinksInPath().standardizedFileURL,
-              file.path == executable, file.path.hasPrefix(url.path + "/Contents/MacOS/"),
+              file.path == executable, sideDiveMatchesInstallation(url, id: id, executable: file),
               FileManager.default.isExecutableFile(atPath: file.path) else {
             throw SideDiveDesktopRefusal("application_identity_changed")
         }
@@ -4840,8 +4911,20 @@ private extension SideDiveWatch {
         try requireDesktopTarget(command, target, beginning: true)
         delivery.markSent()
         let opened: NSRunningApplication
+        let started = ProcessInfo.processInfo.systemUptime
+        var returned: TimeInterval?
+        var confirmed = false
+        defer {
+            let end = ProcessInfo.processInfo.systemUptime
+            send(["kind": "appLaunch", "metrics": [
+                "launchMs": Int(((returned ?? end) - started) * 1_000),
+                "foregroundMs": Int((end - (returned ?? end)) * 1_000),
+                "launched": returned == nil ? 0 : 1, "foreground": confirmed ? 1 : 0
+            ]])
+        }
         do {
             opened = try await workspace.openApplication(at: url, configuration: config)
+            returned = ProcessInfo.processInfo.systemUptime
         } catch { throw SideDiveDesktopRefusal("application_launch_failed") }
         let live = try desktopIdentity(opened.processIdentifier)
         guard live.app == target.app, live.executable == target.executable,
@@ -4869,6 +4952,7 @@ private extension SideDiveWatch {
                     guard !opened.isTerminated, workspace.frontmostApplication?.processIdentifier == live.pid else {
                         throw SideDiveDesktopRefusal("application_not_frontmost")
                     }
+                    confirmed = true
                     delivery.markSent()
                     return
                 }

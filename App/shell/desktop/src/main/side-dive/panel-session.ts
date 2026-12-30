@@ -32,7 +32,8 @@ import { sideDiveDiagnostic, sideDiveErrorFields } from "./diagnostics.js";
 export interface PanelOptions {
   memory?: import("./memory.js").SideDiveMemory;
   nativeSession?: Pick<NativeSession, "valid" | "receipt"> &
-    Partial<Pick<NativeSession, "close" | "interruptBeforeInput">>;
+    Partial<Pick<NativeSession, "observeDispatch" | "combinedApplication" | "close" | "interruptBeforeInput" | "physicalInput" | "separateInput">>;
+  desktopReply?(text: string): boolean;
   feed: ScreenFeed;
   readControlPermissions?(): Promise<SideDivePermissions>;
   manageControlPermissions?(): Promise<unknown>;
@@ -132,6 +133,7 @@ export type PanelOwner = {
   cursor?: Mark;
   pending: boolean;
   actionScope?: InputScope;
+  lookup?: AbortController;
   activity?: InputNotice;
 };
 
@@ -692,6 +694,25 @@ export abstract class PanelSession<Options extends PanelOptions, Owner extends P
       this.speechFrames?.cancel();
     if (!r && this.warm && kind !== "motion") this.dropWarm();
     if (!r && this.marks.length && kind !== "motion") void this.checkMarks();
+    const native = this.o.nativeSession;
+    if (native?.separateInput && !this.closed && !r?.draft && !this.review && !r?.countdown && !r?.canvas &&
+        !r?.speech && notice?.kind === kind && hasInputBoundary(notice)) {
+      // Keep the decoder and independent replies live. The helper stops a
+      // granted gesture at the physical event and owns its definitive receipt.
+      native.physicalInput?.(kind, notice.inputRevision);
+      if (!r) return;
+      r.live.notify();
+      if (!r.actionScope || !inputConflicts(r.actionScope, kind)) return;
+      this.timing?.({ kind: "input_conflict" });
+      if (r.live.awaitingAuthorization) {
+        r.lookup?.abort();
+        if (native.interruptBeforeInput?.(r.submissionID)) {
+          this.cancel();
+          this.update({ phase: "ready", caption: this.words.listening, canResume: false });
+        }
+      }
+      return;
+    }
     if (!r || this.closed) return;
     if (notice?.kind === kind && hasInputBoundary(notice)) {
       r.activity = notice;

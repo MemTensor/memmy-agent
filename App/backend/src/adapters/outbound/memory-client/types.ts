@@ -103,7 +103,8 @@ export interface MemoryClient {
 
   search(input: SearchInput, context?: MemoryRequestContext): Promise<SearchOutput>;
   sideDiveRecall?(query: string, signal: AbortSignal,
-    recheck?: { id: string; fieldType: string; fingerprint: string; start: number; end: number }[]): Promise<{ references: string[]; metrics?: Record<string, string | number> }>;
+    recheck?: { id: string; fieldType: string; fingerprint: string; start: number; end: number }[],
+    inputSource?: "typed" | "spoken_summary"): Promise<{ references: string[]; metrics?: Record<string, string | number> }>;
   sideDiveIndexStatus?(signal: AbortSignal): Promise<SideDiveIndexProgress>;
   sideDivePrepare?(signal: AbortSignal): Promise<{ state: string; total: number; indexed: number; skipped: number; warmMs: number; restored?: number; persistent?: boolean;
     model?: string; dim?: number; modelReady?: boolean; pending?: number; failed?: number; scanning?: boolean;

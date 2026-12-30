@@ -125,6 +125,17 @@ describe("HttpMemoryClient", () => {
     await expect(client.sideDiveRecall!("project", signal)).rejects.toThrow();
     expect(calls).toEqual(Array(2).fill("http://memory.test/api/v1/memory/side-dive/recall"));
   });
+  it("forwards a trusted input category and a clarification without a transcript", async () => {
+    const client = createHttpMemoryClient({ baseUrl: "http://memory.test", token: "local", timeoutMs: 500, maxRetries: 0 }, {
+      fetchImpl: (async (_url, init) => {
+        expect(JSON.parse(String(init?.body))).toEqual({ query: "project", inputSource: "spoken_summary" });
+        return Response.json({ references: [], metrics: { ambiguousProject: 1 } });
+      }) as typeof fetch
+    });
+    expect(await client.sideDiveRecall!("project", new AbortController().signal, undefined, "spoken_summary"))
+      .toEqual({ references: [], metrics: { ambiguousProject: 1 } });
+  });
+
   it("reads aggregate SideDive progress without sending a heartbeat or leaking debug fields", async () => {
     const fetchImpl = vi.fn(async (url, init) => {
       expect(String(url)).toBe("http://memory.test/api/v1/memory/side-dive/index-status");

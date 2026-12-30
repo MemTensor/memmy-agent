@@ -12,6 +12,11 @@ export type MarkSurface = MarkOwner & {
 };
 export type DisplayMark = Mark & { settled?: boolean; display?: number; replyId?: number };
 
+// A settled projection may be copied on every repaint. Keep the original
+// identity on the host only, never pass the original ink over IPC.
+const origins = new WeakMap<DisplayMark, Mark>();
+export const originalMark = (mark: DisplayMark) => origins.get(mark) ?? mark;
+
 export function isDesktopReply(mark: Mark) {
   return mark.window === 0 && mark.kind === "note" && !!mark.textStyle && !!mark.label && mark.brush?.kind !== "text";
 }
@@ -269,7 +274,10 @@ export class FinishedMarks {
     // reading time. A fresh, identical label still gets its own lifetime.
     const visible = old.slice(-12).map((item, slot) => {
       const source = this.routes[slot];
-      if (!isDesktopReply(source)) return item;
+      if (!isDesktopReply(source)) {
+        if (!source.window && source !== item) origins.set(item, source);
+        return item;
+      }
       let replyId = this.replyIds.get(source);
       if (replyId == null) {
         replyId = ++this.nextReplyId;

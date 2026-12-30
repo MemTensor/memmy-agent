@@ -3,6 +3,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { MemoryTrace, publicRow } from "../src/main/side-dive/memory-trace.js";
+import { controlCounts } from "../src/main/side-dive/native-observation.js";
 import { RealtimeMemory, type RecallEvent } from "../src/main/side-dive/realtime-memory.js";
 
 const roots: string[] = [];
@@ -11,6 +12,64 @@ afterEach(() => {
 });
 
 describe("SideDive memory diagnostics", () => {
+  it("classifies packets and traces application and visibility timings without payloads", () => {
+    const root = mkdtempSync(join(tmpdir(), "side-dive-test-"));
+    roots.push(root);
+    const trace = new MemoryTrace(root, "session");
+    const packets = ["input.accepted", "memory.update.chunk", "memory.update", "memory.attachment.request",
+      "computer.commands", "tool.call", "private-event"].map(type => ({ type, text: "private-text" }));
+    const counts = controlCounts(packets);
+    expect(counts).toEqual({ inputAcks: 1, memoryUpdates: 2, contextRequests: 1, commandBatches: 1, toolCalls: 1, otherPackets: 1 });
+    const metrics = { ...counts, labels: 1, launchMs: 125, foregroundMs: 301, targetMs: 17, accessMs: 11,
+      inputKind: "key", beforeVisible: 1, layoutToVisibleMs: 2137, lastBusiness: "label", pendingCommands: 2 };
+    trace.record({ stage: "stall_ongoing", diskOnly: true, metrics: { ...metrics, file: "/private-path" } });
+    trace.close();
+    const log = readFileSync(join(root, "side-dive-memory.jsonl"), "utf8");
+    expect(log).not.toContain("private");
+    expect(JSON.parse(log).metrics).toEqual(metrics);
+  });
+  it("measures signed dispatch offsets from the correct utterance and subtask, ignoring uncertain and visual work", () => {
+    const root = mkdtempSync(join(tmpdir(), "side-dive-test-"));
+    roots.push(root);
+    const trace = new MemoryTrace(root, "session");
+    const now = vi.spyOn(Date, "now");
+    const emit = (at: number, stage: string, task?: number, rest: Partial<RecallEvent> = {}, turn = 1) => {
+      now.mockReturnValue(at);
+      trace.record({ stage, peer: "p", task, turn, ...rest });
+    };
+    try {
+      emit(100, "voice");
+      emit(200, "first_action");
+      emit(250, "action_dispatched", 1, { reason: "mark" });
+      emit(260, "dispatch_observed", 1, { reason: "move", dispatchAt: 255, metrics: { status: "sent" } });
+      emit(270, "dispatch_observed", 1, { reason: "key", dispatchAt: 260, metrics: { status: "not_sent" } });
+      emit(300, "open_app_requested", 1, { call: "private-call" });
+      emit(310, "command_offered", 1, { reason: "open_app", call: "private-call" });
+      trace.visual("app_lookup", "found", { lookupMs: 50 });
+      emit(720, "dispatch_observed", 1, { reason: "open_app", dispatchAt: 400, metrics: { status: "sent" } });
+      emit(790, "dispatch_observed", 2, { reason: "type", dispatchAt: 750, metrics: { status: "uncertain" } });
+      emit(1560, "voice_quiet", 2, { metrics: { quietMs: 560 } });
+      emit(1700, "voice", 3, {}, 2);
+      emit(1800, "dispatch_observed", 2, { reason: "type", dispatchAt: 1600, metrics: { status: "sent" } });
+      emit(2800, "voice_quiet", 3, { metrics: { quietMs: 560 } }, 2);
+      emit(3000, "typing", 4, {}, 3);
+      emit(3400, "dispatch_observed", 4, { reason: "scroll", dispatchAt: 3150, metrics: { status: "sent" } }, 3);
+      trace.close();
+      const data = readFileSync(join(root, "side-dive-memory.jsonl"), "utf8");
+      expect(data).not.toContain("private-call");
+      const rows = data.trim().split("\n").map(line => JSON.parse(line));
+      expect(rows.find(r => r.stage === "app_lookup").call).toBe(rows.find(r => r.stage === "open_app_requested").call);
+      const quiet = rows.filter(r => r.stage === "voice_quiet");
+      expect(quiet[0].work).toMatchObject({ firstDispatchMs: -600, firstAppRequestMs: -700, firstForegroundMs: -280,
+        firstOperation: "open_app", confirmed: 1, uncertain: 1,
+        tasks: [{ task: 1, confirmed: 1, firstDispatchMs: -600 }, { task: 2, confirmed: 0, uncertain: 1 }] });
+      expect(quiet[1].work.confirmed).toBe(0);
+      expect(quiet[1].work.firstDispatchMs).toBeUndefined();
+      expect(rows.at(-4).work).toMatchObject({ firstInputMs: 600, longestGapMs: 1200, subtask: { task: 2, firstDispatchMs: 600 } });
+      expect(rows.at(-1).work).toMatchObject({ confirmed: 1, firstDispatchMs: 150 });
+    } finally { now.mockRestore(); }
+  });
+
   it("stores observation decisions on disk without exposing them to the debug window", () => {
     const root = mkdtempSync(join(tmpdir(), "side-dive-test-"));
     roots.push(root);
@@ -109,6 +168,7 @@ describe("SideDive memory diagnostics", () => {
       lifetime: signal, trace: event => trace.record(event),
       async recall(_q, _s, report) {
         report?.({ model: "Xenova/bge-small-zh-v1.5", hit1FieldType: "agentText", hit1DenseRank: 2,
+          projectChecked: 4, projectKept: 1, projectIdentifier: 3, projectSplit: 1, projectName: "private project",
           dateKind: "weekday", dateMs: 0.3, hit1DateSource: "attachment", hit1RankBefore: 7, hit1RankAfter: 1, local: 3, dim: 512, queryMs: 4, error: "forbidden", fallback: "invalid response with content",
           hit1Id: "trace_example", hit1Source: "codex", hit1AttachmentName: "private.txt", hit1CreatedAt: new Date(2026, 11, 24, 12).toISOString(),
           hit1Start: 350, hit1End: 367, hit1Length: 512 });
@@ -132,11 +192,13 @@ describe("SideDive memory diagnostics", () => {
     const path = join(root, "side-dive-memory.jsonl");
     if (process.platform !== "win32") expect(statSync(path).mode & 0o777).toBe(0o600);
     const data = readFileSync(path, "utf8");
-    expect(data).not.toMatch(/supersecret|sensitive-id|forbidden|invalid response|private reference|private.txt/);
+    expect(data).not.toMatch(/supersecret|sensitive-id|forbidden|invalid response|private reference|private.txt|private project/);
     const rows = data.trim().split("\n").map(line => JSON.parse(line));
     expect(rows.map(row => row.stage)).toEqual(["lookup", "progress_received", "retrieved", "sent", "lookup", "invalidated"]);
     expect(rows[1]).toMatchObject({ stage: "progress_received", reason: "credential" });
     expect(rows[0].query).toBe("兰亭 周报");
+    expect(rows[0].metrics.segmentationRetry).toBe(0);
+    expect(rows[2].metrics).toMatchObject({ projectChecked: 4, projectKept: 1, projectIdentifier: 3, projectSplit: 1 });
     expect(rows[2]).toMatchObject({ provider: "local", model: "Xenova/bge-small-zh-v1.5", metrics: { local: 3, dim: 512, queryMs: 4, dateKind: "weekday", dateMs: 0.3 }, count: 1 });
     expect(rows[2].hits).toEqual([{ id: "trace_example", source: "codex", createdAt: "2026-12-24",
       fieldType: "agentText", denseRank: 2, dateSource: "attachment", rankBefore: 7, rankAfter: 1, start: 350, end: 367, length: 512 }]);

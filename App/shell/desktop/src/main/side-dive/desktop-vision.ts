@@ -13,6 +13,8 @@ export type DesktopObservation = {
   swatches?: readonly Swatch[];
   textColours?(boxes: readonly import("./display-journal.js").VisibleTextBox[]): ReturnType<typeof measureInk>;
   keyboardFocus?: ReturnType<typeof keyboardFocusPixels>;
+  /** Global desktop DIP for local reply avoidance only. */
+  editorBounds?: readonly [number, number, number, number];
   controlHints?: ReturnType<typeof controlHintsInPixels>;
   titleMatches?: { title: string; centers: readonly { x: number; y: number }[] };
   hostWindowIncluded?: boolean;
@@ -163,11 +165,13 @@ export function desktopVision(feed: ScreenFeed, active: () => boolean, pointer: 
       const centers = inspect && expectedTitle && frame.titleCenters
         ? titlePixels(observed, frame.titleCenters) : undefined;
       delivered = !!currentLayout();
+      const keyboardFocus = keyboardFocusPixels(observed, frame.keyboardFocus);
       return {
         ...(expectedTitle && centers ? { titleMatches: { title: expectedTitle, centers } } : {}),
         image: picture.image, inspection: frame.inspection, hostWindowIncluded: frame.hostWindowIncluded,
         launcherItems: launcherPixels(observed, frame.launcherItems),
-        keyboardFocus: keyboardFocusPixels(observed, frame.keyboardFocus),
+        keyboardFocus,
+        editorBounds: keyboardFocus?.kind === "editor" ? frame.keyboardFocus?.bounds : undefined,
         controlHints: controlHintsInPixels(observed, frame.controlHints),
         async sampleDuringDecision(signal) {
           if (!currentLayout() || pending || signal.aborted) return;

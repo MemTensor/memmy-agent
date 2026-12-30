@@ -60,6 +60,8 @@ type Options = {
   readVisible?: DesktopObservation["readVisible"];
   shortcuts?: DesktopObservation["shortcuts"];
   controlHints?: DesktopObservation["controlHints"];
+  editorBounds?: DesktopObservation["editorBounds"];
+  avoidEditor?: Parameters<typeof displayPort>[0]["avoidEditor"];
   keyboardFocus?: (inputs: readonly DesktopInput[]) => DesktopObservation["keyboardFocus"];
   instructions?: string;
   locateScene?: import("../src/main/side-dive/speech-picture.js").PreparePicture;
@@ -120,7 +122,7 @@ function fixture(replies: (ModelReply | ((request: Request) => { op: "click"; at
       layout: at, inspection: inspect, launcherItems: options.launcherItems, boundary: { inputRevision, keysDown: false, buttonsDown: false }, image: pixels,
       current: () => currentLayout() != null, currentLayout,
       readVisible: options.readVisible, shortcuts: options.shortcuts,
-      keyboardFocus: options.keyboardFocus?.(inputs), controlHints: options.controlHints,
+      editorBounds: options.editorBounds, keyboardFocus: options.keyboardFocus?.(inputs), controlHints: options.controlHints,
       unchanged: (fresh) => fresh.image === pixels,
     };
   });
@@ -154,8 +156,9 @@ function fixture(replies: (ModelReply | ((request: Request) => { op: "click"; at
       return invoke();
     },
   };
+  const appTrace = vi.fn();
   const display = displayPort({
-    owner, next, feed: { desktopTarget, desktopInput, currentDesktopInput: options.currentDesktopInput }, controls,
+    owner, next, feed: { desktopTarget, desktopInput, appTrace, currentDesktopInput: options.currentDesktopInput }, controls,
     followForeground(id, origin) {
       if (origin.current() && (id === 1 || id === 2) && id !== selected) {
         selected = id;
@@ -163,7 +166,7 @@ function fixture(replies: (ModelReply | ((request: Request) => { op: "click"; at
         layout = undefined;
       }
     },
-    current: () => true, beforeInput: options.beforeInput ?? vi.fn(),
+    current: () => true, beforeInput: options.beforeInput ?? vi.fn(), avoidEditor: options.avoidEditor,
   });
   const forbidden = (operation: string) => vi.fn(() => { throw Error(`Display path attempted ${operation}`); });
   const windowCalls = {
@@ -208,7 +211,7 @@ function fixture(replies: (ModelReply | ((request: Request) => { op: "click"; at
     expect(wireMessages.length).toBeGreaterThan(0);
     expect(requests.every(r => r.desktop && !r.view && r.displayHistory)).toBe(true);
   };
-  return { panel, requests, wireMessages, states, peeks, inputs, desktopTarget, desktopInput, controls, expectDisplayOnly, lookups, next,
+  return { panel, display, requests, wireMessages, states, peeks, inputs, desktopTarget, desktopInput, appTrace, controls, expectDisplayOnly, lookups, next,
     repaint(value: string) { rendered = value; },
     userInput(notify = false) {
       inputRevision++;
@@ -2057,6 +2060,38 @@ describe("SideDive display execution", () => {
 
   const launch = { op: "open_app", name: "示例笔记" } as const;
 
+  it.each([["drag_destination_changed", "drag_destination_changed"], ["private_value", "unknown"]])(
+    "reports only known causes of an uncertain drag (%s)", async (reason, expected) => {
+      const ui = fixture([]);
+      const signal = new AbortController().signal, origin = await ui.next(signal, "test");
+      ui.desktopInput.mockResolvedValueOnce({ ok: false, dispatch: "uncertain", reason });
+      const observed = vi.fn();
+      const result = await ui.display.execute({ step: { op: "drag", from: [10, 10], to: [50, 50] }, points: [],
+        input: { action: "drag", x: 10, y: 10, toX: 50, toY: 50, inputRevision: 8, displayID: 1, generation: 3, revision: 1 } },
+        origin!, signal, "test", async () => {}, () => true, observed);
+      expect(result.dispatch).toBe("uncertain");
+      expect(observed).toHaveBeenCalledExactlyOnceWith(expect.any(Number), "uncertain", expected);
+    });
+
+  it.each(["sent", "uncertain", "denied"])("timestamps only a real dispatch and keeps its final %s outcome", async outcome => {
+    const ui = fixture([], { unconfirmedLaunch: outcome === "uncertain" });
+    const signal = new AbortController().signal, origin = await ui.next(signal, "test");
+    const observed = vi.fn(() => { throw Error("telemetry unavailable"); });
+    const before = Date.now();
+    const result = await ui.display.execute({ step: launch, points: [],
+      input: { action: "open_app", name: launch.name, inputRevision: 8, displayID: 1, generation: 3, revision: 1 } },
+      origin!, signal, "test", async () => {}, () => outcome !== "denied", observed);
+    if (outcome === "denied") {
+      expect(observed).not.toHaveBeenCalled();
+      expect(ui.desktopInput).not.toHaveBeenCalled();
+      expect(result.dispatch).toBe("not_sent");
+    } else {
+      expect(observed).toHaveBeenCalledExactlyOnceWith(expect.any(Number), outcome);
+      expect(observed.mock.calls[0][0]).toBeGreaterThanOrEqual(before);
+      expect(result.dispatch).toBe(outcome);
+    }
+  });
+
   it.each([1, 2, undefined, -2, 3.5, 0x1_0000_0000])(
     "follows only valid native foreground evidence (%s) and rebinds the next action to a new frame", async id => {
       const ui = fixture([launch, click, { op: "done", basis: ["click"], text: "Checked" }]);
@@ -2183,6 +2218,11 @@ describe("SideDive display execution", () => {
     expect(ui.inputs.map(s => s.action)).toEqual(["open_app"]);
     expect(ui.requests).toHaveLength(1);
     expect(ui.panel.state.phase).not.toBe("done");
+    expect(ui.appTrace.mock.calls).toEqual([
+      ["app_target", "verified", { targetMs: expect.any(Number) }],
+      ["app_access", "granted", { accessMs: expect.any(Number) }],
+      ["app_dispatch", "sent", { dispatchMs: expect.any(Number), foreground: 0 }],
+    ]);
   });
 
   it("does not launch if the user intervenes or requests guidance only", async () => {
@@ -3016,6 +3056,17 @@ describe("SideDive display execution", () => {
       expect(ui.next.mock.calls[1]?.slice(2)).toEqual([undefined, false, undefined, 100]);
     });
 
+  it("avoids a verified editor on authorized input only, keeping display failures outside execution", async () => {
+    const avoidEditor = vi.fn(() => { throw Error("overlay closed"); });
+    const ui = fixture([{ op: "type", text: "North" }, { op: "ask", text: "Next?" }], {
+      editorBounds: [20, 60, 220, 120], avoidEditor,
+    });
+    await ui.panel.submit("Write this");
+    expect(avoidEditor).toHaveBeenCalledWith([20, 60, 220, 120]);
+    expect(ui.inputs).toMatchObject([{ action: "type", text: "North" }]);
+    expect(JSON.stringify(ui.wireMessages)).not.toContain("editorBounds");
+  });
+
   it("rejects an actual physical input during panel release before lookup", async () => {
     const ui = fixture([{ op: "type", text: "North" }, { op: "ask", text: "Next?" }], {
       beforeInput() { ui.userInput(); return "released"; },
@@ -3027,9 +3078,11 @@ describe("SideDive display execution", () => {
   });
 
   it("does not send keys into a launcher that failed to relinquish focus", async () => {
+    const avoidEditor = vi.fn();
     const ui = fixture([{ op: "key", key: "enter" }, { op: "ask", text: "Next?" }],
-      { beforeInput: () => "retained" });
+      { beforeInput: () => "retained", editorBounds: [20, 60, 220, 120], avoidEditor });
     await ui.panel.submit("Use the focused item");
+    expect(avoidEditor).not.toHaveBeenCalled();
     expect(ui.desktopTarget).not.toHaveBeenCalled();
     expect(ui.inputs).toHaveLength(0);
   });

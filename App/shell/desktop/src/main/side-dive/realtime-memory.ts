@@ -1,5 +1,6 @@
 import { sideDiveDiagnostic } from "./diagnostics.js";
-import { blocked, MemoryEvidence, queryKey, sensitiveCategory, type PageRef, type RecallRequest, type RecallResult } from "./memory-evidence.js";
+import { attachApplication, blocked, type ApplicationResult, MemoryEvidence, queryKey, sensitiveCategory, type PageRef, type RecallRequest, type RecallResult } from "./memory-evidence.js";
+import { shortEndpointMs } from "./voice-buffer.js";
 import { randomUUID } from "node:crypto";
 
 export type IndexStatus = { state: string; total: number; indexed: number; skipped: number; warmMs: number; restored?: number; persistent?: boolean;
@@ -17,17 +18,20 @@ export interface RecallEvent {
   reason?: string;
   references?: string[];
   elapsedMs?: number;
+  dispatchAt?: number;
   metrics?: Record<string, string | number>;
   index?: IndexStatus;
 }
 
 export type FeedbackEvent = Pick<RecallEvent, "peer" | "turn" | "stage" | "reason" | "call"> & {
   progress?: string; task?: number; count?: number; title?: string;
+  anchor?: [number, number]; display?: number;
 };
+type InputSource = "typed" | "spoken_summary";
 export interface RealtimeMemoryPort {
   feedback?(event: FeedbackEvent): void;
   readonly lifetime: AbortSignal;
-  recall(query: string, signal: AbortSignal, report?: (metrics: Record<string, string | number>) => void, recheck?: PageRef[]): Promise<string[]>;
+  recall(query: string, signal: AbortSignal, report?: (metrics: Record<string, string | number>) => void, recheck?: PageRef[], inputSource?: InputSource): Promise<string[]>;
   prepare?(signal: AbortSignal): Promise<IndexStatus>;
   trace?(event: RecallEvent): void;
 }
@@ -37,14 +41,16 @@ export function recallQuery(args: unknown): string | undefined {
 }
 
 export function recallRequest(args: unknown): RecallRequest | undefined {
-  if (!args || typeof args !== "object" || Array.isArray(args) || Object.keys(args).some(k => !["query", "progress", "mode"].includes(k)) ||
+  if (!args || typeof args !== "object" || Array.isArray(args) || Object.keys(args).some(k => !["query", "progress", "mode", "progressAnchor"].includes(k)) ||
       !("query" in args) || typeof args.query !== "string" || args.query.length > 256) return;
   const text = args.query.trim();
   if (text.length < 2 || /[\u0000-\u001f]/.test(args.query) || !queryKey(text)) return;
   const mode = "mode" in args ? args.mode : "search";
   if (mode !== "more" && mode !== "refine" && mode !== "search" && mode !== "replace") return;
   const progress = "progress" in args && typeof args.progress === "string" ? args.progress.trim() || undefined : undefined;
-  return { query: text, mode, progress };
+  const hint = "progressAnchor" in args ? args.progressAnchor : undefined;
+  const parts = progress && typeof hint === "string" && hint.length <= 32 && /^\s*(\d{1,6})\s*,\s*(\d{1,6})\s*$/u.exec(hint);
+  return { query: text, mode, progress, ...(parts && { progressAnchor: [Number(parts[1]), Number(parts[2])] as [number, number] }) };
 }
 
 type RecordState = { evidence: MemoryEvidence; expires: number };
@@ -99,13 +105,18 @@ export class RealtimeMemory {
   private revision = 0;
   private owner?: AbortSignal;
   private taskId?: number;
-  private active = new Map<number, string | undefined>();
+  private active = new Map<number, { title?: string; source?: InputSource }>();
   private submission?: string;
   private historyId?: string;
+  private spoken = false;
+  private quietAt?: number;
+  private voicePage?: { evidence: MemoryEvidence; query: string; turn: number; assigned?: number };
   private peer = randomUUID();
   private turn = 0;
   private action = false;
-  private receipts = new Map<string, { call: string; turn: number; task?: number; start: number }>();
+  private endedTurn?: number;
+  private receipts = new Map<string, { call: string; turn: number; task?: number; start: number; rollback?: () => void }>();
+  private submitting = new Map<string, () => void>();
 
   constructor(private port: RealtimeMemoryPort, private life: AbortSignal, private history = new RecallHistory()) {}
 
@@ -125,7 +136,7 @@ export class RealtimeMemory {
         continue;
       }
       const id = Number(task.id);
-      this.task("task_active", id, typeof task.title === "string" ? task.title : undefined);
+      this.task("task_active", id, typeof task.title === "string" ? task.title : undefined, task.submission_id, task.source);
       this.trace("task_active", { diskOnly: true, reason: "resume", metrics: { taskId: id } });
     }
   }
@@ -142,35 +153,65 @@ export class RealtimeMemory {
     this.switchTo(new MemoryEvidence(), "finished");
   }
 
+  get acceptsApplication() {
+    return this.endedTurn !== this.turn && !this.port.lifetime.aborted;
+  }
+  get requestScope() {
+    return AbortSignal.any([this.checkOwner(), this.input.signal]);
+  }
   get currentTurn() { return this.turn; }
+  get currentTask() { return this.taskId; }
+  get pendingCount() { return this.inflight.size; }
+
+  // A physical conflict does not end a task. Keep the bound evidence,
+  // pages and in-flight results. Unassigned evidence must not be promoted
+  // to a different task after a conflict.
+  inputConflict() {
+    this.checkOwner();
+    if (this.taskId == null) {
+      this.submission = undefined;
+      this.switchTo(new MemoryEvidence(), "unbound_conflict");
+    }
+    this.trace("input_conflict", { diskOnly: true, reason: this.taskId != null ? "task_retained" : "unbound" });
+  }
 
   feedback(stage: string, detail: Omit<FeedbackEvent, "stage"> = {}) {
     try { this.port.feedback?.({ peer: this.peer, turn: this.turn, task: this.taskId, stage, ...detail }); }
     catch { /* Presentation must never hold up retrieval or dispatch. */ }
   }
 
-  task(stage: string, id: number, title?: string, submission?: unknown) {
+  task(stage: string, id: number, title?: string, submission?: unknown, source?: unknown) {
     if (this.life.aborted) return;
     this.checkOwner();
     const previous = this.taskId;
     const wasActive = this.active.has(id);
-    if (stage === "task_active") this.active.set(id, title);
-    else {
+    if (stage === "task_active") {
+      const trusted = source === "typed" || source === "spoken_summary" ? source : undefined;
+      this.active.set(id, { title, source: trusted });
+      this.endedTurn = undefined;
+    } else {
       this.history.retire(id, stage);
       this.active.delete(id);
-      this.feedback(stage, { task: id });
+      // A queued sibling can finish while two other tasks share the display.
+      // It never owned their reply stream, even when no unique ID is bound.
       if (!wasActive) return;
+      this.feedback(stage, { task: id });
+      if (!this.active.size) this.endedTurn = this.turn;
     }
     const current = this.active.size === 1 ? this.active.keys().next().value : undefined;
     if (previous !== current || current == null) {
       const promote = this.submission && this.submission === submission && previous == null && current === id;
-      this.submission = undefined;
       this.taskId = current;
       const next = current == null ? new MemoryEvidence() : this.history.take(current, promote ? this.evidence : undefined);
+      const page = this.voicePage;
+      const bind = previous == null && current === id && source === "spoken_summary" &&
+        !this.submission && page?.evidence === this.evidence && page.assigned == null;
+      this.submission = undefined;
       if (next !== this.evidence) this.switchTo(next, current == null ? "unbound" : "task_change");
+      if (bind) this.voicePage = { ...page, assigned: id };
       if (this.active.size > 1) this.feedback("ambiguous");
     }
-    if (current != null) this.feedback("task_active", { title: this.active.get(current), reason: "assigned" });
+    if (current != null) this.feedback("task_active", { title: this.active.get(current)?.title, reason: "assigned" });
   }
 
   private checkOwner() {
@@ -182,7 +223,16 @@ export class RealtimeMemory {
   }
 
   trace(stage: string, detail: Omit<RecallEvent, "stage"> = {}) {
-    if (stage === "voice" || stage === "typing") { this.turn++; this.action = false; }
+    if (stage === "voice_quiet") this.quietAt = performance.now();
+    if (stage === "voice" || stage === "typing") {
+      // One short VAD split can occur between "keep writing" and "in this document".
+      this.spoken = stage === "voice";
+      if (!this.spoken || this.voicePage?.assigned != null || this.voicePage?.turn !== this.turn ||
+          this.quietAt == null || performance.now() - this.quietAt > shortEndpointMs) this.voicePage = undefined;
+      this.quietAt = undefined;
+      this.turn++;
+      this.action = false;
+    }
     if (stage === "first_action") {
       if (this.action) return;
       this.action = true;
@@ -196,9 +246,22 @@ export class RealtimeMemory {
 
   // ACKs are independent of the next input. Preserve the originating turn,
   // including when a correction reaches us before the ACK. Never retain text.
-  trackResult(event: string, call: string, turn: number) {
+  trackResult(event: string, call: string, turn: number, origin = { task: this.taskId }) {
     if (this.receipts.size >= 64) this.receipts.delete(this.receipts.keys().next().value!);
-    this.receipts.set(event, { call, turn, task: this.taskId, start: performance.now() });
+    this.receipts.set(event, { call, turn, task: origin.task, start: performance.now(), rollback: this.submitting.get(call) });
+  }
+
+  // An explicit inference-input rejection is not a transport failure. Never
+  // replay an application or roll back a different call on an ambiguous error.
+  limitExceeded(event: unknown) {
+    const key = typeof event === "string" ? event : this.receipts.size === 1 ? this.receipts.keys().next().value : undefined;
+    const row = key ? this.receipts.get(key) : undefined;
+    if (row && key) {
+      this.receipts.delete(key);
+      row.rollback?.();
+    }
+    this.trace("limit_exceeded", { diskOnly: true, reason: row ? "rejected" : "unattributed",
+      ...(row && { call: row.call, turn: row.turn, task: row.task, elapsedMs: Math.round(performance.now() - row.start) }) });
   }
 
   accepted(event: unknown) {
@@ -211,6 +274,7 @@ export class RealtimeMemory {
   }
 
   private switchTo(evidence: MemoryEvidence, reason: string) {
+    this.voicePage = undefined;
     this.input.abort();
     this.input = new AbortController();
     this.evidence = evidence;
@@ -228,18 +292,23 @@ export class RealtimeMemory {
   }
 
   async lookup(query: string, deliver: (result: RecallResult) => Promise<void | false>, call: string = randomUUID(),
-    request: RecallRequest = { query }) {
+    request: RecallRequest = { query }, placement?: Pick<FeedbackEvent, "anchor" | "display">,
+    application?: Promise<ApplicationResult | undefined>) {
     if (this.life.aborted) return;
     const started = performance.now();
     const turn = this.turn;
     const owner = this.checkOwner();
     const task = this.taskId;
+    const inputSource = task == null ? undefined : this.active.get(task)?.source;
     const scope = task != null ? "task" : this.active.size > 1 ? "ambiguous" : "temporary";
     const trace = (stage: string, detail: Partial<RecallEvent> = {}) =>
       this.trace(stage, { call, turn, scope, task, elapsedMs: Math.round(performance.now() - started), ...detail });
     const reject = async (reason: string) => {
       try {
-        const sent = await deliver(blocked(reason));
+        const app = application && await application;
+        if (this.life.aborted || (application && !app)) return;
+        const receipt = blocked(valid() ? reason : "invalidated");
+        const sent = await deliver(app ? attachApplication(receipt, app) : receipt);
         trace(sent === false ? "not_sent" : "sent", { metrics: { status: "unavailable" } });
       } catch (error) {
         trace("send_failed");
@@ -257,12 +326,23 @@ export class RealtimeMemory {
     const evidence = scope === "ambiguous" ? new MemoryEvidence() : this.evidence;
     const valid = () => !this.life.aborted && !owner.aborted && this.port.lifetime === owner && this.inflight === inflight;
     const key = queryKey(query);
-    const duplicate = request.mode !== "more" && evidence.repeated(query);
+    // A voice task has no typed submission ID. Require the very next call
+    // to explicitly request the same page from a single new spoken task.
+    if (task != null && this.voicePage) {
+      const pending = this.voicePage;
+      this.voicePage = undefined;
+      if (pending.assigned === task && request.mode === "more" && query === pending.query &&
+          evidence.continuePage(pending.evidence, query))
+        trace("voice_page_resumed", { diskOnly: true, reason: "same_query" });
+    }
+    const segmentationRetry = request.mode === "refine" && evidence.canResegment(query);
+    const duplicate = request.mode !== "more" && !segmentationRetry && evidence.repeated(query);
     const page = request.mode === "more" ? evidence.page(query) : undefined;
     const execute = page ? page.length > 0 : !duplicate;
     const before = history.slots.size;
     const stats = () => ({ before, concurrent: history.slots.size, peak: history.peak, rejected: history.rejected, revision });
-    trace("lookup", { query, metrics: { ...stats(), hasProgress: Number(!!request.progress), mode: request.mode ?? "search" } });
+    trace("lookup", { query: application ? undefined : query, metrics: { ...stats(), combined: Number(!!application), inputSource: inputSource ?? "unknown", hasProgress: Number(!!request.progress), mode: request.mode ?? "search",
+      segmentationRetry: Number(segmentationRetry) } });
     if (!valid() || signal.aborted) {
       trace("rejected", { reason: "invalidated", metrics: stats() });
       return reject("invalidated");
@@ -273,7 +353,7 @@ export class RealtimeMemory {
       const category = sensitiveCategory(progress);
       trace("progress_received", { diskOnly: true, reason: category, metrics: { sensitive: Number(category !== "none") } });
     }
-    this.feedback("lookup", { call, progress });
+    this.feedback("lookup", { call, progress, ...placement });
     if (inflight.has(key) || (execute && before >= 4)) {
       const reason = inflight.has(key) ? "duplicate" : "rate_limit";
       if (reason === "rate_limit") history.rejected++;
@@ -301,38 +381,61 @@ export class RealtimeMemory {
     let reason: string | undefined;
     try {
       if (execute) {
-        result = await Promise.race([this.port.recall(query, signal, value => { metrics = { ...value }; }, page), stopped]);
+        result = await Promise.race([this.port.recall(query, signal, value => { metrics = { ...value }; }, page, inputSource), stopped]);
       }
     } catch (error) {
       reason = error instanceof Error && /timeout|timed out/i.test(error.name + error.message) ? "timeout" : "service_error";
     } finally {
       signal.removeEventListener("abort", cancel);
-      release();
+      history.slots.delete(ticket);
     }
-    if (this.life.aborted) { trace("cancelled", { reason: "disconnect" }); return; }
+    // Keep only the same-query reservation through the join. A slow launch
+    // consumes neither a lookup slot nor any of the 500 ms retrieval budget.
+    const local = performance.now() - started;
     if (signal.aborted || !valid()) reason = timeout.aborted ? "timeout" : owner.aborted ? "invalidated" : "correction";
-    if (!reason && performance.now() - started >= 500) reason = "timeout";
+    if (!reason && local >= 500) reason = "timeout";
+    const localMs = Math.round(local);
+    if (application) trace("lookup_ready", { diskOnly: true, reason, metrics: { localMs, executed: Number(execute) } });
+    let app: ApplicationResult | undefined;
+    try {
+      if (application) app = await application;
+    } finally { release(); }
+    if (this.life.aborted || (application && !app)) {
+      trace("cancelled", { reason: this.life.aborted ? "disconnect" : "withdrawn" });
+      return;
+    }
+    if (!valid()) reason = owner.aborted || this.port.lifetime !== owner ? "invalidated" : "correction";
+    if (app) trace("combination_ready", { diskOnly: true, reason, metrics: {
+      localMs, foreground: Number(!!app.foreground), partial: Number(!!reason !== !app.foreground),
+    } });
     Object.assign(metrics, stats(), { admittedAt, executed: Number(execute), mode: request.mode ?? "search" });
-    const recheck = !duplicate && evidence.previouslySearched(query) && request.mode !== "more";
-    const { result: receipt, out: references, rollback } = reason ? { result: blocked(reason), out: [], rollback: undefined }
-      : evidence.select(request, result, metrics, duplicate);
+    if (segmentationRetry) metrics.segmentationRetry = 1;
+    const recheck = !segmentationRetry && !duplicate && evidence.previouslySearched(query) && request.mode !== "more";
+    const { result: receipt, out: references, rollback } = reason
+      ? { result: app ? attachApplication(blocked(reason), app) : blocked(reason), out: [], rollback: undefined }
+      : evidence.select(request, result, metrics, duplicate, app);
     if (recheck || page?.length) metrics.revalidated = 1;
     metrics.status = receipt.status;
-    trace("retrieved", { metrics, reason, references });
+    trace("retrieved", { metrics, reason: reason ?? receipt.reason, references, elapsedMs: localMs });
     sideDiveDiagnostic("memory.realtime", {
-      count: references.length, aborted: signal.aborted, elapsedMs: Math.round(performance.now() - started),
+      count: references.length, aborted: !!reason, elapsedMs: localMs,
     });
     try {
+      if (rollback) this.submitting.set(call, rollback);
       const sent = await deliver(receipt);
       if (sent === false) rollback?.();
       trace(sent === false ? "not_sent" : "sent", { reason, metrics: { status: receipt.status, fresh: receipt.newEvidenceCount, redelivered: metrics.redelivered ?? 0 } });
       if (sent !== false && valid()) {
+        if (scope === "temporary" && this.spoken && this.turn === turn && !this.submission)
+          this.voicePage = receipt.hasMoreRelevantEvidence && references.length ? { evidence, query, turn } : undefined;
         this.feedback("sent", { call, count: references.length, reason: reason ?? receipt.status });
       }
     } catch (error) {
       rollback?.();
       trace("send_failed");
       throw error;
+    } finally {
+      this.submitting.delete(call);
     }
   }
 }

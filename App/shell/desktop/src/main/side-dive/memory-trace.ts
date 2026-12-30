@@ -1,4 +1,5 @@
 import { createHash } from "node:crypto";
+import { WorkTiming } from "./work-timing.js";
 import { recordedDay } from "./calendar-day.js";
 import { join } from "node:path";
 import { createRotatingWriter } from "./rotating-log-file.js";
@@ -17,15 +18,25 @@ function scrub(text: string): string {
   if (/password|密码|口令|密钥|api[_ -]?key|token|cookie|authorization|bearer|sk-[\w-]{8,}|BEGIN .*KEY/i.test(text)) return "[敏感查询已隐藏]";
   return text.slice(0, 256).replace(/https?:\/\/\S+|\S+@\S+|\d{7,}|[a-zA-Z0-9_-]{24,}/g, "•••");
 }
-const textMetrics = new Set(["mode", "status", "fallback", "action", "transportState", "blockedReason", "dateKind"]);
-const fields = new Set(["before", "concurrent", "peak", "rejected", "revision", "admittedAt", "executed", "mode",
+const textMetrics = new Set(["mode", "status", "fallback", "action", "transportState", "blockedReason", "dateKind",
+  "lastBusiness", "inputKind", "inputSource", "networkQuality", "triggerType", "triggerMetric"]);
+const fields = new Set(["combined", "firstGuidance", "receiptBytes", "deferred", "partial", "localMs", "applicationMs", "before", "concurrent", "peak", "rejected", "revision", "admittedAt", "executed", "mode",
+  "complete", "entries", "apps", "parsed", "changed", "removed", "scanMs", "matchUs", "verifyUs", "lookupMs",
+  "targetMs", "accessMs", "dispatchMs", "launchMs", "foregroundMs", "foreground", "launched",
+  "inputAcks", "memoryUpdates", "contextRequests", "commandBatches", "toolCalls", "otherPackets", "lastBusiness",
+  "inputKind", "activeTasks", "pendingCommands", "pendingLookups", "awaitingFrame", "offered", "incompleteGroup",
+  "draining", "labels", "beforeVisible", "layoutToVisibleMs", "receiveToVisibleMs", "receiveToExpandedMs",
+  "receiveToDispatchMs", "overflow", "anchored", "expandedMs",
   "returnedUnits", "keywordMs", "fusionMs", "vectorSearches", "vectorHits", "vectorCount", "vectorMs", "windowMs",
+  "inputSource", "projectCollision", "projectResolved", "ambiguousProject", "filtered_identifier", "projectNear",
+  "projectChecked", "projectKept", "projectSplit", "projectPrefix", "projectArtifact", "projectIdentifier", "projectExplicit", "segmentationRetry",
   "filtered_project", "filtered_code", "filtered_date", "rechecked", "hasProgress", "sensitive", "queryMs", "dim", "keywords", "stored", "dense", "eligible", "local", "scored",
   "storageError", "dbMs", "rerankMs", "totalMs", "fallback", "quietMs", "admitted", "betweenTurns",
   "pendingText", "paused", "continuing", "pendingTask", "speaking", "resumed", "taskId", "hasTitle", "hasRequest",
   "queuedMs", "packets", "maxPollGapMs", "maxPollMs", "captureAgeMs", "dispatchDelayMs", "batch", "rttMs",
   "fresh", "redelivered", "revalidated", "pendingWrites", "pendingAudioBytes", "businessGapMs", "controlGapMs", "pollGapMs",
   "controlMessageCount", "physicalInputChanged", "transportState", "wouldRecover", "blockedReason", "action", "recoveredNaturally",
+  "networkQuality", "triggerType", "triggerMetric", "abnormalSamples", "normalSamples", "warningDurationMs",
   "audioPackets", "audioPacketsDelta", "videoFrames", "videoFramesDelta", "videoPackets", "audioLoss", "videoLoss",
   "disconnected", "bufferedAmount", "merged", "retained", "durationMs", "line", "lines", "status", "remaining", "noGain", "reused", "page", "candidates", "initialCandidates", "relativeDate",
   "dateKind", "dateNormalized", "dateExpanded", "dateConflict", "dateCandidateConflicts", "dateMs",
@@ -73,6 +84,8 @@ export class MemoryTrace {
     paused?: number; pausedMs?: number; progress: number; businessGap: number; replyId?: number;
   }>();
   private active = new Set<number>();
+  private readonly work = new WorkTiming();
+  private application?: Pick<TraceRow, "peer" | "turn" | "call" | "task">;
   private current?: Pick<TraceRow, "peer" | "turn">;
   private overlaySeen = false;
   private clock?: {
@@ -90,8 +103,9 @@ export class MemoryTrace {
   }
 
   visual(stage: string, reason: string, metrics: Record<string, number>) {
-    if (!this.current) return;
-    this.record({ ...this.current, diskOnly: true, stage, reason, metrics });
+    const origin = stage.startsWith("app_") && this.application ? this.application : this.current;
+    if (!origin) return;
+    this.record({ ...origin, diskOnly: true, stage, reason, metrics });
   }
 
   // The clock starts at the local endpoint estimate, not at the first tool
@@ -119,7 +133,7 @@ export class MemoryTrace {
     const action = stage === "action_dispatched" && !["mark", "move", "wait", "stop"].includes(reason ?? "");
     const answer = stage === "reply_visible" && (row.metrics?.replyId == null || row.metrics.replyId !== c.replyId);
     if (answer && typeof row.metrics?.replyId === "number") c.replyId = row.metrics.replyId;
-    const meaningful = answer || action || (stage === "reply_rolled" && Number(row.metrics?.line) > 0);
+    const meaningful = answer || action;
     const visible = meaningful || stage === "status_visible";
     if (visible || stage === "task_finished" || stage === "task_done") {
       const kind = stage + "/" + reason;
@@ -237,7 +251,7 @@ export class MemoryTrace {
       clock.businessGap = Math.max(clock.businessGap, at - clock.progress);
       clock.progress = at;
     }
-    const visible = answer || action || status || (stage === "reply_rolled" && Number(row.metrics?.line) > 0);
+    const visible = answer || action || status;
     if (visible) {
       clock.gap = Math.max(clock.gap, at - clock.last);
       clock.last = at;
@@ -255,6 +269,10 @@ export class MemoryTrace {
   record(event: RecallEvent) {
     if (this.closed) return;
     const { stage, peer, turn, query, call, reason, elapsedMs, references, index } = event;
+    if (stage === "command_offered" && reason === "open_app") this.application = { peer, turn, call, task: event.task };
+    else if (stage === "command_offered" || stage === "peer_closed" || stage === "peer_error" || stage === "invalidated" ||
+        (call && this.application?.call === call && (stage === "action_dispatched" || stage === "action_declined")))
+      this.application = undefined;
     if (index) {
       this.view.index = index;
       const progress = [index.state, Math.floor(index.indexed / 500), index.total, index.failed, index.modelReady, index.scanning, index.persistent].join("-");
@@ -280,7 +298,8 @@ export class MemoryTrace {
     const attribution = this.attribution({ ...row, task: event.task, scope: event.scope });
     const line = JSON.stringify({ time: new Date(row.at).toISOString(), session: this.view.session,
       model: event.metrics?.model === "Xenova/bge-small-zh-v1.5" ? event.metrics.model : this.view.index?.model, provider: "local", ...publicRow(row), hits, voiceEndEstimate,
-      ...attribution, scope: event.scope, taskTiming: this.taskTiming(row, attribution.task), timing: this.timing(row, voiceEndEstimate) });
+      ...attribution, scope: event.scope, work: this.work.record(row, attribution.task, voiceEndEstimate, event.dispatchAt),
+      taskTiming: this.taskTiming(row, attribution.task), timing: this.timing(row, voiceEndEstimate) });
     this.queue.push(line + "\n");
     if (this.queue.length === 1) setImmediate(() => this.flush());
   }

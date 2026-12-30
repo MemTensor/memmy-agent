@@ -1,4 +1,5 @@
-import { MemoryPresentation, memoryReplyBounds } from "./memory-presentation.js";
+import { MemoryPresentation } from "./memory-presentation.js";
+import type { Origin, ReplyZone } from "./reply-placement.js";
 import type { FeedbackEvent } from "./realtime-memory.js";
 import type { RecoveryOffer } from "./unsent.js";
 import { PanelMenu } from "./panel-menu.js";
@@ -90,6 +91,7 @@ type Overlay = {
   bounds: Rectangle;
   marks?: boolean;
   reply?: string;
+  replySuspended?: boolean;
   visibleMarks?: boolean;
   visibleReply?: boolean;
   hasDesktopReply?: boolean;
@@ -143,7 +145,9 @@ export class LiveWindows {
   private ready = false;
   private closed = false;
   private state?: PanelState;
-  private replyFrame?: { display: number; bounds: Rectangle };
+  private replyFrame?: { display: number; bounds: Rectangle; light?: boolean; anchor?: Origin; editor?: Rectangle };
+  private replyReceived = 0;
+  private firstPaint = false;
   private replyId = 0;
   private replyHidden = false;
   private presentation?: MemoryPresentation;
@@ -153,6 +157,11 @@ export class LiveWindows {
   private restoreReply?: NodeJS.Timeout;
   private cardRect?: Rectangle;
   private replySent = 0;
+  private dispatchedId?: number;
+  private paintedId?: number;
+  private expandedId?: number;
+  private replyLayout?: number;
+  private awaitingPaint = false;
   private visibleSince?: number;
   private stopKey?: StopShortcut;
   private dragFocus?: { pid: number; window: number; checking?: boolean };
@@ -393,6 +402,12 @@ export class LiveWindows {
   feedback(event: FeedbackEvent) {
     if (!this.closed) this.presentation?.receive(event);
   }
+  desktopReply(text: string) {
+    if (this.closed || !this.presentation) return false;
+    if (!this.presentation.unplacedLabel(text)) return false;
+    this.cardEvent("reply_unplaced", "desktop");
+    return true;
+  }
   panelPainted(status: unknown) {
     if (this.presentation && typeof status === "string" && status === this.state?.memoryStatus && this.isVisible())
       this.diagnostic?.("status_visible", status, {});
@@ -400,16 +415,27 @@ export class LiveWindows {
   private cardEvent(stage: string, reason?: string, extra: Record<string, number> = {}) {
     if (!this.diagnostic || !this.presentation) return;
     const now = performance.now();
-    if (stage === "reply_visible") this.visibleSince ??= now;
+    if (stage === "reply_dispatched") {
+      this.replyLayout = undefined;
+      this.awaitingPaint = true;
+    }
+    if (stage === "reply_layout") this.replyLayout ??= now;
+    if (stage === "reply_visible") {
+      this.visibleSince ??= now;
+      this.awaitingPaint = false;
+      if (this.replyLayout != null) extra.layoutToVisibleMs = Math.round(now - this.replyLayout);
+    }
     if (stage === "reply_closed" || stage === "reply_replaced" || stage === "reply_hidden") {
+      extra.beforeVisible = Number(this.awaitingPaint);
+      this.awaitingPaint = false;
       if (this.visibleSince != null) extra.durationMs = Math.round(now - this.visibleSince);
       this.visibleSince = undefined;
     }
     const frame = this.replyFrame;
-    const area = frame && screen.getDisplayMatching(frame.bounds).workArea;
+    const area = frame && (frame.light ? frame.bounds : screen.getDisplayMatching(frame.bounds).workArea);
     const source = this.state?.phase === "waiting" || this.state?.reviewId != null ? "clarification" :
       this.state?.reply?.source ?? "reply";
-    const r = this.cardRect ?? frame?.bounds;
+    const r = this.cardRect ?? (frame?.light ? undefined : frame?.bounds);
     const count = [...this.layers.values()].filter(layer => !layer.win.isDestroyed() &&
       layer.win.isVisible() && !layer.win.isMinimized() && layer.visibleReply).length;
     this.diagnostic(stage, reason ?? source, {
@@ -424,14 +450,27 @@ export class LiveWindows {
     if (this.closed || typeof visible !== "boolean") return;
     for (const layer of this.layers.values()) {
       if (!layer.loaded || !valid(layer.win, e, "#marks")) continue;
-      if (source === "reply-painted" || source === "reply-rolled") {
-        if (this.presentation && version === this.replyId && layer.visibleReply && layer.reply && visible &&
-            layer.win.isVisible() && !layer.win.isMinimized() && Array.isArray(geometry) && geometry.length === (source === "reply-rolled" ? 6 : 4) &&
-            geometry.every(n => Number.isFinite(n) && Math.abs(n) <= 32768)) {
-          const [x, y, width, height] = geometry.map(Math.round);
-          this.cardRect = { x: x + layer.bounds.x, y: y + layer.bounds.y, width, height };
-          if (source === "reply-rolled") this.cardEvent("reply_rolled", undefined, { line: geometry[4], lines: geometry[5] });
-          else this.cardEvent("reply_visible", undefined, { paintMs: Math.round(performance.now() - this.replySent) });
+      if (source === "reply-painted" || source === "reply-expanded") {
+        if (!this.presentation || version !== this.replyId || !layer.visibleReply || !layer.reply || !visible ||
+            !layer.win.isVisible() || layer.win.isMinimized() || !Array.isArray(geometry) ||
+            geometry.length !== (source === "reply-expanded" ? 5 : 4) ||
+            !geometry.every(n => Number.isFinite(n) && Math.abs(n) <= 32768)) return;
+        const now = performance.now();
+        if (source === "reply-expanded") {
+          if (this.expandedId === version) return;
+          this.expandedId = version;
+          this.cardEvent("reply_expanded", undefined, { expandedMs: Math.round(now - this.replySent),
+            receiveToExpandedMs: Math.round(now - this.replyReceived), overflow: Number(!!geometry[4]) });
+        } else {
+          if (this.paintedId === version) {
+            this.visibleSince ??= now;
+            return;
+          }
+          this.paintedId = version;
+          const timing = { paintMs: Math.round(now - this.replySent), receiveToVisibleMs: Math.round(now - this.replyReceived) };
+          if (!this.firstPaint) this.cardEvent("reply_first_visible", undefined, { ...timing });
+          this.firstPaint = true;
+          this.cardEvent("reply_visible", undefined, timing);
         }
         return;
       }
@@ -440,11 +479,21 @@ export class LiveWindows {
       if ((source === "marks" || source === "desktop-reply") && layer.marks && version === this.version) {
         layer.visibleMarks = visible;
         layer.visibleDesktopReply = visible && source === "desktop-reply" && layer.hasDesktopReply;
-      } else if (source === "reply" && layer.reply && version === this.replyId)
+      } else if (source === "reply" && layer.reply && version === this.replyId) {
         layer.visibleReply = visible;
-      else return;
+        // This is the final measured footprint, even while only the
+        // first few characters are visible. Avoid the whole future card.
+        if (visible && this.replyFrame?.light && Array.isArray(geometry) && geometry.length === 4 &&
+            geometry.every(n => Number.isFinite(n) && Math.abs(n) <= 32768)) {
+          const [x, y, width, height] = geometry.map(Math.round);
+          if (x >= 0 && y >= 0 && width > 0 && height > 0 && x + width <= layer.bounds.width + 1 &&
+              y + height <= layer.bounds.height + 1)
+            this.cardRect = { x: layer.bounds.x + x, y: layer.bounds.y + y, width, height };
+        }
+      } else return;
       this.syncPanel();
-      if (source === "reply") this.cardEvent("reply_layout", undefined, { layoutMs: Math.round(performance.now() - this.replySent) });
+      if (source === "reply" && this.replyLayout == null)
+        this.cardEvent("reply_layout", undefined, { layoutMs: Math.round(performance.now() - this.replySent) });
       if (observed && visible && !layer.win.isDestroyed() && layer.win.isVisible() && !layer.win.isMinimized())
         observed(source !== "reply" ? "marks" : this.state?.phase === "waiting" ? "clarification" : "reply");
       return;
@@ -511,7 +560,7 @@ export class LiveWindows {
     if (this.closed || input.x == null || input.y == null) return send();
     const token = { passPanel: true };
     this.pointerScopes.add(token);
-    const r = this.cardRect ?? this.replyFrame?.bounds;
+    const r = this.cardRect ?? (this.replyFrame?.light ? undefined : this.replyFrame?.bounds);
     const avoid = this.presentation && r && this.state?.reply && !this.replyHidden &&
       Math.max(input.x, input.toX ?? input.x) >= r.x - 6 && Math.min(input.x, input.toX ?? input.x) <= r.x + r.width + 6 &&
       Math.max(input.y, input.toY ?? input.y) >= r.y - 6 && Math.min(input.y, input.toY ?? input.y) <= r.y + r.height + 6;
@@ -592,7 +641,8 @@ export class LiveWindows {
     this.cardEvent("reply_closed", automatic ? "expired" : "dismissed");
     this.presentation?.dismiss(automatic);
     this.replyHidden = true;
-    this.replyFrame = undefined;
+    this.firstPaint = false;
+    this.cardRect = this.replyFrame = undefined;
     this.paintReply();
   }
   private layout(height: number) {
@@ -624,15 +674,24 @@ export class LiveWindows {
       // Closing a partial answer applies to the rest of its stream, too.
       if (previousReply && !this.replyHidden) this.cardEvent(state.reply ? "reply_replaced" : "reply_closed",
         state.reply ? "updated" : "retired");
-      this.cardRect = undefined;
+      if (!previousReply || !state.reply || !this.replyFrame?.light || state.reply.stream == null) {
+        this.firstPaint = false;
+        this.cardRect = undefined;
+      }
       if (this.presentation || !previousReply?.pending || !state.reply || previousReply.voiceTurn !== state.reply.voiceTurn)
         this.replyHidden = false;
       this.replyId++;
     }
     this.state = state;
+    const light = !!this.presentation && state.reply?.stream != null;
     const anchor = state.reply?.anchor;
-    if (!state.reply || anchor?.[0] !== previousReply?.anchor?.[0] || anchor?.[1] !== previousReply?.anchor?.[1])
+    if (!state.reply || light !== !!this.replyFrame?.light || (!light &&
+        (anchor?.[0] !== previousReply?.anchor?.[0] || anchor?.[1] !== previousReply?.anchor?.[1])))
       this.replyFrame = undefined;
+    if (replyChanged && state.reply && this.presentation) {
+      this.replyReceived = performance.now();
+      this.cardEvent("reply_received", undefined, { anchored: Number(!!anchor) });
+    }
     if (replyChanged || waitingChanged) this.paintReply();
     this.syncPanel(true);
   }
@@ -683,13 +742,14 @@ export class LiveWindows {
       this.panel.isDestroyed() ||
       process.platform !== "darwin" ||
       !Array.isArray(rects) ||
-      rects.length !== 12 ||
+      rects.length !== 16 ||
       !rects.every((n) => typeof n === "number" && n >= 0 && n <= 1024)
     )
       return;
     // Follow the visible editor or folded transcript, including when the
     // caption is wider than the editor or the action is on its own side.
-    const visible = [0, 4, 8].filter(i => rects[i + 2] > 0);
+    const visible = [0, 4, 8, 12].filter(i => rects[i + 2] > 0);
+    const previousWidth = this.content, previousCenter = this.contentCenter;
     if (visible.length) {
       const left = Math.min(...visible.map(i => rects[i]));
       const right = Math.max(...visible.map(i => rects[i] + rects[i + 2]));
@@ -698,12 +758,9 @@ export class LiveWindows {
     }
     if (this.presentation && visible.length) {
       const bottom = Math.ceil(Math.max(...visible.map(i => rects[i + 1] + rects[i + 3])));
-      if (bottom !== this.surfaceBottom) {
+      if (bottom !== this.surfaceBottom || previousWidth !== this.content || previousCenter !== this.contentCenter) {
         this.surfaceBottom = bottom;
-        if (this.state?.reply) {
-          this.replyFrame = this.cardRect = undefined;
-          this.paintReply();
-        }
+        if (this.state?.reply) this.paintReply();
       }
     }
     if (this.surface === null) return;
@@ -759,19 +816,29 @@ export class LiveWindows {
     this.recordPanelGeometry();
     this.layout(area.height);
     if (this.state?.reply) {
-      this.replyFrame = undefined;
+      if (!this.replyFrame?.light) this.replyFrame = undefined;
       this.paintReply();
     }
     return this.position;
+  }
+  workAreaChanged() {
+    if (this.closed || this.panel.isDestroyed()) return;
+    const frame = this.replyFrame;
+    if (frame?.light) {
+      const display = screen.getAllDisplays().find(d => d.id === frame.display);
+      if (!display) return this.reconfigureDisplays();
+      frame.bounds = display.workArea;
+    }
+    this.snap(this.position);
   }
   reconfigureDisplays() {
     if (this.closed || this.panel.isDestroyed()) return;
     this.marks = [];
     this.version++;
     this.disposeLayers();
+    this.replyFrame = this.cardRect = undefined;
     this.snap(this.position);
     this.layer(screen.getDisplayMatching(this.panel.getBounds()), "pointer");
-    this.replyFrame = undefined;
     this.paintReply();
   }
   private disposeLayers() {
@@ -866,40 +933,74 @@ export class LiveWindows {
     }
     this.syncPanel();
   }
+  avoidEditor([x, y, width, height]: readonly [number, number, number, number]) {
+    const frame = this.replyFrame;
+    if (!frame?.light || !this.state?.reply || this.closed || width <= 0 || height <= 0) return;
+    const area = frame.bounds;
+    if (x >= area.x + area.width || y >= area.y + area.height || x + width <= area.x || y + height <= area.y) return;
+    frame.editor = { x: Math.floor(x), y: Math.floor(y),
+      width: Math.ceil(x + width) - Math.floor(x), height: Math.ceil(y + height) - Math.floor(y) };
+    this.paintReply();
+  }
+
+  private replyZone(frame: NonNullable<LiveWindows["replyFrame"]>, layer: Rectangle): ReplyZone {
+    const b = this.panel.getBounds();
+    const center = this.contentCenter ?? b.width / 2;
+    const panel = { x: Math.floor(b.x + center - this.content / 2) - layer.x, y: b.y - layer.y,
+      width: Math.ceil(this.content), height: this.surfaceBottom };
+    const area = { ...frame.bounds, x: frame.bounds.x - layer.x, y: frame.bounds.y - layer.y };
+    const anchor = frame.anchor && { x: frame.anchor.x - layer.x, y: frame.anchor.y - layer.y };
+    const editor = frame.editor && { ...frame.editor, x: frame.editor.x - layer.x, y: frame.editor.y - layer.y };
+    return { area, panel, anchor, editor };
+  }
+
   private paintReply() {
     if (!this.ready || this.closed || this.panel.isDestroyed()) return;
     const reply = this.replyHidden || this.replyAvoid || this.restoreReply ? undefined : this.state?.reply;
     if (reply && !this.replyFrame) {
       const composer = this.panel.getBounds();
       const anchor = reply.anchor && { x: Math.round(reply.anchor[0]), y: Math.round(reply.anchor[1]) };
-      const display = anchor && !this.presentation ? screen.getDisplayNearestPoint(anchor) : screen.getDisplayMatching(composer);
-      const marks = this.marks.map(({ rect: [x, y, width, height] }) => ({ x, y, width, height }));
-      const bounds = this.presentation ? memoryReplyBounds(display.workArea, composer, this.surfaceBottom)
-        : replyBounds(display.workArea, composer, screen.getCursorScreenPoint(), marks, anchor);
-      this.replyFrame = { display: display.id, bounds };
-      this.layer(display);
+      if (this.presentation && reply.stream != null) {
+        // Only a point actually inside a matching live display is a hint.
+        // getDisplayNearestPoint would also accept gaps and detached screens.
+        const hit = reply.anchor && screen.getAllDisplays().find(({ id, bounds: b }) =>
+          (reply.display == null || reply.display === id) && reply.anchor![0] >= b.x && reply.anchor![0] < b.x + b.width &&
+          reply.anchor![1] >= b.y && reply.anchor![1] < b.y + b.height);
+        const display = hit ?? screen.getDisplayMatching(composer);
+        this.replyFrame = { display: display.id, bounds: display.workArea, light: true, anchor: hit ? anchor : undefined };
+        this.layer(display);
+      } else {
+        const display = anchor ? screen.getDisplayNearestPoint(anchor) : screen.getDisplayMatching(composer);
+        const marks = this.marks.map(({ rect: [x, y, width, height] }) => ({ x, y, width, height }));
+        const bounds = replyBounds(display.workArea, composer, screen.getCursorScreenPoint(), marks, anchor);
+        this.replyFrame = { display: display.id, bounds };
+        this.layer(display);
+      }
     }
     for (const [id, layer] of this.layers) {
       const { win, bounds } = layer;
       if (!layer.loaded || win.isDestroyed()) continue;
       const frame = this.replyFrame;
-      const rolling = !!this.presentation && reply?.stream != null;
       const content = reply && frame?.display === id ? {
-        id: this.replyId, keepOpen: !rolling && this.state?.phase === "waiting",
+        id: this.replyId, keepOpen: !frame.light && this.state?.phase === "waiting",
         text: reply.text, pending: reply.pending, voiceTurn: reply.voiceTurn, en: this.en,
-        ...(this.presentation && { centered: true, rolling, stream: reply.stream, retain: reply.retain }),
+        ...(frame.light && { zone: this.replyZone(frame, bounds), stream: reply.stream }),
         bounds: { ...frame.bounds, x: frame.bounds.x - bounds.x, y: frame.bounds.y - bounds.y },
       } : null;
       const key = content ? JSON.stringify(content) : undefined;
-      if (layer.reply !== key) {
+      const suspended = !!(frame?.light && frame.display === id && (this.replyAvoid || this.restoreReply) &&
+        this.state?.reply && !this.replyHidden);
+      if (layer.reply !== key || (!!layer.replySuspended && !suspended)) {
         layer.reply = key;
+        layer.replySuspended = suspended;
         if (!content?.text.trim()) layer.visibleReply = false;
-        if (content && this.presentation) {
+        // A launcher reflow or a temporary hide/show is still the same delivery.
+        if (content && this.presentation && this.dispatchedId !== content.id) {
+          this.dispatchedId = content.id;
           this.replySent = performance.now();
-          this.cardEvent("reply_dispatched");
+          this.cardEvent("reply_dispatched", undefined, { receiveToDispatchMs: Math.round(this.replySent - this.replyReceived) });
         }
-        if (this.presentation && !content && (this.replyAvoid || this.restoreReply) && this.state?.reply && !this.replyHidden)
-          win.webContents.send("side-dive:reply", null, true);
+        if (suspended) win.webContents.send("side-dive:reply", null, true);
         else win.webContents.send("side-dive:reply", content);
         this.syncOverlay(layer);
       }
@@ -913,7 +1014,7 @@ export class LiveWindows {
   }
   destroy() {
     if (this.closed) return;
-    if (this.visibleSince != null) this.cardEvent("reply_closed", "shutdown");
+    if (this.visibleSince != null || this.awaitingPaint) this.cardEvent("reply_closed", "shutdown");
     this.closed = true;
     clearTimeout(this.restoreReply);
     this.presentation?.clear();

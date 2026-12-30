@@ -20,6 +20,8 @@ const required = [
   "main/side-dive/memory-debug.js",
   "main/side-dive/memory-evidence.js",
   "main/side-dive/memory-presentation.js",
+  "main/side-dive/reply-picture.js",
+  "main/side-dive/reply-placement.js",
   "main/side-dive/memory-trace.js",
   "main/side-dive/rotating-log-file.js",
   "main/side-dive/realtime-memory.js",

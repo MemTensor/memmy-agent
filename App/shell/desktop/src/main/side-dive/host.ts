@@ -417,6 +417,10 @@ export class SideDiveHost {
       if (name === "displays" && feed.devRecordingEnabled && this.windows)
         this.recordVisiblePanel(feed, this.windows, current, en, session);
     }, o.hostWindow, true, native ? () => this.canvases?.visibleWindowIds() ?? [] : undefined));
+    if (recall) feed.appTrace = (stage, reason, metrics) => {
+      if (stage === "app_directory") recall.port.trace?.({ stage, reason, metrics, diskOnly: true });
+      else recall.visual(stage, reason, metrics);
+    };
     feed.start();
     const front = feed.active();
     const desktop = this.desktop = desktopVision(feed, current, () => {
@@ -503,6 +507,7 @@ export class SideDiveHost {
         current, feed, controls: o.controls, owner: { ...id.employee, sessionId: session },
         next: desktop.next, followForeground: desktop.followForeground,
         speed: () => this.settings.speed,
+        avoidEditor: bounds => windows.avoidEditor(bounds),
         pointerScope: (input, send) => windows.pointerScope(input, send),
         beforeInput: () => windows.prepareDesktopInput(this.editorBlocked || !!this.draftText),
       }),
@@ -527,6 +532,7 @@ export class SideDiveHost {
       },
       finished,
       draw: (m) => finished.show(m),
+      desktopReply: text => current() && windows.desktopReply(text),
       pointer: () => {
         const p = screen?.getCursorScreenPoint?.();
         return p && [p.x, p.y];
@@ -674,7 +680,13 @@ export class SideDiveHost {
       void this.finishDeveloperRecording(this.watch);
       return;
     }
+    if (name === "work-area") {
+      this.windows?.workAreaChanged();
+      this.memorySession?.visual("display_change", "work_area", {});
+      return;
+    }
     if (name === "displays") {
+      this.memorySession?.visual("display_change", "reconfigured", {});
       void this.finishDeveloperRecording(this.watch);
       this.desktop?.reset();
       this.runner?.displaysChanged();

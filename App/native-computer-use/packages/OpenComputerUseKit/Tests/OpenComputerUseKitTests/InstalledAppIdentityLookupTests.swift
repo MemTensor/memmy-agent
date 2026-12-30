@@ -33,6 +33,18 @@ final class InstalledAppIdentityLookupTests: XCTestCase {
         return app
     }
 
+    func testRechecksIdentityAtTheSamePathAfterLookup() throws {
+        let root = try temporaryRoot()
+        let url = try application(in: root, fileName: "Example", id: "example.test", displayName: "Example")
+        let file = url.appendingPathComponent("Contents/MacOS/Example")
+        XCTAssertTrue(sideDiveMatchesInstallation(url, id: "example.test", executable: file))
+        try application(in: root, fileName: "Example", id: "example.test", displayName: "Example",
+                        flags: ["CFBundleExecutable": "Changed"])
+        XCTAssertFalse(sideDiveMatchesInstallation(url, id: "example.test", executable: file))
+        try application(in: root, fileName: "Example", id: "example.other", displayName: "Example")
+        XCTAssertFalse(sideDiveMatchesInstallation(url, id: "example.test", executable: file))
+    }
+
     func testReadsInstalledAppWithoutRunningProcessSpotlightOrRecentTenLimit() throws {
         let root = try temporaryRoot()
         for i in 0..<15 {
@@ -175,6 +187,75 @@ final class InstalledAppIdentityLookupTests: XCTestCase {
         try FileManager.default.createSymbolicLink(at: file, withDestinationURL: URL(fileURLWithPath: "/usr/bin/true"))
         XCTAssertEqual(try identity.jsonText(forDesktopControl: true), unavailable)
         XCTAssertFalse(try identity.jsonText().contains("executablePath"))
+    }
+
+    @MainActor
+    func testWatchDirectoryRechecksExactNamesDuplicatesInstallationsAndMissingResources() async throws {
+        let root = try temporaryRoot()
+        func fixture(_ file: String, _ id: String, _ name: String) throws -> URL {
+            let app = try application(in: root, fileName: file, id: id, displayName: name)
+            let bin = app.appendingPathComponent("Contents/MacOS")
+            try FileManager.default.createDirectory(at: bin, withIntermediateDirectories: true)
+            let exe = bin.appendingPathComponent(file)
+            try Data("fixture".utf8).write(to: exe)
+            try FileManager.default.setAttributes([.posixPermissions: 0o755], ofItemAtPath: exe.path)
+            return app
+        }
+        let app = try fixture("One", "example.one", "First")
+        let directory = SideDiveAppDirectory(roots: [root])
+        let warm = await directory.warm { _ in }
+        XCTAssertEqual(warm["parsed"], 1)
+        let again = await directory.warm { _ in }
+        XCTAssertTrue(again.isEmpty)
+        func check(_ name: String, _ status: String, _ parsed: Int) async throws {
+            let (json, metrics) = await directory.resolve(name)
+            XCTAssertEqual(metrics["parsed"], parsed)
+            let data = try XCTUnwrap(json?.data(using: .utf8))
+            let payload = try XCTUnwrap(JSONSerialization.jsonObject(with: data) as? [String: Any])
+            XCTAssertEqual(payload["status"] as? String, status, name)
+        }
+        try await check("First", "resolved", 0)
+        let lang = app.appendingPathComponent("Contents/Resources/zh_CN.lproj")
+        try FileManager.default.createDirectory(at: lang, withIntermediateDirectories: true)
+        try await check("别名", "not-found", 1)
+        let strings = lang.appendingPathComponent("InfoPlist.strings")
+        try Data(#""CFBundleName" = "别名";"#.utf8).write(to: strings)
+        try await check("别名", "resolved", 1)
+        try Data(#""CFBundleName" = "新别名";"#.utf8).write(to: strings)
+        try await check("别名", "not-found", 1)
+        try await check("新别名", "resolved", 0)
+        let other = try fixture("Two", "example.two", "First")
+        try await check("First", "ambiguous", 1)
+        let limited = SideDiveAppDirectory(roots: [root], limit: 1)
+        let partial = await limited.resolve("First")
+        XCTAssertNil(partial.json)
+        XCTAssertEqual(partial.metrics["complete"], 0)
+        try FileManager.default.removeItem(at: other)
+        try await check("First", "resolved", 0)
+        let copy = try fixture("Copy", "example.one", "Other name")
+        try await check("First", "ambiguous", 1)
+        try FileManager.default.removeItem(at: copy)
+        try FileManager.default.removeItem(at: app)
+        try await check("First", "not-found", 0)
+    }
+
+    @MainActor
+    func testWatchDirectoryResolvesSystemAppsWithoutLaunching() async throws {
+        let directory = SideDiveAppDirectory()
+        let warm = await directory.warm { _ in }
+        XCTAssertEqual(warm["complete"], 1)
+        var times: [Int] = []
+        for _ in 0..<24 {
+            let start = ProcessInfo.processInfo.systemUptime
+            let result = await directory.resolve("计算器")
+            times.append(Int((ProcessInfo.processInfo.systemUptime - start) * 1000))
+            XCTAssertTrue(result.json?.contains("com.apple.calculator") == true)
+        }
+        print("Watch latency ms P50=\(times.sorted()[11]) P95=\(times.sorted()[22]) warm=\(warm)")
+        if FileManager.default.fileExists(atPath: "/System/Cryptexes/App/System/Applications/Safari.app") {
+            let safari = await directory.resolve("Safari")
+            XCTAssertTrue(safari.json?.contains("com.apple.Safari") == true)
+        }
     }
 
     func testSideDiveResolverSuppliesTheExecutableToDesktopControlWithoutLaunching() throws {

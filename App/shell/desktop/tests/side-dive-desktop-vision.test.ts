@@ -223,7 +223,10 @@ describe("SideDive desktop observations", () => {
     }));
     const full = await source.next(new AbortController().signal, "one", undefined, true);
     expect(full?.keyboardFocus).toEqual({ kind: "editor", rect: [100, 100, 299, 139] });
-    expect((await source.sample())?.keyboardFocus).toBeUndefined();
+    expect(full?.editorBounds).toEqual([-600, -100, 400, 80]);
+    const next = await source.sample();
+    expect(next?.keyboardFocus).toBeUndefined();
+    expect(next?.editorBounds).toBeUndefined();
   });
 
   it("binds optional title matches to one frame, query and inspection, without leaking into voice samples", async () => {

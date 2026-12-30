@@ -13,6 +13,8 @@ it("forwards preparation and local metrics separately from tool results", async 
   await expect(port.realtime!.prepare!(lifetime())).resolves.toEqual(status);
   await expect(port.realtime!.recall("demo", lifetime(), report)).resolves.toEqual(["note"]);
   expect(report).toHaveBeenCalledWith({ scored: 2 });
+  await port.realtime!.recall("voice", lifetime(), report, undefined, "spoken_summary");
+  expect(sideDiveRecall).toHaveBeenLastCalledWith("voice", expect.any(AbortSignal), undefined, "spoken_summary");
   expect(client.search).not.toHaveBeenCalled();
 });
 it("uses only the realtime reader and drops a result invalidated during a lookup", async () => {

@@ -133,7 +133,7 @@
         background:var(--surface);
         box-shadow:inset 0 0 0 .6px var(--rim),0 1px 1px #10131a19,0 4px 14px -2px #10131a36;
       }
-      #launcher.native #bar, #launcher.native #answer:not(.progress), #launcher.native #clear {
+      #launcher.native #bar, #launcher.native #answer:not(.progress), #launcher.native #clear, #launcher.native #networkWarning {
         background:transparent;
         box-shadow:none;
       }
@@ -314,6 +314,24 @@
         line-height:16px;
         color:var(--text);
       }
+      #networkWarning {
+        display:flex;
+        align-items:center;
+        gap:6px;
+        padding:6px 11px 6px 8px;
+        border-radius:14px;
+        color:var(--sd-voice-fg);
+        background:var(--surface);
+        box-shadow:inset 0 0 0 .6px var(--rim),0 1px 1px #10131a19,0 4px 14px -2px #10131a36;
+        font-size:11px;
+        font-weight:550;
+        line-height:16px;
+        white-space:nowrap;
+        pointer-events:none;
+        translate:var(--warning-offset, 0px) 0;
+      }
+      #launcher.voice #networkWarning { margin-top:6px; }
+      #networkWarning svg {color:var(--sd-progress);opacity:.8;}
       #caption {
         overflow:auto;
         min-width:0;
@@ -493,13 +511,6 @@
         scrollbar-color: #c9b292 transparent;
         user-select: text;
       }
-      .reply-message.reply-rolling {
-        font-size: 16px;
-        line-height: 24px;
-        overflow: clip;
-        text-wrap: wrap;
-        user-select: none;
-      }
       .memmy-reply.reply-long {
         width: min(520px, 90%);
         padding: 49px 26px 21px 22px;
@@ -623,6 +634,52 @@
         pointer-events: none;
       }
       .reply-close:hover, .reply-close:active { background: transparent; }
+      .memmy-reply.reply-light {
+        padding: 28.84px 22px 11px 15px;
+        font: 500 16px/24px -apple-system, BlinkMacSystemFont, "PingFang SC", "Microsoft Yahei", sans-serif;
+        filter: drop-shadow(0 1px 1px #42290e1a) drop-shadow(0 4px 7px #4b352226);
+      }
+      .memmy-reply.reply-light::before {
+        inset: 9px 2px 1px 0;
+        border: 1px solid #ebd6b3;
+        border-radius: 13px 8px 8px 13px;
+        background: linear-gradient(112deg, #fffbf1, #fffdf7 60%, #fff6e5);
+        box-shadow: inset 0 0 0 1px #fffefa, 0 1.5px 0 #e5c394;
+      }
+      .memmy-reply.reply-light::after {
+        inset: 9px 0 1px auto;
+        width: 7px;
+        border: 1px solid #e4be86;
+        background: linear-gradient(to right, #f6ddb7, #fffcf0 42%, #ffe7bc);
+        border-radius: 50% / 5px;
+        box-shadow: -2px 0 3px #cd99572a;
+      }
+      .reply-light .reply-name::before {
+        left: 40px;
+        top: 2px;
+        font-size: 11.5px;
+        line-height: 18px;
+        padding: 0 9px 1px 10px;
+        border-radius: 6px 8px 8px 6px;
+        transform: rotate(-1deg);
+      }
+      .reply-light .reply-portrait {
+        left: 8px;
+        top: -3px;
+        right: auto;
+        width: 38px;
+        transform: none;
+        filter: drop-shadow(0 1px 1px #79421842);
+      }
+      .reply-light .reply-message {
+        max-height: none;
+        text-wrap: wrap;
+        word-break: normal;
+        line-break: strict;
+        overflow-anchor: none;
+      }
+      .reply-light .reply-close { right: -13px; top: -11px; width: 44px; height: 44px; }
+      .reply-light .reply-close svg { width: 21px; height: 21px; }
       .reply-close:focus-visible { outline: 2px solid #c46920; outline-offset: -2px; }
       @media (prefers-reduced-motion: reduce) {
         .reply-close { transition: none; }
@@ -747,6 +804,14 @@
             <rect x="5" y="5" width="6" height="6" rx="1.4" fill="var(--sd-cut,#fff)" />
           </svg>
         </button>
+      </div>
+      <div id="networkWarning" role="status" hidden>
+        <svg width="14" height="14" viewBox="0 0 16 16" fill="none" aria-hidden="true">
+          <path d="M1 7q1.7-2 4.3-2.7M15 7q-1.7-2-4.3-2.7M3.4 9.6q.8-1 2-1.4m7.2 1.4q-.8-1-2-1.4M8 3.5v6"
+            stroke="currentColor" stroke-width="1.8" stroke-linecap="round"/>
+          <circle cx="8" cy="12.5" r="1.1" fill="currentColor"/>
+        </svg>
+        <span id="networkLabel"></span>
       </div>
       <button id="clear" hidden>
         <svg width="18" height="18" viewBox="0 0 24 24" aria-hidden="true" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round">

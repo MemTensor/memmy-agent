@@ -18,7 +18,7 @@ export class MemorySession {
     this.trace = new MemoryTrace(this.directory, session);
     this.port = {
       get lifetime() { return source.lifetime; },
-      recall: (query, signal, report, recheck) => source.recall(query, signal, report, recheck),
+      recall: (query, signal, report, recheck, inputSource) => source.recall(query, signal, report, recheck, inputSource),
       trace: event => this.record(event),
     };
     this.record({ stage: "open" });

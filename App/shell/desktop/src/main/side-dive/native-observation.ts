@@ -17,12 +17,30 @@ type Sample = {
 
 const waitStage = (ms: number) => ms >= 15_000 ? 3 : ms >= 10_000 ? 2 : ms >= 6000 ? 1 : 0;
 
+// Never emit a provider-supplied type, command, title or payload in a log.
+export function controlCounts(packets: readonly { type?: unknown }[]) {
+  const counts = { inputAcks: 0, memoryUpdates: 0, contextRequests: 0, commandBatches: 0, toolCalls: 0, otherPackets: 0 };
+  for (const packet of packets) {
+    switch (packet?.type) {
+      case "input.accepted": counts.inputAcks++; break;
+      case "memory.update": case "memory.update.chunk": counts.memoryUpdates++; break;
+      case "memory.history.request": case "memory.attachment.request": counts.contextRequests++; break;
+      case "computer.commands": counts.commandBatches++; break;
+      case "tool.call": counts.toolCalls++; break;
+      default: counts.otherPackets++;
+    }
+  }
+  return counts;
+}
+
 // One per live peer. It receives snapshots and a diagnostic sink only.
 // Neither a quiet model nor a quiet data channel establishes a transport failure.
 export class NativeObservation {
   private business = performance.now();
   private control = this.business;
   private messages = 0;
+  private counts = controlCounts([]);
+  private lastBusiness = "connected";
   private businessStage = 0;
   private controlStage = 0;
   private writeStage = 0;
@@ -34,23 +52,26 @@ export class NativeObservation {
 
   private gaps(now: number) {
     return { businessGapMs: Math.round(now - this.business), controlGapMs: Math.round(now - this.control),
-      controlMessageCount: this.messages, action: "observe_only" };
+      controlMessageCount: this.messages, ...this.counts, lastBusiness: this.lastBusiness, action: "observe_only" };
   }
 
-  progress(view?: DesktopObservation) {
+  progress(view?: DesktopObservation, kind = "connected") {
     const now = performance.now();
     if (this.businessStage) this.log({ stage: "stall_cleared", elapsedMs: Math.round(now - this.business),
       metrics: { ...this.gaps(now), recoveredNaturally: 1 } });
     this.businessStage = this.messages = 0;
+    this.counts = controlCounts([]);
+    this.lastBusiness = kind;
     this.business = now;
     this.revision = view?.boundary?.inputRevision;
     this.topology = view && (view.layout.topology ?? view.layout.generation);
   }
 
-  received(now: number, count: number) {
+  received(now: number, count: number, counts: ReturnType<typeof controlCounts>) {
     if (this.controlStage) this.log({ stage: "control_resumed", reason: "same_peer",
       elapsedMs: Math.round(now - this.control), metrics: { ...this.gaps(now), recoveredNaturally: 1 } });
     this.messages += count;
+    for (const key of Object.keys(counts) as (keyof typeof counts)[]) this.counts[key] += counts[key];
     this.control = now;
     this.controlStage = 0;
   }
@@ -62,7 +83,11 @@ export class NativeObservation {
 
   sample(state: Sample) {
     const now = performance.now();
-    const business = state.active || state.pendingWrites.size ? waitStage(now - this.business) : 0;
+    // Continue sampling a live but idle task, including the case where
+    // control messages keep arriving for the entire business gap.
+    const gap = now - this.business;
+    const business = state.active || state.pendingWrites.size
+      ? gap >= 30_000 ? 2 + Math.floor(gap / 15_000) : waitStage(gap) : 0;
     const control = now - this.control >= 60_000 ? 2 : now - this.control >= 30_000 ? 1 : 0;
     // Each send has an independent clock. Other activity cannot mask a stuck write.
     const oldest = state.pendingWrites.values().next().value;
@@ -91,7 +116,7 @@ export class NativeObservation {
       wouldRecover: Number(!blockedReason), ...(blockedReason && { blockedReason }) };
     if (business > this.businessStage) {
       this.businessStage = business;
-      this.log({ stage: ["", "stall_suspected", "stall_checked", "stall_observed"][business],
+      this.log({ stage: ["", "stall_suspected", "stall_checked", "stall_observed"][business] ?? "stall_ongoing",
         elapsedMs: metrics.businessGapMs, metrics });
     }
     if (control > this.controlStage) {

@@ -285,11 +285,11 @@ export function createHttpMemoryClient(
       return request("POST", "search", SearchOutputSchema, { body: input, context });
     },
 
-    async sideDiveRecall(query, signal, recheck) {
+    async sideDiveRecall(query, signal, recheck, inputSource) {
       return request("POST", "sideDiveRecall", z.object({
         references: z.array(z.string().trim().min(1).max(1024)).max(8),
         metrics: z.record(z.string(), z.union([z.number(), z.string().max(256)])).optional()
-      }), { body: { query, recheck }, signal, timeoutMs: 500, maxRetries: 0 });
+      }), { body: { query, recheck, inputSource }, signal, timeoutMs: 500, maxRetries: 0 });
     },
 
     async sideDiveIndexStatus(signal) {

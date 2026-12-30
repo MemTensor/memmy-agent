@@ -164,7 +164,7 @@ export class SideDiveVectorCache {
     return keep.size === doc.fields.length && exists.every(row => row.count > 0);
   }
 
-  keywords(terms: string[]) {
+  keywords(terms: string[], limit = 24) {
     const scores = new Map<string, number>();
     for (const term of terms) {
       const ids = this.sql(`SELECT f.id FROM terms t JOIN fields f ON f.key=t.key
@@ -172,7 +172,7 @@ export class SideDiveVectorCache {
       const weight = 1 / Math.sqrt(1 + ids.length);
       for (const id of new Set(ids.map(row => row.id))) scores.set(id, (scores.get(id) ?? 0) + weight);
     }
-    return [...scores].sort((a, b) => b[1] - a[1]).slice(0, 24).map(([id, score]) => ({ id, score }));
+    return [...scores].sort((a, b) => b[1] - a[1]).slice(0, limit).map(([id, score]) => ({ id, score }));
   }
 
   nearest(vector: number[], k: number) {

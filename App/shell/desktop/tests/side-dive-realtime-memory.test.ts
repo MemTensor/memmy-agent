@@ -8,6 +8,36 @@ describe("read-only SideDive recall", () => {
       { query: "abc\nxyz" }, { query: "a".repeat(257) }]) expect(recallQuery(args)).toBeUndefined();
   });
 
+  it("trusts only a single assigned task source, including resume and clarification", async () => {
+    const recall = vi.fn(async (query: string, _signal: AbortSignal, report?: (m: Record<string, number | string>) => void,
+      _page?: unknown, _source?: string) => {
+      if (query === "青蓝项目") { report?.({ ambiguousProject: 1, filtered_project: 1 }); return []; }
+      return ["B47"];
+    });
+    const memory = new RealtimeMemory({ lifetime: new AbortController().signal, recall }, new AbortController().signal);
+    const deliver = vi.fn(async (_result: unknown) => {});
+    expect(recallQuery({ query: "test", inputSource: "typed" })).toBeUndefined();
+    memory.restore("history", true, [{ id: 1, state: "active", source: "spoken_summary" }]);
+    await memory.lookup("青蓝项目", deliver);
+    await memory.lookup("青蓝项目", deliver);
+    expect(recall).toHaveBeenCalledTimes(1);
+    for (const [result] of deliver.mock.calls) {
+      expect(result).toMatchObject({ status: "empty", reason: "ambiguous_project", historicalReference: null,
+        newEvidenceCount: 0, retryable: false, remainingRelevantCount: 0 });
+      expect(JSON.stringify(result)).not.toMatch(/B47|remainingTopics/);
+    }
+    const query = "青岚项目 北仓分站";
+    await memory.lookup(query, deliver, "c", { query, mode: "refine" });
+    expect(deliver.mock.calls.at(-1)?.[0]).toMatchObject({ status: "found" });
+    memory.task("task_active", 2, undefined, undefined, "typed");
+    await memory.lookup("both", deliver);
+    memory.task("task_done", 1);
+    await memory.lookup("typed", deliver);
+    memory.task("task_done", 2);
+    await memory.lookup("before assignment", deliver);
+    expect(recall.mock.calls.map(c => c[4])).toEqual(["spoken_summary", "spoken_summary", undefined, "typed", undefined]);
+  });
+
   it.each(["correction", "deletion", "disconnect"])("never leaks a stale reference after %s", async reason => {
     const peer = new AbortController(), owner = new AbortController();
     let release!: (value: string[]) => void;
