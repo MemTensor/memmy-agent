@@ -86,7 +86,9 @@ describe("durable credit pauses", () => {
     expect(runtime.creditPausedJobs(500)).toHaveLength(100);
     expect(runtime.getJob("scan-100")!.payload.creditState).toBeUndefined();
     expect(runtime.getJob("scan-201")!.payload.creditState).toBeUndefined();
-    expect(runner.deps.canResumeCredits.mock.calls).toEqual([["reflection"], ["trace_summary"]]);
+    const checks = runner.deps.canResumeCredits.mock.calls;
+    expect(checks).toEqual([["reflection", expect.any(Object)], ["trace_summary", expect.any(Object)]]);
+    expect(checks[0][1]).toBe(checks[1][1]);
   });
 
   it("counts reserved attempts without replaying completed steps", async () => {
