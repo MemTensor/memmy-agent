@@ -151,6 +151,76 @@ describe("manual repair of rejected embeddings", () => {
   );
 });
 
+describe("upgrade dimension probe", () => {
+  it.each(["uncertain", "reserved", "risk", "login", "oversize", "malformed", "success-after-reservation"])(
+    "persists the %s outcome across restarts and progress reads", async mode => {
+      vi.useFakeTimers({ toFake: ["Date"] });
+      const start = Date.now();
+      const config = accountRuntimeConfig();
+      config.embedding = { ...config.embedding, extraBody: undefined, cache: false,
+        maxInputBytes: mode === "oversize" ? 3 : undefined };
+      const path = join(fixture.createTestRoot(), "upgrade.sqlite");
+      const sends: number[] = [];
+      const vectors: number[] = [];
+      vi.stubGlobal("fetch", async (_url: string | URL, options: RequestInit) => {
+        const text = JSON.parse(String(options.body)).input[0];
+        const seconds = (Date.now() - start) / 1000;
+        if (text === "embedding compatibility check") {
+          sends.push(seconds);
+          if (mode === "uncertain") return Response.json({}, { status: 503 });
+          if (mode === "malformed") return Response.json({});
+          if (mode === "login" && seconds < 600) return Response.json({}, { status: 401 });
+          if (mode === "risk") return riskRejected();
+          if (mode === "reserved" || (mode === "success-after-reservation" && sends.length < 3)) {
+            return Response.json({ code: "CREDIT_BALANCE_RESERVED" }, { status: 409 });
+          }
+        } else vectors.push(seconds);
+        return Response.json({ data: [{ embedding: vector() }] });
+      });
+      for (const seconds of [0, 29, 30, 149, 150, 300, 599, 600, 900, 1200]) {
+        vi.setSystemTime(start + seconds * 1000);
+        if (seconds === 600 && mode === "login") config.embedding.apiKey = "renewed";
+        if (seconds === 600 && mode === "oversize") config.embedding.maxInputBytes = 12_000;
+        const db = new MemoryDb({ path });
+        const service = fixture.createTestMemoryService({ db, mode: "dev", config, embedder: createEmbedder(config.embedding) });
+        const repos = new Repositories(db.db);
+        if (!seconds) repos.memories.insert(withVector(record("old", "L2", true), "vec", "legacy"));
+        await service.runWorkerOnce(5);
+        await service.embeddingMaintenanceProgress();
+        if (seconds >= 150 && ["uncertain", "reserved", "malformed"].includes(mode)) {
+          const state = repos.runtime.getKv(key)?.value as { completedAt?: string; nextAttemptAt?: number };
+          expect(state.nextAttemptAt).toBeUndefined();
+          expect(state.completedAt).toBeUndefined();
+        }
+        await service.stop();
+        db.close();
+      }
+      expect(sends).toEqual(mode === "risk" ? [0, 600, 1200] : mode === "login" ? [0, 600] : mode === "oversize" ? [600]
+        : mode.includes("reserv") ? [0, 30, 150] : [0]);
+      expect(vectors).toEqual(mode === "success-after-reservation" ? [150] : ["oversize", "login"].includes(mode) ? [600] : []);
+    }
+  );
+
+  it("reuses a confirmed dimension after a local read failure", async () => {
+    vi.useFakeTimers({ toFake: ["Date"] });
+    const config = accountRuntimeConfig();
+    config.embedding.cache = false;
+    const { service, db } = fixture.createTestService({ config, embedder: createEmbedder(config.embedding) });
+    const repos = new Repositories(db.db);
+    repos.memories.insert(withVector(record("old", "L2", true), "vec", "legacy"));
+    const send = vi.fn(async (_url: string, _options: RequestInit) => Response.json({ data: [{ embedding: vector() }] }));
+    vi.stubGlobal("fetch", send);
+    vi.spyOn(service["embeddingMaintenanceReader"], "readTargets").mockRejectedValueOnce(new Error("unavailable"));
+    await service.runWorkerOnce(5);
+    expect(send).toHaveBeenCalledTimes(1);
+    vi.setSystemTime(Date.now() + 300_000);
+    await service.runWorkerOnce(5);
+    expect(send.mock.calls.map(([, options]) => JSON.parse(String(options.body)).input[0])
+      .filter(text => text === "embedding compatibility check")).toHaveLength(1);
+    expect(await service.embeddingMaintenanceProgress()).toMatchObject({ done: true, updated: 1 });
+  });
+});
+
 describe("one-time upgrade repair", () => {
   it("repairs only existing bad action and feedback vectors, keeping healthy vectors and other fields", async () => {
     const texts: string[] = [];
