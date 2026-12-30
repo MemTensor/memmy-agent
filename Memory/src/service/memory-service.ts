@@ -9,7 +9,8 @@ import { orderSkillJobs } from "../storage/skill-order.js";
 import { SkillCatalog } from "../storage/skill-catalog.js";
 import { skillPanelResource } from "./read-model/skill-panel.js";
 import { embeddingRecoveryKey, retrievalEmbeddingScope, retrievalEmbeddingWork, sameSkillRetry, skillMaintenanceJob, skillRequestStopped } from "./embedding/retrieval-work.js";
-import { AccountModelGate } from "../model/account-gate.js";
+import { AccountModelGate, AccountModelPausedError } from "../model/account-gate.js";
+import { modelCreditFailure } from "../model/http.js";
 import { rawTurnIdFromMemory, traceMetaWithSource } from "./evolution/trace-meta-with-source.js";
 import { prunedTurnJudgeInput } from "./evolution/turn-judge.js";
 import { runMaintenanceWorker, type MaintenanceEnvironment } from "./worker/startup-maintenance-thread.js";
@@ -86,7 +87,7 @@ import {
   MemoryModelTaskRouter,
   type MemoryModelTaskContext
 } from "../model/task-routing.js";
-import { withInteractiveModelRequest } from "../model/request-scope.js";
+import { withInteractiveModelRequest, withModelSendGuard } from "../model/request-scope.js";
 import {
   jobTypeConsumesMemoryBudget,
   jobTypeBudgetRoles,
@@ -478,7 +479,8 @@ export class MemoryService {
   private llm: LlmClient;
   private skillLlm: LlmClient;
   private embedder: Embedder;
-  private embeddingDimensionProbe?: { key: string; value: Promise<ModelProbeResult>; result?: ModelProbeResult };
+  private readonly embeddingProbes = new Map<string, Promise<ModelProbeResult>>();
+  private lastEmbeddingProbe?: { key: string; result: ModelProbeResult };
   private embeddingUpgradeInFlight?: Promise<void>;
   private readonly embeddingRetryWorkerId = `embedding-retry-${newId("worker")}`;
   private readonly tokenBudgetLedger: MemoryTokenBudgetLedger;
@@ -4348,18 +4350,43 @@ export class MemoryService {
 
   private async viewerEmbeddingProbe(trigger: "stats" | "repair" | "test"): Promise<ModelProbeResult> {
     const config = this.embedder.config;
-    const key = stableHash([retrievalEmbeddingScope(config).modelKey, config.mode, config.sourceProvider, config.extraBody]);
-    const cached = this.embeddingDimensionProbe;
-    // Polls only observe the first result, including errors. A deliberate repair
-    // can retry a failure, and a connectivity test can refresh any settled result.
-    if (cached?.key === key && (!cached.result || trigger === "stats" || (trigger === "repair" && cached.result.ok))) {
-      return cached.value;
+    const scope = retrievalEmbeddingScope(config);
+    const key = "embedding-probe:" + stableHash([scope.requestKey, config.mode, config.sourceProvider, config.extraBody]);
+    const pending = this.embeddingProbes.get(key);
+    if (pending) return pending;
+
+    // A local input limit can change before a send. It must never grant a new
+    // probe after an actual request with the same body and destination.
+    const localKey = key + scope.modelKey;
+    if (trigger !== "test") {
+      const cached = this.lastEmbeddingProbe;
+      if (cached?.key === localKey && (trigger === "stats" || cached.result.ok)) return cached.result;
+      const saved = this.repos.runtime.getKv(key)?.value as { dimension?: number; failure?: string } | undefined;
+      if (saved?.dimension || (saved?.failure && trigger === "stats")) {
+        return { provider: config.provider, model: config.model, latencyMs: 0, ok: Boolean(saved.dimension),
+          dimensions: saved.dimension, error: saved.failure };
+      }
     }
-    const probe = { key, value: probeEmbedding(this.embedder) };
-    this.embeddingDimensionProbe = probe;
-    const result = await probe.value;
-    if (this.embeddingDimensionProbe === probe) this.embeddingDimensionProbe.result = result;
-    return result;
+
+    let sent = false;
+    let failure: unknown;
+    const probe = withModelSendGuard(() => { sent = true; }, () =>
+      probeEmbedding(this.embedder, error => { failure = error; }));
+    this.embeddingProbes.set(key, probe);
+    try {
+      const result = await probe;
+      // The account gate runs after the send guard. A local hold has no
+      // provider outcome and must allow the first probe after recovery.
+      if (failure instanceof AccountModelPausedError) return result;
+      this.lastEmbeddingProbe = { key: localKey, result };
+      if (result.ok || sent) {
+        this.repos.runtime.setKv(key, result.ok ? { dimension: result.dimensions }
+          : { failure: modelCreditFailure(failure) ?? "embedding_probe_failed" });
+      }
+      return result;
+    } finally {
+      this.embeddingProbes.delete(key);
+    }
   }
 
   private restartFailedProcessing(at: string, limit = 10000): number {
@@ -5439,7 +5466,7 @@ async function probeLlm(client: LlmClient, operation: string): Promise<ModelProb
   }
 }
 
-async function probeEmbedding(embedder: Embedder): Promise<ModelProbeResult> {
+async function probeEmbedding(embedder: Embedder, onFailure: (error: unknown) => void): Promise<ModelProbeResult> {
   const startedAt = Date.now();
   const status = embedder.status();
   try {
@@ -5455,6 +5482,7 @@ async function probeEmbedding(embedder: Embedder): Promise<ModelProbeResult> {
       dimensions: vector.length
     };
   } catch (error) {
+    onFailure(error);
     return {
       ok: false,
       provider: status.provider,

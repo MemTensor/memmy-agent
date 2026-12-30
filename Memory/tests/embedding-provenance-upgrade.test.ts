@@ -505,6 +505,68 @@ describe("automatic provenance repair budget gates", () => {
 });
 
 describe("Viewer maintenance dimension probe", () => {
+  it.each(["uncertain", "reserved", "success", "byok"] as const)(
+    "reuses the settled %s probe per destination across restarts without polling writes", async mode => {
+      const config = mode === "byok" ? byokRuntimeConfig() : accountRuntimeConfig();
+      config.embedding = { ...config.embedding, cache: false, maxRetries: 0 };
+      const first = fixture.createTestService({ config, embedder: createEmbedder(config.embedding) });
+      const sends: string[] = [];
+      let recovered = false;
+      vi.stubGlobal("fetch", async (url: string | URL, init: RequestInit) => {
+        if (!String(url).endsWith("/embeddings")) return Response.json({ choices: [{ message: { content: "ok" } }] });
+        const model = JSON.parse(String(init.body)).model as string;
+        sends.push(model);
+        if (recovered || mode === "success") return Response.json({ data: [{ embedding: vector() }] });
+        if (mode === "reserved") return Response.json({ code: "CREDIT_BALANCE_RESERVED" }, { status: 409 });
+        return Response.json({ error: { message: "sensitive provider detail" } }, { status: 503 });
+      });
+      const expected = mode === "success" ? 3 : 0;
+      const original = config.embedding.model;
+      await Promise.all([first.service.embeddingMaintenanceStats(), first.service.embeddingMaintenanceStats()]);
+      config.embedding.model = "second";
+      await first.service.embeddingMaintenanceStats();
+      config.embedding.model = original;
+      config.embedding.apiKey = "refreshed";
+      config.embedding.maxInputBytes = 3000;
+      expect((await first.service.embeddingMaintenanceStats()).dimension).toBe(expected);
+      expect(sends).toEqual([original, "second"]);
+      const path = join(first.root, "reopened.sqlite");
+      await first.db.db.backup(path);
+      const db = new MemoryDb({ path });
+      const reopened = fixture.createTestMemoryService({ config, db, mode: "dev", embedder: createEmbedder(config.embedding) });
+      const changes = () => db.db.prepare("SELECT total_changes() AS n").get();
+      const before = changes();
+      for (let i = 0; i < 8; i++) expect((await reopened.embeddingMaintenanceStats()).dimension).toBe(expected);
+      expect(changes()).toEqual(before);
+      expect(sends).toEqual([original, "second"]);
+      const history = new Repositories(db.db).runtime.listKv("embedding-probe:");
+      expect(history).toHaveLength(2);
+      expect(JSON.stringify(history)).not.toMatch(/sensitive provider detail|refreshed|cloud-uuid|connectivity test/);
+      recovered = true;
+      await reopened.rebuildEmbeddings("repair");
+      expect((await reopened.embeddingMaintenanceStats()).dimension).toBe(3);
+      expect(sends).toHaveLength(mode === "success" ? 2 : 3);
+    });
+
+  it("does not persist an account hold that stopped the probe before dispatch", async () => {
+    vi.useFakeTimers({ toFake: ["Date"] });
+    const config = accountRuntimeConfig();
+    const { service, db } = fixture.createTestService({ config, embedder: createEmbedder(config.embedding) });
+    let sends = 0;
+    vi.stubGlobal("fetch", async (url: string | URL) => {
+      if (!String(url).endsWith("/embeddings")) return riskRejected();
+      sends++;
+      return Response.json({ data: [{ embedding: vector() }] });
+    });
+    await expect(service["llm"].complete([{ role: "user", content: "test" }], { operation: "test" })).rejects.toThrow();
+    expect((await service.embeddingMaintenanceStats()).dimension).toBe(0);
+    expect(sends).toBe(0);
+    expect(new Repositories(db.db).runtime.listKv("embedding-probe:")).toHaveLength(0);
+    vi.setSystemTime(Date.now() + 600_000);
+    expect((await service.embeddingMaintenanceStats()).dimension).toBe(3);
+    expect(sends).toBe(1);
+  });
+
   it.each(["uncertain", "reserved", "success", "configured"])(
     "does not dispatch again on refresh or reopening the panel (%s)", async mode => {
       vi.useFakeTimers({ toFake: ["Date"] });
