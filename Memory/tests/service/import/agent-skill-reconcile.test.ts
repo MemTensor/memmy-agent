@@ -424,6 +424,8 @@ describe("agent skill reconcile", () => {
       complete: true,
       skills: [skill("rebuild", "Rebuild body."), skill("hidden", "Hidden.", { disableModelInvocation: true })]
     });
+    // Exercise a fresh rebuild. While the scan is pending, maintenance now follows its job.
+    await runWorkerRounds(service, 2, 50);
     const trace = service.addMemory({ namespace, layer: "L1", title: "note", content: "A plain L1 note body." });
 
     await service.rebuildEmbeddings();
@@ -627,6 +629,7 @@ describe("agent skill reconcile", () => {
   it("rebuilds L2, L3 and generated skills exactly as before", async () => {
     const { db, service } = createTestService();
     service.reconcileAgentSkills({ namespace, sourceAgentId: "codex", complete: true, skills: [skill("imported", "Imported body.")] });
+    await runWorkerRounds(service, 2, 50);
     const l2 = service.addMemory({ namespace, layer: "L2", title: "policy", content: "Prefer focused tests." });
     const l3 = service.addMemory({ namespace, layer: "L3", title: "world", content: "The repo uses vitest." });
     const repos = new Repositories(db.db);

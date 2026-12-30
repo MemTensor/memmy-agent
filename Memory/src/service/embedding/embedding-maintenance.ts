@@ -78,7 +78,9 @@ interface Dependencies {
   reader: EmbeddingMaintenanceReader;
   embedder: Embedder;
   userId: string;
-  enqueueMemory(memory: MemoryRow, text: string, at: string, vectorField?: EmbeddingRetryVectorField): string;
+  enqueueMemory(memory: MemoryRow, text: string, at: string, vectorField?: EmbeddingRetryVectorField): {
+    jobId: string; queue: "main" | "embedding_retry"; result?: "failed";
+  };
   enqueueUserMemory(memory: UserMemoryRecord, at: string): string;
 }
 
@@ -121,7 +123,7 @@ export class EmbeddingMaintenance {
         const target: Target = { id: entry.id, kind: entry.kind, vectorField: entry.vectorField };
         if (entry.kind === "memory") {
           const memory = this.deps.repos.memories.get(entry.id);
-          if (memory) target.jobId = this.deps.enqueueMemory(memory, maintenanceText(memory, entry.vectorField), at, entry.vectorField);
+          if (memory) Object.assign(target, this.deps.enqueueMemory(memory, maintenanceText(memory, entry.vectorField), at, entry.vectorField));
         } else {
           const memory = this.deps.repos.userMemories.get(entry.id);
           if (memory) target.jobId = this.deps.enqueueUserMemory(memory, at);
@@ -272,7 +274,7 @@ export class EmbeddingMaintenance {
           if (!target.result && job && ["pending", "in_progress"].includes(job.status)) continue;
           const memory = this.deps.repos.memories.get(target.id);
           if (!memory) { target.result = "failed"; continue; }
-          target.jobId = this.deps.enqueueMemory(memory, maintenanceText(memory, target.vectorField), at, target.vectorField);
+          Object.assign(target, this.deps.enqueueMemory(memory, maintenanceText(memory, target.vectorField), at, target.vectorField));
           target.result = undefined;
         }
         this.deps.repos.runtime.setKv(EMBEDDING_PROVENANCE_UPGRADE_KEY, run, at);
@@ -438,7 +440,7 @@ export class EmbeddingMaintenance {
       ...(typeof requested === "number" ? { requestedDimension: requested } : {}),
       ...(includePlan ? { includePlan: true } : {}),
       ...(targets ? { targets: targets.map(target => ({
-        id: target.id, kind: target.kind, vectorField: target.vectorField, jobId: target.jobId
+        id: target.id, kind: target.kind, vectorField: target.vectorField, jobId: target.jobId, queue: target.queue
       })) } : {})
     };
   }
@@ -447,7 +449,7 @@ export class EmbeddingMaintenance {
     return (await this.deps.reader.readTargets({
       userId: this.deps.userId, identity, dimension,
       targets: targets.map(target => ({
-        id: target.id, kind: target.kind, vectorField: target.vectorField, jobId: target.jobId
+        id: target.id, kind: target.kind, vectorField: target.vectorField, jobId: target.jobId, queue: target.queue
       }))
     })).targets;
   }
@@ -498,6 +500,6 @@ function sameRunReadScope(expected: Run, current: Run): boolean {
     expected.targets.every((target, index) => {
       const other = current.targets[index];
       if (!other) return false;
-      return targetKey(target) === targetKey(other) && target.jobId === other.jobId;
+      return targetKey(target) === targetKey(other) && target.jobId === other.jobId && target.queue === other.queue;
     });
 }

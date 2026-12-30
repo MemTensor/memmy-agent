@@ -2,7 +2,7 @@ import { retrievalDocumentForMemory, retrievalDocumentSourceHash } from "../../a
 import type { EmbeddingConfig } from "../../config/index.js";
 import { accountKey } from "../../model/account-gate.js";
 import { EmbeddingInputLimitError, planOpenAiEmbeddingInputs } from "../../model/openai-embedding-inputs.js";
-import type { EmbeddingRetryRecord, Repositories } from "../../storage/repositories.js";
+import type { EmbeddingRetryRecord, EvolutionJobRecord, Repositories } from "../../storage/repositories.js";
 import type { MemoryRow } from "../../types.js";
 import { stableHash } from "../../utils/id.js";
 import { externalSkillGeneration } from "../evidence/history-skill-policy.js";
@@ -45,6 +45,57 @@ export function embeddingRecoveryKey(
   }
 }
 
+/** A maintenance run may follow the scan job, but never count a stale
+ * completion (including an external Skill from an earlier generation). */
+export function retrievalJobSourceCurrent(job: EvolutionJobRecord, memory: MemoryRow): boolean {
+  return job.jobType === "embedding" && job.targetMemoryId === memory.id && job.userId === memory.userId &&
+    job.payload.externalSkillGeneration === externalSkillGeneration(memory) &&
+    (job.payload.retrievalSourceHash !== undefined
+      ? job.payload.retrievalSourceHash === retrievalDocumentSourceHash(memory)
+      : Boolean(memory.contentHash && job.payload.contentHash === memory.contentHash));
+}
+
+function retainedRetrievalJob(
+  runtime: Repositories["runtime"], memory: MemoryRow, scope?: RetrievalEmbeddingScope,
+  sourceHash = retrievalDocumentSourceHash(memory), generation = externalSkillGeneration(memory)
+) {
+  const previous = runtime.retrievalEmbeddingOutcome(memory.id, memory.userId, sourceHash, generation,
+    scope?.modelKey, scope?.requestKey, generation ? memory.contentHash : undefined);
+  if (!previous || previous.status === "succeeded") return;
+  // Only a confirmed risk rejection is cleared by a later healthy probe.
+  if (previous.status === "dead_letter" && previous.blocked_reason === "credit_risk" && scope?.owner) {
+    const recovery = runtime.getKv(scope.owner)?.value as { recoveredAt?: number } | undefined;
+    if ((recovery?.recoveredAt ?? 0) > Date.parse(previous.updated_at)) return;
+  }
+  return previous;
+}
+
+/** An unsent scan follows the effective model when the worker claims it.
+ * Never reset its lease, scheduled retry or accumulated failure count. */
+export function skillMaintenanceJob(runtime: Repositories["runtime"], memory: MemoryRow, scope: RetrievalEmbeddingScope) {
+  const original = retainedRetrievalJob(runtime, memory, scope);
+  if (original) return original;
+  const pending = runtime.getPendingJob(memory.id, "embedding", undefined, undefined, externalSkillGeneration(memory));
+  if (pending && !pending.payload.modelSteps && pending.blockedReason !== "embedding_dispatch" &&
+      retrievalJobSourceCurrent(pending, memory)) return pending;
+}
+
+// The retry queue already stores the target, vector field, role and full text.
+// Save just the missing destination and generation with its paid dispatch.
+export function skillRetryKey(scope: RetrievalEmbeddingScope, memory: MemoryRow) {
+  return stableHash([scope.requestKey, externalSkillGeneration(memory)]);
+}
+
+export function sameSkillRetry(
+  runtime: Repositories["runtime"], retry: EmbeddingRetryRecord, memory: MemoryRow, scope?: RetrievalEmbeddingScope
+): boolean {
+  if (retry.embedRole !== "query" || retry.sourceText !== retrievalDocumentForMemory(memory)) return false;
+  if (!scope || retry.status !== "failed") return true;
+  const key = runtime.getEmbeddingRetryModelSteps(retry.id)?.skillRetryKey;
+  // Legacy rows have no proof that the destination was different.
+  return typeof key !== "string" || key === skillRetryKey(scope, memory);
+}
+
 /** The scan, cold upgrade and worker startup must consult the same history,
  * even if an older build used different dedupe keys for the same work. */
 export function retrievalEmbeddingWork(
@@ -53,21 +104,13 @@ export function retrievalEmbeddingWork(
   const generation = externalSkillGeneration(memory);
   if (!leased && runtime.getPendingJob(memory.id, "embedding", undefined, undefined, generation)) return;
   const sourceHash = retrievalDocumentSourceHash(memory);
-  const recovery = scope?.owner ? runtime.getKv(scope.owner)?.value as { recoveredAt?: number } | undefined : undefined;
-  const recoveredAt = recovery?.recoveredAt ?? 0;
   if (memory.memoryLayer === "Skill") {
     const retry = runtime.getEmbeddingRetryByTarget("skill", memory.id, "vec");
-    if (retry && retry.status !== "succeeded" && retry.sourceText === retrievalDocumentForMemory(memory)
+    if (retry && retry.status !== "succeeded" && sameSkillRetry(runtime, retry, memory, scope)
       && !embeddingRecoveryKey(runtime, retry, scope)) return;
   }
-  const previous = runtime.retrievalEmbeddingOutcome(memory.id, memory.userId, sourceHash, generation,
-    scope?.modelKey, scope?.requestKey, generation ? memory.contentHash : undefined);
-  if (previous?.status === "failed") return;
-  if (previous?.status === "dead_letter") {
-    // A healthy probe only clears a confirmed rejection. It says nothing
-    // about the outcome of an earlier paid call or its remaining attempts.
-    if (previous.blocked_reason !== "credit_risk" || recoveredAt <= Date.parse(previous.updated_at)) return;
-  }
+  const previous = retainedRetrievalJob(runtime, memory, scope, sourceHash, generation);
+  if (previous?.status === "failed" || previous?.status === "dead_letter") return;
   return {
     dedupeKey: `embedding:retrieval-v2:${memory.id}:${sourceHash}${generation ? `:${generation}` : ""}`,
     payload: {

@@ -1,5 +1,5 @@
 import type { MemmyConfig } from "../../config/index.js";
-import { retrievalEmbeddingScope, retrievalEmbeddingWork, type RetrievalEmbeddingScope } from "../embedding/retrieval-work.js";
+import { retrievalEmbeddingScope, retrievalEmbeddingWork, skillRetryKey, type RetrievalEmbeddingScope } from "../embedding/retrieval-work.js";
 import { AccountModelPausedError, type AccountModelGate } from "../../model/account-gate.js";
 import { reservationDelay } from "../../model/credit-failure.js";
 import { MODEL_BACKGROUND_RECOVERY_MS, ModelExecutionInterruptedError } from "../../model/execution-continuity.js";
@@ -1598,7 +1598,12 @@ export class WorkerRunner {
           key => this.deps.repos.runtime.getEmbeddingRetryModelSteps(retry.id)?.[key],
           (key, value) => this.deps.repos.runtime.saveEmbeddingRetryModelStep(retry.id, claim, key, value, this.nowMs()),
           () => this.embedWithCreditCheckpoint(retry.sourceText || "(empty)", retry.embedRole),
-          () => this.deps.repos.runtime.markEmbeddingRetryDispatch(retry.id, claim, this.nowMs())
+          () => {
+            const skill = retry.targetKind === "skill" && retry.vectorField === "vec"
+              ? this.deps.repos.memories.getWithoutVectors(retry.targetId) : undefined;
+            this.deps.repos.runtime.markEmbeddingRetryDispatch(retry.id, claim, this.nowMs(),
+              skill ? skillRetryKey(retrievalEmbeddingScope(this.deps.embedder.config), skill) : undefined);
+          }
         )
       );
       return this.applyEmbeddingRetryVector(retry, claim, vector);

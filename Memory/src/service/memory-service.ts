@@ -8,7 +8,7 @@ import { settleDisplay, matchesSkillJob, currentRule } from "../storage/skill-jo
 import { orderSkillJobs } from "../storage/skill-order.js";
 import { SkillCatalog } from "../storage/skill-catalog.js";
 import { skillPanelResource } from "./read-model/skill-panel.js";
-import { embeddingRecoveryKey, retrievalEmbeddingScope, retrievalEmbeddingWork } from "./embedding/retrieval-work.js";
+import { embeddingRecoveryKey, retrievalEmbeddingScope, retrievalEmbeddingWork, sameSkillRetry, skillMaintenanceJob } from "./embedding/retrieval-work.js";
 import { AccountModelGate } from "../model/account-gate.js";
 import { rawTurnIdFromMemory, traceMetaWithSource } from "./evolution/trace-meta-with-source.js";
 import { prunedTurnJudgeInput } from "./evolution/turn-judge.js";
@@ -4266,17 +4266,40 @@ export class MemoryService {
       embedder: this.embedder,
       userId: DEVICE_MEMORY_OWNER,
       enqueueMemory: (memory, text, at, vectorField = embeddingRetryVectorFieldForMemory(memory)) => {
-        const existing = this.repos.runtime.getEmbeddingRetryByTarget(
-          embeddingRetryTargetKindForMemory(memory), memory.id, vectorField
-        );
+        const { runtime } = this.repos;
+        const existing = runtime.getEmbeddingRetryByTarget(embeddingRetryTargetKindForMemory(memory), memory.id, vectorField);
+        const skill = memory.memoryLayer === "Skill" && vectorField === "vec";
+        if (skill) {
+          const scope = retrievalEmbeddingScope(this.embedder.config);
+          const original = skillMaintenanceJob(runtime, memory, scope);
+          if (original) return { jobId: original.id, queue: "main",
+            ...(original.status === "dead_letter" ? { result: "failed" as const } : {}) };
+          if (existing?.status === "failed" && !sameSkillRetry(runtime, existing, memory, scope)) {
+            // There is only one retry row per target/field. Keep the older
+            // outcome intact if a different account, model or revision needs work.
+            const work = retrievalEmbeddingWork(runtime, memory, scope);
+            if (work) {
+              const job = this.workerHandlers.enqueueJob({
+                jobType: "embedding", targetMemoryId: memory.id, userId: memory.userId, sessionId: memory.sessionId,
+                payload: { ...externalSkillJobPayload(memory), ...work.payload }, dedupeKey: work.dedupeKey, createdAt: at
+              });
+              return { jobId: job.id, queue: "main" };
+            }
+          }
+        }
         // Join an already running job without clearing its worker lease.
-        if (existing?.status === "pending" || existing?.status === "in_progress") return existing.id;
+        if (existing?.status === "pending" || existing?.status === "in_progress") {
+          return { jobId: existing.id, queue: "embedding_retry" };
+        }
         if (existing?.status === "failed" && existing.sourceText === text &&
             existing.embedRole === (memory.memoryLayer === "L1" ? "document" : "query")) {
-          const key = embeddingRecoveryKey(this.repos.runtime, existing, retrievalEmbeddingScope(this.embedder.config));
-          if (key && this.repos.runtime.resumeRejectedEmbeddingRetry(existing, key, Date.parse(at))) return existing.id;
+          const key = embeddingRecoveryKey(runtime, existing, retrievalEmbeddingScope(this.embedder.config));
+          if (key && runtime.resumeRejectedEmbeddingRetry(existing, key, Date.parse(at))) {
+            return { jobId: existing.id, queue: "embedding_retry" };
+          }
+          if (skill) return { jobId: existing.id, queue: "embedding_retry", result: "failed" };
         }
-        return this.workerHandlers.enqueueEmbeddingRetry(memory, text, at, vectorField).id;
+        return { jobId: this.workerHandlers.enqueueEmbeddingRetry(memory, text, at, vectorField).id, queue: "embedding_retry" };
       },
       enqueueUserMemory: (memory, at) => this.workerHandlers.enqueueJob({
         jobType: "user_memory_embedding", userId: memory.userId, targetMemoryId: memory.id,

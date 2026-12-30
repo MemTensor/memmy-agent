@@ -13,6 +13,7 @@ import {
   traceActionEmbeddingText,
   traceSummaryEmbeddingText
 } from "./embedding-pipeline.js";
+import { retrievalJobSourceCurrent } from "./retrieval-work.js";
 import { canonicalWorkMemoryText } from "../work-memory/work-memory-pipeline.js";
 
 export type EmbeddingMaintenanceHealth =
@@ -27,6 +28,7 @@ export interface EmbeddingMaintenanceReaderTarget {
   kind: "memory" | "user_memory";
   vectorField?: EmbeddingRetryVectorField;
   jobId?: string;
+  queue?: "main" | "embedding_retry";
 }
 
 export interface EmbeddingMaintenanceReaderStatsRequest {
@@ -167,11 +169,15 @@ function readTargetProgress(
     ...repos.userMemories.embeddingMaintenanceEntriesByIds(request.userId, userTargets.map(target => target.id))
   ];
   const byKey = new Map(entries.map(entry => [targetKey(entry), entry]));
-  const memoryJobs = new Map(repos.runtime.getEmbeddingRetries(
-    memoryTargets.map(target => target.jobId).filter((id): id is string => Boolean(id))
+  // Runs saved before queue provenance used the retry queue for all ordinary
+  // memories and the main queue for user memories.
+  const usesRetry = (target: EmbeddingMaintenanceReaderTarget) =>
+    target.queue ? target.queue === "embedding_retry" : target.kind === "memory";
+  const retryJobs = new Map(repos.runtime.getEmbeddingRetries(
+    request.targets.filter(usesRetry).map(target => target.jobId).filter((id): id is string => Boolean(id))
   ).map(job => [job.id, job]));
-  const userJobs = new Map(repos.runtime.getJobs(
-    userTargets.map(target => target.jobId).filter((id): id is string => Boolean(id))
+  const mainJobs = new Map(repos.runtime.getJobs(
+    request.targets.filter(target => !usesRetry(target)).map(target => target.jobId).filter((id): id is string => Boolean(id))
   ).map(job => [job.id, job]));
   const memories = new Map(repos.memories.getManyWithoutVectors(
     memoryTargets.map(target => target.id)
@@ -195,8 +201,8 @@ function readTargetProgress(
     let succeeded = false;
     let terminalFailure = false;
     let retrying = false;
-    if (target.jobId && target.kind === "memory") {
-      const job = memoryJobs.get(target.jobId);
+    if (target.jobId && usesRetry(target)) {
+      const job = retryJobs.get(target.jobId);
       const memory = memories.get(target.id);
       // Accept any text this target's maintenance would legitimately embed, not
       // just today's canonical text: a queued retry may carry an older-but-valid
@@ -207,9 +213,15 @@ function readTargetProgress(
       terminalFailure = !job || job.status === "failed";
       retrying = Boolean(job && job.attempts > 0 && job.lastError && !succeeded && !terminalFailure);
     } else if (target.jobId) {
-      const job = userJobs.get(target.jobId);
-      const memory = userMemories.get(target.id);
-      sourceCurrent = Boolean(job && memory && job.payload.contentHash === stableHash(memory.content));
+      const job = mainJobs.get(target.jobId);
+      if (target.kind === "memory") {
+        const memory = memories.get(target.id);
+        sourceCurrent = Boolean(job && memory?.memoryLayer === "Skill" && target.vectorField === "vec" &&
+          retrievalJobSourceCurrent(job, memory));
+      } else {
+        const memory = userMemories.get(target.id);
+        sourceCurrent = Boolean(job && memory && job.payload.contentHash === stableHash(memory.content));
+      }
       succeeded = job?.status === "succeeded";
       terminalFailure = !job || job.status === "dead_letter" ||
         (job.status === "failed" && job.attempts >= job.maxAttempts);
