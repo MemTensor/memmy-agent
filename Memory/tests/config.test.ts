@@ -794,6 +794,55 @@ describe("memmy memory config", () => {
     });
   });
 
+  it.each(["sglang", "vllm"] as const)(
+    "retains the OpenAI-compatible vendor hint for assigned %s models",
+    (provider) => {
+      const root = tempRoot();
+      const configPath = join(root, "config.yaml");
+      writeFileSync(configPath, YAML.stringify({
+        providers: {
+          [provider]: {
+            apiKey: "sk-self-hosted",
+            endpoints: {
+              default: {
+                apiBase: `https://${provider}.example/v1`,
+                protocol: "openai-chat-completions"
+              }
+            }
+          }
+        },
+        modelPresets: {
+          summary: {
+            provider,
+            endpoint: "default",
+            model: "qwen3.8-27b",
+            source: "byok",
+            capabilities: ["agent", "memory_summary"]
+          }
+        },
+        modelAssignments: {
+          byok: {
+            agent: { candidates: ["summary"], default: "summary" },
+            memorySummary: "summary"
+          },
+          account: {}
+        },
+        app: { userMode: "byok" },
+        memmyMemory: {}
+      }));
+
+      const { config } = loadMemmyConfig(configPath);
+
+      expect(config.summary).toMatchObject({
+        provider,
+        sourceProvider: provider,
+        vendor: "openai_compatible",
+        endpoint: `https://${provider}.example/v1`,
+        model: "qwen3.8-27b"
+      });
+    }
+  );
+
   it("does not let the evolution model inherit the weaker summary model", () => {
     const root = tempRoot();
     const configPath = join(root, "config.yaml");
