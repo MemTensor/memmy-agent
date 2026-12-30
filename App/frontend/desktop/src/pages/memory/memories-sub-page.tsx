@@ -671,10 +671,10 @@ function MemoryListState(input: { props: MemoriesSubPageViewProps }) {
  * @param props.onClose The close callback.
  * @returns The detail panel node.
  */
-function MemoryDetailPanel(props: {
+export function MemoryDetailPanel(props: {
   detail: DetailState;
   onClose: () => void;
-  onDelete: (id: string) => Promise<void>;
+  onDelete?: (id: string) => Promise<void>;
   onRetryProcessing?: (id: string) => void | Promise<void>;
   onOpenSettings?: () => void;
   onOpenHistorySource?: (historyId: string) => Promise<void>;
@@ -728,7 +728,7 @@ function MemoryDetailPanel(props: {
             />
           )}
         </div>
-        {readyDetail && <MemoryDrawerDeleteAction onDelete={() => props.onDelete(readyDetail.item.id)} />}
+        {readyDetail && props.onDelete && <MemoryDrawerDeleteAction onDelete={() => props.onDelete!(readyDetail.item.id)} />}
       </aside>
     </div>
   );

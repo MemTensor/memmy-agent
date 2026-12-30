@@ -53,6 +53,11 @@ import { getOrCreateInstallationId } from "../cli/analytics.js";
 import { isL3FieldCognitionActive } from "./l3-field/flag.js";
 import { loadL3FieldContext } from "./l3-field/l3-field-context.js";
 import type { L3FieldEnvironment } from "./l3-field/session-units.js";
+import type { FieldPanelInput } from "../contracts/index.js";
+import { FieldPanel } from "./l3-field/field-panel.js";
+import { profileState } from "./l3-field/field-profiles.js";
+import { rebuildFieldIndex } from "./l3-field/field-index.js";
+import { enqueueFieldWork, generateFieldWork, planFieldWork, settleFieldWork } from "./l3-field/field-generation.js";
 import { l3FieldSnapshotUnitKey } from "./l3-field/snapshot-memory.js";
 import { resolveSessionUnits } from "./l3-field/session-units.js";
 import { machineProfileFingerprint, probeMachine, renderMachineProfile, type MachineProbe } from "./l3-field/machine-profile.js";
@@ -438,6 +443,17 @@ export class MemoryService {
     return {safety:panelSafetyToken(this.repos.db),data:data as T};
   }
 
+  panelFields(input: FieldPanelInput) {
+    return new FieldPanel({
+      repos: this.repos,
+      machine: this.l3FieldEnvironment().machineId,
+      projects: this.projectEnvironment,
+      tasks: this.panelReadModel,
+      probe: (unit) => this.refreshL3MachineProfile(unit, true),
+      enabled: () => !this.closing && this.memoryAddEnabled() && this.l3FieldActive()
+    }).run(input);
+  }
+
   browsePanel(input: {op:"create"|"page"|"check"|"release";viewId?:string;page?:number;filter?:Parameters<PanelReadModel["panelMembers"]>[0]}, request:RequestEnvelope,signal?:AbortSignal,local=this.mode!=="cloud") {
     if (input.op !== "release") timePanelStage("catalog", () => this.skillCatalog.sync());
     this.panelBrowse ??= new PanelBrowse({
@@ -607,6 +623,13 @@ export class MemoryService {
       traceReflectionWasScored,
       traceSortKey,
       processors: {
+        fieldDisplay: (job) =>
+          generateFieldWork(
+            this.repos,
+            job,
+            this.llm,
+            () => !this.closing && this.memoryAddEnabled() && this.l3FieldActive()
+          ),
         skillMaintenance: async job => {
           if (!skillMaintenanceEnabled()) throw new SummaryModelUnconfiguredError();
           const config = this.config;
@@ -835,6 +858,18 @@ export class MemoryService {
       recoverDependencies: at => dependencies.startup(at),
       reconcileObservation,
       onJobSettled: (job, at) => {
+        if (job.jobType === "field_display") {
+          settleFieldWork(this.repos, job);
+          if (
+            job.status === "succeeded" &&
+            this.memoryAddEnabled() &&
+            this.l3FieldActive() &&
+            this.llm.isConfigured() &&
+            !this.closing
+          )
+            enqueueFieldWork(this.repos);
+          return;
+        }
         if (job.jobType === "skill_display") {
           this.repos.transaction(() => {
             settleDisplay(this.repos, job);
@@ -886,6 +921,7 @@ export class MemoryService {
           // durable queue and never runs independently of worker admission.
           if (!this.skillCatalog.recovered) await runStartupSteps(this.skillCatalog.recover(32), this.budgetAbort.signal);
           else this.skillCatalog.sync();
+          this.scheduleFieldMaintenance();
         }
         // Run upgrade planning inside the shared worker entry so stop and scoped
         // requests retain the same boundary as ordinary durable work.
@@ -895,8 +931,7 @@ export class MemoryService {
           await this.embeddingUpgradeInFlight;
         }
       },
-      maintenanceNextRunAtMs: () => this.config.algorithm.enableMemoryAdd && !this.shouldDeferBudgetedEmbedding()
-        ? this.embeddingMaintenance().nextUpgradeAttemptAt() : undefined,
+      maintenanceNextRunAtMs: () => this.nextMaintenanceAt(),
       afterRun: async () => {
         if (this.config.algorithm.enableMemoryAdd) await this.embeddingMaintenance().upgradeProgress();
         this.reconcileAutomaticHistorySkills(nowIso());
@@ -1162,7 +1197,7 @@ export class MemoryService {
     // A display-only scan is safe to recompute and must not keep running while
     // other accepted work drains during shutdown.
     this.embeddingMaintenanceReader.cancelDiscardableStats();
-    this.stopping = Promise.all([stopped, modelsStopped, requestsStopped, readerStopped, this.legacyCaptureMigration?.catch(() => {}), this.skillMaintenance]).then(async () => {
+    this.stopping = Promise.all([stopped, modelsStopped, requestsStopped, readerStopped, this.legacyCaptureMigration?.catch(() => {}), this.skillMaintenance, this.fieldPass]).then(async () => {
       // Reads that a maintenance run depends on get a bounded grace period before
       // the worker is terminated, so shutdown cannot hang on a stuck scan.
       await this.embeddingMaintenanceReader.stop();
@@ -1462,9 +1497,10 @@ export class MemoryService {
   }
 
   /** At most once per ten minutes per machine; the profile is rewritten only when the probe changed. */
-  private async refreshL3MachineProfile(unitKey: string): Promise<void> {
+  private async refreshL3MachineProfile(unitKey: string, manual = false): Promise<void> {
+    const revision = profileState(this.repos, unitKey).revision;
     const now = Date.now();
-    if (now - (this.l3MachineProfileRefreshedAt.get(unitKey) ?? 0) < 10 * 60_000) return;
+    if (!manual && now - (this.l3MachineProfileRefreshedAt.get(unitKey) ?? 0) < 10 * 60_000) return;
     this.l3MachineProfileRefreshedAt.set(unitKey, now);
     try {
       // A reset (snapshot deleted) while probing makes this probe stale; it must not bring the profile back.
@@ -1475,13 +1511,26 @@ export class MemoryService {
       const fingerprint = machineProfileFingerprint(probe);
       this.repos.transaction(() => {
         const unit = this.repos.l3Field.getUnit(unitKey);
-        if (!unit || unit.deletedAt !== resetBefore || unit.profileFingerprint === fingerprint) return;
+        if (
+          !unit ||
+          unit.deletedAt !== resetBefore ||
+          profileState(this.repos, unitKey).revision !== revision ||
+          (!manual && unit.profileFingerprint === fingerprint)
+        )
+          return;
+        this.repos.db
+          .prepare(
+            `INSERT INTO field_profile(unit,revision) VALUES(?,1)
+          ON CONFLICT(unit) DO UPDATE SET revision=revision+1`
+          )
+          .run(unitKey);
         this.repos.l3Field.setProfile(unitKey, { text: renderMachineProfile(probe), fingerprint });
         this.repos.l3Field.refreshSnapshot(unitKey);
       });
     } catch {
       // A failed probe leaves the old profile; the next session start tries again.
       this.l3MachineProfileRefreshedAt.delete(unitKey);
+      if (manual) throw new MemoryServiceError("internal", "Machine probe failed");
     }
   }
 
@@ -4327,8 +4376,7 @@ export class MemoryService {
 
   nextWorkerRunAt(): number | undefined {
     const workerAt = this.workerRunner.nextWorkerRunAt();
-    const upgradeAt = this.config.algorithm.enableMemoryAdd && !this.shouldDeferBudgetedEmbedding()
-      ? this.embeddingMaintenance().nextUpgradeAttemptAt() : undefined;
+    const upgradeAt = this.nextMaintenanceAt();
     const times = [workerAt, upgradeAt].filter((time): time is number => Number.isFinite(time));
     return times.length ? Math.min(...times) : undefined;
   }
@@ -4364,12 +4412,63 @@ export class MemoryService {
     // be private to the caller (in-memory database, TEMP tables or local functions).
     const path = this.options.backend?.sqlitePath;
     const managedFile = path && path !== ":memory:" ? path : undefined;
+    this.scheduleFieldMaintenance();
     await this.scheduleSkillMaintenance("skills", signal);
     signal.throwIfAborted();
     const policyWork = (at: string, limit: number) => managedFile
       ? runMaintenanceWorker(managedFile, { type: "policies", at, limit }, signal, this.maintenanceEnvironment())
       : runStartupSteps(this.policyEvidence.steps(at, limit, () => this.memoryAddEnabled()), signal);
     return runStartupSteps(this.startupRecoverySteps(10_000, pageSize, 3, policyWork), signal);
+  }
+
+  private fieldPass?: Promise<void>;
+  private fieldDue = 0;
+
+  private nextMaintenanceAt() {
+    const embedding =
+      this.memoryAddEnabled() && !this.shouldDeferBudgetedEmbedding()
+        ? this.embeddingMaintenance().nextUpgradeAttemptAt()
+        : undefined;
+    return !this.fieldPass && this.fieldDue && this.memoryAddEnabled() && this.l3FieldActive()
+      ? Math.min(embedding ?? Infinity, this.fieldDue)
+      : embedding;
+  }
+
+  private scheduleFieldMaintenance() {
+    if (
+      this.closing ||
+      this.fieldPass ||
+      this.fieldDue > Date.now() ||
+      !this.memoryAddEnabled() ||
+      !this.l3FieldActive()
+    )
+      return;
+    const path = this.options.backend?.sqlitePath;
+    if (!path || path === ":memory:") return;
+    this.fieldPass = this.reconcileFields()
+      .catch((error) => {
+        if (!this.closing) serviceLogger.error("field.index_failed", memoryErrorFields(error));
+      })
+      .finally(() => {
+        this.fieldDue = Date.now() + 60000;
+        this.fieldPass = undefined;
+        if (!this.closing) this.workerRunner.notifyWorkAvailable();
+      });
+  }
+
+  async reconcileFields() {
+    const enabled = () => !this.closing && this.memoryAddEnabled() && this.l3FieldActive();
+    if (!enabled()) return;
+    const signal = this.budgetAbort.signal;
+    const environment = this.l3FieldEnvironment();
+    const path = this.options.backend?.sqlitePath;
+    if (path && path !== ":memory:") {
+      await runMaintenanceWorker(path, { type: "fields", environment }, signal, this.maintenanceEnvironment());
+    } else {
+      await runStartupSteps(rebuildFieldIndex(this.repos, environment, enabled), signal);
+      await runStartupSteps(planFieldWork(this.repos, enabled), signal);
+    }
+    if (enabled() && this.llm.isConfigured()) enqueueFieldWork(this.repos);
   }
 
   private maintenanceEnvironment(): MaintenanceEnvironment {

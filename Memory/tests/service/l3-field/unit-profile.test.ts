@@ -29,7 +29,7 @@ function setup(reply = '{"op":"create","profile":"Node 项目，测试用 vitest
   const unit = repos.l3Field.ensureProjectUnit({
     userId: "u1",
     machineId: "m".repeat(64),
-    project: { identity: "dir:repo", checkoutRoot: project, source: "folder", displayName: "repo" }
+    project: { identity: "dir:" + project, checkoutRoot: project, source: "folder", displayName: "repo" }
   });
   const pendingJob = (): EvolutionJobRecord => {
     const row = db.db.prepare(

@@ -1,3 +1,5 @@
+import { rebuildFieldIndex } from "../l3-field/field-index.js";
+import { planFieldWork } from "../l3-field/field-generation.js";
 import { parentPort, workerData } from "node:worker_threads";
 import { MemoryDb } from "../../storage/db.js";
 import { Repositories } from "../../storage/repositories.js";
@@ -16,6 +18,11 @@ const enableMemoryAdd = () => Atomics.load(writeEnabled, 0) !== 0;
 let embedAfterCapture = false;
 let algorithm: PolicyMaintenanceAlgorithm;
 function* maintenanceSteps() {
+  if (task.type === "fields") {
+    yield* rebuildFieldIndex(repos,task.environment,enableMemoryAdd);
+    yield* planFieldWork(repos,enableMemoryAdd);
+    return;
+  }
   if (task.type === "policies") {
     const policies = new PolicyEvidenceMaintenance(repos, () => algorithm);
     return yield* policies.steps(task.at, task.limit, enableMemoryAdd);
@@ -36,7 +43,7 @@ port.on("message", (command: MaintenanceCommand) => {
       if (command.settings.algorithm) algorithm = command.settings.algorithm;
       const step = steps.next();
       if (!step.done) {
-        port.postMessage({ type: "next" } satisfies MaintenanceReply);
+        port.postMessage({ type: "next", readOnly:step.value==="read" } satisfies MaintenanceReply);
         return;
       }
       port.postMessage({ type: "done", result: step.value } satisfies MaintenanceReply);

@@ -77,7 +77,7 @@ export const SUMMARY_WORKER_CONCURRENCY = 4;
 export const EMBEDDING_RETRY_LEASE_MS = 5 * 60_000;
 export const WORKER_LEASE_SECONDS = 60;
 export const WORKER_HEARTBEAT_MS = 20_000;
-const SUMMARY_JOBS_REQUIRING_MODEL: readonly string[] = ["episode_assignment", "trace_summary", "import_summary", "observation_extract", "episode_title", "skill_display", "skill_guide_upgrade"];
+const SUMMARY_JOBS_REQUIRING_MODEL: readonly string[] = ["episode_assignment", "trace_summary", "import_summary", "observation_extract", "episode_title", "field_display", "skill_display", "skill_guide_upgrade"];
 const WORKER_TURN_JOB_LIMIT = 32;
 
 const workerLogger = createMemoryLogger("worker");
@@ -1212,7 +1212,7 @@ export class WorkerRunner {
     if (!completed) return this.lostLeaseResult(job);
     try {
       this.deps.appendJobChange(completed, "succeeded", job);
-      if (job.payload.turnJudge === true || job.jobType === "skill_guide_upgrade" || job.jobType === "skill_display") this.deps.onJobSettled?.(completed, this.deps.nowIso());
+      if (job.payload.turnJudge === true || job.jobType === "field_display" || job.jobType === "skill_guide_upgrade" || job.jobType === "skill_display") this.deps.onJobSettled?.(completed, this.deps.nowIso());
     } catch (error) {
       // The lease-fenced completion already committed. Retrying the job would replay a paid request.
       workerLogger.warn("job.success_notification_failed", { ...workerJobLogFields(completed), ...memoryErrorFields(error) });
@@ -1760,14 +1760,14 @@ export class WorkerRunner {
   private excludedLeaseJobTypes(): readonly string[] | undefined {
     const held = [
       ...(this.summaryJobsHeld() ?? []),
-      ...(this.deps.skillMaintenanceEnabled?.() === false ? ["skill_display", "skill_guide_upgrade"] : []),
+      ...(this.deps.skillMaintenanceEnabled?.() === false ? ["skill_display", "skill_guide_upgrade", "field_display"] : []),
       ...(this.deps.evolutionModelConfigured?.() === false ? L3_RETRY_JOB_TYPES : [])
     ];
     // One L3 runs at a time; the other's jobs wait in the queue for the switch to turn back.
     // Excluding l3_unit_update also holds new-L3 profile jobs, and excluding l3_world_model_update
     // holds the old project profile jobs (see mainQueueEligibility).
     const inactiveL3 = this.deps.l3FieldActive === undefined ? []
-      : this.deps.l3FieldActive() ? ["l3_world_model_update"] : ["l3_unit_update"];
+      : this.deps.l3FieldActive() ? ["l3_world_model_update"] : ["l3_unit_update", "field_display"];
     const excluded = [...new Set([...held, ...inactiveL3])];
     return excluded.length > 0 ? excluded : undefined;
   }

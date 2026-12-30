@@ -92,6 +92,7 @@ const DEFINITIONS: Readonly<Record<PolicyJobType, PolicyDefinition>> = Object.fr
   skill_crystallization: definition("evolution", "evolution_llm", 70, ["evolution"]),
   skill_cluster_assign: definition("evolution", "evolution_llm", 72, ["embedding", "evolution"], "user_project"),
   skill_batch_evolve: definition("evolution", "evolution_llm", 73, ["evolution"], "user_project"),
+  field_display: definition("maintenance", "summary", 90, ["summary"], "none"),
   skill_display: definition("maintenance", "summary", 90, ["summary"]),
   skill_guide_upgrade: definition("maintenance", "summary", 90, ["summary"]),
   skill_trial_resolve: definition("evolution", "database", 80, [], "episode"),

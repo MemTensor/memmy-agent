@@ -1,3 +1,4 @@
+import { indexFieldItem } from "./field-index.js";
 import { canonicalJson, type JsonValue } from "../../contracts/index.js";
 import { createMemoryLogger } from "../../logging/logger.js";
 import { languageSteeringLine, steeredPromptLanguage, traceMetaFromMemory } from "../../algorithm/plugin-algorithms.js";
@@ -380,6 +381,8 @@ export class L3UnitUpdatePipeline {
           // A unit reset must not be refilled by what was said before the reset, even when that
           // conversation is frozen later (a task closed late, or a batch rerun from dead letter).
           if (unit.deletedAt && (batch.createdAt <= unit.deletedAt || evidenceAt <= unit.deletedAt)) continue;
+          if ((op.op === "add" || op.op === "replace") &&
+              repos.l3Field.suppressed(op.unitKey, op.kind, op.content, evidenceAt)) continue;
           // Older evidence must not overturn an item that newer evidence wrote or confirmed (a batch
           // rerun from dead letter is applied after the batches that came after it), and an item
           // already gone is not changed again.
@@ -402,6 +405,7 @@ export class L3UnitUpdatePipeline {
             const created = repos.l3Field.insertItem({
               unitKey: op.unitKey, kind: op.kind, content: op.content, evidence, evidenceAt, batchId: batch.id, at
             });
+            indexFieldItem(repos,created.id);
             if (op.op === "replace") {
               for (const id of op.ids) repos.l3Field.inactivateItem(id, { replacedBy: created.id, removedEvidenceAt: evidenceAt, at });
             }

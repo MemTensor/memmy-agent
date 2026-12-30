@@ -418,7 +418,9 @@ class HttpLlmClient implements LlmClient {
               : { reasoning_effort: "low" })
             : {}),
           ...(thinkingBudget !== undefined ? { thinking_budget: thinkingBudget } : {}),
-          ...(responseFormat ? { response_format: { type: responseFormat } } : {}),
+          ...(options.jsonSchema && !omitJsonMode && !explicitResponseFormat
+            ? { response_format: { type:"json_schema",json_schema:{name:"field_card",strict:true,schema:options.jsonSchema} } }
+            : responseFormat ? { response_format: { type: responseFormat } } : {}),
           ...extraBody
         }
       });
@@ -426,7 +428,7 @@ class HttpLlmClient implements LlmClient {
     try {
       response = await request(automaticResponseFormat);
     } catch (error) {
-      if (isCreditModelError(error) || automaticResponseFormat !== "json_object" || !requiresTextResponseFormat(error)) {
+      if (options.jsonSchema || isCreditModelError(error) || automaticResponseFormat !== "json_object" || !requiresTextResponseFormat(error)) {
         throw error;
       }
       this.openAiJsonResponseFormat = "text";

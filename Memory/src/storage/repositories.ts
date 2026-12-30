@@ -1,3 +1,4 @@
+import { fieldReaderTables } from "./field-reader-schema.js";
 import { pendingSkillAccess, skillRevision } from "./skill-permissions.js";
 import { cleanupPrefix, protectedRecords, protectApi, protectCopy, protectPayload, protectRequest, redactSkillBody, redactSkillBodyJson } from "./skill-copies.js";
 import { creditFailure } from "../model/credit-failure.js";
@@ -160,6 +161,7 @@ const BUNDLE_TABLES = [
 ] as const;
 const MAX_INLINE_IMPORT_MEMORIES = 2_000;
 const CLEAR_MEMORY_TABLES = [
+  ...fieldReaderTables,
   ...BUNDLE_TABLES,
   "skill_dirty", "skill_display_retries", "skill_display_legacy", "skill_guide_upgrade", "skill_display_baseline", "skill_display", "skill_derived_names", "skill_defaults", "skill_versions", "skill_instances",
   "memories_fts",

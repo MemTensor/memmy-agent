@@ -12,7 +12,7 @@ export function finishStartupSteps<T>(steps: StartupSteps<T>): T {
   return step.value;
 }
 
-export async function runStartupSteps<T>(steps: StartupSteps<T>, signal: AbortSignal): Promise<T> {
+export async function runStartupSteps<T>(steps: Generator<void | Promise<void> | "read", T>, signal: AbortSignal): Promise<T> {
   await nextTurn();
   signal.throwIfAborted();
   let step = steps.next();

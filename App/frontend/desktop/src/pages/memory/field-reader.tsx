@@ -1,0 +1,294 @@
+import { useTranslation } from "../../i18n/use-translation.js";
+import { useEffect, useLayoutEffect, useRef, useState, type CSSProperties } from "react";
+import { ChevronDown, ChevronRight } from "lucide-react";
+import type {
+  FieldCard,
+  FieldEvidence,
+  FieldPanelInput,
+  FieldPanelOutput,
+  FieldRef
+} from "@memmy/local-api-contracts";
+import { userTimeZone } from "../../lib/user-time-zone.js";
+import { Agent, IconButton, Pages } from "./field-controls.js";
+
+export type ReadFields = (input: FieldPanelInput, signal?: AbortSignal) => Promise<FieldPanelOutput>;
+export type SourceLink = { type: "memory" | "task"; ref: FieldRef; source: FieldEvidence };
+export const itemRef = ({ id, kind, version, copy }: FieldRef) => ({ id, kind, version, copy });
+const icons = {
+  list: (
+    <path d="M4.75 2.5h8.5a2.25 2.25 0 0 1 2.25 2.25v8.5a2.25 2.25 0 0 1-2.25 2.25h-8.5a2.25 2.25 0 0 1-2.25-2.25v-8.5A2.25 2.25 0 0 1 4.75 2.5ZM6.5 2.5v13" />
+  ),
+  original: (
+    <path d="M4.75 2.5h5.75l4 4v7.75a1.25 1.25 0 0 1-1.25 1.25h-8.5a1.25 1.25 0 0 1-1.25-1.25V3.75A1.25 1.25 0 0 1 4.75 2.5ZM10.5 2.75v3q0 .75 .75 .75h3M6.5 9.5h5M6.5 12.5h3.4" />
+  ),
+  remove: (
+    <path d="M2.5 5.5h13M6.5 5.5V3.6a1.1 1.1 0 0 1 1.1-1.1h2.8a1.1 1.1 0 0 1 1.1 1.1v1.9M4 5.5l.65 8.6q.1 1.4 1.5 1.4h5.7q1.4 0 1.5-1.4l.65-8.6M7.5 8.5v4m3-4v4" />
+  )
+};
+function ReaderIcon({ name }: { name: keyof typeof icons }) {
+  return (
+    <svg
+      width="18"
+      height="18"
+      viewBox="0 0 18 18"
+      fill="none"
+      stroke="currentColor"
+      strokeWidth={1.25}
+      strokeLinecap="round"
+      strokeLinejoin="round"
+      aria-hidden="true"
+    >
+      {icons[name]}
+    </svg>
+  );
+}
+export function nextAfterRemoval(refs: FieldRef[], id: string, live: FieldRef[]) {
+  const selected = refs.find((r) => r.id === id);
+  const remaining = new Set(live.map((r) => r.id));
+  if (remaining.has(id)) return id;
+  const same = refs.filter((r) => r.kind === selected?.kind);
+  const index = same.findIndex((r) => r.id === id);
+  return [...same.slice(index + 1), ...same.slice(0, index).reverse(), ...live].find((r) => remaining.has(r.id))
+    ?.id;
+}
+export function fieldTitle(card: FieldCard, english: boolean) {
+  return card.values?.[english ? 2 : 0] ?? card.raw;
+}
+export function FieldReader(props: {
+  refs: FieldRef[];
+  id: string;
+  cards: FieldCard[];
+  busy: boolean;
+  flash: number;
+  select: (id: string) => void;
+  remove: (card: FieldCard) => void;
+  link: (source: SourceLink) => void;
+  recheck: (card: FieldCard) => Promise<boolean>;
+}) {
+  const { t, language } = useTranslation(),
+    english = language === "en-US";
+  const [width, setWidth] = useState(38),
+    [folded, fold] = useState(false);
+  const [raw, showRaw] = useState(false),
+    [summaries, showSummaries] = useState(true);
+  const list = useRef<HTMLDivElement>(null),
+    pane = useRef<HTMLElement>(null),
+    board = useRef<HTMLDivElement>(null);
+  const active = props.refs.find((r) => r.id === props.id),
+    card = props.cards.find((r) => r.id === props.id);
+  const group = props.refs.filter((r) => r.kind === active?.kind);
+  const page = Math.max(0, Math.floor(group.findIndex((r) => r.id === props.id) / 10));
+  const title = t("memory.field.original");
+  const grip = t("memory.field.resize");
+  const resize = (value: number) => {
+    const size = board.current?.clientWidth || 900;
+    setWidth(Math.max(25, 26000 / size, Math.min(56, 100 - 32000 / size, value)));
+  };
+  const flashed = useRef(0);
+  const drag = useRef<{ x: number; start: number } | null>(null);
+  useLayoutEffect(() => {
+    if (pane.current) pane.current.scrollTop = 0;
+    showRaw(false);
+    showSummaries(true);
+  }, [props.id]);
+  useLayoutEffect(() => {
+    if (list.current) list.current.scrollTop = 0;
+  }, [page, active?.kind]);
+  useEffect(() => {
+    if (!props.flash || !card || flashed.current === props.flash) return;
+    flashed.current = props.flash;
+    const selected = list.current?.querySelector<HTMLElement>('[aria-pressed="true"]');
+    selected?.scrollIntoView?.({ block: "nearest" });
+    const target = pane.current;
+    if (!target) return;
+    target.scrollIntoView?.({ block: "nearest" });
+    target.classList.add("wm-flash");
+    const timer = setTimeout(() => target.classList.remove("wm-flash"), 3500);
+    return () => {
+      clearTimeout(timer);
+      target.classList.remove("wm-flash");
+    };
+  }, [props.flash, card?.id]);
+  const tabs = (
+    [
+      ["project_constraint", t("memory.field.agreements")],
+      ["env_fact", t("memory.field.discoveries")]
+    ] as const
+  ).map(([kind, label]) => {
+    const subset = props.refs.filter((r) => r.kind === kind);
+    return subset.length ? (
+      <button
+        key={kind}
+        type="button"
+        aria-pressed={kind === active?.kind}
+        onClick={() => {
+          if (kind !== active?.kind) props.select(subset[0]!.id);
+        }}
+      >
+        {label}
+        <small>{subset.length}</small>
+      </button>
+    ) : null;
+  });
+  const toggleRaw = async () => {
+    if (raw) showRaw(false);
+    else if (card && (await props.recheck(card)) && pane.current?.dataset.item === card.id) showRaw(true);
+  };
+  const formatter = new Intl.DateTimeFormat(english ? "en-US" : "zh-CN", {
+    month: "short",
+    day: "numeric",
+    hour: "2-digit",
+    minute: "2-digit",
+    timeZone: userTimeZone()
+  });
+  return (
+    <div
+      ref={board}
+      className={"wm-board" + (folded ? " wm-folded" : "")}
+      style={{ "--wm-width": width + "%" } as CSSProperties}
+      aria-busy={props.busy}
+    >
+      <aside className="wm-index" hidden={folded}>
+        <div className="wm-tabs">{tabs}</div>
+        <div className="wm-list" ref={list}>
+          {group.slice(page * 10, page * 10 + 10).map((r) => {
+            const entry = props.cards.find((c) => c.id === r.id);
+            const label = entry ? fieldTitle(entry, english) : "";
+            return (
+              <button
+                type="button"
+                key={r.id}
+                aria-pressed={r.id === props.id}
+                disabled={!entry}
+                title={label}
+                onClick={() => props.select(r.id)}
+              >
+                <span>{label}</span>
+              </button>
+            );
+          })}
+        </div>
+        <Pages total={group.length} size={10} page={page} select={(p) => props.select(group[p * 10]!.id)} />
+        <div
+          className="wm-grip"
+          role="separator"
+          aria-orientation="vertical"
+          tabIndex={0}
+          title={grip}
+          aria-label={grip}
+          aria-valuemin={25}
+          aria-valuemax={56}
+          aria-valuenow={Math.round(width)}
+          onKeyDown={(e) => {
+            if (["Enter", "ArrowLeft", "ArrowRight"].includes(e.key)) {
+              e.preventDefault();
+              if (e.key === "Enter") setWidth(38);
+              else resize(width + (e.key === "ArrowLeft" ? -2 : 2));
+            }
+          }}
+          onDoubleClick={() => setWidth(38)}
+          onPointerDown={(e) => {
+            if (e.button !== 0) return;
+            e.preventDefault();
+            drag.current = { x: e.clientX, start: list.current!.clientWidth };
+            e.currentTarget.setPointerCapture(e.pointerId);
+          }}
+          onLostPointerCapture={() => {
+            drag.current = null;
+          }}
+          onPointerMove={(e) => {
+            if (drag.current)
+              resize((100 * (drag.current.start + e.clientX - drag.current.x)) / board.current!.clientWidth);
+          }}
+        />
+      </aside>
+      <article className="wm-reader" ref={pane} data-item={card?.id}>
+        {card && (
+          <>
+            <div className="wm-focus">
+              <header className="wm-row">
+                <h2>{card.values ? fieldTitle(card, english) : title}</h2>
+                <div className="wm-tools">
+                  <IconButton
+                    tone="wm-fold"
+                    label={folded ? t("memory.field.expandList") : t("memory.field.collapseList")}
+                    expanded={!folded}
+                    onClick={() => fold(!folded)}
+                  >
+                    <ReaderIcon name="list" />
+                  </IconButton>
+                  {card.values && (
+                    <IconButton
+                      tone="wm-original"
+                      label={raw ? t("memory.field.hideOriginal") : t("memory.field.showOriginal")}
+                      expanded={raw}
+                      onClick={() => void toggleRaw()}
+                    >
+                      <ReaderIcon name="original" />
+                    </IconButton>
+                  )}
+                  <IconButton
+                    tone="wm-remove"
+                    label={t("memory.field.deleteInsight")}
+                    onClick={() => props.remove(card)}
+                  >
+                    <ReaderIcon name="remove" />
+                  </IconButton>
+                </div>
+              </header>
+              <p>{card.values?.[english ? 3 : 1] ?? card.raw}</p>
+              {raw && card.values && (
+                <section aria-label={title} className="wm-raw">
+                  {card.raw}
+                </section>
+              )}
+            </div>
+            {!!card.evidence.length && (
+              <section className="wm-evidence">
+                <button type="button" aria-expanded={summaries} onClick={() => showSummaries(!summaries)}>
+                  {t("memory.field.summaries")}
+                  <small>{card.evidence.length}</small>
+                  <ChevronDown size={15} />
+                </button>
+                {summaries &&
+                  card.evidence.map((source) => (
+                    <div className="wm-source" key={source.id}>
+                      <p>{source.summary}</p>
+                      <footer>
+                        <span>
+                          <time>
+                            {Number.isNaN(Date.parse(source.at))
+                              ? source.at
+                              : formatter.format(new Date(source.at))}
+                          </time>{" "}
+                          · <Agent id={source.agent} />
+                        </span>
+                        <span className="wm-links">
+                          <button
+                            type="button"
+                            onClick={() => props.link({ type: "memory", ref: itemRef(card), source })}
+                          >
+                            {t("memory.field.viewMemory")}
+                            <ChevronRight size={13} />
+                          </button>
+                          {source.task && (
+                            <button
+                              type="button"
+                              onClick={() => props.link({ type: "task", ref: itemRef(card), source })}
+                            >
+                              {t("memory.field.viewTask")}
+                              <ChevronRight size={13} />
+                            </button>
+                          )}
+                        </span>
+                      </footer>
+                    </div>
+                  ))}
+              </section>
+            )}
+          </>
+        )}
+      </article>
+    </div>
+  );
+}

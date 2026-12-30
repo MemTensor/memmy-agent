@@ -320,6 +320,7 @@ function jobTypeTag(value: string): string {
     trace_summary: "memory.summary",
     import_summary: "memory.import_summary",
     episode_idle_close: "episode.close",
+    field_display: "field.display",
     skill_display: "skill.display",
     skill_guide_upgrade: "skill.guide_upgrade",
     skill_trial_resolve: "skill.trial_resolve",

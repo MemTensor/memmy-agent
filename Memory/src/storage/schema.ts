@@ -1,5 +1,6 @@
 import { installSourceChanges } from "./source-changes.js";
 import { installFtsMappings, writeFts } from "./fts-maintenance.js";
+import { installFieldReader } from "./field-reader-schema.js";
 import { installSkillSchema } from "./skill-schema.js";
 import { installPanelSafetyTriggers } from "./panel-security.js";
 import type Database from "better-sqlite3";
@@ -913,6 +914,7 @@ export function migrate(db: Database.Database): void {
       // l3_items created by an earlier build of the new L3 lacks this column.
       addColumnIfMissing(db, "l3_items", "removed_evidence_at", "TEXT");
       installSkillSchema(db);
+      installFieldReader(db);
       addColumnIfMissing(db, "skill_display", "rule_version", "INTEGER NOT NULL DEFAULT 0");
       addColumnIfMissing(db, "skill_display", "repair_pending", "INTEGER NOT NULL DEFAULT 0");
       addColumnIfMissing(db, "skill_display", "fallback_label", "TEXT");

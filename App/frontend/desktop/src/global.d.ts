@@ -103,6 +103,7 @@ declare global {
       getPathForFile(file: File): string;
       getSystemFileIcon(filePath: string): Promise<DesktopSystemFileIconResult>;
       getSystemFolderIcon(kind: DesktopSystemFolderIconKind): Promise<DesktopSystemFileIconResult>;
+      openFieldDirectory?(directory: string): Promise<boolean>;
       showItemInFolder(filePath: string): Promise<void>;
       saveFile(request: DesktopImageActionRequest): Promise<DesktopImageSaveResult>;
       saveCreditsExport?(id: string, query: import("@memmy/local-api-contracts").CreditsUsageExportQuery): Promise<import("@memmy/desktop-interface").DesktopCreditsExportResult>;

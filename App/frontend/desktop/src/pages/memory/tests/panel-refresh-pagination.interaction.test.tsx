@@ -6,14 +6,13 @@ import { createHttpMemoryRuntimeClient } from "../../../api/memory-runtime-clien
 import { I18nProvider } from "../../../i18n/i18n-provider.js";
 import { AppStateProvider } from "../../../state/app-state.js";
 import { PoliciesSubPage } from "../policies-sub-page.js";
-import { WorldModelSubPage } from "../world-model-sub-page.js";
 import {NotificationCenterProvider} from "../../../components/notification-center.js";
 import { SkillsSubPage } from "../skills-sub-page.js";
 import { UserMemoriesSubPage } from "../user-memories-sub-page.js";
 import { clearMemoryPanelCache } from "../memory-panel-cache.js";
 import { memoryListItemFixture } from "./fixtures.js";
 
-describe.each(Object.entries({ PoliciesSubPage, WorldModelSubPage, SkillsSubPage, UserMemoriesSubPage }))(
+describe.each(Object.entries({ PoliciesSubPage, SkillsSubPage, UserMemoriesSubPage }))(
   "%s refresh pagination", (_name, Page) => {
     it.each([false, true])("continues paging after refresh (first refresh fails: %s)", async (failFirst) => {
       clearMemoryPanelCache();

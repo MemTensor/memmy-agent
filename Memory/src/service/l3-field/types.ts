@@ -70,6 +70,7 @@ export interface L3ItemRecord {
 }
 
 export interface L3UserProject {
+  id?: string;
   rootPath: string;
   name: string;
 }

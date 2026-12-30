@@ -221,7 +221,25 @@ export class L3FieldRepository {
     ).run(input.replacedBy ?? null, input.removedEvidenceAt ?? null, at, at, id);
   }
 
-  /** Moves the last-confirmed time forward only; an older confirmation never rewinds it. */
+  /** Remember the evidence cutoff and retire only this fact, atomically with its snapshot. */
+  forgetItem(id: string, owner: string, at = nowIso()): boolean {
+    return this.db.transaction(() => {
+      const item = this.getItem(id);
+      if (!item || item.status !== "active" || this.getUnit(item.unitKey)?.userId !== owner) return false;
+      this.db.prepare("INSERT OR REPLACE INTO field_forgotten(unit,kind,digest,removed) VALUES (?,?,?,?)")
+        .run(item.unitKey, item.kind, sha256Hex(item.content.trim()), at);
+      this.inactivateItem(id, { removedEvidenceAt: at, at });
+      this.refreshSnapshot(item.unitKey, at);
+      return true;
+    })();
+  }
+
+  suppressed(unit: string, kind: L3ItemKind, content: string, evidenceAt: string): boolean {
+    const removed = this.db.prepare("SELECT removed FROM field_forgotten WHERE unit=? AND kind=? AND digest=?")
+      .pluck().get(unit, kind, sha256Hex(content.trim())) as string | undefined;
+    return !!removed && !(Date.parse(evidenceAt) > Date.parse(removed));
+  }
+
   confirmItem(id: string, confirmedAt: string, at = nowIso()): void {
     this.db.prepare(
       `UPDATE l3_items
@@ -305,12 +323,19 @@ export class L3FieldRepository {
   /** Replaces the whole list; the latest push wins. */
   replaceUserProjects(userId: string, projects: readonly L3UserProject[], at = nowIso()): void {
     this.db.transaction(() => {
+      // The resolver needs unique directories, the reader needs every native ID.
+      this.db.prepare("INSERT OR REPLACE INTO field_registry(owner,projects) VALUES (?,?)")
+        .run(userId, JSON.stringify(projects));
       this.db.prepare(`DELETE FROM l3_user_projects WHERE user_id = ?`).run(userId);
       const insert = this.db.prepare(
         `INSERT INTO l3_user_projects (user_id, root_path, name, updated_at) VALUES (?, ?, ?, ?)
          ON CONFLICT(user_id, root_path) DO UPDATE SET name = excluded.name, updated_at = excluded.updated_at`
       );
-      for (const project of projects) insert.run(userId, project.rootPath, project.name, at);
+      const names = new Map<string,string>();
+      for (const {rootPath, name} of projects) {
+        names.set(rootPath, names.has(rootPath) ? rootPath.split(/[\\/]/).pop() || name : name);
+      }
+      for (const [root, name] of names) insert.run(userId, root, name, at);
     })();
   }
 
@@ -447,17 +472,6 @@ export class L3FieldRepository {
     const info: Record<string, unknown> = { l3_field_unit_key: unit.unitKey };
     // Rewriting a snapshot keeps the user's archive; only the user unarchives it.
     const status = existing?.status === "archived" ? "archived" as const : "activated" as const;
-    const bullets = (kind: L3ItemKind) => {
-      const lines = items.filter((item) => item.kind === kind).map((item) => `- ${item.content}`);
-      return lines.length ? lines.join("\n") : null;
-    };
-    // Shape the desktop "world model" page already understands (it only reads schema-2 fields).
-    const legacyFields = {
-      general_rules_and_safety_constraints: null,
-      project_environment_profile: unit.profileText?.trim() ? unit.profileText.trim() : null,
-      project_contract: bullets("project_constraint"),
-      domain_knowledge: bullets("env_fact")
-    };
     const memory: MemoryRow = {
       id: existing?.id ?? newId("memory"),
       timeline: existing?.timeline ?? at,
@@ -486,8 +500,7 @@ export class L3FieldRepository {
             unit_key: unit.unitKey,
             kind: unit.kind,
             display_name: unit.displayName ?? null,
-            identity_source: unit.identitySource ?? null,
-            legacy_fields: legacyFields
+            identity_source: unit.identitySource ?? null
           }
         }
       },

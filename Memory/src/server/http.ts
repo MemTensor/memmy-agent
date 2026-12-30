@@ -5,7 +5,7 @@ import type { AgentSkillReconcileRequest } from "../service/import/agent-skill-l
 import {localPanelRequest} from "../service/panel/local-read.js";
 import { assertLocalAgentSourceRequest, isAgentSourceScanPath, routeAgentSourceScan } from "./agent-source-api.js";
 import {SkillLearningInputSchema, PanelLogsInputSchema} from "../contracts/memory-runtime.js";
-import { PanelBrowseInputSchema } from "../contracts/memory-runtime.js";
+import { FieldPanelInputSchema, PanelBrowseInputSchema } from "../contracts/memory-runtime.js";
 import { PanelTaskDetailInputSchema, PanelTaskFieldInputSchema } from "../contracts/memory-runtime.js";
 import { createServer, type IncomingMessage, type Server, type ServerResponse } from "node:http";
 import { randomUUID } from "node:crypto";
@@ -121,6 +121,7 @@ export const API_ROUTES = [
   "POST /api/v1/panel/logs",
   "GET /api/v1/panel/logs/:id",
   "GET /api/v1/panel/stats",
+  "POST /api/v1/panel/fields",
   "POST /api/v1/panel/browse",
   "GET /api/v1/panel/task-summaries",
   "GET /api/v1/panel/task-details/:id",
@@ -1221,6 +1222,16 @@ async function routeRequest(
   if (method === "GET" && path === "/api/v1/panel/overview-stats") {
     requirePanelRead(principal);
     return service.panelOverviewStatsSnapshot(panelEnvelope,localPanel);
+  }
+  if (method === "POST" && path === "/api/v1/panel/fields") {
+    requirePanelRead(principal);
+    if (!localPanel) throw new MemoryServiceError("forbidden", "Local field library required");
+    const parsed = FieldPanelInputSchema.safeParse(body);
+    if (!parsed.success) throw new MemoryServiceError("invalid_argument", "Invalid field request");
+    if (["clear", "refresh", "delete"].includes(parsed.data.op)) requireMemoryWrite(principal);
+    const data = await service.panelFields(parsed.data);
+    if (parsed.data.op === "refresh") autoWorker.schedule();
+    return data;
   }
   if (method === "POST" && path === "/api/v1/panel/browse") {
     requirePanelRead(principal);

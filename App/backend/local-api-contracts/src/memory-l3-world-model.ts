@@ -90,6 +90,7 @@ const AbsolutePathSchema = z.string().min(1).max(4096)
 export const L3UserProjectsReplaceRequestSchema = z.object({
   ...L3WorldModelRequestEnvelopeShape,
   projects: z.array(z.object({
+    id: z.string().min(1).max(512).optional(),
     rootPath: AbsolutePathSchema,
     name: z.string().min(1).max(512)
   }).strict()).max(500),

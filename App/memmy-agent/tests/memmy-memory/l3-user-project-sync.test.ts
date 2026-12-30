@@ -39,7 +39,7 @@ describe("L3UserProjectSync", () => {
     set({ state: "ready", projects: [project("/work/a", "A2")] });
     await sync.syncNow();
     expect(replaceL3UserProjects).toHaveBeenCalledTimes(2);
-    expect(replaceL3UserProjects.mock.calls[1]![0].projects).toEqual([{ rootPath: "/work/a", name: "A2" }]);
+    expect(replaceL3UserProjects.mock.calls[1]![0].projects).toEqual([{ id: "A2", rootPath: "/work/a", name: "A2" }]);
   });
 
   it("pushes an unchanged list again after ten minutes, in case Memory lost it", async () => {

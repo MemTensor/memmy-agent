@@ -1,0 +1,474 @@
+import { mkdirSync, mkdtempSync, realpathSync, rmSync, writeFileSync } from "node:fs";
+import { join } from "node:path";
+import { tmpdir } from "node:os";
+import Database from "better-sqlite3";
+import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
+import { MemoryDb } from "../../../src/index.js";
+import { Repositories } from "../../../src/storage/repositories.js";
+import { FieldPanel } from "../../../src/service/l3-field/field-panel.js";
+import { decideScope, rebuildFieldIndex } from "../../../src/service/l3-field/field-index.js";
+import { COPY_VERSION, protectFact, checkCard, parseResponse } from "../../../src/service/l3-field/field-copy.js";
+import {
+  planCards,
+  enqueueFieldWork,
+  generateFieldWork,
+  planIntro
+} from "../../../src/service/l3-field/field-generation.js";
+import { FieldPanelOutputSchema } from "../../../src/contracts/index.js";
+import { runMaintenanceWorker } from "../../../src/service/worker/startup-maintenance-thread.js";
+import { checkModelSend } from "../../../src/model/request-scope.js";
+import type { LlmClient } from "../../../src/model/types.js";
+import { ProjectEnvironmentService } from "../../../src/service/project-environment/project-environment-service.js";
+
+const at = "2026-01-02T12:00:00.000Z",
+  machine = "m".repeat(64);
+function setup() {
+  const db = new MemoryDb({ path: ":memory:" });
+  const homeDir = realpathSync(mkdtempSync(join(tmpdir(), "field-")));
+  const root = join(homeDir, "repo");
+  mkdirSync(root);
+  writeFileSync(join(root, "package.json"), '{"name":"demo","scripts":{"test":"vitest run"}}');
+  writeFileSync(join(root, "index.ts"), "export const foo=1;");
+  const dir = join(homeDir, ".codex");
+  mkdirSync(dir);
+  vi.stubEnv("CODEX_HOME", dir);
+  const meta = new Database(join(dir, ".codex-global-state.sqlite"));
+  meta.exec("CREATE TABLE settings(scope TEXT,key TEXT PRIMARY KEY,value TEXT)");
+  const put = (key: string, value: unknown) =>
+    meta.prepare("INSERT OR REPLACE INTO settings VALUES ('global',?,?)").run(key, JSON.stringify(value));
+  const projects = {
+    a: { id: "a", name: "Main", rootPaths: [root] },
+    b: { id: "b", name: "Plugin", rootPaths: [root] }
+  };
+  put("local-projects", projects);
+  put("thread-project-assignments", { parent: { projectId: "a" }, other: { projectId: "a" } });
+  const threads = new Database(join(dir, "state_5.sqlite"));
+  threads.exec(
+    "CREATE TABLE threads(id TEXT,title TEXT,cwd TEXT,attached_thread_parent_id TEXT); INSERT INTO threads VALUES('side','Side',NULL,'parent')"
+  );
+  const repos = new Repositories(db.db);
+  const unit = repos.l3Field.ensureProjectUnit({
+    userId: "__memmy_device_memory__",
+    machineId: machine,
+    project: { identity: "dir:" + root, checkoutRoot: root, displayName: "Repo", source: "folder" }
+  });
+  for (const id of ["side", "other"]) {
+    db.db
+      .prepare(
+        "INSERT INTO sessions(id,user_id,source,profile_id,conversation_id,opened_at,last_seen_at,updated_at) VALUES (?,'__memmy_device_memory__','codex','p',?,?,?,?)"
+      )
+      .run(id, id, at, at, at);
+    db.db
+      .prepare(
+        `INSERT INTO memories(id,user_id,timeline,session_id,memory_layer,memory_value,info_json,created_at,updated_at)
+      VALUES (?,'__memmy_device_memory__',?,?,'L1','memo','{"summary":"A stored summary"}',?,?)`
+      )
+      .run(id, at, id, at, at);
+    db.db
+      .prepare(
+        "INSERT INTO episodes(id,user_id,session_id,title,status,turn_count,opened_at,updated_at) VALUES (?,'__memmy_device_memory__',?,?,'closed',3,?,?)"
+      )
+      .run(id, id, "Review " + id, at, at);
+    db.db
+      .prepare(
+        "INSERT INTO raw_turns(id,user_id,session_id,episode_id,turn_id,created_at) VALUES (?,'__memmy_device_memory__',?,?,?,?)"
+      )
+      .run(id, id, id, id, at);
+    db.db.prepare("INSERT INTO l3_world_model_input_traces VALUES (?,1,?,?,?,?)").run(id, id, id, id, at);
+  }
+  const item = (ids = ["side"], content = "文档有两种格式") => {
+    const i = repos.l3Field.insertItem({
+      unitKey: unit.unitKey,
+      kind: "env_fact",
+      content,
+      evidence: { fragmentIds: [], l1MemoryIds: ids },
+      evidenceAt: at
+    });
+    repos.l3Field.refreshSnapshot(unit.unitKey);
+    return i;
+  };
+  const scan = () => Array.from(rebuildFieldIndex(repos, { machineId: machine, homeDir }, () => true));
+  const complete = vi.fn<LlmClient["complete"]>();
+  const llm = { complete, isConfigured: () => true } as unknown as LlmClient;
+  const panel = new FieldPanel({
+    repos,
+    machine,
+    tasks: { skillTaskConversation: vi.fn() },
+    enabled: () => true,
+    projects: new ProjectEnvironmentService({ repos, llm }),
+    probe: vi.fn()
+  });
+  const catalog = async () =>
+    FieldPanelOutputSchema.parse(await panel.run({ op: "catalog" })).projects!.filter((p) => p.kind !== "machine");
+  const close = () => {
+    threads.close();
+    meta.close();
+    db.close();
+    rmSync(homeDir, { recursive: true, force: true });
+    vi.unstubAllEnvs();
+  };
+  return { homeDir, repos, root, item, scan, put, projects, catalog, panel, unit, complete, llm, close };
+}
+let x: ReturnType<typeof setup>;
+beforeEach(() => {
+  x = setup();
+});
+afterEach(() => x.close());
+
+describe("project ownership and pinned field view", () => {
+  it("re-resolves attached threads without new messages, preserving direct and explicit opt-outs", async () => {
+    x.item();
+    x.item(["side", "other"]);
+    x.scan();
+    expect(await x.catalog()).toMatchObject([{ name: "Main", count: 2, conversations: 2 }]);
+    x.put("thread-project-assignments", { parent: { projectId: "b" }, other: { projectId: "a" } });
+    x.scan();
+    expect((await x.catalog()).map((p) => p.count)).toEqual([1, 1]);
+    x.put("thread-project-assignments", { parent: { projectId: "b" }, other: { projectId: "b" } });
+    x.scan();
+    expect(await x.catalog()).toMatchObject([{ name: "Plugin", count: 2 }]);
+    x.put("thread-project-assignments", {
+      side: { projectId: "b" },
+      parent: { projectId: "a" },
+      other: { projectId: "b" }
+    });
+    x.scan();
+    expect(await x.catalog()).toMatchObject([{ name: "Plugin", count: 2 }]);
+    x.put("projectless-thread-ids", ["side", "other"]);
+    x.scan();
+    expect(await x.catalog()).toEqual([]);
+    expect(decideScope("a", ["b", undefined])).toMatchObject({ scope: "a", reason: "pending_move" });
+    expect(decideScope(undefined, ["b", "a", "a"])).toEqual({ reason: "conflict" });
+  });
+  it("keeps facts when all evidence is deleted, rechecks access, and blocks stale deletion", async () => {
+    const i = x.item();
+    x.scan();
+    const scope = (await x.catalog())[0]!.id;
+    const open = await x.panel.run({ op: "open", scope });
+    const ref = open.refs![0]!;
+    const page = async () =>
+      FieldPanelOutputSchema.parse(await x.panel.run({ op: "page", scope, refs: [ref] })).cards!;
+    expect((await page())[0]?.evidence).toMatchObject([
+      { task: "side", turn: "side", summary: "A stored summary" }
+    ]);
+    x.repos.db.exec("UPDATE memories SET status='deleted' WHERE memory_layer='L1'");
+    x.scan();
+    expect((await page())[0]?.evidence).toEqual([]);
+    expect((await x.panel.run({ op: "delete", scope, ref: { ...ref, version: "wrong" } })).ok).toBe(false);
+    expect((await x.panel.run({ op: "delete", scope, ref })).ok).toBe(true);
+    expect((await x.panel.run({ op: "delete", scope, ref })).ok).toBe(false);
+    expect(await page()).toEqual([]);
+    expect(x.repos.l3Field.suppressed(i.unitKey, i.kind, i.content, at)).toBe(true);
+    expect(x.repos.l3Field.suppressed(i.unitKey, i.kind, i.content, "2099-01-01")).toBe(false);
+    expect(await x.catalog()).toEqual([]);
+  });
+  it("performs a resumable on-disk upgrade without leasing the writer for external reads", async () => {
+    const path = join(x.homeDir, "reader.sqlite");
+    const old = x.repos.l3WorldModels.upsertField({
+      userId: x.unit.userId,
+      targetField: "general_rules_and_safety_constraints",
+      value: "old rule"
+    })!;
+    x.item();
+    x.repos.db.prepare("INSERT INTO field_metadata VALUES ('sessions','1')").run();
+    await x.repos.db.backup(path);
+    const enabled = new Int32Array(new SharedArrayBuffer(4));
+    Atomics.store(enabled, 0, 1);
+    let held = 0;
+    const run = () =>
+      runMaintenanceWorker(
+        path,
+        { type: "fields", environment: { homeDir: x.homeDir, machineId: machine } },
+        new AbortController().signal,
+        {
+          writeEnabled: enabled,
+          settings: () => ({ embedAfterCapture: false }),
+          acquire: async () => {
+            expect(held).toBe(0);
+            held++;
+            return () => {
+              held--;
+            };
+          }
+        }
+      );
+    await run();
+    expect(held).toBe(0);
+    const copy = new MemoryDb({ path });
+    try {
+      expect(copy.db.prepare("SELECT session FROM field_source").pluck().all()).toEqual(["other"]);
+      expect(copy.db.prepare("SELECT status FROM memories WHERE id=?").pluck().get(old.id)).toBe("archived");
+      await run();
+      expect(copy.db.prepare("SELECT count(*) FROM field_source").pluck().get()).toBe(2);
+      expect(copy.db.prepare("SELECT count(*) FROM field_request WHERE op='card'").pluck().get()).toBe(1);
+      expect(copy.db.prepare("SELECT count(*) FROM field_request WHERE op='intro'").pluck().get()).toBe(1);
+      expect(
+        copy.db
+          .prepare("SELECT count(*) FROM memories WHERE memory_layer='L1' AND status='activated'")
+          .pluck()
+          .get()
+      ).toBe(2);
+    } finally {
+      copy.close();
+    }
+  }, 15000);
+  it("reserves only the batch write, so a live turn cannot invalidate its WAL snapshot", async () => {
+    const path = join(x.homeDir, "concurrent.sqlite");
+    const item = x.item();
+    await x.repos.db.backup(path);
+    const disk = new MemoryDb({ path });
+    const other = new Database(path, { timeout: 0 });
+    try {
+      const repos = new Repositories(disk.db);
+      const saveTurn = other.prepare("UPDATE sessions SET last_seen_at=? WHERE id='side'");
+      const get = repos.l3Field.getItem.bind(repos.l3Field);
+      const check = vi.spyOn(repos.l3Field, "getItem").mockImplementationOnce((id) => {
+        const row = get(id);
+        // Interleave a second writer after reading the item and before linking it.
+        expect(() => saveTurn.run("2026-01-02T15:01:00Z")).toThrow(/locked/);
+        return row;
+      });
+      const steps = rebuildFieldIndex(repos, { homeDir: x.homeDir, machineId: machine }, () => true);
+      expect(steps.next().value).toBe("read");
+      expect(saveTurn.run("2026-01-02T15:00:00Z").changes).toBe(1);
+      Array.from(steps);
+      expect(check).toHaveBeenCalledWith(item.id);
+      expect(saveTurn.run("2026-01-02T15:01:00Z").changes).toBe(1);
+      expect(disk.db.prepare("SELECT scope FROM field_entry WHERE item=?").pluck().get(item.id)).toBeTruthy();
+    } finally {
+      other.close();
+      disk.close();
+    }
+  });
+  it("keeps an explicit historical project but never infers deletion from missing metadata", async () => {
+    x.item();
+    x.scan();
+    x.put("local-projects", null);
+    x.scan();
+    expect(await x.catalog()).toMatchObject([{ name: "Main", historical: false }]);
+    x.put("local-projects", { a: { ...x.projects.a, deleted: true } });
+    x.scan();
+    expect(await x.catalog()).toMatchObject([{ name: "Main", historical: true }]);
+    x.put("projectless-thread-ids", ["parent"]);
+    x.scan();
+    expect(await x.catalog()).toEqual([]);
+  });
+  it("never restores the profile if the user clears it while a result is in flight", async () => {
+    x.item();
+    x.repos.l3Field.setProfile(x.unit.unitKey, { text: "old", fingerprint: "unchanged" });
+    x.scan();
+    const scope = (await x.catalog())[0]!.id,
+      unit = x.unit.unitKey;
+    const input = { unit, scope, revision: 0 };
+    expect((await x.panel.run({ ...input, op: "refresh" })).ok).toBe(true);
+    const job = x.repos.runtime.getJob(
+      x.repos.db.prepare("SELECT job FROM field_profile").pluck().get() as string
+    )!;
+    x.complete.mockImplementation(async () => {
+      checkModelSend(true);
+      expect((await x.panel.run({ ...input, op: "clear" })).ok).toBe(true);
+      expect((await x.panel.run({ ...input, op: "refresh", revision: 1 })).ok).toBe(false);
+      return JSON.stringify({ op: "create", profile: "### Overview\nA new profile" });
+    });
+    await new ProjectEnvironmentService({ repos: x.repos, llm: x.llm }).processProfileJob(job);
+    expect(x.complete).toHaveBeenCalledOnce();
+    expect(x.repos.l3Field.getUnit(unit)?.profileText).toBeUndefined();
+    expect((await x.panel.run({ ...input, op: "refresh", revision: 1 })).ok).toBe(true);
+  });
+  it("clears only the current image and rejects an older generation", async () => {
+    x.item();
+    x.repos.l3Field.setProfile(x.unit.unitKey, { text: "old", fingerprint: "unchanged" });
+    x.scan();
+    const scope = (await x.catalog())[0]!.id,
+      unit = x.unit.unitKey;
+    const input = { unit, scope, revision: 0 };
+    expect((await x.panel.run({ ...input, op: "profile" })).profile?.text).toBe("old");
+    expect((await x.panel.run({ ...input, op: "refresh" })).ok).toBe(true);
+    expect((await x.panel.run({ ...input, op: "refresh" })).ok).toBe(false);
+    const job = x.repos.runtime.getJob(
+      x.repos.db.prepare("SELECT job FROM field_profile").pluck().get() as string
+    )!;
+    expect((await x.panel.run({ ...input, op: "clear" })).ok).toBe(true);
+    await new ProjectEnvironmentService({ repos: x.repos, llm: x.llm }).processProfileJob(job);
+    expect(x.complete).not.toHaveBeenCalled();
+    expect(x.repos.l3Field.getUnit(unit)).toMatchObject({
+      profileFingerprint: "unchanged",
+      profileText: undefined
+    });
+    expect((await x.catalog())[0]?.count).toBe(1);
+    mkdirSync(join(x.root, ".git"));
+    writeFileSync(join(x.root, ".git", "config"), '[remote "origin"]\nurl = https://example.com/new.git');
+    expect((await x.panel.run({ op: "open", scope })).directories?.[0]?.unit).toBeUndefined();
+  });
+  it("revokes a live project and never returns a stale page or a stale profile", async () => {
+    x.item();
+    x.scan();
+    const scope = (await x.catalog())[0]!.id;
+    const refs = (await x.panel.run({ op: "open", scope })).refs!;
+    x.put("local-projects", { a: { ...x.projects.a, access: "revoked" } });
+    x.scan();
+    expect((await x.panel.run({ op: "page", scope, refs })).cards).toEqual([]);
+    expect(await x.catalog()).toEqual([]);
+  });
+});
+describe("field presentation work", () => {
+  const now = Date.parse(at);
+  const enqueue = () => x.repos.runtime.getJob(enqueueFieldWork(x.repos, now + 3600000)!)!;
+  const run = async (job: ReturnType<typeof enqueue>) => {
+    await generateFieldWork(x.repos, job, x.llm, () => true);
+    x.repos.db.prepare("UPDATE evolution_jobs SET status='succeeded' WHERE id=?").run(job.id);
+  };
+  it("pins original mode and repairs only the failed member once", async () => {
+    x.item();
+    x.item();
+    x.scan();
+    const scope = (await x.catalog())[0]!.id;
+    const old = (await x.panel.run({ op: "open", scope })).refs!;
+    planCards(x.repos, now);
+    x.complete
+      .mockResolvedValueOnce(
+        JSON.stringify({
+          A: ["文档格式", "文档有两种格式。", "Document formats", "There are two formats."],
+          B: []
+        })
+      )
+      .mockResolvedValueOnce("{}");
+    await run(enqueue());
+    await run(enqueue());
+    planCards(x.repos, now);
+    expect(enqueueFieldWork(x.repos, now + 3600000)).toBeUndefined();
+    expect(x.complete).toHaveBeenCalledTimes(2);
+    expect(Object.keys(JSON.parse(x.complete.mock.calls[1]![0][1]!.content))).toEqual(["A"]);
+    expect((await x.panel.run({ op: "open", scope })).refs?.map((r) => r.copy)).toEqual([true, false]);
+    expect((await x.panel.run({ op: "page", scope, refs: old })).cards!.every((c) => !c.values)).toBe(true);
+    expect(x.repos.db.prepare("SELECT version FROM field_request").pluck().get()).toBe(COPY_VERSION);
+  });
+  it("never sends a recovered unacknowledged request or submits the rest of an offline backlog", async () => {
+    for (let i = 0; i < 8; i++) x.item();
+    x.scan();
+    planCards(x.repos, now);
+    const job = enqueue();
+    x.repos.db.prepare("UPDATE field_request SET state='sent',attempts=1 WHERE job=?").run(job.id);
+    await run(job);
+    expect(x.complete).not.toHaveBeenCalled();
+    expect(x.repos.db.prepare("SELECT count(*) FROM field_request WHERE state='unknown'").pluck().get()).toBe(4);
+    expect(enqueueFieldWork(x.repos, Date.now())).toBeUndefined();
+  });
+  it("uses a single shared credit pause and counts only accepted dispatch attempts", async () => {
+    x.item();
+    x.scan();
+    planCards(x.repos, now);
+    const job = enqueue();
+    x.complete.mockImplementationOnce(async () => {
+      checkModelSend(true);
+      throw Error("CREDIT_INSUFFICIENT");
+    });
+    await expect(run(job)).rejects.toThrow("CREDIT_INSUFFICIENT");
+    expect(enqueueFieldWork(x.repos, now + 3600000)).toBeUndefined();
+    x.complete.mockImplementationOnce(async () => {
+      checkModelSend(true);
+      return "{}";
+    });
+    await run(job);
+    planCards(x.repos, now);
+    expect(x.repos.db.prepare("SELECT state,attempts FROM field_request").get()).toEqual({
+      state: "failed",
+      attempts: 2
+    });
+    expect(enqueueFieldWork(x.repos, now + 3600000)).toBeUndefined();
+  });
+  it("batches four immediately, withdraws stale input and debounces partial batches", async () => {
+    x.item();
+    x.scan();
+    planCards(x.repos, now);
+    x.item();
+    x.scan();
+    planCards(x.repos, now + 9 * 60000);
+    expect(enqueueFieldWork(x.repos, now + 10 * 60000)).toBeUndefined();
+    x.item();
+    x.item();
+    x.scan();
+    planCards(x.repos, now + 11 * 60000);
+    const job = x.repos.runtime.getJob(enqueueFieldWork(x.repos, now + 11 * 60000)!)!;
+    x.complete.mockImplementationOnce(async () => {
+      checkModelSend(true);
+      x.put("projectless-thread-ids", ["side"]);
+      x.scan();
+      return JSON.stringify({
+        A: ["文档格式", "文档有两种格式。", "Document formats", "There are two formats."],
+        B: [],
+        C: [],
+        D: []
+      });
+    });
+    await run(job);
+    expect(x.repos.db.prepare("SELECT count(*) FROM field_request WHERE state='expired'").pluck().get()).toBe(4);
+  });
+  it("does not resend a batch after an ambiguous timeout or a second scan", async () => {
+    x.item();
+    x.scan();
+    planCards(x.repos, now);
+    x.complete.mockImplementation(async () => {
+      checkModelSend(false);
+      throw Error("timeout");
+    });
+    const job = enqueue();
+    await run(job);
+    await run(job);
+    planCards(x.repos, now);
+    expect(x.complete).toHaveBeenCalledTimes(1);
+    expect(x.repos.db.prepare("SELECT state FROM field_request").pluck().get()).toBe("unknown");
+    expect(enqueueFieldWork(x.repos, now + 3600000)).toBeUndefined();
+  });
+  it("limits project refresh to 72 hours or one hour after a withdrawal", async () => {
+    x.item();
+    x.scan();
+    const scope = (await x.catalog())[0]!.id;
+    const owner = x.unit.userId,
+      db = x.repos.db;
+    const next = () => db.prepare("SELECT due_ms FROM field_request WHERE state='pending'").pluck().get();
+    planIntro(x.repos, scope, owner, now);
+    x.complete.mockResolvedValueOnce(JSON.stringify({ zh: "你在这里维护文档。", en: "You maintain docs here." }));
+    await run(enqueue());
+    db.prepare("UPDATE field_request SET sent_ms=?").run(now);
+    db.prepare("UPDATE episodes SET title='New summary' WHERE id='side'").run();
+    planIntro(x.repos, scope, owner, now + 60000);
+    expect(next()).toBe(now + 72 * 3600000);
+    db.prepare("UPDATE raw_turns SET redacted_at=? WHERE id='side'").run(at);
+    planIntro(x.repos, scope, owner, now + 120000);
+    expect(next()).toBe(now + 3600000);
+    expect((await x.catalog())[0]?.intro).toBeUndefined();
+  });
+  it("protects literal paths, rejects swapped measurements and isolates duplicate ids", () => {
+    const fact = protectFact("在「一期/交付文档/」保存，备份最多 120 秒");
+    expect(fact.literal).toEqual(["一期/交付文档/"]);
+    const fields = [
+      "文档备份",
+      "在「@1@」保存，备份最多 120 秒。",
+      "Backup",
+      "Save to @1@. Backup takes up to 120 seconds."
+    ];
+    expect(checkCard({ ...fact, form: "T" }, fields)?.[3]).toContain("一期/交付文档/");
+    expect(
+      checkCard({ ...fact, form: "T" }, [...fields.slice(0, 3), fields[3]!.replace("seconds", "milliseconds")])
+    ).toBeNull();
+    expect(parseResponse('{"B":[],"A":1,"A":2}', ["A", "B"])).toEqual({ B: [] });
+    expect(parseResponse('{"C":[]}', ["A", "B"])).toEqual({});
+  });
+  it("deduplicates project briefs and enforces bilingual title forms and quantities", async () => {
+    x.item();
+    x.scan();
+    const scope = (await x.catalog())[0]!.id;
+    planIntro(x.repos, scope, "__memmy_device_memory__", now);
+    planIntro(x.repos, scope, "__memmy_device_memory__", now + 120000);
+    expect(x.repos.db.prepare("SELECT count(*) FROM field_request").pluck().get()).toBe(1);
+    expect(enqueueFieldWork(x.repos, now + 299999)).toBeUndefined();
+    expect(enqueueFieldWork(x.repos, now + 300000)).toBeTruthy();
+    const input = protectFact("必须先预览再发布");
+    expect(input.form).toBe("Q");
+    expect(checkCard(input, ["发布前", "先预览", "Before release", "Preview first."])).toBeNull();
+    expect(
+      checkCard(protectFact("用户有 42 个项目"), ["项目", "共 43 个", "Projects", "There are 43."])
+    ).toBeNull();
+  });
+});
