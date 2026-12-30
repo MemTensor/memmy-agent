@@ -134,13 +134,13 @@ export function readable(scopeAlias = "f") {
 }
 export const entryJoin = `field_entry e JOIN field_scope f ON f.id=e.scope JOIN l3_items i ON i.id=e.item
   JOIN l3_units u ON u.unit_key=i.unit_key JOIN memories s ON s.id=u.snapshot_memory_id`;
-export function planCards(repos: Repositories, now: number) {
+export function planCards(repos: Repositories, now: number, flush = false) {
   const { db } = repos;
   db.prepare(
     `INSERT OR IGNORE INTO field_request(target,fingerprint,owner,scope,op,version,first_ms,changed_ms,due_ms,state)
       SELECT i.id,e.fingerprint||?,u.user_id,f.id,'card',?,?,?,?, 'pending' FROM ${entryJoin}
       WHERE ${readable()}`
-  ).run(COPY_VERSION, COPY_VERSION, now, now, now + 10 * minute);
+  ).run(COPY_VERSION, COPY_VERSION, now, now, flush ? now : now + 10 * minute);
   db.prepare(
     `UPDATE field_request AS r SET scope=(SELECT scope FROM field_entry WHERE item=r.target)
       WHERE op='card' AND EXISTS(SELECT 1 FROM field_entry WHERE item=r.target AND scope!=r.scope)`
@@ -167,10 +167,13 @@ export function planIntro(repos: Repositories, scope: string, owner: string, now
   if (!input || history.some((r) => r.fingerprint === fingerprint)) return;
   const lastSent = Math.max(...history.map((r) => r.sent_ms ?? 0), 0);
   const first = pending?.first_ms ?? now;
-  const due = Math.max(
-    lastSent ? lastSent + (valid ? 72 : 1) * 60 * minute : 0,
-    Math.min(first + 30 * minute, now + 5 * minute)
-  );
+  // The first usable brief has no previous content to protect from rapid updates.
+  const due = history.length
+    ? Math.max(
+        lastSent ? lastSent + (valid ? 72 : 1) * 60 * minute : 0,
+        Math.min(first + 30 * minute, now + 5 * minute)
+      )
+    : now;
   db.prepare(
     `INSERT OR IGNORE INTO field_request(target,fingerprint,owner,scope,op,version,first_ms,changed_ms,due_ms,evidence,state)
     VALUES(?,?,?,?,'intro',?,?,?,?,?,'pending')`
@@ -189,7 +192,16 @@ export function planIntro(repos: Repositories, scope: string, owner: string, now
 
 export function* planFieldWork(repos: Repositories, enabled: () => boolean, now = Date.now()) {
   if (!enabled()) return;
-  planCards(repos, now);
+  // The first completed upgrade scan is a closed batch. Persist the deadline
+  // with its checkpoint so a restart cannot delay the tail or flush later edits.
+  repos.transaction(() => {
+    const flush =
+      metadata(repos, "cohort") === "upgrade" &&
+      metadata(repos, "ready") === "1" &&
+      !metadata(repos, "initial-cards-planned");
+    planCards(repos, now, flush);
+    if (flush) setMetadata(repos, "initial-cards-planned", "1");
+  }, "immediate");
   const scopes = repos.db
     .prepare(`SELECT DISTINCT f.id,f.owner FROM ${entryJoin} WHERE ${readable()} AND f.kind!='machine'`)
     .all() as { id: string; owner: string }[];
@@ -233,9 +245,9 @@ export function enqueueFieldWork(repos: Repositories, now = Date.now()) {
     for (const group of groups.values()) {
       const first = group[0]!;
       const due =
-        first.op === "intro" || first.state === "repair"
+        first.op === "intro" || first.state === "repair" || first.due_ms === first.first_ms
           ? first.due_ms
-          : Math.min(first.first_ms + 30 * minute, group.at(-1)!.changed_ms + 10 * minute);
+          : Math.min(first.first_ms + 30 * minute, group.at(-1)!.due_ms);
       if (group.length < 4 && now < due) continue;
       const batch = group.slice(0, 4);
       const at = new Date(now).toISOString();

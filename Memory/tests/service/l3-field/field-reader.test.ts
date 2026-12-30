@@ -10,6 +10,7 @@ import { decideScope, rebuildFieldIndex } from "../../../src/service/l3-field/fi
 import { COPY_VERSION, protectFact, checkCard, parseResponse } from "../../../src/service/l3-field/field-copy.js";
 import {
   planCards,
+  planFieldWork,
   enqueueFieldWork,
   generateFieldWork,
   planIntro
@@ -318,6 +319,51 @@ describe("field presentation work", () => {
     await generateFieldWork(x.repos, job, x.llm, () => true);
     x.repos.db.prepare("UPDATE evolution_jobs SET status='succeeded' WHERE id=?").run(job.id);
   };
+  it("flushes the last upgrade batch once, even after interruption, keeping new edits debounced", () => {
+    for (let i = 0; i < 7; i++) x.item();
+    x.scan();
+    const db = x.repos.db;
+    const plan = (at: number) => Array.from(planFieldWork(x.repos, () => true, at));
+    // Stop after checkpointing the cards but before the first project brief.
+    planFieldWork(x.repos, () => true, now).next();
+    plan(now + 1);
+    const batches = [];
+    for (let n = 0; n < 3; n++) {
+      const id = enqueueFieldWork(x.repos, now + 1);
+      expect(id).toBeTruthy();
+      expect(enqueueFieldWork(x.repos, now + 1)).toBeUndefined();
+      const rows = db.prepare("SELECT op FROM field_request WHERE job=?").pluck().all(id);
+      batches.push([rows[0], rows.length]);
+      db.prepare("UPDATE field_request SET state='failed' WHERE job=?").run(id);
+      db.prepare("UPDATE evolution_jobs SET status='succeeded' WHERE id=?").run(id);
+    }
+    expect(batches).toEqual([["card", 4], ["card", 3], ["intro", 1]]);
+    x.item();
+    x.scan();
+    plan(now + 100);
+    plan(now + 200);
+    expect(enqueueFieldWork(x.repos, now + 100 + 599999)).toBeUndefined();
+    expect(enqueueFieldWork(x.repos, now + 100 + 600000)).toBeTruthy();
+  });
+  it("keeps a new user's partial batch on the regular schedule", () => {
+    x.scan();
+    x.item();
+    x.scan();
+    x.repos.db.prepare("UPDATE episodes SET status='open'").run();
+    Array.from(planFieldWork(x.repos, () => true, now));
+    expect(enqueueFieldWork(x.repos, now + 599999)).toBeUndefined();
+    expect(enqueueFieldWork(x.repos, now + 600000)).toBeTruthy();
+  });
+  it("coalesces changed input while the first introduction is still pending", async () => {
+    x.item();
+    x.scan();
+    const scope = (await x.catalog())[0]!.id;
+    planIntro(x.repos, scope, x.unit.userId, now);
+    x.repos.db.prepare("UPDATE episodes SET title='Revised title' WHERE id='side'").run();
+    planIntro(x.repos, scope, x.unit.userId, now + 60000);
+    expect(enqueueFieldWork(x.repos, now + 359999)).toBeUndefined();
+    expect(enqueueFieldWork(x.repos, now + 360000)).toBeTruthy();
+  });
   it("pins original mode and repairs only the failed member once", async () => {
     x.item();
     x.item();
@@ -462,8 +508,8 @@ describe("field presentation work", () => {
     planIntro(x.repos, scope, "__memmy_device_memory__", now);
     planIntro(x.repos, scope, "__memmy_device_memory__", now + 120000);
     expect(x.repos.db.prepare("SELECT count(*) FROM field_request").pluck().get()).toBe(1);
-    expect(enqueueFieldWork(x.repos, now + 299999)).toBeUndefined();
-    expect(enqueueFieldWork(x.repos, now + 300000)).toBeTruthy();
+    expect(enqueueFieldWork(x.repos, now)).toBeTruthy();
+    expect(enqueueFieldWork(x.repos, now + 300000)).toBeUndefined();
     const input = protectFact("必须先预览再发布");
     expect(input.form).toBe("Q");
     expect(checkCard(input, ["发布前", "先预览", "Before release", "Preview first."])).toBeNull();
