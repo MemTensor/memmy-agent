@@ -47,6 +47,20 @@ function inFts(db: Db, memoryId: string): boolean {
 }
 
 describe("agent skill reconcile", () => {
+  it("reads effective settings once per scan of queued skills, including after an account change", () => {
+    const config = accountRuntimeConfig();
+    const configLoader = vi.fn(() => ({ config }));
+    const { service } = createTestService({ config, configLoader });
+    const skills = Array.from({ length: 35 }, (_, index) => skill("batch-" + index, "Review " + index));
+    for (const ownerAccountId of ["first", "second"]) {
+      config.embedding.actualModelContext = { ...config.embedding.actualModelContext!, ownerAccountId };
+      configLoader.mockClear();
+      const result = service.reconcileAgentSkills({ namespace, sourceAgentId: "codex", complete: true, skills });
+      expect(result.skills).toHaveLength(skills.length);
+      expect(configLoader).toHaveBeenCalledTimes(1);
+    }
+  });
+
   it.each(["model", "owner", "byok"])("binds a queued Skill to the actual account dispatch after switching %s", async mode => {
     let config = mode === "byok" ? byokRuntimeConfig() : accountRuntimeConfig();
     const actual = accountRuntimeConfig();

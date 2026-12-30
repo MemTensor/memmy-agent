@@ -2361,7 +2361,7 @@ export class MemoryService {
       const result = await runScanSteps(
         this.repos,
         this.panelWrites,
-        this.agentSkills.scan(request, control, metrics),
+        this.agentSkills.forBatch().scan(request, control, metrics),
         control,
         metrics
       );
@@ -2401,7 +2401,7 @@ export class MemoryService {
     if (request.scanControl) return this.scanAgentSkills(request,request.scanControl);
     let result: AgentSkillReconcileResult;
     try {
-      result = this.agentSkills.reconcile(request);
+      result = this.agentSkills.forBatch().reconcile(request);
     } catch (error) {
       this.scheduleSkillWithdrawalReplay();
       throw error;
@@ -4367,7 +4367,7 @@ export class MemoryService {
     const pageSize = Math.max(1, Math.min(limit, 32));
     finishStartupSteps(this.sessionTurns.migrateLegacyCaptures());
     try {
-      finishStartupSteps(this.agentSkills.startupMaintenance(pageSize, () => this.memoryAddEnabled()));
+      finishStartupSteps(this.agentSkills.forBatch().startupMaintenance(pageSize, () => this.memoryAddEnabled()));
     } catch (error) {
       serviceLogger.error("agent_skill.legacy_migration_failed", memoryErrorFields(error));
     }
@@ -4391,11 +4391,11 @@ export class MemoryService {
   }
 
   private maintenanceEnvironment(): MaintenanceEnvironment {
+    const retrievalScope = retrievalEmbeddingScope(this.effectiveModelConfig().embedding);
     return {
       writeEnabled: this.maintenanceWriteEnabled,
       acquire: signal => this.panelWrites.acquire(signal),
-      settings: () => ({ embedAfterCapture: this.config.algorithm.capture.embedAfterCapture, algorithm: this.config.algorithm,
-        retrievalScope: retrievalEmbeddingScope(this.effectiveModelConfig().embedding) })
+      settings: () => ({ embedAfterCapture: this.config.algorithm.capture.embedAfterCapture, algorithm: this.config.algorithm, retrievalScope })
     };
   }
 
@@ -4409,8 +4409,9 @@ export class MemoryService {
         await runMaintenanceWorker(path, { type, pageSize }, signal, this.maintenanceEnvironment());
       } else {
         const enabled = () => this.memoryAddEnabled();
-        const steps = type === "skills" ? this.agentSkills.startupMaintenance(pageSize, enabled)
-          : this.agentSkills.upgradeRetrievalRepresentation(pageSize, enabled);
+        const batch = this.agentSkills.forBatch();
+        const steps = type === "skills" ? batch.startupMaintenance(pageSize, enabled)
+          : batch.upgradeRetrievalRepresentation(pageSize, enabled);
         await runStartupSteps<void | number>(steps, signal);
       }
     }).catch(error => {

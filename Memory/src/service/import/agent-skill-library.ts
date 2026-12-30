@@ -160,6 +160,13 @@ const SKILL_VECTOR_FIELDS = ["vec", "vec_summary", "vec_action"] as const;
 export class AgentSkillLibrary<Deps extends SkillMaintenanceDeps = AgentSkillLibraryDeps> {
   constructor(private readonly deps: Deps) {}
 
+  /** A scan can yield between rows. Keep its lazy config snapshot private to
+   * this batch without pinning the destination for later worker dispatch. */
+  forBatch(): AgentSkillLibrary<Deps> {
+    let scope: RetrievalEmbeddingScope | undefined;
+    return new AgentSkillLibrary<Deps>({ ...this.deps, retrievalScope: () => scope ??= this.deps.retrievalScope?.() });
+  }
+
   reconcile(this: AgentSkillLibrary, request: AgentSkillReconcileRequest): AgentSkillReconcileResult {
     return runSkillSteps(this.deps.repos, this.scan(request, {}, scanMetrics()));
   }
