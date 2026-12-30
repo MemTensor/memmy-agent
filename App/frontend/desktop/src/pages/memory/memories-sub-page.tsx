@@ -1,4 +1,4 @@
-import {readMemoryPanelDetail} from "../../api/memory-runtime-client.js";
+import { isUnsupportedPanelRoute, readMemoryPanelDetail } from "../../api/memory-runtime-client.js";
 import { usePanelReadGuard, usePanelVisible, usePanelVisibilityLifecycle } from "./panel-visibility.js";
 import { canPreservePanelResult } from "./panel-view-status.js";
 import { usePanelViewStatus } from "./panel-view-status.js";
@@ -74,10 +74,11 @@ export interface MemoriesSubPageProps {
   onOpenHistorySource?: (historyId: string) => Promise<void>;
 }
 
+type RetryProcessing = (id: string, hadSettings: boolean) => void | Promise<void>;
 type ProcessingRetryFeedback =
   | { memoryId: string; status: "running" }
   | { memoryId: string; status: "succeeded" }
-  | { memoryId: string; status: "error"; reason: MessageKey }
+  | { memoryId: string; status: "error"; reason: MessageKey; keepSettings?: boolean }
   | null;
 
 export interface MemorySearchFilters {
@@ -321,7 +322,7 @@ export function MemoriesSubPage(props: MemoriesSubPageProps) {
       : current);
   }
 
-  async function retryMemoryProcessing(memoryId: string) {
+  async function retryMemoryProcessing(memoryId: string, hadSettings: boolean) {
     if (!canRead()) return;
     const client = props.client;
     if (!client) {
@@ -339,7 +340,11 @@ export function MemoriesSubPage(props: MemoriesSubPageProps) {
     }
     const reportFailure = (reason: MessageKey) => {
       if (requestId !== retryRequestIdRef.current || !canRead()) return;
-      setRetryFeedback({ memoryId, status: "error", reason });
+      // An accepted retry temporarily sets retryAction to "retry". A missing
+      // status or a timeout tells us nothing new about the model configuration.
+      const keepSettings = hadSettings && (reason === "memory.memories.processing.missing" ||
+        reason === "memory.memories.processing.retryTimeout");
+      setRetryFeedback({ memoryId, status: "error", reason, keepSettings });
       clearMemoryPanelCache();
       void viewStatus.reloadCurrent().catch(() => undefined);
       void readMemoryPanelDetail(client, memoryId).then((data) => {
@@ -517,7 +522,7 @@ export interface MemoriesSubPageViewProps {
   onRefresh: () => void | Promise<void>;
   onOpenDetail: (item: PanelItemsOutput["items"][number]) => void;
   onDeleteDetail: (id: string) => Promise<void>;
-  onRetryProcessing?: (id: string) => void | Promise<void>;
+  onRetryProcessing?: RetryProcessing;
   onOpenSettings?: () => void;
   onOpenHistorySource?: (historyId: string) => Promise<void>;
   onOpenSourceMemory?: (memoryId: string) => void;
@@ -675,7 +680,7 @@ function MemoryDetailPanel(props: {
   detail: DetailState;
   onClose: () => void;
   onDelete: (id: string) => Promise<void>;
-  onRetryProcessing?: (id: string) => void | Promise<void>;
+  onRetryProcessing?: RetryProcessing;
   onOpenSettings?: () => void;
   onOpenHistorySource?: (historyId: string) => Promise<void>;
   onOpenSourceMemory?: (memoryId: string) => void;
@@ -742,7 +747,7 @@ function MemoryDetailPanel(props: {
  */
 function MemoryDetailBody(props: {
   detail: MemoryDetailOutput;
-  onRetryProcessing?: (id: string) => void | Promise<void>;
+  onRetryProcessing?: RetryProcessing;
   onOpenSettings?: () => void;
   onOpenHistorySource?: (historyId: string) => Promise<void>;
   onOpenSourceMemory?: (memoryId: string) => void;
@@ -841,7 +846,7 @@ function MemoryDetailBody(props: {
 
 function MemoryProcessingFailureCard(props: {
   item: MemoryDetailOutput["item"];
-  onRetryProcessing?: (id: string) => void | Promise<void>;
+  onRetryProcessing?: RetryProcessing;
   onOpenSettings?: () => void;
   retryFeedback: ProcessingRetryFeedback;
 }) {
@@ -868,7 +873,7 @@ function MemoryProcessingFailureCard(props: {
 
   const succeeded = feedback?.status === "succeeded";
   const showActions = !retryInProgress && !succeeded && !callUncertain;
-  const showSettings = showActions && (settingsRequired || quotaExhausted) && props.onOpenSettings;
+  const showSettings = showActions && (settingsRequired || quotaExhausted || retryError?.keepSettings) && props.onOpenSettings;
   const showRetry = showActions && props.onRetryProcessing && processing?.retryAction !== "none" &&
     (processing?.state === "failed" || retryError);
   const title = succeeded
@@ -905,7 +910,7 @@ function MemoryProcessingFailureCard(props: {
             <button
               type="button"
               className="memory-processing-action memory-processing-action--primary"
-              onClick={() => void props.onRetryProcessing?.(props.item.id)}
+              onClick={() => void props.onRetryProcessing?.(props.item.id, Boolean(showSettings))}
             >
               <RefreshCw size={14} />
               {t("memory.memories.processing.retry")}
@@ -946,8 +951,21 @@ function processingFailureReason(processing: MemoryProcessingRecord): MessageKey
 }
 
 export function processingRetryErrorKey(error: unknown): MessageKey {
-  if (error instanceof ApiRequestError && error.status === 404) {
-    return error.code === null ? "memory.memories.processing.retryEndpointUnavailable" : "memory.memories.processing.missing";
+  if (!(error instanceof ApiRequestError)) return "memory.memories.processing.retryFailed";
+  if (error.status === 503 && (error.code === "memory_layer_unavailable" ||
+    error.code === "memory_starting" || error.code === "memory_upgrading")) {
+    return "memory.memories.processing.unavailable";
+  }
+  if (error.status === 400 && error.code === "invalid_argument" &&
+    error.message.startsWith("memory has no asynchronous processing state:")) {
+    return "memory.memories.processing.missing";
+  }
+  if (error.status === 404) {
+    // Older services can return an empty 404, passed through or wrapped by the local API.
+    const unrecognized = error.code === "internal" && error.message === "memory layer returned an unrecognized error response";
+    return error.code === null || unrecognized || isUnsupportedPanelRoute(error)
+      ? "memory.memories.processing.retryEndpointUnavailable"
+      : "memory.memories.processing.missing";
   }
   return "memory.memories.processing.retryFailed";
 }
@@ -1014,7 +1032,7 @@ type TraceTurnEvent =
 function TraceMemoryDetail(props: {
   item: MemoryDetailOutput["item"];
   detail: TraceDetail;
-  onRetryProcessing?: (id: string) => void | Promise<void>;
+  onRetryProcessing?: RetryProcessing;
   onOpenSettings?: () => void;
   retryFeedback: ProcessingRetryFeedback;
 }) {

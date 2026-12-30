@@ -868,7 +868,7 @@ describe("MemoriesSubPage", () => {
     expect(html).toContain('role="alert"');
   });
 
-  it("只把没有结构化错误体的 404 识别为旧的本地重试接口", () => {
+  it("区分旧版重试接口的空 404、记忆不存在和通用失败", () => {
     expect(processingRetryErrorKey(new ApiRequestError("Request failed", 404)))
       .toBe("memory.memories.processing.retryEndpointUnavailable");
     expect(processingRetryErrorKey(new ApiRequestError("memory not found", 404, "not_found")))
