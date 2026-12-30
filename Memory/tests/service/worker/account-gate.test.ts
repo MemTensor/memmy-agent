@@ -1,6 +1,7 @@
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { AccountModelPausedError, AccountModelGate } from "../../../src/model/account-gate.js";
 import { createEmbedder } from "../../../src/model/embedder.js";
+import { withCreditCheckpoints } from "../../../src/model/credit-checkpoint.js";
 import { postJsonWithRetry } from "../../../src/model/http.js";
 import { MemoryDb } from "../../../src/storage/db.js";
 import { Repositories } from "../../../src/storage/repositories.js";
@@ -90,6 +91,35 @@ describe("Memory platform account admission", () => {
     await expect(service["llm"].complete(messages, options)).resolves.toBe("ok");
     await expect(service["skillLlm"].complete(messages, options)).resolves.toBe("ok");
     expect(send).toHaveBeenCalledTimes(4);
+  });
+
+  it.each([
+    ["text", {}],
+    ["text", { choices: [{ message: { content: " " } }] }],
+    ["vector", {}],
+    ["vector", { data: [{ embedding: [] }] }],
+    ["vector", { data: [{ embedding: [1, null] }] }],
+    ["vector", { data: [{ embedding: [1] }, { embedding: [2] }] }]
+  ] as const)("keeps the hold and skips the checkpoint for an invalid %s probe (%j)", async (kind, result) => {
+    vi.useFakeTimers({ toFake: ["Date"] });
+    const config = accountRuntimeConfig();
+    const { service } = fixture.createTestService({ config, embedder: createEmbedder(config.embedding) });
+    const send = vi.fn(async () => ok()).mockResolvedValueOnce(deny()).mockResolvedValueOnce(Response.json(result));
+    vi.stubGlobal("fetch", send);
+    const text = () => service["llm"].complete(messages, { operation: "test" });
+    await expect(text()).rejects.toMatchObject({ errorCode: meter });
+    vi.setSystemTime(Date.now() + 600_000);
+    const save = vi.fn();
+    await expect(withCreditCheckpoints(() => undefined, save, async () =>
+      kind === "text" ? text() : service["embedder"].embedOne("probe")
+    )).rejects.toMatchObject({ errorCode: "CREDIT_CALL_UNCERTAIN" });
+    expect(save).not.toHaveBeenCalled();
+    vi.setSystemTime(Date.now() + 599_999);
+    await expect(text()).rejects.toBeInstanceOf(AccountModelPausedError);
+    expect(send).toHaveBeenCalledTimes(2);
+    vi.setSystemTime(Date.now() + 1);
+    await expect(text()).resolves.toBe("ok");
+    await expect(text()).resolves.toBe("ok");
   });
 
   it("keeps a login hold across different role headers and only releases after a credential change", () => {

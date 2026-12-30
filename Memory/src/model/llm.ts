@@ -397,6 +397,10 @@ class HttpLlmClient implements LlmClient {
     const request = (responseFormat: "json_object" | "text" | undefined) =>
       postJsonWithRetry<OpenAiChatResponse>({
         actualModelContext: this.config.actualModelContext,
+        validateAccountResponse(response) {
+          const text = response?.choices?.[0]?.message?.content;
+          if (typeof text !== "string" || !text.trim()) throw new Error("Missing account model response text");
+        },
         provider: "openai_compatible",
         operation: options.operation,
         model: this.config.model,

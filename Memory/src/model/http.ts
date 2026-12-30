@@ -97,6 +97,7 @@ export async function postJsonWithRetry<T>(
     maxRetries: number;
     actualModelContext?: Readonly<ActualModelContext>;
     businessEnvelope?: ProviderBusinessEnvelope;
+    validateAccountResponse?: (result: T) => void;
   }
 ): Promise<T> {
   const requestSignal = interactiveModelSignal();
@@ -121,7 +122,7 @@ export async function postJsonWithRetry<T>(
 }
 
 async function postJsonAttempts<T>(
-  input: Parameters<typeof postJsonWithRetry>[0],
+  input: Parameters<typeof postJsonWithRetry<T>>[0],
   signal: AbortSignal,
   interruption: () => ModelExecutionInterruptedError | undefined,
   checkpoint: ReturnType<typeof creditCheckpoint>
@@ -181,6 +182,9 @@ async function postJsonAttempts<T>(
           );
         }
         const result = parseJsonResponse<T>(input.provider, response, text);
+        // Only a usable provider response can settle a paid step or release a
+        // probe. Prompt-specific output validation still belongs to the caller.
+        if (account) input.validateAccountResponse?.(result);
         if (checkpoint && acceptsModelStep(checkpoint.key)) checkpoint.save(result);
         // A complete response can already be available when the process resumes.
         interruption();

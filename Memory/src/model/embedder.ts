@@ -266,6 +266,15 @@ class HttpEmbedder implements Embedder {
   ): Promise<number[][]> {
     const response = await postJsonWithRetry<OpenAiEmbeddingResponse>({
       actualModelContext: this.config.actualModelContext,
+      validateAccountResponse(result) {
+        const rows = result?.data;
+        const dimension = rows?.[0]?.embedding?.length;
+        if (!Array.isArray(rows) || rows.length !== inputs.length || !dimension ||
+            rows.some(row => !Array.isArray(row?.embedding) || row.embedding.length !== dimension ||
+              !row.embedding.every(Number.isFinite))) {
+          throw new Error("Invalid account embedding response");
+        }
+      },
       provider: this.config.sourceProvider ?? provider,
       operation: `embedding.${role}`,
       model: this.config.model,
