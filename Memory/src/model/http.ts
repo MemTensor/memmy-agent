@@ -137,6 +137,15 @@ async function postJsonAttempts<T>(
     checkModelSend(input.actualModelContext?.source === "account", checkpoint?.key);
     const account = input.actualModelContext?.source === "account";
     const finish = account ? beginAccountSend() : undefined;
+    if (account && checkpoint?.beforeAccountSend) {
+      // Keep local write failures out of the uncertain HTTP response path.
+      try {
+        checkpoint.beforeAccountSend();
+      } catch (error) {
+        finish?.(false);
+        throw error;
+      }
+    }
     const controller = new AbortController();
     const attemptSignal = AbortSignal.any([signal, controller.signal]);
     let response: Response | undefined;

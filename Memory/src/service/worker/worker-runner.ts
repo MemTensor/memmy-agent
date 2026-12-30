@@ -1058,6 +1058,7 @@ export class WorkerRunner {
     this.observeWork({ queue: "main", job }, "started");
     try {
       if (job.queueLane === "unregistered") throw new UnknownJobPolicyError(job.jobType);
+      if (job.blockedReason === "embedding_dispatch") throw new InterruptedEmbeddingDispatch();
       this.captureExecutionConfiguration(job);
       await this.runWithJobCheckpoints(job, () => this.deps.jobHandlers.processJob(job));
       return this.completeLeasedWorkerJob(job);
@@ -1084,6 +1085,7 @@ export class WorkerRunner {
       workerLogger.info("job.started", workerJobLogFields(job));
       this.observeWork({ queue: "main", job }, "started");
       try {
+        if (job.blockedReason === "embedding_dispatch") throw new InterruptedEmbeddingDispatch();
         const item = this.withJobLease(job, () => this.deps.embeddingJobs.prepareEmbeddingJob(job));
         if (item) {
           prepared.push(item);
@@ -1169,7 +1171,9 @@ export class WorkerRunner {
     return this.withJobLease(job, () => withCreditCheckpoints(
       key => (this.deps.repos.runtime.getJob(job.id)?.payload.modelSteps as Record<string, unknown> | undefined)?.[key],
       (key, value) => this.deps.repos.runtime.saveModelStep(job.id, key, value, this.deps.nowIso(), job),
-      run
+      run,
+      job.jobType === "embedding" || job.jobType === "user_memory_embedding"
+        ? () => this.deps.repos.runtime.markEmbeddingDispatch(job, this.deps.nowIso()) : undefined
     ));
   }
 
@@ -1516,7 +1520,8 @@ export class WorkerRunner {
         }
 
         if (this.deps.embedder.config?.actualModelContext?.source === "account" ||
-            batch.some(item => this.deps.repos.runtime.getEmbeddingRetryModelSteps(item.retry.id))) {
+            batch.some(item => item.retry.blockedReason === "embedding_dispatch" ||
+              this.deps.repos.runtime.getEmbeddingRetryModelSteps(item.retry.id))) {
           for (const item of batch) results.push(await this.runClaimedEmbeddingRetryItem(item.retry, item.claim, item.attemptNo));
           continue;
         }
@@ -1571,12 +1576,14 @@ export class WorkerRunner {
       const settled: EmbeddingRetryResult[] = [];
       if (this.settleImportedSkillRetry(retry, claim, settled)) return settled[0]!;
       this.observeWork({ queue: "embedding_retry", retry }, "started");
+      if (retry.blockedReason === "embedding_dispatch") throw new InterruptedEmbeddingDispatch();
       this.captureExecutionConfiguration(claim);
       const vector = await withJobLeaseGuard(retry, () => this.isEmbeddingRetryLeaseHeld(retry, claim), () =>
         withCreditCheckpoints(
           key => this.deps.repos.runtime.getEmbeddingRetryModelSteps(retry.id)?.[key],
           (key, value) => this.deps.repos.runtime.saveEmbeddingRetryModelStep(retry.id, claim, key, value, this.nowMs()),
-          () => this.embedWithCreditCheckpoint(retry.sourceText || "(empty)", retry.embedRole)
+          () => this.embedWithCreditCheckpoint(retry.sourceText || "(empty)", retry.embedRole),
+          () => this.deps.repos.runtime.markEmbeddingRetryDispatch(retry.id, claim, this.nowMs())
         )
       );
       return this.applyEmbeddingRetryVector(retry, claim, vector);
@@ -2105,7 +2112,13 @@ function embeddingRetryLogFields(retry: EmbeddingRetryRecord): Record<string, un
   };
 }
 
+// Recovery is not another model attempt. Keep the original failure budget.
+class InterruptedEmbeddingDispatch extends Error {
+  constructor() { super("CREDIT_CALL_UNCERTAIN"); }
+}
+
 function isInterruptedAccountCall(error: unknown): boolean {
+  if (error instanceof InterruptedEmbeddingDispatch) return true;
   return error instanceof ModelHttpError && error.errorCode === "CREDIT_CALL_UNCERTAIN"
     && error.cause instanceof ModelExecutionInterruptedError;
 }

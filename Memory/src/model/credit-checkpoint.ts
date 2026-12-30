@@ -5,14 +5,18 @@ interface Steps {
   read: (key: string) => unknown;
   save: (key: string, value: unknown) => void;
   occurrences: Map<string, number>;
+  markEmbeddingDispatch?: () => void;
 }
 const current = new AsyncLocalStorage<Steps>();
 
 /** Scope completed model steps to one durable job; credentials and prompts are not keys. */
-export function withCreditCheckpoints<T>(read: Steps["read"], save: Steps["save"], run: () => Promise<T>): Promise<T> {
-  return current.run({ read, save, occurrences: new Map() }, run);
+export function withCreditCheckpoints<T>(
+  read: Steps["read"], save: Steps["save"], run: () => Promise<T>, markEmbeddingDispatch?: () => void
+): Promise<T> {
+  return current.run({ read, save, occurrences: new Map(), markEmbeddingDispatch }, run);
 }
-export function creditCheckpoint(operation: string | undefined, body: unknown): { key: string; read(): unknown; save(value: unknown): void } | undefined {
+
+export function creditCheckpoint(operation: string | undefined, body: unknown) {
   const store = current.getStore();
   if (!store) return undefined;
   const identity = body && typeof body === "object" && !Array.isArray(body) ? { ...body } as Record<string, unknown> : body;
@@ -23,7 +27,11 @@ export function creditCheckpoint(operation: string | undefined, body: unknown): 
   const occurrence = store.occurrences.get(hash) ?? 0;
   store.occurrences.set(hash, occurrence + 1);
   const key = `${hash}_${occurrence}`;
-  return { key, read: () => store.read(key), save: (value) => store.save(key, value) };
+  return {
+    key, read: () => store.read(key), save: (value: unknown) => store.save(key, value),
+    beforeAccountSend: operation === "embedding.document" || operation === "embedding.query"
+      ? store.markEmbeddingDispatch : undefined
+  };
 }
 
 export async function accountSpendable(config: { endpoint?: string; apiKey?: string; extraHeaders?: Record<string, string> }): Promise<number | undefined> {

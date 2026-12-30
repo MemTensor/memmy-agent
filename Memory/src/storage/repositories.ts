@@ -5522,10 +5522,22 @@ export class RuntimeRepository {
     return result.changes ? this.getJob(id) : undefined;
   }
 
+  // A paid embedding job sends one HTTP batch at a time. A lease recovery
+  // preserves this block. A response checkpoint or a classified rejection
+  // replaces it in the same write as the outcome.
+  markEmbeddingDispatch(job: EvolutionJobRecord, at: string): void {
+    const where = this.jobClaimWhere(job, at);
+    const result = cachedStatement(this.db, `UPDATE evolution_jobs SET blocked_reason='embedding_dispatch', updated_at=?
+      WHERE id=? AND job_type IN ('embedding','user_memory_embedding') AND blocked_reason IS NULL AND ${where.sql}`)
+      .run(at, job.id, ...where.params);
+    if (!result.changes) throw new Error("CREDIT_CALL_UNCERTAIN");
+  }
+
   saveModelStep(id: string, key: string, value: unknown, at = nowIso(), claim?: EvolutionJobRecord): void {
     if (!/^[a-f0-9]{64}_[0-9]+$/.test(key)) throw new Error("Invalid model step key");
     const where = this.jobClaimWhere(claim, at);
     const result = this.db.prepare(`UPDATE evolution_jobs SET updated_at = ?,
+      blocked_reason = NULLIF(blocked_reason, 'embedding_dispatch'),
       payload_json = json_set(payload_json, ?, json(?)) WHERE id = ? AND status = 'leased' AND ${where.sql}`)
       .run(at, `$.modelSteps.${key}`, toJson(value), id, ...where.params);
     if (result.changes !== 1) throw new Error("Model step lost its job lease");
@@ -5935,9 +5947,17 @@ export class RuntimeRepository {
     return rows.map(embeddingRetryFromSql);
   }
 
+  markEmbeddingRetryDispatch(id: string, claim: { workerId: string; leaseUntil: number; leaseToken: string }, now: number): void {
+    const result = cachedStatement(this.db, `UPDATE embedding_retry_queue SET blocked_reason='embedding_dispatch', updated_at=?
+      WHERE id=? AND blocked_reason IS NULL AND status='in_progress' AND claimed_by=? AND lease_until=? AND lease_token=? AND lease_until>?`)
+      .run(now, id, claim.workerId, claim.leaseUntil, claim.leaseToken, now);
+    if (!result.changes) throw new Error("CREDIT_CALL_UNCERTAIN");
+  }
+
   saveEmbeddingRetryModelStep(id: string, claim: { workerId: string; leaseUntil: number; leaseToken: string }, key: string, value: unknown, now: number): void {
     if (!/^[a-f0-9]{64}_[0-9]+$/.test(key)) throw new Error("Invalid model step key");
     const result = this.db.prepare(`UPDATE embedding_retry_queue SET updated_at=?,
+      blocked_reason = NULLIF(blocked_reason, 'embedding_dispatch'),
       model_steps_json=json_set(model_steps_json, ?, json(?))
       WHERE id=? AND status='in_progress' AND claimed_by=? AND lease_until=? AND lease_token=? AND lease_until>?`)
       .run(now, `$.${key}`, toJson(value), id, claim.workerId, claim.leaseUntil, claim.leaseToken, now);
