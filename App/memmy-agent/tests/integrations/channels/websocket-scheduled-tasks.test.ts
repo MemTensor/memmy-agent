@@ -129,6 +129,24 @@ describe("scheduled task management", () => {
     expect(sessions.get(msg.sessionKey)).not.toBeNull();
   });
 
+  it.each([
+    ["+08:00", "2026/12/29 11:58"],
+    ["-05:00", "2026/12/28 22:58"],
+    ["+05:30", "2026/12/29 09:28"],
+  ])("shows the planned time in the user's %s zone and keeps the UTC run record", async (timezone, expected) => {
+    vi.useFakeTimers();
+    vi.setSystemTime(new Date("2026-12-29T03:57:58.000Z"));
+    const config = path.join(root, "config.yaml");
+    fs.writeFileSync(config, JSON.stringify({ agents: { defaults: { timezone } } }));
+    vi.stubEnv("MEMMY_CONFIG", config);
+    const at = "2026-12-29T03:58:00.000Z";
+    await request(save(null, { rule: { kind: "at", at } }));
+    await vi.advanceTimersByTimeAsync(3000);
+    const msg = await complete();
+    expect(msg.content).toContain(`原计划时间：${expected}\n`);
+    expect((await snapshot()).runs[0].scheduledAt).toBe(at);
+  });
+
   it("does not consume the automatic limit on manual runs", async () => {
     vi.useFakeTimers();
     cron.onJob = async () => "result";

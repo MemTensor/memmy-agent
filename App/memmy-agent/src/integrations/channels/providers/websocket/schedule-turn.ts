@@ -1,6 +1,16 @@
-import type { ScheduleExecutionRequest, ScheduleTurnObservation } from "@memmy/local-api-contracts";
+import { formatMessageTimestamp, type ScheduleExecutionRequest, type ScheduleTurnObservation } from "@memmy/local-api-contracts";
+import { loadConfig } from "../../../../config/loader.js";
 import { collectScheduleRunArtifacts, type ScheduleRunToolReceipt } from "../../../../cron/schedule-run-artifacts.js";
 import { AssistRunRecorder } from "./assist-run.js";
+
+function formatScheduledAt(value: string): string {
+  try {
+    return formatMessageTimestamp(new Date(value), loadConfig().agents.defaults.timezone);
+  } catch {
+    // A display error must not prevent the scheduled turn from starting.
+    return value;
+  }
+}
 
 export function schedulePrompt(request: ScheduleExecutionRequest) {
   const images = request.attachments.filter(attachment => attachment.mime.startsWith("image/"));
@@ -9,7 +19,7 @@ export function schedulePrompt(request: ScheduleExecutionRequest) {
     ? `${request.prompt}\n\n附件：\n${files.map(file => `- ${file.name} ${file.reference}`).join("\n")}`
     : request.prompt;
   const text = request.ordinal != null
-    ? `${instruction}\n\n[自动定时执行信息]\n任务 ID：${request.scheduleId}\n本次为自动执行第 ${request.ordinal} 次；${request.maxRuns == null ? "未设置次数上限" : `自动执行上限 ${request.maxRuns} 次`}。${request.scheduledAt ? `\n原计划时间：${request.scheduledAt}` : ""}\n序号由调度器提供。runningCount 仅表示当前并发数，不是累计次数；不要从名称或提示词推断任务已结束。`
+    ? `${instruction}\n\n[自动定时执行信息]\n任务 ID：${request.scheduleId}\n本次为自动执行第 ${request.ordinal} 次；${request.maxRuns == null ? "未设置次数上限" : `自动执行上限 ${request.maxRuns} 次`}。${request.scheduledAt ? `\n原计划时间：${formatScheduledAt(request.scheduledAt)}` : ""}\n序号由调度器提供。runningCount 仅表示当前并发数，不是累计次数；不要从名称或提示词推断任务已结束。`
     : instruction;
   return { text, media: images.map(image => image.reference) };
 }
