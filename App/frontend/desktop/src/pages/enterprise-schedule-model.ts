@@ -1,4 +1,4 @@
-import { formatScheduleExpression, parseScheduleExpression, type ScheduleExpression } from "@memmy/local-api-contracts";
+import { formatMessageTimestamp, formatScheduleExpression, parseScheduleExpression, type ScheduleExpression } from "@memmy/local-api-contracts";
 import type {
   EnterpriseScheduleAttachment,
   EnterpriseScheduleCapabilities,
@@ -337,14 +337,14 @@ function deliveryFromDraft(
   return { enabled: true, channel: target.channel, recipientLabel: target.recipientLabel };
 }
 
-export function scheduleRuleLabel(rule: EnterpriseScheduleRule, t: ScheduleTranslate): string {
+export function scheduleRuleLabel(rule: EnterpriseScheduleRule, t: ScheduleTranslate, timeZone: string): string {
   if (rule.kind === "daily") return t("ruleDaily", { time: rule.time });
   if (rule.kind === "weekly") return t("ruleWeekly", { days: weekdayLabel(rule.weekdays, t), time: rule.time });
   if (rule.kind === "monthly") return t("ruleMonthly", { day: rule.day, time: rule.time });
   if (rule.kind === "interval") return t("ruleInterval", { hours: rule.everyHours, days: weekdayLabel(rule.weekdays, t) });
   if (rule.kind === "every") return t("ruleEvery", { seconds: rule.everySeconds });
   if (rule.kind === "cron") return t("ruleCron", { expression: rule.expression });
-  if (rule.kind === "at") return t("ruleAt", { at: rule.at });
+  if (rule.kind === "at") return t("ruleAt", { at: formatMessageTimestamp(new Date(rule.at), timeZone) });
   return t("ruleOnce", { date: rule.date, time: rule.time });
 }
 

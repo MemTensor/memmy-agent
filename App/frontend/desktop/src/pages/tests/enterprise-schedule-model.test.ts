@@ -186,7 +186,7 @@ describe("enterprise schedule model", () => {
   it.each([
     { rule: { kind: "every", everySeconds: 37 }, label: "每 37 秒" },
     { rule: { kind: "cron", expression: "*/7 8-18 * * 1-5" }, label: "Cron · */7 8-18 * * 1-5" },
-    { rule: { kind: "at", at: "2026-11-02T01:02:03.456Z" }, label: "单次 2026-11-02T01:02:03.456Z" }
+    { rule: { kind: "at", at: "2026-11-02T01:02:03.456Z" }, label: "单次 2026/11/1 20:02" }
   ] as const)("reopens and saves tool-created $rule.kind rules without losing precision or timezone", ({ rule, label }) => {
     const definition = scheduleDefinitionFromDraft({ ...emptyEnterpriseScheduleDraft({ instanceId: "general", engineId: "codex" }), name: "Tool task", prompt: "Run this" }, null);
     const job: EnterpriseScheduleJob = { ...definition, rule, maxRuns: 11, scheduledRunCount: 7, timeZone: "America/New_York", id: "tool-job", version: 1, status: "active", runningCount: 0, nextRunAt: null,
@@ -196,7 +196,7 @@ describe("enterprise schedule model", () => {
     expect(scheduleDefinitionFromDraft({ ...draft, name: "Edited title" }, null)).toMatchObject({ rule, timeZone: job.timeZone, maxRuns: 11 });
     expect(scheduleDefinitionFromDraft({ ...draft, name: "Edited title" }, null)).not.toHaveProperty("scheduledRunCount");
     expect(JSON.parse(draft.customExpression!)).toMatchObject({ rule, timeZone: job.timeZone, maxRuns: 11 });
-    expect(scheduleRuleLabel(rule, t)).toBe(label);
+    expect(scheduleRuleLabel(rule, t, job.timeZone)).toBe(label);
   });
 
   it("preserves hidden run limits when changing modes and saves a complete custom configuration", () => {

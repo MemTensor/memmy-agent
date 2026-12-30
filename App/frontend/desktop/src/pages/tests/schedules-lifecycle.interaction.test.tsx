@@ -122,6 +122,15 @@ describe("scheduled task lifecycle controls", () => {
     expect(document.querySelector(".schedule-form-title")?.textContent).toContain(baseJob.name);
   }
 
+  it.each(["active", "ended"] as const)("shows the task's local time for an %s one-time schedule", async (status) => {
+    const at = "2026-12-30T08:38:00.000Z";
+    currentJob = { ...currentJob, status, rule: { kind: "at", at }, timeZone: "Asia/Shanghai",
+      nextRunAt: status === "active" ? at : null, maxRuns: 1 };
+    await render();
+    expect(row().textContent).toContain("单次 2026/12/30 16:38");
+    expect(row().textContent).not.toContain(at);
+  });
+
   it("pauses and resumes a single task directly from the list using its latest version", async () => {
     await render();
     await click("暂停", row());

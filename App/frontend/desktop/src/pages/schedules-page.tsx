@@ -997,7 +997,7 @@ export function ScheduleSavedSummary(props: { job: EnterpriseScheduleJob; runs: 
   const { t } = useScheduleTranslation();
   const job = props.job, totals = scheduleRunTotals(job, props.runs);
   return <div className="schedule-saved-summary" aria-label={t("savedSchedule")}>
-    <strong>{t("savedSchedule")} · {scheduleRuleLabel(job.rule, t)}</strong>
+    <strong>{t("savedSchedule")} · {scheduleRuleLabel(job.rule, t, job.timeZone)}</strong>
     <span>{job.maxRuns != null ? t("maxAutomaticRuns", { count: job.maxRuns }) : t("unlimitedRuns")} · {job.timeZone}</span>
     <span>{job.maxRuns != null ? t("automaticProgress", { count: totals.started, limit: job.maxRuns }) : t("automaticStarted", { count: totals.started })} · {t("automaticResults", totals)}</span>
     <ScheduleJobTiming job={job} />
@@ -1057,7 +1057,7 @@ function ScheduleJobSection(props: { title: string; jobs: EnterpriseScheduleJob[
                 >
                   <strong>{job.name}{job.system ? " · " + t("protectedTask") : ""}</strong>
                   <span>
-                    {[project, scheduleRuleLabel(job.rule, t), job.maxRuns != null ? t("maxAutomaticRuns", { count: job.maxRuns }) : null, job.source.kind === "im" ? t("sourceChannel", { channel: localizedImChannelName(language, job.source.channel ?? "", "IM") }) : null].filter(Boolean).join(" · ")}
+                    {[project, scheduleRuleLabel(job.rule, t, job.timeZone), job.maxRuns != null ? t("maxAutomaticRuns", { count: job.maxRuns }) : null, job.source.kind === "im" ? t("sourceChannel", { channel: localizedImChannelName(language, job.source.channel ?? "", "IM") }) : null].filter(Boolean).join(" · ")}
                     <ScheduleJobDelivery delivery={job.delivery} capabilities={props.capabilities} />
                   </span>
                 </button>
