@@ -100,7 +100,7 @@ describe("schedule frequency form", () => {
     expect(container.querySelector('.schedule-expression__preview')).toBeNull();
     act(() => { Object.getOwnPropertyDescriptor(HTMLTextAreaElement.prototype, "value")!.set!.call(expression, '{"rule":{"kind":"every","everySeconds":37},"timeZone":"America/New_York","activeFrom":null,"activeUntil":null,"maxRuns":7}'); expression.dispatchEvent(new Event("input", { bubbles: true })); });
     expect(scheduleRuleKind(latest)).toBe("every");
-    expect(container.querySelector('.schedule-expression__validation')?.textContent).toContain(Intl.DateTimeFormat().resolvedOptions().timeZone);
+    expect(container.querySelector('.schedule-expression__validation')?.textContent).toContain("America/New_York");
     act(() => { Object.getOwnPropertyDescriptor(HTMLTextAreaElement.prototype, "value")!.set!.call(expression, "not a cron"); expression.dispatchEvent(new Event("input", { bubbles: true })); });
     expect(expression.getAttribute('aria-invalid')).toBe("true");
     expect(container.querySelector('.schedule-expression__validation')?.textContent).toContain("规则无效");

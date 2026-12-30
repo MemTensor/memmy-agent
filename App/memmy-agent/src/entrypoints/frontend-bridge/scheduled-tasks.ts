@@ -141,7 +141,7 @@ export async function handleScheduledTasks(
           });
           cron.removeJob(broken.id);
         } else if (target) await controller.updateJob(owner, target.id, { ...definition, expectedVersion: target.expectedVersion, idempotencyKey }, current);
-        else await controller.createJob(owner, { ...definition, timeZone: getSystemTimeZone(), idempotencyKey }, current);
+        else await controller.createJob(owner, { ...definition, idempotencyKey }, current);
       }
     }
     const page = Math.max(1, Math.floor(Number(params.get("page")) || 1));

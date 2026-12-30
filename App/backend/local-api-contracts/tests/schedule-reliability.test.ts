@@ -216,18 +216,22 @@ describe("offset timestamps and existing desktop schedules", () => {
     });
   });
 
-  it("keeps the original zone when edited and uses the offset on the day the task runs", () => {
+  it("uses the offset on the scheduled date and recalculates a daily rule after an explicit zone change", () => {
     const h = harness({ initial: "2026-10-31T14:00:00.000Z", definition: {
       timeZone: "America/New_York", rule: { kind: "daily", time: "09:00" }
     } });
     expect(h.job).toMatchObject({
       createdAt: "2026-10-31T10:00:00.000-04:00", nextRunAt: "2026-11-01T09:00:00.000-05:00"
     });
+    h.set("2026-10-31T14:10:00.000Z");
     const updated = h.book.updateJob(h.job.id, {
       ...definition({ timeZone: "Asia/Shanghai", rule: { kind: "daily", time: "09:00" } }),
       expectedVersion: 1, idempotencyKey: key(2)
     });
-    expect(updated.job).toMatchObject({ timeZone: "America/New_York", nextRunAt: h.job.nextRunAt });
+    expect(updated.job).toMatchObject({ timeZone: "Asia/Shanghai", anchorAt: "2026-10-31T22:10:00.000+08:00",
+      nextRunAt: "2026-11-01T09:00:00.000+08:00" });
+    h.reload();
+    expect(h.book.listJobs().jobs[0]).toMatchObject({ timeZone: "Asia/Shanghai", nextRunAt: updated.job.nextRunAt });
   });
 
   it("orders mixed UTC and offset run history by instant when rebuilding missing counters", async () => {

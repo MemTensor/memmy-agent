@@ -235,19 +235,26 @@ describe("enterprise schedule model", () => {
     const custom = { ...base, ...patchScheduleFrequencyMode("custom", base) };
     expect(JSON.parse(custom.customExpression!)).toMatchObject({ rule: { kind: "daily", time: "18:30" }, maxRuns: 9 });
     const configured = { ...custom, customExpression: JSON.stringify({ rule: { kind: "monthly", day: 15, time: "10:10" }, timeZone: "Europe/Berlin", activeFrom: "2026-11-01", activeUntil: "2027-01-31", maxRuns: 3 }) };
-    expect(scheduleDefinitionFromDraft(configured, null)).toMatchObject({ rule: { kind: "monthly", day: 15, time: "10:10" }, timeZone: base.timeZone, activeFrom: "2026-11-01", activeUntil: "2027-01-31", maxRuns: 3 });
+    expect(scheduleDefinitionFromDraft(configured, null)).toMatchObject({ rule: { kind: "monthly", day: 15, time: "10:10" }, timeZone: "Europe/Berlin", activeFrom: "2026-11-01", activeUntil: "2027-01-31", maxRuns: 3 });
     const simple = { ...configured, ...patchScheduleFrequencyMode("interval", configured) };
     expect(scheduleDefinitionFromDraft(simple, null)).toMatchObject({ rule: { kind: "interval" }, maxRuns: 3 });
+  });
+
+  it("defaults a custom rule without a zone to the system on creation and the saved zone on edit", () => {
+    const draft = { ...emptyEnterpriseScheduleDraft(), frequencyMode: "custom" as const,
+      customExpression: JSON.stringify({ rule: { kind: "daily", time: "09:00" } }) };
+    expect(scheduleDefinitionFromDraft(draft, null).timeZone).toBe(defaultScheduleTimeZone());
+    expect(scheduleDefinitionFromDraft({ ...draft, timeZone: "Pacific/Honolulu" }, null).timeZone).toBe("Pacific/Honolulu");
   });
 
   it("round-trips general JSON weekly rules and hydrates the equivalent simple fields", () => {
     const definition = scheduleDefinitionFromDraft({ ...emptyEnterpriseScheduleDraft({ instanceId: "general", engineId: "codex" }), name: "Weekly", prompt: "Run", frequencyMode: "custom",
       customExpression: JSON.stringify({ rule: { kind: "weekly", weekdays: [2, 4], time: "07:17" }, timeZone: "America/New_York", activeFrom: "2026-11-01", activeUntil: "2027-11-01", maxRuns: 18 }) }, null);
-    const job: EnterpriseScheduleJob = { ...definition, timeZone: "America/New_York", id: "weekly", version: 1, status: "active", scheduledRunCount: 5, runningCount: 0, nextRunAt: null,
+    const job: EnterpriseScheduleJob = { ...definition, id: "weekly", version: 1, status: "active", scheduledRunCount: 5, runningCount: 0, nextRunAt: null,
       source: { kind: "desktop", channel: null, actorLabel: null }, createdAt: "2026-11-04T00:00:00Z", updatedAt: "2026-11-04T00:00:00Z" };
     const reopened = scheduleDraftFromJob(job);
     expect(reopened.frequencyMode).toBe("custom");
-    expect(scheduleDefinitionFromDraft({ ...reopened, name: "Renamed" }, null)).toMatchObject({ ...definition, timeZone: job.timeZone, name: "Renamed" });
+    expect(scheduleDefinitionFromDraft({ ...reopened, name: "Renamed" }, null)).toMatchObject({ ...definition, name: "Renamed" });
     const simple = { ...reopened, ...patchScheduleFrequencyMode("period", reopened) };
     expect(simple).toMatchObject({ period: "weekly", weekdays: [2, 4], time: "07:17", maxRuns: 18, timeZone: "America/New_York" });
     expect(scheduleDefinitionFromDraft(simple, null)).toMatchObject({ rule: definition.rule, timeZone: "America/New_York", maxRuns: 18 });

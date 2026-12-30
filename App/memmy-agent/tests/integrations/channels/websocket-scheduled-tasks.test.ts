@@ -129,22 +129,44 @@ describe("scheduled task management", () => {
     expect(sessions.get(msg.sessionKey)).not.toBeNull();
   });
 
-  it("uses the desktop zone for the job, automatic prompt and run even with a different agent setting", async () => {
-    const timezone = getSystemTimeZone() === "Asia/Shanghai" ? "-05:00" : "+08:00";
+  it.each([getSystemTimeZone(), "Pacific/Honolulu"])("uses the form zone %s for the job, automatic prompt and run", async (timeZone) => {
     vi.useFakeTimers();
     vi.setSystemTime(new Date("2026-12-29T03:57:58.000Z"));
     const config = path.join(root, "config.yaml");
-    fs.writeFileSync(config, JSON.stringify({ agents: { defaults: { timezone } } }));
+    fs.writeFileSync(config, JSON.stringify({ agents: { defaults: { timezone: "Europe/Berlin" } } }));
     vi.stubEnv("MEMMY_CONFIG", config);
     const at = "2026-12-29T03:58:00.000Z";
-    const expected = formatMessageTimestamp(new Date(at), getSystemTimeZone());
-    const localAt = formatLocalTimestamp(new Date(at), getSystemTimeZone());
-    const [saved] = await request(save(null, { rule: { kind: "at", at }, timeZone: "Pacific/Honolulu" }));
-    expect(saved).toMatchObject({ timeZone: getSystemTimeZone(), rule: { kind: "at", at: localAt }, nextRunAt: localAt });
+    const expected = formatMessageTimestamp(new Date(at), timeZone);
+    const localAt = formatLocalTimestamp(new Date(at), timeZone);
+    const [saved] = await request(save(null, { rule: { kind: "at", at }, timeZone }));
+    expect(saved).toMatchObject({ timeZone, rule: { kind: "at", at: localAt }, nextRunAt: localAt });
     await vi.advanceTimersByTimeAsync(3000);
     const msg = await complete();
     expect(msg.content).toContain(`原计划时间：${expected}\n`);
     expect((await snapshot()).runs[0].scheduledAt).toBe(localAt);
+  });
+
+  it("accepts a manual zone change and keeps it on a subsequent chat edit", async () => {
+    vi.useFakeTimers();
+    vi.setSystemTime(new Date("2026-12-29T00:00:00Z"));
+    await channel.startSchedules();
+    const rule = { kind: "daily", time: "09:00" } as const;
+    const [first] = await request(save(null, { rule, timeZone: "Asia/Shanghai" }));
+    expect(first.nextRunAt).toBe("2026-12-29T09:00:00.000+08:00");
+    await request(save(first, { rule, timeZone: "America/New_York" }));
+    const [edited] = await request();
+    expect(edited).toMatchObject({ timeZone: "America/New_York", nextRunAt: "2026-12-29T09:00:00.000-05:00" });
+
+    const tool = new CronTool(cron, "Asia/Shanghai");
+    const chatId = crypto.randomUUID(), turnId = crypto.randomUUID();
+    const sessionKey = `websocket:${chatId}`;
+    sessions.save(sessions.getOrCreate(sessionKey));
+    tool.setContext(new RequestContext({ sessionKey, chatId, channel: "websocket", metadata: { turn_id: turnId } }));
+    await channel.sendRunStatus(chatId, "running", { startedAt: Date.now(), turnId });
+    await tool.execute({ action: "update", job_id: edited.id, name: "Renamed", tz: "Asia/Tokyo",
+      schedule_expression: JSON.stringify({ rule, timeZone: "Europe/Berlin" }) });
+    expect((await request())[0]).toMatchObject({ name: "Renamed", timeZone: "America/New_York", nextRunAt: edited.nextRunAt });
+    await channel.sendRunStatus(chatId, "idle", { turnId });
   });
 
   it("does not consume the automatic limit on manual runs", async () => {

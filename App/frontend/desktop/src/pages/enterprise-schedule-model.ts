@@ -276,7 +276,7 @@ export function scheduleExpressionFromDraft(draft: EnterpriseScheduleDraft): Sch
   const defaults = { timeZone: draft.timeZone, activeFrom: draft.activeFrom || null,
     activeUntil: draft.activeUntil || null, maxRuns: draft.maxRuns ?? null };
   if (draft.frequencyMode === "custom" && draft.customExpression !== undefined) {
-    return { ...parseScheduleExpression(draft.customExpression, defaults), timeZone: draft.timeZone };
+    return parseScheduleExpression(draft.customExpression, defaults);
   }
   const rule = ruleFromDraft(draft);
   const once = rule.kind === "once" || rule.kind === "at";

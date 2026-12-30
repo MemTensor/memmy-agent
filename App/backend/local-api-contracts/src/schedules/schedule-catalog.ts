@@ -290,11 +290,12 @@ export class ScheduleCatalog {
     this.#validateEngine?.(submitted, retained ? "saved" : "new");
     // Legacy callers omit the new field; omission must not silently remove a
     // configured limit. Explicit null is the employee's choice to remove it.
-    const definition = { ...submitted, timeZone: current.timeZone, maxRuns: submitted.maxRuns === undefined ? current.maxRuns ?? null : submitted.maxRuns };
+    const definition = { ...submitted, maxRuns: submitted.maxRuns === undefined ? current.maxRuns ?? null : submitted.maxRuns };
     const sameRule = current.rule.kind === "at" && definition.rule.kind === "at"
       ? Date.parse(current.rule.at) === Date.parse(definition.rule.at)
       : JSON.stringify(current.rule) === JSON.stringify(definition.rule);
     const ruleChanged = !sameRule
+      || current.timeZone !== definition.timeZone
       || current.activeFrom !== definition.activeFrom
       || current.activeUntil !== definition.activeUntil;
     const anchor = ruleChanged ? formatLocalTimestamp(now, definition.timeZone) : current.anchorAt;
