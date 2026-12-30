@@ -503,3 +503,62 @@ describe("automatic provenance repair budget gates", () => {
     expect(service.nextWorkerRunAt()).toBeUndefined();
   });
 });
+
+describe("Viewer maintenance dimension probe", () => {
+  it.each(["uncertain", "reserved", "success", "configured"])(
+    "does not dispatch again on refresh or reopening the panel (%s)", async mode => {
+      vi.useFakeTimers({ toFake: ["Date"] });
+      const start = Date.now();
+      const config = accountRuntimeConfig();
+      config.embedding.cache = false;
+      if (mode === "configured") config.embedding.extraBody = { dimensions: 3 };
+      const { service } = fixture.createTestService({ config, embedder: createEmbedder(config.embedding) });
+      const server = createMemoryHttpServer({ auth: { allowAnonymous: true }, service });
+      const local = globalThis.fetch;
+      let sends = 0;
+      vi.stubGlobal("fetch", async (url: string | URL) => {
+        if (!String(url).endsWith("/embeddings")) return Response.json({ code: 0 });
+        sends++;
+        if (mode === "reserved") return Response.json({ code: "CREDIT_BALANCE_RESERVED" }, { status: 409 });
+        if (mode === "uncertain") return Response.json({}, { status: 503 });
+        return Response.json({ data: [{ embedding: vector() }] });
+      });
+      try {
+        await new Promise<void>(resolve => server.listen(0, "127.0.0.1", resolve));
+        const address = server.address();
+        if (!address || typeof address === "string") throw new Error("No local port");
+        for (const seconds of [0, 5, 10, 15, 20, 25, 30, 35, 150, 600]) {
+          vi.setSystemTime(start + seconds * 1000);
+          const response = await local(`http://127.0.0.1:${address.port}/api/v1/embeddings/maintenance`,
+            { headers: { "x-memmy-viewer": "1" } });
+          expect(response.status).toBe(200);
+          const stats = await response.json();
+          if (mode === "uncertain" || mode === "reserved") expect(stats.dimensionError).toBeTruthy();
+          else expect(stats.dimension).toBe(3);
+        }
+        expect(sends).toBe(mode === "configured" ? 0 : 1);
+      } finally {
+        await closeMemoryHttpServer(server);
+      }
+    }
+  );
+
+  it.each(["model", "account", "repair", "test"])("allows a fresh probe on %s and reuses success", async action => {
+    const config = accountRuntimeConfig();
+    const model = embedder();
+    Object.assign(model.config, config.embedding, { extraBody: undefined });
+    const probe = vi.spyOn(model, "embedOne").mockRejectedValueOnce(new Error("probe failed"));
+    const { service } = fixture.createTestService({ config, embedder: model });
+    vi.stubGlobal("fetch", async () => Response.json({ choices: [{ message: { content: "ok" } }] }));
+    expect(await service.embeddingMaintenanceStats()).toMatchObject({ dimensionError: "probe failed" });
+    model.config.apiKey = "refreshed";
+    expect(await service.embeddingMaintenanceStats()).toMatchObject({ dimensionError: "probe failed" });
+    if (action === "model") model.config.model = "other-model";
+    if (action === "account") model.config.actualModelContext = { ...model.config.actualModelContext!, ownerAccountId: "other" };
+    if (action === "repair") await Promise.all([service.rebuildEmbeddings("repair"), service.rebuildEmbeddings("repair")]);
+    if (action === "test") expect((await service.testModels()).models.embedding.ok).toBe(true);
+    expect(await service.embeddingMaintenanceStats()).toMatchObject({ dimension: 3 });
+    expect(await service.embeddingMaintenanceStats()).toMatchObject({ dimension: 3 });
+    expect(probe).toHaveBeenCalledTimes(2);
+  });
+});

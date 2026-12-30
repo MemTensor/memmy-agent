@@ -478,7 +478,7 @@ export class MemoryService {
   private llm: LlmClient;
   private skillLlm: LlmClient;
   private embedder: Embedder;
-  private embeddingDimensionProbe?: { key: string; value: Promise<number> };
+  private embeddingDimensionProbe?: { key: string; value: Promise<ModelProbeResult>; result?: ModelProbeResult };
   private embeddingUpgradeInFlight?: Promise<void>;
   private readonly embeddingRetryWorkerId = `embedding-retry-${newId("worker")}`;
   private readonly tokenBudgetLedger: MemoryTokenBudgetLedger;
@@ -1631,7 +1631,7 @@ export class MemoryService {
     const [summary, evolution, embedding] = await Promise.all([
       summaryProbe,
       evolutionProbe,
-      probeEmbedding(this.embedder)
+      this.withModelTaskContext(() => this.viewerEmbeddingProbe("test"))
     ]);
     return {
       ok: summary.ok && evolution.ok && embedding.ok,
@@ -4288,7 +4288,7 @@ export class MemoryService {
   rebuildEmbeddings(mode: "repair" | "rebuild" = "rebuild") {
     this.assertMemoryAddEnabled();
     return this.withModelTaskContext(async () => {
-      const dimension = mode === "repair" ? await this.currentEmbeddingDimension() : undefined;
+      const dimension = mode === "repair" ? await this.currentEmbeddingDimension("repair") : undefined;
       if (mode === "repair" && !dimension) throw new MemoryServiceError("invalid_argument", "embedding model is not configured");
       return this.embeddingMaintenance().start(mode, dimension);
     });
@@ -4302,7 +4302,7 @@ export class MemoryService {
     return this.withModelTaskContext(async () => {
       let dimension: number;
       try {
-        dimension = await this.currentEmbeddingDimension();
+        dimension = await this.currentEmbeddingDimension("stats");
       } catch (error) {
         return { ...await this.embeddingMaintenance().stats(0), dimensionError: error instanceof Error ? error.message : String(error) };
       }
@@ -4310,27 +4310,32 @@ export class MemoryService {
     });
   }
 
-  private currentEmbeddingDimension(): Promise<number> {
-    if (!this.embedder.status().configured) return Promise.resolve(0);
+  private async currentEmbeddingDimension(trigger: "stats" | "repair"): Promise<number> {
+    if (!this.embedder.status().configured) return 0;
     const requested = this.embedder.config.extraBody?.dimensions;
-    if (typeof requested === "number" && Number.isSafeInteger(requested) && requested > 0) return Promise.resolve(requested);
-    if (this.embedder.config.provider === "local" && this.embedder.config.model === "Xenova/all-MiniLM-L6-v2") return Promise.resolve(384);
-    // Pin the routed model for the probe; changing any embedding configuration
-    // invalidates the cached result. Concurrent panel refreshes share one probe.
-    const key = stableHash(stableStringify(this.embedder.config));
-    if (this.embeddingDimensionProbe?.key === key) return this.embeddingDimensionProbe.value;
-    const value = probeEmbedding(this.embedder).then(result => {
-      if (!result.ok || !result.dimensions) {
-        throw new MemoryServiceError("internal", result.error ?? "embedding model returned no dimension", 502);
-      }
-      return result.dimensions;
-    });
-    const probe = { key, value };
+    if (typeof requested === "number" && Number.isSafeInteger(requested) && requested > 0) return requested;
+    if (this.embedder.config.provider === "local" && this.embedder.config.model === "Xenova/all-MiniLM-L6-v2") return 384;
+    const result = await this.viewerEmbeddingProbe(trigger);
+    if (!result.ok || !result.dimensions) {
+      throw new MemoryServiceError("internal", result.error ?? "embedding model returned no dimension", 502);
+    }
+    return result.dimensions;
+  }
+
+  private async viewerEmbeddingProbe(trigger: "stats" | "repair" | "test"): Promise<ModelProbeResult> {
+    const config = this.embedder.config;
+    const key = stableHash([retrievalEmbeddingScope(config).modelKey, config.mode, config.sourceProvider, config.extraBody]);
+    const cached = this.embeddingDimensionProbe;
+    // Polls only observe the first result, including errors. A deliberate repair
+    // can retry a failure, and a connectivity test can refresh any settled result.
+    if (cached?.key === key && (!cached.result || trigger === "stats" || (trigger === "repair" && cached.result.ok))) {
+      return cached.value;
+    }
+    const probe = { key, value: probeEmbedding(this.embedder) };
     this.embeddingDimensionProbe = probe;
-    void value.catch(() => {
-      if (this.embeddingDimensionProbe === probe) this.embeddingDimensionProbe = undefined;
-    });
-    return value;
+    const result = await probe.value;
+    if (this.embeddingDimensionProbe === probe) this.embeddingDimensionProbe.result = result;
+    return result;
   }
 
   private restartFailedProcessing(at: string, limit = 10000): number {
