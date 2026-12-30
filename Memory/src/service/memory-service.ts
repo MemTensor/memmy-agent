@@ -780,7 +780,7 @@ export class MemoryService {
       repos: this.repos,
       nowIso,
       embedAfterCapture: () => importJobOwner.config.algorithm.capture.embedAfterCapture,
-      retrievalScope: () => retrievalEmbeddingScope(this.config.embedding),
+      retrievalScope: () => retrievalEmbeddingScope(this.effectiveModelConfig().embedding),
       resolveUserId: (request) => this.resolveContext(request).userId,
       buildMemory: (input) => this.buildMemory(input as Parameters<MemoryService["buildMemory"]>[0]),
       enqueueJob: (input) => this.enqueueJob(input),
@@ -873,20 +873,20 @@ export class MemoryService {
       memoryAddEnabled: this.memoryAddEnabled.bind(this),
       memoryBudgetPaused: () => this.isMemoryBudgetPaused(),
       memoryBudgetJobConsumes: (jobType) => this.memoryBudgetJobConsumes(jobType),
-      memoryBudgetModelSources: () => this.budgetModelSources(),
+      modelConfig: () => this.effectiveModelConfig(),
+      memoryBudgetModelSources: config => this.budgetModelSources(config),
       memoryBudgetNextWakeAtMs: () => this.tokenBudgetLedger.nextWakeAtMs(),
       memoryBudgetNextReconcileAtMs: () => this.nextAppBudgetReconcileAtMs(),
       skillMaintenanceEnabled,
       summaryModelConfigured: () => workerRunnerOwner.llm.isConfigured(),
-      configurationFingerprint: () => {
-        const config = workerRunnerOwner.effectiveModelConfig();
+      configurationFingerprint: (config = this.effectiveModelConfig()) => {
         return stableHash({ summary: config.summary, evolution: config.evolution,
           embedding: config.embedding, roleRouting: config.roleRouting });
       },
-      retrievalScope: () => retrievalEmbeddingScope(this.config.embedding),
-      accountAdmission: () => this.accountGate.admission(this.config),
+      retrievalScope: () => retrievalEmbeddingScope(this.effectiveModelConfig().embedding),
+      accountAdmission: (config = this.effectiveModelConfig()) => this.accountGate.admission(config),
       beforeRun: async request => {
-        await this.accountGate.checkBalances(this.config);
+        await this.accountGate.checkBalances(this.effectiveModelConfig());
         await this.ensureAppBudgetReconciled();
         if (request && !request.targetMemoryIds && this.mode !== "cloud" && this.memoryAddEnabled()) {
           // Discover files/records from other writers. Execution belongs to the
@@ -902,15 +902,15 @@ export class MemoryService {
           await this.embeddingUpgradeInFlight;
         }
       },
-      maintenanceNextRunAtMs: () => this.config.algorithm.enableMemoryAdd && !this.shouldDeferBudgetedEmbedding()
+      maintenanceNextRunAtMs: config => this.config.algorithm.enableMemoryAdd && !this.shouldDeferBudgetedEmbedding(config)
         ? this.embeddingMaintenance().nextUpgradeAttemptAt() : undefined,
       afterRun: async () => {
         if (this.config.algorithm.enableMemoryAdd) await this.embeddingMaintenance().upgradeProgress();
         this.reconcileAutomaticHistorySkills(nowIso());
       },
-      canResumeCredits: async (jobType) => {
-        const configs = jobTypeBudgetRoles(jobType).map(role => role === "memory_summary" ? this.config.summary
-          : role === "memory_evolution" ? resolveEvolutionConfig(this.config) : this.config.embedding);
+      canResumeCredits: async (jobType, config = this.effectiveModelConfig()) => {
+        const configs = jobTypeBudgetRoles(jobType).map(role => role === "memory_summary" ? config.summary
+          : role === "memory_evolution" ? resolveEvolutionConfig(config) : config.embedding);
         const platform = configs.filter(config => config.actualModelContext?.source === "account");
         if (!platform.length) return true;
         return this.accountGate.canResume(platform[0]!);
@@ -1209,17 +1209,17 @@ export class MemoryService {
     } catch { /* Diagnostics must not change token persistence or budget accounting. */ }
   }
 
-  private budgetModelSources(): MemoryBudgetModelSources {
+  private budgetModelSources(config = this.config): MemoryBudgetModelSources {
     return {
       memory_summary: {
-        source: this.config.summary.actualModelContext?.source
+        source: config.summary.actualModelContext?.source
       },
       memory_evolution: {
-        source: resolveEvolutionConfig(this.config).actualModelContext?.source
+        source: resolveEvolutionConfig(config).actualModelContext?.source
       },
       embedding: {
-        source: this.config.embedding.actualModelContext?.source,
-        mode: this.config.embedding.mode
+        source: config.embedding.actualModelContext?.source,
+        mode: config.embedding.mode
       }
     };
   }
@@ -1228,9 +1228,9 @@ export class MemoryService {
     return jobTypeConsumesMemoryBudget(jobType, this.budgetModelSources());
   }
 
-  private shouldDeferBudgetedEmbedding(): boolean {
-    return this.accountGate.admission(this.config).held.has("embedding") ||
-      (this.isMemoryBudgetPaused() && this.memoryBudgetJobConsumes("embedding"));
+  private shouldDeferBudgetedEmbedding(config = this.effectiveModelConfig()): boolean {
+    return this.accountGate.admission(config).held.has("embedding") ||
+      (this.isMemoryBudgetPaused() && jobTypeConsumesMemoryBudget("embedding", this.budgetModelSources(config)));
   }
 
   private shouldDeferBudgetedEvolutionLlm(): boolean {
@@ -1352,8 +1352,8 @@ export class MemoryService {
       : this.config;
   }
 
-  private resolveModelTaskContext(): MemoryModelTaskContext {
-    const taskConfig = cloneMemmyConfig(this.effectiveModelConfig());
+  private resolveModelTaskContext(config = this.effectiveModelConfig()): MemoryModelTaskContext {
+    const taskConfig = cloneMemmyConfig(config);
     const summary = this.options.llm
       ?? this.createConfiguredMemoryLlm(taskConfig, "memory_summary");
     const evolution = this.options.skillLlm
@@ -1370,10 +1370,10 @@ export class MemoryService {
     };
   }
 
-  private prepareWorkerExecutionBatch(): (work: FairClaimedWork) => PreparedWorkerExecution {
+  private prepareWorkerExecutionBatch(config?: MemmyConfig): (work: FairClaimedWork) => PreparedWorkerExecution {
     // One synchronous fill observes one configuration snapshot. Provider work is
     // still resolved per candidate; injected runner factories may vary per work.
-    const context = this.modelTasks.snapshot();
+    const context = Object.freeze(this.resolveModelTaskContext(config));
     return work => this.prepareWorkerExecution(work, context);
   }
 
@@ -4334,8 +4334,9 @@ export class MemoryService {
   }
 
   nextWorkerRunAt(): number | undefined {
-    const workerAt = this.workerRunner.nextWorkerRunAt();
-    const upgradeAt = this.config.algorithm.enableMemoryAdd && !this.shouldDeferBudgetedEmbedding()
+    const config = this.effectiveModelConfig();
+    const workerAt = this.workerRunner.nextWorkerRunAt(config);
+    const upgradeAt = this.config.algorithm.enableMemoryAdd && !this.shouldDeferBudgetedEmbedding(config)
       ? this.embeddingMaintenance().nextUpgradeAttemptAt() : undefined;
     const times = [workerAt, upgradeAt].filter((time): time is number => Number.isFinite(time));
     return times.length ? Math.min(...times) : undefined;
@@ -4385,7 +4386,7 @@ export class MemoryService {
       writeEnabled: this.maintenanceWriteEnabled,
       acquire: signal => this.panelWrites.acquire(signal),
       settings: () => ({ embedAfterCapture: this.config.algorithm.capture.embedAfterCapture, algorithm: this.config.algorithm,
-        retrievalScope: retrievalEmbeddingScope(this.config.embedding) })
+        retrievalScope: retrievalEmbeddingScope(this.effectiveModelConfig().embedding) })
     };
   }
 

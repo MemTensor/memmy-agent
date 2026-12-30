@@ -1,3 +1,4 @@
+import type { MemmyConfig } from "../../config/index.js";
 import { retrievalEmbeddingWork, type RetrievalEmbeddingScope } from "../embedding/retrieval-work.js";
 import { AccountModelPausedError, type AccountModelGate } from "../../model/account-gate.js";
 import { reservationDelay } from "../../model/credit-failure.js";
@@ -172,24 +173,25 @@ export interface WorkerRunnerDeps {
   memoryAddEnabled: () => boolean;
   memoryBudgetPaused: () => boolean;
   memoryBudgetJobConsumes: (jobType: string) => boolean;
-  memoryBudgetModelSources: () => Parameters<typeof allowedMemoryBudgetJobTypes>[0];
+  modelConfig?: () => MemmyConfig;
+  memoryBudgetModelSources: (config?: MemmyConfig) => Parameters<typeof allowedMemoryBudgetJobTypes>[0];
   memoryBudgetNextWakeAtMs: () => number;
   memoryBudgetNextReconcileAtMs?: () => number | undefined;
   skillMaintenanceEnabled?: () => boolean;
   summaryModelConfigured: () => boolean;
   retrievalScope?: () => RetrievalEmbeddingScope;
-  accountAdmission?: () => ReturnType<AccountModelGate["admission"]>;
-  canResumeCredits?: (jobType: string) => Promise<boolean>;
-  configurationFingerprint?: () => string;
+  accountAdmission?: (config?: MemmyConfig) => ReturnType<AccountModelGate["admission"]>;
+  canResumeCredits?: (jobType: string, config?: MemmyConfig) => Promise<boolean>;
+  configurationFingerprint?: (config?: MemmyConfig) => string;
   beforeRun?: (request?: { targetMemoryIds?: readonly string[] }) => Promise<void>;
-  maintenanceNextRunAtMs?: () => number | undefined;
+  maintenanceNextRunAtMs?: (config?: MemmyConfig) => number | undefined;
   afterRun?: () => void | Promise<void>;
   scheduling?: WorkerSchedulingOptions;
   leases?: WorkerLeaseOptions;
   concurrency?: WorkerConcurrencyController;
   observer?: WorkerObserver;
   prepareExecution?: (work: FairClaimedWork) => PreparedWorkerExecution;
-  prepareExecutionBatch?: () => (work: FairClaimedWork) => PreparedWorkerExecution;
+  prepareExecutionBatch?: (config?: MemmyConfig) => (work: FairClaimedWork) => PreparedWorkerExecution;
   nowIso: () => string;
   nowMs?: () => number;
   encodeChangeCursor: (changeSeq: number) => string;
@@ -256,20 +258,21 @@ export class WorkerRunner {
     this.unsubscribeConcurrency = this.concurrency.subscribe(() => this.notifyWorkAvailable());
   }
 
-  nextWorkerRunAt(): number | undefined {
+  nextWorkerRunAt(config = this.deps.modelConfig?.()): number | undefined {
     if (!this.deps.memoryAddEnabled()) {
       return undefined;
     }
-    this.refreshConfigurationBlockedJobs();
+    this.refreshConfigurationBlockedJobs(config);
     const reconcileAt = this.deps.memoryBudgetNextReconcileAtMs?.();
-    const accountAt = this.deps.accountAdmission?.().wakeAt;
+    const admission = this.deps.accountAdmission?.(config);
+    const accountAt = admission?.wakeAt;
     const creditCheckAt = this.deps.canResumeCredits &&
       (this.deps.repos.runtime.creditPausedJobs(1).length || this.deps.repos.runtime.creditPausedEmbeddingRetries(1).length)
       ? Math.max(this.nowMs(), this.nextCreditCheckAt) : undefined;
     // Wake only for jobs leasing would actually take, or a held job's runAfter spins the worker.
-    const heldJobs = this.excludedLeaseJobTypes();
+    const heldJobs = this.excludedLeaseJobTypes(admission);
     if (this.deps.memoryBudgetPaused()) {
-      const allowed = allowedMemoryBudgetJobTypes(this.deps.memoryBudgetModelSources())
+      const allowed = allowedMemoryBudgetJobTypes(this.deps.memoryBudgetModelSources(config))
         .filter((jobType) => !heldJobs?.includes(jobType));
       const allowedAt = this.deps.repos.runtime.nextWorkerRunAt({
         jobTypes: allowed,
@@ -517,12 +520,13 @@ export class WorkerRunner {
       });
     }
 
+    const scope = this.deps.retrievalScope?.();
     const enqueueRetrievalReindex = (memory: MemoryRow): void => {
       this.deps.repos.memories.reindexFts(memory);
       if (isL3FieldSnapshotMemory(memory)) return;
       if (!this.deps.capture.embedAfterCapture || retrievalDocumentIsCurrent(memory)) return;
       if (isImportedSkill(memory) && !this.deps.repos.isImportedSkillEligibleForEmbedding(memory)) return;
-      const work = retrievalEmbeddingWork(this.deps.repos.runtime, memory, this.deps.retrievalScope?.());
+      const work = retrievalEmbeddingWork(this.deps.repos.runtime, memory, scope);
       if (!work) return;
       this.deps.enqueueJob({
         jobType: "embedding",
@@ -632,13 +636,14 @@ export class WorkerRunner {
     }
     if (this.deps.canResumeCredits && this.nowMs() >= this.nextCreditCheckAt) {
       this.nextCreditCheckAt = this.nowMs() + 30_000;
+      const config = this.deps.modelConfig?.();
       const readiness = new Map<string, boolean>();
       let afterId = "";
       while (true) {
         const jobs = this.deps.repos.runtime.creditPausedJobs(100, afterId);
         if (!jobs.length) break;
         for (const job of jobs) {
-          if (!readiness.has(job.jobType)) readiness.set(job.jobType, await this.deps.canResumeCredits(job.jobType));
+          if (!readiness.has(job.jobType)) readiness.set(job.jobType, await this.deps.canResumeCredits(job.jobType, config));
           if (!readiness.get(job.jobType)) continue;
           const resumed = this.deps.repos.runtime.resumeCreditJob(job.id, this.deps.nowIso());
           if (resumed) {
@@ -649,7 +654,7 @@ export class WorkerRunner {
         afterId = jobs[jobs.length - 1]!.id;
       }
       const pausedRetries = this.deps.repos.runtime.creditPausedEmbeddingRetries();
-      if (pausedRetries.length && await this.deps.canResumeCredits("embedding")) {
+      if (pausedRetries.length && await this.deps.canResumeCredits("embedding", config)) {
         for (const retry of pausedRetries) {
           const resumed = this.deps.repos.runtime.resumeCreditEmbeddingRetry(retry.id, this.nowMs());
           if (resumed) this.deps.appendEmbeddingRetryChange(resumed, "queued", retry);
@@ -747,7 +752,10 @@ export class WorkerRunner {
           jobsThisTurn = 0;
           continue;
         }
-        const maintenanceTimes = [this.deps.memoryBudgetNextReconcileAtMs?.(), this.deps.maintenanceNextRunAtMs?.()]
+        // Read once per refill so admission and the provider snapshot agree even
+        // if the desktop config notification was missed.
+        let config = this.deps.modelConfig?.();
+        const maintenanceTimes = [this.deps.memoryBudgetNextReconcileAtMs?.(), this.deps.maintenanceNextRunAtMs?.(config)]
           .filter((time): time is number => time !== undefined && Number.isFinite(time));
         const reconcileAt = maintenanceTimes.length ? Math.min(...maintenanceTimes) : undefined;
         if (execution.continuous && this.deps.beforeRun && reconcileAt !== undefined &&
@@ -757,6 +765,7 @@ export class WorkerRunner {
           // unchanged in-flight deadline on every completion/refill.
           attemptedReconcileDeadline = reconcileAt;
           await this.deps.beforeRun(retryOnly ? undefined : request);
+          config = this.deps.modelConfig?.();
           if (!this.deps.memoryAddEnabled() || this.stopping || failedDrain || execution.signal?.aborted || this.scheduler.hasPendingRequests()) break;
         }
         let denied = false;
@@ -764,10 +773,12 @@ export class WorkerRunner {
         let previous: { key: string; permit: WorkerPermit; group: symbol; count: number } | undefined;
         const keyOf = (work: FairClaimedWork) => `${work.queue}:${work.queue === "main" ? work.job.id : work.retry.id}`;
         const paused = this.deps.memoryBudgetPaused();
-        const admission = this.deps.accountAdmission?.();
+        const admission = this.deps.accountAdmission?.(config);
         const excluded = this.excludedLeaseJobTypes(admission);
-        const filters = JSON.stringify([retryOnly, paused, this.deps.memoryBudgetModelSources(), excluded,
-          this.deps.configurationFingerprint?.()]);
+        const sources = this.deps.memoryBudgetModelSources(config);
+        const filters = JSON.stringify([retryOnly, paused, sources, excluded, this.deps.configurationFingerprint?.(config)]);
+        const allowed = retryOnly ? [] : paused ? allowedMemoryBudgetJobTypes(sources) : undefined;
+        const includeRetries = !excluded?.includes("embedding_retry") && !(paused && this.deps.memoryBudgetJobConsumes("embedding"));
         if (!scan.more) scanDenied = scan.waiting.size > 0;
         const revision = this.deps.repos.runtime.scheduling.getDeadlineRevision();
         const filtersChanged = scanFilters !== filters;
@@ -783,7 +794,10 @@ export class WorkerRunner {
           // not invalidate timing: ordinary completions only request a refill.
           this.deps.repos.runtime.scheduling.readSnapshot(() => {
             deadlineRevision = this.deps.repos.runtime.scheduling.getDeadlineRevision();
-            scanDeadline = this.nextAdmissionDeadline(deadlineNow, request.targetMemoryIds, retryOnly);
+            scanDeadline = this.deps.repos.runtime.nextWorkerRunAt({
+              futureAfterMs: deadlineNow, targetMemoryIds: request.targetMemoryIds, jobTypes: allowed,
+              excludedJobTypes: excluded, includeEmbeddingRetries: includeRetries
+            });
           });
         }
         // Use the snapshot's token: another connection may edit an old row
@@ -793,7 +807,7 @@ export class WorkerRunner {
           scan = createFairWorkerScan();
           scanFilters = filters;
           scanDenied = false;
-          prepareExecution = this.deps.prepareExecutionBatch?.() ?? this.deps.prepareExecution;
+          prepareExecution = this.deps.prepareExecutionBatch?.(config) ?? this.deps.prepareExecution;
         }
         const capacity = Math.min(remaining, this.concurrency.availableJobs(), admission?.probing ? 1 : FAIR_CLAIM_BATCH_LIMIT);
         if (filled && capacity > 0 && !retryOnly && options.algorithm === "legacy") {
@@ -810,9 +824,9 @@ export class WorkerRunner {
           const claimed = claimFairWorkerBatch(this.deps.repos, {
           at: this.deps.nowIso(), limit: capacity, targetMemoryIds: request.targetMemoryIds,
           priorityCohortOnly: request.priorityCohortOnly,
-          allowedJobTypes: retryOnly ? [] : paused ? allowedMemoryBudgetJobTypes(this.deps.memoryBudgetModelSources()) : undefined,
+          allowedJobTypes: allowed,
           excludedJobTypes: excluded,
-          includeRetries: !excluded?.includes("embedding_retry") && !(paused && this.deps.memoryBudgetJobConsumes("embedding")),
+          includeRetries,
           owner: this.leaseOwner, retryOwner: this.deps.embeddingRetryWorkerId,
           leaseSeconds: WORKER_LEASE_SECONDS,
           retryLeaseMs: this.leasePolicyFor("embedding_retry").durationSec * 1000,
@@ -957,7 +971,7 @@ export class WorkerRunner {
         const wake = waitForWake(this.wakeVersion);
         // Budget deadlines are cheap in-memory state and may change independently
         // of durable queue timestamps. Do not issue another SQL query to combine them.
-        const deadlines = [scanDeadline, this.deps.memoryBudgetNextReconcileAtMs?.(), this.deps.maintenanceNextRunAtMs?.(),
+        const deadlines = [scanDeadline, this.deps.memoryBudgetNextReconcileAtMs?.(), this.deps.maintenanceNextRunAtMs?.(config),
           ...(paused ? [this.deps.memoryBudgetNextWakeAtMs()] : [])]
           .filter((time): time is number => time !== undefined && Number.isFinite(time) && time > now);
         const deadline = deadlines.length ? Math.min(...deadlines) : undefined;
@@ -990,18 +1004,6 @@ export class WorkerRunner {
     const changeSeq = this.deps.repos.runtime.latestChangeSeq();
     return { leased, succeeded, failed, jobs: ordered.map(item => item.ref), embeddingRetries: retries,
       changeSeq, syncCursor: this.deps.encodeChangeCursor(changeSeq), serverTime: this.deps.nowIso() };
-  }
-
-  private nextAdmissionDeadline(now: number, targetMemoryIds: string[] | undefined, retryOnly: boolean): number | undefined {
-    const paused = this.deps.memoryBudgetPaused();
-    const excluded = this.excludedLeaseJobTypes();
-    const scheduled = this.deps.repos.runtime.nextWorkerRunAt({
-      futureAfterMs: now, targetMemoryIds,
-      jobTypes: retryOnly ? [] : paused ? allowedMemoryBudgetJobTypes(this.deps.memoryBudgetModelSources()) : undefined,
-      excludedJobTypes: excluded,
-      includeEmbeddingRetries: !excluded?.includes("embedding_retry") && !(paused && this.deps.memoryBudgetJobConsumes("embedding"))
-    });
-    return scheduled;
   }
 
   private async runClaimedMainJobs(jobs: EvolutionJobRecord[], results: WorkerJobRunResult[], preserveRoleOrder = false): Promise<void> {
@@ -1793,7 +1795,7 @@ export class WorkerRunner {
     });
   }
 
-  private excludedLeaseJobTypes(admission = this.deps.accountAdmission?.()): readonly string[] | undefined {
+  private excludedLeaseJobTypes(admission: ReturnType<AccountModelGate["admission"]> | undefined): readonly string[] | undefined {
     const roles = admission?.held;
     const held = [
       ...(roles?.size ? REGISTERED_JOB_TYPES.filter(jobType =>
@@ -2020,8 +2022,8 @@ export class WorkerRunner {
     return transitions;
   }
 
-  private refreshConfigurationBlockedJobs(): void {
-    const fingerprint = this.deps.configurationFingerprint?.();
+  private refreshConfigurationBlockedJobs(config?: MemmyConfig): void {
+    const fingerprint = this.deps.configurationFingerprint?.(config);
     if (!fingerprint) return;
     const key = "worker.model_configuration_fingerprint";
     if (this.deps.repos.runtime.getKv(key)?.value === fingerprint) return;

@@ -158,6 +158,35 @@ describe("Memory platform account admission", () => {
     expect(gate.admission(config).held.size).toBe(0);
   });
 
+  it.each(["same", "renew", "other", "byok"])("uses the effective login without a reload notification (%s)", async mode => {
+    const initial = accountRuntimeConfig();
+    let current = initial;
+    const { service, db } = fixture.createTestService({ config: initial, configLoader: () => ({ config: current }) });
+    const runtime = new Repositories(db.db).runtime;
+    const runner = service["workerRunner"];
+    const calls: string[] = [];
+    vi.stubGlobal("fetch", vi.fn(async (_url, options) => {
+      calls.push(options.headers.authorization);
+      return calls.length === 1 ? Response.json({ message: "Not logged in" }, { status: 401 }) : ok();
+    }));
+    runner["deps"].jobHandlers.processJob = async () => { await service["llm"].complete(messages, { operation: "test" }); };
+    const at = new Date().toISOString();
+    runtime.enqueueJob({ id: "task", jobType: "episode_title", userId: "local", status: "queued",
+      payload: {}, maxAttempts: 3, attempts: 0, createdAt: at, updatedAt: at });
+    await service.runWorkerOnce(1);
+    expect(calls).toHaveLength(1);
+    current = mode === "byok" ? byokRuntimeConfig() : accountRuntimeConfig();
+    if (mode === "renew" || mode === "other") current.summary.apiKey = "renewed";
+    if (mode === "other") current.summary.actualModelContext = { ...current.summary.actualModelContext!, ownerAccountId: "new" };
+    service.nextWorkerRunAt();
+    const result = await service.runWorkerOnce(1);
+    expect(result.leased).toBe(mode === "same" ? 0 : 1);
+    expect(calls).toHaveLength(mode === "same" ? 1 : 2);
+    if (mode === "renew" || mode === "other") expect(calls[1]).toBe("Bearer renewed");
+    if (mode !== "same") expect(runtime.getJob("task")?.status).toBe("succeeded");
+    if (mode === "other" || mode === "byok") expect(service["accountGate"].admission(initial).held.has("summary")).toBe(true);
+  });
+
   it.each(["login", "risk", "balance"])("prevents new leases and repeated sends during %s", async kind => {
     vi.useFakeTimers({ toFake: ["Date"] });
     const config = accountRuntimeConfig();
