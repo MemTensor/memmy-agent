@@ -3,6 +3,8 @@ name: Release workflow validation
 on:
   pull_request:
     paths:
+      - ".github/workflows/version-branch.yml"
+      - "scripts/sync-project-version.mjs"
       - ".github/workflows/release-workflow-validation.yml"
       - ".github/workflows/github-draft-release-v2.yml"
       - "tests/release-workflow.test.ts"
@@ -13,6 +15,8 @@ on:
   push:
     branches: [main]
     paths:
+      - ".github/workflows/version-branch.yml"
+      - "scripts/sync-project-version.mjs"
       - ".github/workflows/release-workflow-validation.yml"
       - ".github/workflows/github-draft-release-v2.yml"
       - "tests/release-workflow.test.ts"
