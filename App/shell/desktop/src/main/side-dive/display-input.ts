@@ -36,7 +36,8 @@ const scrollPosition = z.object({ axis: z.enum(["x", "y"]), before: position, af
 export type ScrollPosition = z.infer<typeof scrollPosition>;
 const scrollArea = z.tuple([z.number().finite(), z.number().finite(), z.number().positive(), z.number().positive()]);
 export const dispatchSchema = z.discriminatedUnion("ok", [
-  z.object({ok: z.literal(false), dispatch: z.enum(["not_sent", "uncertain"]).default("not_sent"), reason, afterMs}),
+  z.object({ok: z.literal(false), dispatch: z.enum(["not_sent", "uncertain"]).default("not_sent"), reason, afterMs,
+    dragReleased: z.literal(true).optional() }),
   z.object({ok: z.literal(true), dispatch: z.literal("sent"), reason, afterMs,
     textEffect: textEffect.optional(), foreground: z.literal(true).optional(),
     foregroundDisplayID: z.number().int().positive().max(0xffffffff).optional().catch(undefined),
@@ -60,6 +61,7 @@ export type DesktopInput = {
 export type DisplayResult = {
   dispatch: "sent" | "not_sent" | "uncertain"; reason?: string; afterMs?: number;
   foregroundDisplayID?: number;
+  dragReleased?: true;
   textEffect?: TextEffect; targetLabel?: string; titleVerified?: true; foreground?: boolean; hit?: Receiver["launcherKind"]; toggle?: ToggleReceipt; scrollPosition?: ScrollPosition;
   scrollArea?: z.infer<typeof scrollArea>;
 };

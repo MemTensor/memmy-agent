@@ -4471,12 +4471,18 @@ private extension SideDiveWatch {
                 } catch {
                     reason = "dispatch_failed"
                 }
+                // A changed drop receiver can be the moving window itself.
+                // Report only the release we actually post, never a successful drop.
+                let interruptedDrag = command.action == .drag && reason == "drag_destination_changed" &&
+                    delivery.releases.count == 1 && delivery.releases.first?.type == command.button.events.up
                 delivery.release()
                 if self.desktopGesture?.id == id { self.desktopGesture = nil }
                 let complete = reason == nil && delivery.emitted
                 var response: [String: Any] = ["id": id, "ok": complete,
                     "dispatch": complete ? "sent" : delivery.emitted ? "uncertain" : "not_sent"]
                 if !complete { response["reason"] = reason ?? "dispatch_failed" }
+                if interruptedDrag, command.inputRevision == self.activity.revision, !self.activity.held,
+                   !Task.isCancelled { response["dragReleased"] = true }
                 if complete, command.action == .openApp {
                     response["foreground"] = true
                     if let display = delivery.foregroundDisplayID { response["foregroundDisplayID"] = Int(display) }

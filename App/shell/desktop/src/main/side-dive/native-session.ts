@@ -38,6 +38,7 @@ function combinedRequest(args: unknown) {
   if (app.success && request) return { name: app.data, request };
 }
 
+type NativeReceipt = boolean | CanvasResult | { dragReleasedAt: number };
 type Sample = ReturnType<typeof desktopVision>["sample"];
 type Peer = Pick<NativePeer, "offer" | "answer" | "image" | "audio" | "send" | "poll" | "close"> &
   Partial<Pick<NativePeer, "history" | "pauseMedia" | "transportStats">>;
@@ -919,21 +920,26 @@ class NativeChannel {
       output: JSON.stringify(output),
     });
   }
-  private async refreshAfterMiss(entry: Entry) {
+  private async refreshAfterMiss(entry: Entry, releasedAt?: number) {
     const before = this.last;
     if (!before || !this.current(entry.command)) return;
     // Keep polling withdrawals during capture. Publish a new observation
     // even if the screen is visually unchanged. Never resend the gesture.
+    const after = Math.max(before.layout.captureTime, releasedAt ?? 0);
     const fresh = await freshPicture(
-      () => this.sample(undefined, false, undefined, before.layout.captureTime),
+      () => this.sample(undefined, false, undefined, after),
       () => this.current(entry.command),
     ).catch(() => undefined);
     if (!fresh || !this.current(entry.command) || !sameVideoDesktop(before.layout, fresh.layout) ||
-        fresh.layout.captureTime <= before.layout.captureTime ||
+        fresh.layout.captureTime <= after ||
         fresh.boundary?.inputRevision !== entry.inputRevision) return;
+    if (releasedAt != null && ((fresh.layout.displays.find(d => d.role === "main")?.captureTime ?? 0) <= releasedAt ||
+        fresh.boundary?.buttonsDown !== false || fresh.boundary.keysDown !== false || !this.valid(entry.command))) return;
+    const publishedAt = Date.now();
     await this.picture(fresh, true);
     if (!this.current(entry.command) || this.last !== fresh) return;
-    return this.commands!.discardFollowing(entry, fresh);
+    if (releasedAt != null && !this.valid(entry.command)) return;
+    return this.commands!.discardFollowing(entry, fresh, releasedAt != null ? publishedAt : undefined);
   }
   private revokeInput() {
     this.recall?.reset();
@@ -967,12 +973,15 @@ class NativeChannel {
     sideDiveDiagnostic("native.preflight_cancelled", { command: entry.command.op, withdrawn });
     return true;
   }
-  async receipt(command: DisplayCommand, result: boolean | CanvasResult, reason?: string, foregroundDisplayID?: number) {
-    const canvas = typeof result === "object" ? result : undefined;
-    const sent = typeof result === "boolean" ? result : !result.code;
+  async receipt(command: DisplayCommand, result: NativeReceipt, reason?: string, foregroundDisplayID?: number) {
+    const releasedAt = typeof result === "object" && "dragReleasedAt" in result ? result.dragReleasedAt : undefined;
+    const canvas = typeof result === "object" && !("dragReleasedAt" in result) ? result : undefined;
+    const sent = typeof result === "boolean" ? result : !!canvas && !canvas.code;
     const entry = this.offered;
     if (!entry || entry.command !== command) throw new ModelError("format");
     this.check();
+    if (releasedAt != null && (!this.recall || command.op !== "drag" || reason !== "drag_destination_changed" ||
+        !Number.isSafeInteger(releasedAt) || releasedAt <= 0 || !this.valid(command))) return false;
     if (!sent && !entry.independent && entry.blocked && this.current(command) && reason !== "application_not_frontmost")
       reason = "user_input_changed";
     if (command.op !== "move" && command.op !== "wait" || !sent) {
@@ -1008,7 +1017,12 @@ class NativeChannel {
       this.commands!.invalidate(takeover ? "user_input_changed" : "stale_observation", this.last?.layout.captureTime);
       if (takeover) this.revokeInput();
     }
-    const discarded = sent || takeover || stale ? tail : await this.refreshAfterMiss(entry);
+    const discarded = sent || takeover || stale ? tail : await this.refreshAfterMiss(entry, releasedAt);
+    if (releasedAt != null) {
+      this.recall?.trace("drag_released", { diskOnly: true, reason: discarded ? "fresh_picture" : "unsafe_boundary",
+        metrics: { rejected: discarded?.length ?? 0 } });
+      if (!discarded) return false;
+    }
     const recoverable = discarded !== undefined;
     this.check();
     const count = await this.respond([entry, ...(discarded ?? [])], sent, reason, foregroundDisplayID, canvas);
@@ -1358,7 +1372,7 @@ export class NativeSession {
     return this.owner === submissionID && this.active === this.microphone &&
       this.active?.interruptBeforeInput() === true;
   }
-  async receipt(command: DisplayCommand, result: boolean | CanvasResult, reason?: string, foregroundDisplayID?: number) {
+  async receipt(command: DisplayCommand, result: NativeReceipt, reason?: string, foregroundDisplayID?: number) {
     if (!this.active) throw new ModelError("connection");
     return this.active.receipt(command, result, reason, foregroundDisplayID);
   }

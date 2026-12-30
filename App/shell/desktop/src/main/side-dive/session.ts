@@ -1868,6 +1868,16 @@ export class SideDiveSession extends PanelSession<SessionOptions, PanelOwner> {
         }, r.submissionID);
         gate?.record(row);
         if (dispatch === "uncertain") {
+          // The drop may have moved a window. Keep the uncertain, no-replay
+          // ledger entry. Only the helper can attest that it posted mouse-up.
+          if (command.op === "drag" && reason === "drag_destination_changed" &&
+              result.dragReleased && result.afterMs != null && native?.separateInput && !r.dirty &&
+              native.valid(command) && await native.receipt(command, { dragReleasedAt: result.afterMs }, reason)) {
+            r.pending = false;
+            history.push(row);
+            journal.sent(turn, row, desktop);
+            continue;
+          }
           // Launching and becoming frontmost are distinct. Only a measured
           // focus timeout can be reported as such. Never replay the launch
           // or issue queued actions intended for its unverified receiver.

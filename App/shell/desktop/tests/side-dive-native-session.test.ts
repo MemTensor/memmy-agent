@@ -2068,6 +2068,54 @@ describe("continuous native speech and desktop observation", () => {
     },
   );
 
+  it.each(["released", "unconfirmed", "lost", "old_picture", "held"])(
+    "does not replay a partial drag or its tail, continuing only after a released drag and fresh picture (%s)", async mode => {
+      const { close, speak, sample, peer, execute, renew, failed, trace } = await openCombined(async () => []);
+      try {
+        await speak();
+        const picture = (time: number) => {
+          const layout = { ...frame.layout, captureTime: time,
+            displays: frame.layout.displays.map(d => ({ ...d, captureTime: time })) };
+          return { ...frame, layout, currentLayout: () => layout };
+        };
+        sample.mockImplementation(async () => picture(performance.now()));
+        let releaseTime = 0;
+        execute.mockImplementation(async (mapped, _view, _signal, _id, _review, authorize) => {
+          if (!authorize()) throw Error("not admitted");
+          if (mapped.input.action === "move") return { dispatch: "sent", afterMs: 1 };
+          if (mapped.input.action !== "drag") throw Error("unexpected dependent input");
+          releaseTime = Math.floor(performance.now());
+          if (mode === "old_picture" || mode === "held") sample.mockImplementation(async () => {
+            return { ...picture(mode === "held" ? performance.now() : releaseTime),
+              boundary: { ...frame.boundary!, buttonsDown: mode === "held" } };
+          });
+          return { dispatch: "uncertain", reason: mode === "lost" ? "no_receipt" : "drag_destination_changed",
+            dragReleased: mode === "unconfirmed" ? undefined : true, afterMs: releaseTime };
+        });
+        peer.events.push(batch(1, ready("origin", move), ready("down", { type: "computer.drag", button: "left" }),
+          ready("path", { ...move, x: { relative: 100 } }), ready("up", { type: "computer.release" }),
+          ready("dependent", click)));
+        await vi.waitFor(() => expect(execute).toHaveBeenCalledTimes(2));
+        if (mode === "released") {
+          await vi.waitFor(() => expect(peer.send).toHaveBeenCalledWith(expect.objectContaining({
+            results: ["down", "path", "up", "dependent"].map(command_id =>
+              expect.objectContaining({ command_id, status: "failed", code: "execution_failed" })),
+          })));
+          expect(trace).toHaveBeenCalledWith(expect.objectContaining({ stage: "drag_released", reason: "fresh_picture" }));
+          peer.events.push(batch(2, ready("continue", { type: "computer.clear" })));
+          await vi.waitFor(() => expect(peer.send).toHaveBeenCalledWith(expect.objectContaining({
+            results: [expect.objectContaining({ command_id: "continue", status: "succeeded" })],
+          })));
+          expect(renew).not.toHaveBeenCalled();
+          expect(peer.close).not.toHaveBeenCalled();
+        } else {
+          await vi.waitFor(() => expect(peer.close).toHaveBeenCalled());
+        }
+        expect(execute).toHaveBeenCalledTimes(2);
+        expect(failed).not.toHaveBeenCalled();
+      } finally { close(); }
+    });
+
   it("retires a cancelled native gesture and its dependent click without losing the live conversation", async () => {
     let revision = 5, captureTime = 60;
     const sample = async () => {

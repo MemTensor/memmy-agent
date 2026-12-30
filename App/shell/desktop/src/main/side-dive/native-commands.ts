@@ -328,7 +328,7 @@ export class NativeCommands {
   // The operator may have pipelined a whole sequence before the first
   // result. No part of that speculative tail can execute after a miss.
   // Retain terminal IDs and the sequence number across the new picture.
-  discardFollowing(entry: Entry, view: DesktopObservation) {
+  discardFollowing(entry: Entry, view: DesktopObservation, publishedAt?: number) {
     if (!this.current(entry) || !this.complete || this.ended ||
         this.pending.some(e => !e.ids.length && !e.toolCallID) || !view.current() ||
         !sameVideoDesktop(this.origin, view.layout) || entry.inputRevision == null ||
@@ -336,6 +336,7 @@ export class NativeCommands {
         view.boundary.keysDown !== false || view.boundary.buttonsDown !== false) return;
     const cursor = pointerPixels(view);
     this.queue.rebasePointer(cursor && [cursor.x, cursor.y]);
+    if (publishedAt != null) this.actionFrom = Math.max(this.actionFrom, publishedAt);
     return this.pending.splice(0);
   }
   get awaitingBoundary() { return !!this.stale; }
