@@ -499,9 +499,10 @@ describe("continuous native speech and desktop observation", () => {
     const results = (id: string) => peer.send.mock.calls.flatMap(([p]) =>
       "call_id" in p && p.call_id === id && "output" in p && "status" in p && "event_id" in p
         ? [{ output: JSON.parse(String(p.output)), status: p.status, event: p.event_id }] : []);
-    const speak = async () => {
+    const speak = async (assignTask = true) => {
       mic.push(Buffer.alloc(2560, 8));
       await vi.waitFor(() => expect(peer.audio).toHaveBeenCalled());
+      if (!assignTask) return;
       peer.events.push({ type: "memory.update", update: { update_id: "task", base_revision: 0,
         next_task_id: 2, upsert_tasks: [{ id: 1, state: "active", title: "Task", source: "spoken_summary" }] } });
     };
@@ -2148,11 +2149,11 @@ describe("continuous native speech and desktop observation", () => {
     },
   );
 
-  it.each(["released", "unconfirmed", "lost", "old_picture", "held"])(
+  it.each(["released", "unassigned", "unconfirmed", "lost", "old_picture", "held"])(
     "does not replay a partial drag or its tail, continuing only after a released drag and fresh picture (%s)", async mode => {
       const { close, speak, sample, peer, execute, renew, failed, trace } = await openCombined(async () => []);
       try {
-        await speak();
+        await speak(mode !== "unassigned");
         const picture = (time: number) => {
           const layout = { ...frame.layout, captureTime: time,
             displays: frame.layout.displays.map(d => ({ ...d, captureTime: time })) };
@@ -2176,7 +2177,7 @@ describe("continuous native speech and desktop observation", () => {
           ready("path", { ...move, x: { relative: 100 } }), ready("up", { type: "computer.release" }),
           ready("dependent", click)));
         await vi.waitFor(() => expect(execute).toHaveBeenCalledTimes(2));
-        if (mode === "released") {
+        if (mode === "released" || mode === "unassigned") {
           await vi.waitFor(() => expect(peer.send).toHaveBeenCalledWith(expect.objectContaining({
             results: ["down", "path", "up", "dependent"].map(command_id =>
               expect.objectContaining({ command_id, status: "failed", code: "execution_failed" })),

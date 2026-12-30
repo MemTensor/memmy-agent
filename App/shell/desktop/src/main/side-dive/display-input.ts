@@ -77,7 +77,9 @@ export type MappedInput = {
   expectedReceiver?: ReceiverIdentity;
   sampledPointer?: readonly [number, number];
 };
-export type DispatchObserved = (startedAt: number, status: DisplayResult["dispatch"]) => void;
+const dragFailures = new Set(["drag_destination_changed", "desktop_picture_changed", "user_input_changed",
+  "input_cancelled", "no_receipt", "dispatch_failed", "input_monitor_unavailable", "accessibility_denied"]);
+export type DispatchObserved = (startedAt: number, status: DisplayResult["dispatch"], blockedReason?: string) => void;
 export interface DisplayPort {
   compareEditor?(view: DesktopObservation, signal: AbortSignal, trace: string,
     earlier: ReadonlyMap<string, EditorMark>): Promise<"unchanged" | "changed" | "unavailable" | undefined>;
@@ -181,9 +183,13 @@ export function displayPort(o: {
       if (approved && o.beforeInput() === "retained" && (keyboard || input.action === "hotkey")) return changed;
       if (!current()) return stale;
       let admitted = false, dispatchAt: number | undefined;
-      const report = (status: DisplayResult["dispatch"]) => {
+      const report = (status: DisplayResult["dispatch"], reason?: string) => {
         if (dispatchAt == null) return;
-        try { observedDispatch?.(dispatchAt, status); } catch { /* Diagnostics cannot change dispatch. */ }
+        try {
+          if (input.action === "drag" && status === "uncertain")
+            observedDispatch?.(dispatchAt, status, reason && dragFailures.has(reason) ? reason : "unknown");
+          else observedDispatch?.(dispatchAt, status);
+        } catch { /* Diagnostics cannot change dispatch. */ }
       };
       const accessStart = performance.now();
       try {
@@ -277,10 +283,10 @@ export function displayPort(o: {
             receipt.afterMs != null && receipt.foregroundDisplayID != null && current()) {
           o.followForeground?.(receipt.foregroundDisplayID, observed);
         }
-        report(receipt.dispatch);
+        report(receipt.dispatch, receipt.reason);
         return receipt;
       } catch {
-        report("uncertain");
+        report("uncertain", "no_receipt");
         if (input.action === "open_app") o.feed.appTrace?.("app_access", admitted ? "no_receipt" : "denied",
           { totalMs: Math.round(performance.now() - started) });
         return { dispatch: admitted ? "uncertain" : "not_sent", reason: admitted ? "no_receipt" : "access_denied" };

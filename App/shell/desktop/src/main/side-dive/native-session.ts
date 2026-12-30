@@ -844,9 +844,9 @@ class NativeChannel {
     const entry = this.offered, recall = this.recall;
     if (!recall || !entry || entry.command !== command) return;
     const origin = entry.origin ?? { turn: recall.currentTurn, task: recall.currentTask };
-    return (dispatchAt, status) => recall.trace("dispatch_observed", {
+    return (dispatchAt, status, blockedReason) => recall.trace("dispatch_observed", {
       ...origin, call: entry.toolCallID, diskOnly: true, reason: command.op, dispatchAt,
-      metrics: { status, dispatchMs: Math.max(0, Date.now() - dispatchAt) },
+      metrics: { status, ...(blockedReason && { blockedReason }), dispatchMs: Math.max(0, Date.now() - dispatchAt) },
     });
   }
   combinedApplication(command: DisplayCommand) {

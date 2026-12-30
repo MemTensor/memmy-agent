@@ -2060,6 +2060,19 @@ describe("SideDive display execution", () => {
 
   const launch = { op: "open_app", name: "示例笔记" } as const;
 
+  it.each([["drag_destination_changed", "drag_destination_changed"], ["private_value", "unknown"]])(
+    "reports only known causes of an uncertain drag (%s)", async (reason, expected) => {
+      const ui = fixture([]);
+      const signal = new AbortController().signal, origin = await ui.next(signal, "test");
+      ui.desktopInput.mockResolvedValueOnce({ ok: false, dispatch: "uncertain", reason });
+      const observed = vi.fn();
+      const result = await ui.display.execute({ step: { op: "drag", from: [10, 10], to: [50, 50] }, points: [],
+        input: { action: "drag", x: 10, y: 10, toX: 50, toY: 50, inputRevision: 8, displayID: 1, generation: 3, revision: 1 } },
+        origin!, signal, "test", async () => {}, () => true, observed);
+      expect(result.dispatch).toBe("uncertain");
+      expect(observed).toHaveBeenCalledExactlyOnceWith(expect.any(Number), "uncertain", expected);
+    });
+
   it.each(["sent", "uncertain", "denied"])("timestamps only a real dispatch and keeps its final %s outcome", async outcome => {
     const ui = fixture([], { unconfirmedLaunch: outcome === "uncertain" });
     const signal = new AbortController().signal, origin = await ui.next(signal, "test");
