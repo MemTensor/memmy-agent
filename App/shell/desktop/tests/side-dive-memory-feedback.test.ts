@@ -89,6 +89,30 @@ describe("memory-only reply projection", () => {
     expect(view().memoryStatus).toBe("thinking");
     ui.clear();
   });
+  it("keeps six desktop labels visible when another queued task ends during two active tasks", async () => {
+    const life = new AbortController().signal;
+    const ui = new MemoryPresentation(vi.fn());
+    const memory = new RealtimeMemory({ lifetime: life, recall: paged(() => ["依据"]), feedback: e => ui.receive(e) }, life);
+    memory.trace("voice");
+    memory.trace("voice_quiet");
+    memory.task("task_active", 4);
+    memory.task("task_queued", 5);
+    memory.task("task_queued", 6);
+    memory.task("task_active", 5);
+    memory.task("task_done", 6);
+    await memory.lookup("版本", async () => {}, "a", { query: "版本", progress: "核对中" });
+    expect(ui.project(state).reply?.text).toBe("核对中");
+    const marks: DisplayMark[] = [];
+    for (let i = 1; i <= 6; i++) {
+      marks.push({ kind: "note", window: 0, textStyle: "body", speed: "fast", rect: [10, 10, 20, 20],
+        label: "段落 " + i, replyId: i });
+      ui.draw(marks);
+      expect(ui.project(state).reply?.text).toBe(marks.map(m => m.label).join("\n"));
+    }
+    memory.task("task_done", 5);
+    memory.task("task_removed", 4);
+    expect(ui.unplacedLabel("迟到")).toBe(false);
+  });
   it("dismisses subsequent progress but always shows native answers and confirmations", () => {
     const { ui, emit, view } = start();
     emit("lookup", { call: "a", progress: "第一项" });

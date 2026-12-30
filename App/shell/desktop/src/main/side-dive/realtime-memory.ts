@@ -188,8 +188,10 @@ export class RealtimeMemory {
     } else {
       this.history.retire(id, stage);
       this.active.delete(id);
-      this.feedback(stage, { task: id });
+      // A queued sibling can finish while two other tasks share the display.
+      // It never owned their reply stream, even when no unique ID is bound.
       if (!wasActive) return;
+      this.feedback(stage, { task: id });
       if (!this.active.size) this.endedTurn = this.turn;
     }
     const current = this.active.size === 1 ? this.active.keys().next().value : undefined;
