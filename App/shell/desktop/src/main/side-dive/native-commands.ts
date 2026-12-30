@@ -7,7 +7,8 @@ import { ModelError } from "./model-protocol.js";
 import type { Point } from "./contract.js";
 
 type Entry = { ids: string[]; toolCallID?: string; command: DisplayCommand; created: number; inputRevision?: number;
-  independent?: boolean; blocked?: boolean; combinedScope?: AbortSignal };
+  independent?: boolean; blocked?: boolean; combinedScope?: AbortSignal;
+  origin?: { turn: number; task?: number } };
 const ntpOffset = 2_208_988_800_000;
 const proposalLifetimeMs = 10_000;
 
@@ -157,6 +158,11 @@ export class NativeCommands {
   }
   get available() {
     return !!this.pending.length;
+  }
+  // A later speech turn may start while these actions are still queued.
+  bindOrigin(turn: number, task?: number) {
+    for (let i = this.pending.length - 1; i >= 0 && !this.pending[i].origin; i--)
+      this.pending[i].origin = { turn, task };
   }
   get pendingCount() { return this.pending.length; }
   get first() {

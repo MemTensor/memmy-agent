@@ -28,6 +28,48 @@ describe("SideDive memory diagnostics", () => {
     expect(log).not.toContain("private");
     expect(JSON.parse(log).metrics).toEqual(metrics);
   });
+  it("measures signed dispatch offsets from the correct utterance and subtask, ignoring uncertain and visual work", () => {
+    const root = mkdtempSync(join(tmpdir(), "side-dive-test-"));
+    roots.push(root);
+    const trace = new MemoryTrace(root, "session");
+    const now = vi.spyOn(Date, "now");
+    const emit = (at: number, stage: string, task?: number, rest: Partial<RecallEvent> = {}, turn = 1) => {
+      now.mockReturnValue(at);
+      trace.record({ stage, peer: "p", task, turn, ...rest });
+    };
+    try {
+      emit(100, "voice");
+      emit(200, "first_action");
+      emit(250, "action_dispatched", 1, { reason: "mark" });
+      emit(260, "dispatch_observed", 1, { reason: "move", dispatchAt: 255, metrics: { status: "sent" } });
+      emit(270, "dispatch_observed", 1, { reason: "key", dispatchAt: 260, metrics: { status: "not_sent" } });
+      emit(300, "open_app_requested", 1, { call: "private-call" });
+      emit(310, "command_offered", 1, { reason: "open_app", call: "private-call" });
+      trace.visual("app_lookup", "found", { lookupMs: 50 });
+      emit(720, "dispatch_observed", 1, { reason: "open_app", dispatchAt: 400, metrics: { status: "sent" } });
+      emit(790, "dispatch_observed", 2, { reason: "type", dispatchAt: 750, metrics: { status: "uncertain" } });
+      emit(1560, "voice_quiet", 2, { metrics: { quietMs: 560 } });
+      emit(1700, "voice", 3, {}, 2);
+      emit(1800, "dispatch_observed", 2, { reason: "type", dispatchAt: 1600, metrics: { status: "sent" } });
+      emit(2800, "voice_quiet", 3, { metrics: { quietMs: 560 } }, 2);
+      emit(3000, "typing", 4, {}, 3);
+      emit(3400, "dispatch_observed", 4, { reason: "scroll", dispatchAt: 3150, metrics: { status: "sent" } }, 3);
+      trace.close();
+      const data = readFileSync(join(root, "side-dive-memory.jsonl"), "utf8");
+      expect(data).not.toContain("private-call");
+      const rows = data.trim().split("\n").map(line => JSON.parse(line));
+      expect(rows.find(r => r.stage === "app_lookup").call).toBe(rows.find(r => r.stage === "open_app_requested").call);
+      const quiet = rows.filter(r => r.stage === "voice_quiet");
+      expect(quiet[0].work).toMatchObject({ firstDispatchMs: -600, firstAppRequestMs: -700, firstForegroundMs: -280,
+        firstOperation: "open_app", confirmed: 1, uncertain: 1,
+        tasks: [{ task: 1, confirmed: 1, firstDispatchMs: -600 }, { task: 2, confirmed: 0, uncertain: 1 }] });
+      expect(quiet[1].work.confirmed).toBe(0);
+      expect(quiet[1].work.firstDispatchMs).toBeUndefined();
+      expect(rows.at(-4).work).toMatchObject({ firstInputMs: 600, longestGapMs: 1200, subtask: { task: 2, firstDispatchMs: 600 } });
+      expect(rows.at(-1).work).toMatchObject({ confirmed: 1, firstDispatchMs: 150 });
+    } finally { now.mockRestore(); }
+  });
+
   it("stores observation decisions on disk without exposing them to the debug window", () => {
     const root = mkdtempSync(join(tmpdir(), "side-dive-test-"));
     roots.push(root);

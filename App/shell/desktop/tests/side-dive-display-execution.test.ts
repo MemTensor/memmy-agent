@@ -209,7 +209,7 @@ function fixture(replies: (ModelReply | ((request: Request) => { op: "click"; at
     expect(wireMessages.length).toBeGreaterThan(0);
     expect(requests.every(r => r.desktop && !r.view && r.displayHistory)).toBe(true);
   };
-  return { panel, requests, wireMessages, states, peeks, inputs, desktopTarget, desktopInput, appTrace, controls, expectDisplayOnly, lookups, next,
+  return { panel, display, requests, wireMessages, states, peeks, inputs, desktopTarget, desktopInput, appTrace, controls, expectDisplayOnly, lookups, next,
     repaint(value: string) { rendered = value; },
     userInput(notify = false) {
       inputRevision++;
@@ -2057,6 +2057,25 @@ describe("SideDive display execution", () => {
   });
 
   const launch = { op: "open_app", name: "示例笔记" } as const;
+
+  it.each(["sent", "uncertain", "denied"])("timestamps only a real dispatch and keeps its final %s outcome", async outcome => {
+    const ui = fixture([], { unconfirmedLaunch: outcome === "uncertain" });
+    const signal = new AbortController().signal, origin = await ui.next(signal, "test");
+    const observed = vi.fn(() => { throw Error("telemetry unavailable"); });
+    const before = Date.now();
+    const result = await ui.display.execute({ step: launch, points: [],
+      input: { action: "open_app", name: launch.name, inputRevision: 8, displayID: 1, generation: 3, revision: 1 } },
+      origin!, signal, "test", async () => {}, () => outcome !== "denied", observed);
+    if (outcome === "denied") {
+      expect(observed).not.toHaveBeenCalled();
+      expect(ui.desktopInput).not.toHaveBeenCalled();
+      expect(result.dispatch).toBe("not_sent");
+    } else {
+      expect(observed).toHaveBeenCalledExactlyOnceWith(expect.any(Number), outcome);
+      expect(observed.mock.calls[0][0]).toBeGreaterThanOrEqual(before);
+      expect(result.dispatch).toBe(outcome);
+    }
+  });
 
   it.each([1, 2, undefined, -2, 3.5, 0x1_0000_0000])(
     "follows only valid native foreground evidence (%s) and rebinds the next action to a new frame", async id => {

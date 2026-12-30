@@ -1,4 +1,5 @@
 import { createHash } from "node:crypto";
+import { WorkTiming } from "./work-timing.js";
 import { recordedDay } from "./calendar-day.js";
 import { join } from "node:path";
 import { createRotatingWriter } from "./rotating-log-file.js";
@@ -82,6 +83,8 @@ export class MemoryTrace {
     paused?: number; pausedMs?: number; progress: number; businessGap: number; replyId?: number;
   }>();
   private active = new Set<number>();
+  private readonly work = new WorkTiming();
+  private application?: Pick<TraceRow, "peer" | "turn" | "call" | "task">;
   private current?: Pick<TraceRow, "peer" | "turn">;
   private overlaySeen = false;
   private clock?: {
@@ -99,8 +102,9 @@ export class MemoryTrace {
   }
 
   visual(stage: string, reason: string, metrics: Record<string, number>) {
-    if (!this.current) return;
-    this.record({ ...this.current, diskOnly: true, stage, reason, metrics });
+    const origin = stage.startsWith("app_") && this.application ? this.application : this.current;
+    if (!origin) return;
+    this.record({ ...origin, diskOnly: true, stage, reason, metrics });
   }
 
   // The clock starts at the local endpoint estimate, not at the first tool
@@ -264,6 +268,10 @@ export class MemoryTrace {
   record(event: RecallEvent) {
     if (this.closed) return;
     const { stage, peer, turn, query, call, reason, elapsedMs, references, index } = event;
+    if (stage === "command_offered" && reason === "open_app") this.application = { peer, turn, call, task: event.task };
+    else if (stage === "command_offered" || stage === "peer_closed" || stage === "peer_error" || stage === "invalidated" ||
+        (call && this.application?.call === call && (stage === "action_dispatched" || stage === "action_declined")))
+      this.application = undefined;
     if (index) {
       this.view.index = index;
       const progress = [index.state, Math.floor(index.indexed / 500), index.total, index.failed, index.modelReady, index.scanning, index.persistent].join("-");
@@ -289,7 +297,8 @@ export class MemoryTrace {
     const attribution = this.attribution({ ...row, task: event.task, scope: event.scope });
     const line = JSON.stringify({ time: new Date(row.at).toISOString(), session: this.view.session,
       model: event.metrics?.model === "Xenova/bge-small-zh-v1.5" ? event.metrics.model : this.view.index?.model, provider: "local", ...publicRow(row), hits, voiceEndEstimate,
-      ...attribution, scope: event.scope, taskTiming: this.taskTiming(row, attribution.task), timing: this.timing(row, voiceEndEstimate) });
+      ...attribution, scope: event.scope, work: this.work.record(row, attribution.task, voiceEndEstimate, event.dispatchAt),
+      taskTiming: this.taskTiming(row, attribution.task), timing: this.timing(row, voiceEndEstimate) });
     this.queue.push(line + "\n");
     if (this.queue.length === 1) setImmediate(() => this.flush());
   }

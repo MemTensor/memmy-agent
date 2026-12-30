@@ -75,13 +75,14 @@ export type MappedInput = {
   expectedReceiver?: ReceiverIdentity;
   sampledPointer?: readonly [number, number];
 };
+export type DispatchObserved = (startedAt: number, status: DisplayResult["dispatch"]) => void;
 export interface DisplayPort {
   compareEditor?(view: DesktopObservation, signal: AbortSignal, trace: string,
     earlier: ReadonlyMap<string, EditorMark>): Promise<"unchanged" | "changed" | "unavailable" | undefined>;
   rememberEditor?(view: DesktopObservation, signal: AbortSignal, trace: string): Promise<EditorMark | undefined>;
   next(signal: AbortSignal, trace: string, displayID?: number, inspect?: boolean, expectedTitle?: string, afterMs?: number): Promise<DesktopObservation | undefined>;
   execute(mapped: MappedInput, observation: DesktopObservation, signal: AbortSignal, trace: string,
-    review: (target: Receiver) => Promise<true | void>, authorize: () => boolean): Promise<DisplayResult>;
+    review: (target: Receiver) => Promise<true | void>, authorize: () => boolean, observedDispatch?: DispatchObserved): Promise<DisplayResult>;
 }
 
 export function displayPort(o: {
@@ -132,7 +133,7 @@ export function displayPort(o: {
         return result.sameEditorState ? "unchanged" as const : "changed" as const;
       });
     },
-    async execute({input, points, sampledPointer, expectedReceiver, fromPreview, targetPresent}, observed, signal, trace, review, authorize) {
+    async execute({input, points, sampledPointer, expectedReceiver, fromPreview, targetPresent}, observed, signal, trace, review, authorize, observedDispatch) {
       const stale = {dispatch: "not_sent" as const, reason: "changed"};
       const current = () => !signal.aborted && o.current() && observed.current();
       if (!current()) return stale;
@@ -176,7 +177,11 @@ export function displayPort(o: {
       const approved = await review(target);
       if (approved && o.beforeInput() === "retained" && (keyboard || input.action === "hotkey")) return changed;
       if (!current()) return stale;
-      let admitted = false;
+      let admitted = false, dispatchAt: number | undefined;
+      const report = (status: DisplayResult["dispatch"]) => {
+        if (dispatchAt == null) return;
+        try { observedDispatch?.(dispatchAt, status); } catch { /* Diagnostics cannot change dispatch. */ }
+      };
       const accessStart = performance.now();
       try {
         const receipt = await o.controls.withSideDiveReceiver({ ...o.owner, turnId: trace }, target, current, signal, async (): Promise<DisplayResult> => {
@@ -236,6 +241,7 @@ export function displayPort(o: {
               titleCheck: input.expectedTitle ? (target.titleVerified ? "matched" : "unavailable") : undefined,
             }, trace);
             const start = performance.now();
+            dispatchAt = Date.now();
             const delivery = await o.feed.desktopInput(input, target, signal, trace);
             if (input.action === "open_app") o.feed.appTrace?.("app_dispatch", delivery.dispatch,
               { dispatchMs: Math.round(performance.now() - start), foreground: Number("foreground" in delivery && !!delivery.foreground) });
@@ -264,8 +270,10 @@ export function displayPort(o: {
             receipt.afterMs != null && receipt.foregroundDisplayID != null && current()) {
           o.followForeground?.(receipt.foregroundDisplayID, observed);
         }
+        report(receipt.dispatch);
         return receipt;
       } catch {
+        report("uncertain");
         if (input.action === "open_app") o.feed.appTrace?.("app_access", admitted ? "no_receipt" : "denied",
           { totalMs: Math.round(performance.now() - started) });
         return { dispatch: admitted ? "uncertain" : "not_sent", reason: admitted ? "no_receipt" : "access_denied" };

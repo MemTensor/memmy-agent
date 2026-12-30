@@ -9,6 +9,7 @@ import { ModelError, type Request, type StreamItem } from "./model-protocol.js";
 import type { DuplexFailure } from "./live-input.js";
 import type { SideDiveSession } from "./session.js";
 import type { desktopVision, DesktopObservation } from "./desktop-vision.js";
+import type { DispatchObserved } from "./display-input.js";
 import type { DisplayCommand } from "./display-command.js";
 import type { CanvasResult } from "./canvas-protocol.js";
 import { sameVideoDesktop } from "./desktop-picture.js";
@@ -740,6 +741,7 @@ class NativeChannel {
     }
   }
   private notify() {
+    if (this.recall) this.commands?.bindOrigin(this.recall.currentTurn, this.recall.currentTask);
     const first = this.commands?.first;
     if (!this.voice || this.paused || this.active || this.notifying || !first || this.life.signal.aborted ||
         this.draining) return;
@@ -795,6 +797,15 @@ class NativeChannel {
       this.offered?.command === command &&
       this.commands!.current(this.offered)
     );
+  }
+  observeDispatch(command: DisplayCommand): DispatchObserved | undefined {
+    const entry = this.offered, recall = this.recall;
+    if (!recall || !entry || entry.command !== command) return;
+    const origin = entry.origin ?? { turn: recall.currentTurn, task: recall.currentTask };
+    return (dispatchAt, status) => recall.trace("dispatch_observed", {
+      ...origin, call: entry.toolCallID, diskOnly: true, reason: command.op, dispatchAt,
+      metrics: { status, dispatchMs: Math.max(0, Date.now() - dispatchAt) },
+    });
   }
   combinedApplication(command: DisplayCommand) {
     const entry = this.offered;
@@ -953,7 +964,7 @@ class NativeChannel {
       reason = "user_input_changed";
     if (command.op !== "move" && command.op !== "wait" || !sent) {
       this.recall?.trace(sent ? "action_dispatched" : "action_declined", {
-        diskOnly: true, reason: command.op, call: entry.toolCallID,
+        ...entry.origin, diskOnly: true, reason: command.op, call: entry.toolCallID,
         metrics: { ...this.recallState(), status: sent ? "sent" : reason ?? "not_sent",
           labels: Number(command.op === "mark" && command.shape.type === "computer.label") },
       });
@@ -1067,7 +1078,7 @@ class NativeChannel {
         }
         const entry = this.commands!.take(current, now)!;
         this.offered = entry;
-        this.recall?.trace("command_offered", { diskOnly: true, reason: entry.command.op,
+        this.recall?.trace("command_offered", { ...entry.origin, diskOnly: true, reason: entry.command.op,
           call: entry.toolCallID, metrics: { ...this.recallState(), queuedMs: Math.max(0, now - entry.created),
             labels: Number(entry.command.op === "mark" && entry.command.shape.type === "computer.label") } });
         this.recall?.feedback("command_offered", { reason: entry.command.op });
@@ -1105,7 +1116,8 @@ class NativeChannel {
     const started = performance.now();
     const key = Symbol();
     this.pendingWrites.set(key, started);
-    this.recall.trace("receipt_started", { diskOnly: true, reason: kind });
+    const call = "call_id" in packet && typeof packet.call_id === "string" ? packet.call_id : undefined;
+    this.recall.trace("receipt_started", { diskOnly: true, reason: kind, call });
     const signal = this.voice ? this.life.signal : AbortSignal.any([this.life.signal, AbortSignal.timeout(15_000)]);
     let cancel!: () => void;
     const closed = new Promise<never>((_, reject) => {
@@ -1115,9 +1127,9 @@ class NativeChannel {
     try {
       this.check();
       await Promise.race([this.peer.send(packet), closed]);
-      this.recall.trace("receipt_sent", { diskOnly: true, reason: kind, elapsedMs: Math.round(performance.now() - started) });
+      this.recall.trace("receipt_sent", { diskOnly: true, call, reason: kind, elapsedMs: Math.round(performance.now() - started) });
     } catch (error) {
-      this.recall.trace("receipt_failed", { diskOnly: true, reason: kind, elapsedMs: Math.round(performance.now() - started) });
+      this.recall.trace("receipt_failed", { diskOnly: true, call, reason: kind, elapsedMs: Math.round(performance.now() - started) });
       throw error;
     } finally {
       this.pendingWrites.delete(key);
@@ -1319,6 +1331,9 @@ export class NativeSession {
     }
     if (!this.active) throw new ModelError("connection");
     yield* this.active.next(request, signal);
+  }
+  observeDispatch(command: DisplayCommand) {
+    return this.active?.observeDispatch(command);
   }
   combinedApplication(command: DisplayCommand) {
     return this.active?.combinedApplication(command) === true;

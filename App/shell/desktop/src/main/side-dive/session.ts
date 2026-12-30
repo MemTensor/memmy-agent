@@ -1815,7 +1815,7 @@ export class SideDiveSession extends PanelSession<SessionOptions, PanelOwner> {
                   return false;
                 }
                 return authorize();
-              });
+              }, this.o.nativeSession?.observeDispatch?.(command!));
               if (actionLookup?.signal.aborted && result.dispatch === "not_sent") {
                 result = { dispatch: "not_sent", reason: "user_input_changed" };
                 break;

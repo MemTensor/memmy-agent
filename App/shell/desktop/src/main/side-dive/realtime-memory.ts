@@ -17,6 +17,7 @@ export interface RecallEvent {
   reason?: string;
   references?: string[];
   elapsedMs?: number;
+  dispatchAt?: number;
   metrics?: Record<string, string | number>;
   index?: IndexStatus;
 }
