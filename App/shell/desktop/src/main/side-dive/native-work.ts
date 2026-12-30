@@ -1,3 +1,4 @@
+import { sameVideoDesktop } from "./desktop-picture.js";
 import type { DesktopObservation } from "./desktop-vision.js";
 import type { NativeBootstrap, NativeTaskChanges } from "./native-context.js";
 
@@ -50,17 +51,25 @@ export class NativeVoiceWork {
     this.boundary = { input: edge.inputRevision, layout: view.layout };
   }
 
-  unchanged(view: DesktopObservation) {
+  unchanged(view: DesktopObservation, phase: "resume" | "following" = "resume") {
     return !!this.boundary && view.boundary?.inputRevision === this.boundary.input &&
       view.boundary.keysDown === false && view.boundary.buttonsDown === false &&
-      sameWorkDesktop(this.boundary.layout, view.layout);
+      (phase === "following" && view.layout.topology != null
+        ? view.layout.displays.some(d => d.displayID === view.layout.activeDisplayID) &&
+          sameVideoDesktop(this.boundary.layout, view.layout)
+        : sameWorkDesktop(this.boundary.layout, view.layout));
   }
 
   // Called only after matching the session, history ID and state revision.
   // A new writer must send its own commands against the new picture.
   resume(offer: NativeBootstrap, view: DesktopObservation) {
     if (offer.history.resume && this.unchanged(view) && offer.state_snapshot.tasks.some(task =>
-      task.state === "active" && task.hidden !== true && this.active.has(task.id as number))) return true;
+      task.state === "active" && task.hidden !== true && this.active.has(task.id as number))) {
+      // Pin the newly admitted raster. A verified app can later become
+      // foreground on another pictured tile without changing this grid.
+      this.suspend(view);
+      return true;
+    }
     this.clear();
     return false;
   }

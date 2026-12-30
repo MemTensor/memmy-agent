@@ -430,7 +430,7 @@ class NativeChannel {
     this.needsFrame = false;
     this.last = view;
     if (send) this.commands!.published(view, sentAt);
-    if (this.continuing && !this.voice!.work.unchanged(view)) this.revokeInput();
+    if (this.continuing && !this.voice!.work.unchanged(view, "following")) this.revokeInput();
     // A cancelled reservation has no planner left to drain a fragmented tail.
     if (this.draining && !this.active && !this.offered) {
       const expired = this.commands!.expired(view);

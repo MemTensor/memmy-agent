@@ -7,6 +7,7 @@ import { EventEmitter } from "node:events";
 import { describe, it, expect, vi } from "vitest";
 import { NativeCommands, oldestCaptureAgeMs } from "../src/main/side-dive/native-commands.js";
 import { NativeSession } from "../src/main/side-dive/native-session.js";
+import { NativeVoiceWork } from "../src/main/side-dive/native-work.js";
 import { LiveVoice } from "../src/main/side-dive/voice.js";
 import type { NativeBootstrap } from "../src/main/side-dive/native-context.js";
 import { ModelError } from "../src/main/model-platform/error.js";
@@ -1238,6 +1239,22 @@ describe("continuous native speech and desktop observation", () => {
       expect(failed).not.toHaveBeenCalled();
       expect(panel.state.repeatSpeech).toBeUndefined();
     } finally { control.abort(); panel.close(); session.close(); }
+  });
+
+  it("allows foreground handoff on the same unified grid only after reconnect admission", () => {
+    const work = new NativeVoiceWork(vi.fn());
+    const desktop = { ...frame, layout: { ...frame.layout, topology: 4, size: [960, 1280] as const, displays: [
+      { ...frame.layout.displays[0], imageRect: [0, 640, 960, 640] as const },
+      { ...frame.layout.displays[0], role: "screen" as const, displayID: 12, bounds: [0, -640, 960, 640] as const },
+    ] } };
+    work.update({ tasks: [{ id: 1, state: "active" }], removed: [] }, true);
+    work.suspend(desktop);
+    const next = { ...desktop, layout: { ...desktop.layout, generation: 2, activeDisplayID: 12 } };
+    expect(work.unchanged(next)).toBe(false);
+    expect(work.unchanged(next, "following")).toBe(true);
+    expect(work.unchanged({ ...next, boundary: { ...frame.boundary, inputRevision: 6 } }, "following")).toBe(false);
+    expect(work.unchanged({ ...next, layout: { ...next.layout, topology: 5 } }, "following")).toBe(false);
+    expect(work.unchanged({ ...next, layout: { ...next.layout, displays: next.layout.displays.slice(1) } }, "following")).toBe(false);
   });
 
   it.each(["resolution", "input_during_handshake", "topology", "held"])(
