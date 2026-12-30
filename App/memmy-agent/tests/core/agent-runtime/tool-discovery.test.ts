@@ -1,5 +1,6 @@
-import { describe, expect, it } from "vitest";
+import { describe, expect, it, vi } from "vitest";
 import { ToolDiscovery, definitionName, sessionToolDiscovery } from "../../../src/core/agent-runtime/tool-discovery.js";
+import { ToolSearchIndex } from "../../../src/core/agent-runtime/tool-search-index.js";
 import { estimatePromptTokens } from "../../../src/utils/helpers.js";
 
 function definition(name: string, description = name, properties = {}) {
@@ -10,6 +11,62 @@ const catalog = [definition("read_file"), definition("calendar_events", "查询�
   definition("weather_forecast", "天气预报 Weather forecast")];
 
 describe("tool discovery", () => {
+  it("ranks a segmented Chinese word above scattered characters and retains partial name matches", () => {
+    const state = new ToolDiscovery();
+    state.definitions([definition("a", "库 存"), definition("b", "库存"), definition("c", "雾杉仓")]);
+    expect(JSON.parse(state.search({ query: "库存" })).tools.map(definitionName)).toEqual(["b", "a"]);
+    expect(JSON.parse(state.search({ query: "杉" })).tools.map(definitionName)).toEqual(["c"]);
+  });
+
+  it("stems English descriptions and camelCase parameters, filtering stop words after exact lookup", () => {
+    const state = new ToolDiscovery();
+    state.definitions([definition("ship", "Schedule", { deliveryDate: {} }), definition("the", "the and with")]);
+    for (const query of ["scheduling", "the deliveries", "dates"]) {
+      expect(JSON.parse(state.search({ query })).tools.map(definitionName)).toEqual(["ship"]);
+    }
+    expect(JSON.parse(state.search({ query: "the and with" })).tools).toEqual([]);
+    expect(JSON.parse(state.search({ query: "THE" })).tools.map(definitionName)).toEqual(["the"]);
+  });
+
+  it("reuses the index for equivalent catalogs and invalidates it when searchable metadata changes in place", () => {
+    const search = vi.spyOn(ToolSearchIndex.prototype, "search");
+    try {
+      const state = new ToolDiscovery();
+      const tool = definition("personal_api", "仓储库存", { trackingCode: {} });
+      state.definitions([structuredClone(tool)]);
+      state.search({ query: "库存" });
+      state.reset();
+      state.definitions([tool]);
+      expect(JSON.parse(state.search({ query: "tracking" })).tools.map(definitionName)).toEqual(["personal_api"]);
+      expect(search.mock.contexts[1]).toBe(search.mock.contexts[0]);
+
+      tool.function.description = "航班信息";
+      state.definitions([tool]);
+      expect(JSON.parse(state.search({ query: "库存" })).tools).toEqual([]);
+      expect(JSON.parse(state.search({ query: "航班" })).tools.map(definitionName)).toEqual(["personal_api"]);
+      tool.function.parameters.properties = { departureTime: {} };
+      state.definitions([tool]);
+      expect(JSON.parse(state.search({ query: "tracking" })).tools).toEqual([]);
+      expect(JSON.parse(state.search({ query: "departure" })).tools.map(definitionName)).toEqual(["personal_api"]);
+    } finally {
+      search.mockRestore();
+    }
+  });
+
+  it("ranks individual personal tools alongside builtins and forgets removed schemas", () => {
+    const state = new ToolDiscovery();
+    const inventory = definition("personal_api_f3b9", "雾杉仓 按货号查询库存");
+    const report = definition("mcp_personal_1cc2_report", "实验室 检测报告", { sample_id: { type: "string" } });
+    const all = [...catalog, inventory, report];
+    state.definitions(all);
+    const matches = JSON.parse(state.search({ query: "货号 库存" })).tools;
+    expect(matches.map(definitionName)).toEqual([definitionName(inventory)]);
+    expect(state.definitions(all).map(definitionName)).not.toContain(definitionName(report));
+    expect(state.search({ query: "sample_id" })).toContain(definitionName(report));
+    expect(state.definitions([...catalog, report]).map(definitionName)).not.toContain(definitionName(inventory));
+    expect(state.search({ query: "库存" })).not.toContain(definitionName(inventory));
+  });
+
   it("keeps 500 schemas out of the initial request and activates only matches without duplicating schemas in results", () => {
     const all = [definition("read_file"), ...Array.from({ length: 500 }, (_, i) => definition(`mcp_inventory_item_${i}`, `Inventory ${i}`, { internal_marker: { type: "string" } }))];
     const state = new ToolDiscovery();
@@ -25,6 +82,27 @@ describe("tool discovery", () => {
     const state = new ToolDiscovery();
     state.definitions(catalog);
     expect(JSON.parse(state.search({ query, limit: 1 })).tools[0].name).toBe("calendar_events");
+  });
+
+  it("activates only the named tool on an exact match, and multiple tools on a keyword match", () => {
+    const state = new ToolDiscovery();
+    const all = [definition("ask_question", "Ask the user a question"), definition("excel_live", "Do not ask again")];
+    state.definitions(all);
+    const exact = JSON.parse(state.search({ query: "  ASK_QUESTION " }));
+    expect(exact.tools.map((tool: { name: string }) => tool.name)).toEqual(["ask_question"]);
+    expect(state.definitions(all).map(definitionName)).toEqual(["tool_search", "ask_question"]);
+
+    const keyword = JSON.parse(state.search({ query: "ask" }));
+    expect(keyword.tools).toHaveLength(2);
+    expect(state.definitions(all).map(definitionName)).toEqual(["tool_search", "ask_question", "excel_live"]);
+  });
+
+  it("reports an exact match that exceeds the budget without activating another tool", () => {
+    const state = new ToolDiscovery();
+    const all = [definition("ask_question", "question ".repeat(20_000)), definition("excel_live", "Do not ask again")];
+    state.definitions(all, 1_500);
+    expect(JSON.parse(state.search({ query: "ask_question", limit: 8 }))).toMatchObject({ tools: [], omittedForBudget: 1 });
+    expect(state.definitions(all, 1_500).map(definitionName)).toEqual(["tool_search"]);
   });
 
   it("resets on compaction, isolates sessions and does not persist activation on recovery", () => {

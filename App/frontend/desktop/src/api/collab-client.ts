@@ -15,12 +15,32 @@ const ProjectSchema = z.object({
    */
   localProjectId: z.string().nullish().transform((value) => value ?? null),
   /**
-   * 项目指令全文，成员只读。早于该字段的后端不返回，按空指令处理，避免整份列表因此读不出来。
+   * Full text of the project instructions, read-only for members. A backend predating this field omits it and
+   * empty instructions are used, so the whole list does not become unreadable.
    */
   instructions: z.string().nullish().transform((value) => value ?? ""),
   /**
-   * 新手引导的演示：只有演示进行中的项目带它。云端给 `null` / 不返回时按普通项目处理，
-   * 桌面端不自己判断「是不是演示项目」，也不认任何写死的账号或昵称。
+   * Whether the user receives assist requests in this project; an old backend that omits it counts as not receiving.
+   */
+  acceptAssist: z.boolean().nullish().transform((value) => value ?? false),
+  /**
+   * Members who turned receiving assist requests on, including the user: they can be asked right now.
+   *
+   * <p>Every endpoint that returns a project view now carries this field, so a window opened right after joining sees
+   * the same set as the project list. The difference between "missing" and "empty" matters: missing means an older
+   * backend that never sent it (the client keeps the last known set), while an empty array means nobody receives
+   * requests right now and must be believed, or a button would stay on screen after the last person switched it off.</p>
+   */
+  assistReceivers: z.array(z.object({
+    userId: z.string(),
+    name: z.string(),
+    mine: z.boolean().nullish().transform((value) => value ?? false)
+  })).nullish().transform((value) => value ?? undefined),
+  /**
+   * The onboarding demo, carried only by projects with a demo in progress. A `null` or missing value counts as an
+   * ordinary project,
+   * and the desktop app never decides on its own whether a project is a demo, nor trusts any hard-coded account or
+   * nickname.
    */
   demo: z.object({
     active: z.boolean(),
@@ -28,8 +48,10 @@ const ProjectSchema = z.object({
     memberName: z.string(),
     step: z.string().nullish().transform((value) => value ?? null),
     /**
-     * 剧本里要出现在界面上的几句。三步实际做什么只有云端知道，界面上的话得跟着剧本走。
-     * 早于该字段的后端不返回，由桌面端用本地缺省（与云端缺省剧本同一套）兵底。
+     * The script lines that appear in the UI. Only the cloud knows what the three steps really do, so the copy has to
+     * follow the script.
+     * A backend predating this field omits it and the desktop falls back to its local default, the same set as the
+     * cloud's default script.
      */
     copy: z.object({
       taskTitle: z.string(),
@@ -40,14 +62,17 @@ const ProjectSchema = z.object({
   }).nullish().transform((value) => (value && value.active ? value : null))
 });
 
-/** 项目配置里的知识库：只有引用，名字与「是不是本人关联的」由云端给。 */
+/** Knowledge bases in the project config: references only, with names and ownership supplied by the cloud. */
 const KnowledgeViewSchema = z.object({
   canManage: z.boolean().nullish().transform((value) => value ?? false),
   maxBases: z.number().nullish().transform((value) => value ?? 10),
   bases: z.array(z.object({
     id: z.string(),
     name: z.string(),
-    mine: z.boolean().nullish().transform((value) => value ?? false)
+    mine: z.boolean().nullish().transform((value) => value ?? false),
+    /** Nickname of the person who linked it, needed to say who linked a base owned by someone else; an old cloud
+    * omits it and another member is shown instead. */
+    addedByName: z.string().nullish().transform((value) => (value == null ? null : value))
   })).nullish().transform((value) => value ?? [])
 });
 
@@ -58,15 +83,21 @@ const ProjectSessionSchema = z.object({
   title: z.string(),
   lastQuestion: z.string(),
   memberName: z.string(),
+  /**
+   * Account id of the member who shared this task, as a string: snowflake ids exceed the safe integer range and a
+   * number would lose digits. An old backend omits it and a section then cannot load more.
+   */
+  memberId: z.union([z.string(), z.number()]).nullish().transform((value) => (value === undefined || value === null ? null : String(value))),
   mine: z.boolean(),
   source: z.string(),
   turnCount: z.number(),
   lastActiveAt: z.string().nullable(),
-  /** 单任务超出容量上限时只保留最近轮次，只有详情接口带这个标记。 */
+  /** Only the most recent turns are kept once a task exceeds its size limit; only the detail endpoint carries it. */
   trimmed: z.boolean().nullish().transform((value) => value ?? false),
   /**
-   * 本人在这台电脑上用 Memmy 建的这条任务的对话 id；别人的、或别的 Agent 的任务为 null。
-   * 看板据此把点开落到会话页。
+   * Conversation id of this task when the user built it with Memmy on this computer; null for other people's tasks
+   * or tasks of other Agents.
+   * The board uses it to open the conversation page.
    */
   conversationId: z.string().nullish().transform((value) => value ?? null),
   link: z.string(),
@@ -88,7 +119,10 @@ const LocalAgentSessionSchema = z.object({
   workspacePath: z.string().nullable(),
   group: LocalSessionGroupSchema.nullable(),
   updatedAt: z.string(),
-  turnCount: z.number()
+  turnCount: z.number(),
+  /** The session only left the Agent's compressed archive, decompressed on read, failing at upload only when it
+  * cannot be opened. Old backends have no such field. */
+  compressed: z.boolean().optional()
 });
 
 const LinksSchema = z.object({
@@ -101,7 +135,8 @@ const ApplicationSchema = z.object({
   projectName: z.string(),
   createdAt: z.string().nullable().optional()
 });
-/** 已审完的加入申请：通过或未通过。旧后端没有这一列，所以整字段可缺省。 */
+/** A reviewed join application, approved or rejected. An old backend has no such column, so the whole field is
+ * optional. */
 const DecisionSchema = z.object({
   projectId: z.string(),
   projectName: z.string(),
@@ -110,25 +145,75 @@ const DecisionSchema = z.object({
 });
 const ProjectsResponseSchema = z.object({
   projects: z.array(ProjectSchema),
-  /** 旧后端没有待审核列表时省略；空数组表示当前没有申请。 */
+  /** Omitted when an old backend has no pending list; an empty array means no applications right now. */
   applications: z.array(ApplicationSchema).optional(),
   decisions: z.array(DecisionSchema).optional(),
-  /** 每个账号可创建的在线项目数上限；旧后端不返回，桌面端就不提前提示额度。 */
+  /** Upper bound on online projects per account; an old backend omits it and the desktop then gives no early quota
+  * warning. */
   maxOwnedProjects: z.number().optional(),
-  /** 云端判断「这个人可以体验一次新手引导」；旧后端不返回，桌面端按不能体验处理。 */
+  /**
+   * Sessions each member may share in one project, sent from a single place in the cloud like `maxOwnedProjects`;
+   * old backends omit it.
+   */
+  sessionsPerMember: z.number().optional(),
+  /** The cloud decides this person may go through the onboarding guide once; an old backend omits it and the
+  * desktop treats the demo as unavailable. */
   demoEligible: z.boolean().optional()
 });
 const CreateProjectResponseSchema = z.object({ project: ProjectSchema, localDirectory: z.string().optional() });
+/**
+ * Default session quota, matching the cloud's `CollabLimits.DEFAULT_MAX_SESSIONS_PER_MEMBER`.
+ * Used only as a fallback when an old backend returns no quota; the cloud sends the real value with the list, so
+ * pages should not hard-code another number.
+ */
+export const DEFAULT_SESSIONS_PER_MEMBER = 100;
 const ProjectSessionsResponseSchema = z.object({
   project: ProjectSchema,
   sessions: z.array(ProjectSessionSchema),
-  /** Every session matching the query, which may be more than this page. */
-  total: z.number().optional()
+  /** Sessions in this window, which may be fewer than the project holds. */
+  total: z.number().optional(),
+  /** Sessions each member has in the project, keyed by userId: the board shows "N more" from this. */
+  memberCounts: z.record(z.string(), z.number()).optional(),
+  /** Members carried so far, and the project's member total: the next "more members" ask starts at `membersLoaded`. */
+  membersLoaded: z.number().optional(),
+  membersTotal: z.number().optional(),
+  hasMoreMembers: z.boolean().optional(),
+  /** One member's section: that person's total and whether rows remain. */
+  memberTotal: z.number().optional(),
+  hasMore: z.boolean().optional(),
+  sessionsPerMemberRow: z.number().optional(),
+  /**
+   * The quota, adjustable by operations and sent with the list. An old backend that omits it falls back to the
+   * default, which must not make the whole list unreadable.
+   */
+  limits: z.object({ sessionsPerMember: z.number().optional() }).optional()
 });
+/**
+ * A turn's tool steps carry only the tool name. One development build stored steps as objects with the tool name
+ * plus input and output summaries, and copies remain in the test environment,
+ * so reading one takes only the name and parsing must not fail, while a step without a readable name has nothing
+ * to show and is dropped.
+ */
+const SessionStepsSchema = z.array(z.unknown()).transform((values): string[] =>
+  values.flatMap((value) => {
+    const name = toolStepName(value);
+    return name ? [name] : [];
+  })
+);
+
+/** Tool name of one step: a string step is kept as is, an object yields a non-empty `name`, anything else is not
+ * a step. */
+function toolStepName(value: unknown): string {
+  if (typeof value === "string") return value;
+  if (!value || typeof value !== "object" || Array.isArray(value)) return "";
+  const name = (value as { name?: unknown }).name;
+  return typeof name === "string" && name.trim() ? name : "";
+}
+
 const SessionTurnSchema = z.object({
   question: z.string(),
   reply: z.string(),
-  steps: z.array(z.string()),
+  steps: SessionStepsSchema,
   startedAt: z.string()
 });
 const SessionDetailResponseSchema = z.object({ session: ProjectSessionSchema, turns: z.array(SessionTurnSchema) });
@@ -139,14 +224,14 @@ const LocalSessionsResponseSchema = z.object({
 const AddedAgentSchema = z.object({
   sourceId: z.string(),
   name: z.string(),
-  /** 添加时装进技能的那个目录，界面上用来确认是不是同一个 Agent。 */
+  /** The directory the skill was installed into when added, which the UI uses to confirm it is the same Agent. */
   skillDirectory: z.string()
 });
 /** An agent the person added: Memmy installs memmy-project for it and never reads its task records. */
 export type AddedAgent = z.infer<typeof AddedAgentSchema>;
 const AddedAgentsResponseSchema = z.object({ agents: z.array(AddedAgentSchema) });
 const RemoveAgentResponseSchema = z.object({ text: z.string() });
-/** 「在其他 Agent 中使用协作项目」：设置里列出的一个 Agent。 */
+/** An Agent listed in settings for using collaboration projects in other Agents. */
 const CollabAgentAccessAgentSchema = z.object({
   sourceId: z.string(),
   name: z.string(),
@@ -162,8 +247,8 @@ const CollabAgentInstallResultSchema = z.object({
   message: z.string().optional()
 });
 /**
- * 授权状态与 Agent 清单。`results` 只在授权或重新安装的回应里有：
- * 失败的几个可以在界面上重试，其余当已装好。
+ * Authorization state and the Agent list. `results` appears only in the response to authorizing or reinstalling:
+ * the ones that failed can be retried in the UI and the rest count as installed.
  */
 const CollabAgentAccessViewSchema = z.object({
   granted: z.boolean(),
@@ -186,6 +271,10 @@ const SyncProgressSchema = z.object({
   completed: z.number(),
   failed: z.number()
 });
+const SessionDeletionSchema = z.object({
+  removed: z.array(z.string()),
+  failed: z.array(z.object({ id: z.string(), message: z.string() }))
+});
 /** One Memmy session of the project's local folder, as the sync picker lists it. */
 const ProjectTaskSchema = z.object({
   conversationId: z.string(),
@@ -194,10 +283,13 @@ const ProjectTaskSchema = z.object({
   updatedAt: z.string(),
   turnCount: z.number(),
   included: z.boolean(),
-  synced: z.boolean()
+  synced: z.boolean(),
+  // An old backend does not return this field, so a missing value counts as not archived and the dialog lists all
+  // tasks as before.
+  archived: z.boolean().default(false)
 });
 const ProjectTasksResponseSchema = z.object({ tasks: z.array(ProjectTaskSchema) });
-/** 一条 Memmy 任务的共享状态；`started` 是这次排进上传队列的任务数。 */
+/** Sharing state of one Memmy task; `started` is the number of tasks queued for upload this time. */
 const TaskSharingSchema = z.object({
   shared: z.boolean(),
   synced: z.boolean(),
@@ -210,10 +302,15 @@ const MemberSchema = z.object({
   userId: z.string(),
   name: z.string(),
   role: RoleSchema,
-  /** The signed-in person, labelled「（你）」. */
+  /** The signed-in person, labelled "(you)". */
   mine: z.boolean(),
   joinedAt: z.string().nullable(),
-  /** 演示成员那一行为 true：成员列表据此显示「官方」标记，不认 userId 或昵称。 */
+  /**
+   * Whether this member receives assist requests in this project. The cloud has always sent it with the member list;
+   * the board reads it here because that list polls every few seconds, far sooner than the project list.
+   */
+  acceptAssist: z.boolean().nullish().transform((value) => value ?? false),
+  /** True on the demo member's row, which the member list marks as official without trusting any userId or nickname. */
   demo: z.boolean().nullish().transform((value) => value ?? false)
 });
 const JoinRequestSchema = z.object({
@@ -231,7 +328,8 @@ const MembersResponseSchema = z.object({
   members: z.array(MemberSchema),
   requests: z.array(JoinRequestSchema)
 });
-/** 等自己审核的申请：带上项目，一个人可能是多个项目的所有者或管理员。 */
+/** A join application awaiting the user's own review, carrying its project, since one person can own or
+ * administrate several projects. */
 const ManagedJoinRequestSchema = JoinRequestSchema.extend({
   projectId: z.string(),
   projectName: z.string()
@@ -256,20 +354,23 @@ const JoinResultSchema = z.object({
 });
 
 export type CollabProject = z.infer<typeof ProjectSchema>;
-/** 项目里的演示：跟随项目视图返回，`active` 为假时后端给 null。 */
+/** The demo of a project, returned with the project view; the backend gives null when `active` is false. */
 export type CollabDemo = z.infer<typeof ProjectSchema>["demo"];
 
 /**
- * 停止共享时背景与规范的落点：`saved` 已写成本机项目的背景与规范（以云端为准，覆盖本机旧内容），
- * `none` 没有可写回的内容或目录。
+ * Where the background and rules land when sharing stops: `saved` means they were written into the local project,
+ * with the cloud as the source of truth over the old local content,
+ * while `none` means there was nothing or no directory to write back to.
  */
 export type CollabInstructionsHandover = "saved" | "none";
-/** 已提交、还在等审核的加入申请。还不是本机项目，侧边栏只展示名称和状态。 */
+/** A join application already submitted and awaiting review. It is not a local project yet, so the sidebar shows
+ * only its name and status. */
 export interface CollabApplication {
   projectId: string;
   projectName: string;
 }
-/** 审核结果：桌面端据此给一次明确提示，而不是让「申请中」默默消失。 */
+/** A review outcome, which lets the desktop report it once instead of letting the pending state silently
+ * vanish. */
 export interface CollabApplicationDecision {
   projectId: string;
   projectName: string;
@@ -286,7 +387,26 @@ export type CollabSessionTurn = z.infer<typeof SessionTurnSchema>;
 export interface CollabSessionPage {
   project: CollabProject;
   sessions: CollabProjectSession[];
+  /** Sessions in this window. */
   total: number;
+  /**
+   * Sessions each member may share in one project, sent by the cloud with the list as
+   * `collab.limits.sessions-per-member`.
+   * An old backend that omits it falls back to {@link DEFAULT_SESSIONS_PER_MEMBER}, and pages should not hard-code
+   * another number.
+   */
+  sessionsPerMember: number;
+  /** Sessions each member has in this project, keyed by userId: the board turns this into "N more". */
+  memberCounts?: Record<string, number>;
+  /** Members carried so far (skipped included): the next "more members" ask starts here. */
+  membersLoaded?: number;
+  membersTotal?: number;
+  hasMoreMembers?: boolean;
+  /** One member's section: that person's total and whether rows remain after this page. */
+  memberTotal?: number;
+  hasMore?: boolean;
+  /** Rows per member the cloud used, so the board does not assume five. */
+  sessionsPerMemberRow?: number;
 }
 export type CollabSyncProgress = z.infer<typeof SyncProgressSchema>;
 /** A Memmy session of this project's local folder, and whether the project includes it. */
@@ -296,7 +416,8 @@ export type CollabRole = z.infer<typeof RoleSchema>;
 export type CollabJoinMode = z.infer<typeof JoinModeSchema>;
 export type CollabMember = z.infer<typeof MemberSchema>;
 export type CollabJoinRequest = z.infer<typeof JoinRequestSchema>;
-/** 等自己审核的加入申请，带项目名：邀请人的 Memmy 靠它弹窗。 */
+/** A join application awaiting the user's review, with the project name, which the inviter's Memmy uses to raise
+ * the dialog. */
 export type CollabManagedJoinRequest = z.infer<typeof ManagedJoinRequestSchema>;
 export type CollabMembers = z.infer<typeof MembersResponseSchema>;
 export type CollabInvite = z.infer<typeof InviteSchema>;
@@ -304,41 +425,374 @@ export type CollabInvitePreview = z.infer<typeof InvitePreviewSchema>;
 export type CollabJoinResult = z.infer<typeof JoinResultSchema>;
 
 export type CollabKnowledgeView = z.infer<typeof KnowledgeViewSchema>;
-/** 授权状态与设置里列出的 Agent。 */
+/** Authorization state and the Agents listed in settings. */
 export type CollabAgentAccessView = z.infer<typeof CollabAgentAccessViewSchema>;
 export type CollabAgentAccessAgent = z.infer<typeof CollabAgentAccessAgentSchema>;
 export type CollabAgentInstallResult = z.infer<typeof CollabAgentInstallResultSchema>;
+
+/** One member in an assist request. */
+const AssistMemberSchema = z.object({
+  userId: z.string(),
+  name: z.string(),
+  mine: z.boolean()
+});
+
+const AssistStepSchema = z.object({
+  text: z.string(),
+  output: z.string().nullish().transform((value) => value ?? "")
+});
+
+const AssistResultItemSchema = z.object({
+  key: z.string(),
+  value: z.string()
+});
+
+const AssistFileSchema = z.object({
+  name: z.string(),
+  size: z.string(),
+  /** The body comes only when the requester reads the detail, since the executor already has these logs. */
+  content: z.string().nullish().transform((value) => value ?? null)
+});
+
+/** Request status, matching the cloud, which the UI uses to pick a badge and an explanation. */
+const AssistStatusSchema = z.enum([
+  "pending", "running", "confirm", "done", "rejected", "cancelled", "expired", "failed", "stopped"
+]);
+
+/** Authorization scope, once or timed; an unrecognized old value, the retired always, counts as no scope. */
+const AssistScopeSchema = z.string().nullish().transform((value): "once" | "timed" | null =>
+  value === "timed" ? "timed" : value === "once" ? "once" : null);
+
+/** A time-limited grant: minutes, expiry time and whether it is still active. */
+const AssistGrantInfoSchema = z.object({
+  minutes: z.number().nullish().transform((value) => value ?? null),
+  expiresAt: z.string(),
+  active: z.boolean(),
+  /** The Agent that runs a still-waiting request which the time-limited grant lets start straight away. */
+  agent: z.string().nullish().transform((value) => value ?? null)
+});
+
+/**
+ * One item of the full run: a note from the Agent, a thought, a tool call, or a marker for omitted steps. The
+ * requester's own record additionally has what the user said (user),
+ * and the step that received the result carries delivery.
+ */
+const AssistTranscriptItemSchema = z.discriminatedUnion("kind", [
+  z.object({ kind: z.literal("text"), text: z.string(), truncated: z.boolean().optional() }),
+  z.object({ kind: z.literal("thinking"), text: z.string(), truncated: z.boolean().optional() }),
+  z.object({ kind: z.literal("user"), text: z.string(), truncated: z.boolean().optional(), delivery: z.boolean().optional() }),
+  z.object({
+    kind: z.literal("tool"),
+    name: z.string(),
+    input: z.string().default(""),
+    output: z.string().default(""),
+    /** skipped: not run under the assist rules, because the executor's Memmy blocked this step. */
+    status: z.enum(["running", "done", "failed", "skipped"]),
+    truncated: z.boolean().optional(),
+    delivery: z.boolean().optional()
+  }),
+  z.object({ kind: z.literal("omitted"), count: z.number() })
+]);
+
+/** The run and the requester's record: unrecognized items, added by newer versions, are dropped so the whole
+ * assist stays readable. */
+const AssistTranscriptSchema = z.array(z.unknown()).transform((items) => items.flatMap((item) => {
+  const parsed = AssistTranscriptItemSchema.safeParse(item);
+  return parsed.success ? [parsed.data] : [];
+}));
+
+/**
+ * Safety checks: the one the executor ran on receipt (executor), the operations skipped while running (skipped)
+ * and how many secrets were hidden before delivering back (redacted).
+ * `requester` appears only in old requests, since the requester-side model review was removed, and the UI does
+ * not show it; a missing block reads as null.
+ */
+const AssistSafetySchema = z.object({
+  requester: z.object({
+    status: z.enum(["passed", "unavailable"]),
+    summary: z.string().optional(),
+    declared: z.array(z.object({ action: z.string(), reason: z.string().optional() })).optional()
+  }).optional(),
+  executor: z.object({
+    status: z.enum(["auto", "confirm", "unavailable"]),
+    reason: z.string().optional(),
+    undeclared: z.array(z.string()).optional()
+  }).optional(),
+  skipped: z.array(z.object({ title: z.string(), detail: z.string().optional() })).optional(),
+  redacted: z.number().optional()
+}).nullish().transform((value) => value ?? null);
+
+const AssistRequestSchema = z.object({
+  id: z.string(),
+  projectId: z.string(),
+  projectName: z.string(),
+  threadId: z.string(),
+  attempt: z.number(),
+  /** Name of the requester's Agent, such as Codex or Memmy. */
+  via: z.string(),
+  title: z.string(),
+  /** Background on why the other side is being asked, shown in the dialog, on cards and in notifications. */
+  reason: z.string(),
+  items: z.array(z.string()),
+  /**
+   * Text and scripts attached to the request: the server sends no body (null) in lists, the inbox and the outbox,
+   * and only the detail and thread calls carry `content`.
+   * An old cloud has no such field, which reads as null and the UI treats as having no attachments.
+   */
+  attachments: z.array(z.object({
+    name: z.string(),
+    content: z.string().optional(),
+    sha256: z.string().optional(),
+    /** Purpose note written by the requester; an old cloud has no such field. */
+    note: z.string().optional()
+  })).nullish().transform((value) => value ?? null),
+  status: AssistStatusSchema,
+  agent: z.string().nullable(),
+  scope: AssistScopeSchema,
+  /** Duration and expiry when a time-limited grant applies; null for a one-off approval or an old backend. */
+  grant: AssistGrantInfoSchema.nullish().transform((value) => value ?? null),
+  steps: z.array(AssistStepSchema),
+  reply: z.string(),
+  resultItems: z.array(AssistResultItemSchema),
+  files: z.array(AssistFileSchema),
+  failure: z.string().nullable(),
+  /** Who stopped this run: the requester, the executor or nobody, given as null by an old backend and then treated
+  * as the executor. */
+  stoppedBy: z.string().nullish().transform((value): "requester" | "executor" | null =>
+    value === "requester" ? "requester" : value === "executor" ? "executor" : null),
+  requester: AssistMemberSchema,
+  executor: AssistMemberSchema,
+  mine: z.boolean(),
+  createdAt: z.string().nullable(),
+  decidedAt: z.string().nullable(),
+  finishedAt: z.string().nullable(),
+  /** Which Memmy task the requester sent this from, returned only to the requester; null for a request from an
+  * external Agent or from an old backend. */
+  sourceTask: z.string().nullish().transform((value) => value ?? null),
+  /** Still waiting while the executor's time-limited grant holds, so her Memmy runs it directly instead of showing
+  * that it awaits authorization. */
+  autoRun: z.boolean().nullish().transform((value) => value ?? false),
+  /** Duration of the time-limited grant newly given here; null for a one-off approval or when an existing grant
+  * runs it directly. */
+  decidedMinutes: z.number().nullish().transform((value) => value ?? null),
+  /** When the requester first received the result. */
+  deliveredAt: z.string().nullish().transform((value) => value ?? null),
+  /** Whether the executor is offline now, with her Memmy not running or not signed in: it can only be true while
+  * the request waits on her, and an old backend that omits it counts as online. */
+  executorOffline: z.boolean().nullish().transform((value) => value ?? false),
+  /** How long the request has been waiting in seconds, computed by the cloud; null from an old backend. */
+  waitingSeconds: z.number().nullish().transform((value) => value ?? null),
+  /** Safety checks and operations skipped while running; old requests have no such block and read as null. */
+  safety: AssistSafetySchema,
+  // The following is session content, returned only when opening one assist; old requests leave it undefined or
+  // null and the UI shows what it has.
+  /** Prompt the executor's Agent received. */
+  prompt: z.string().nullish(),
+  /** Hidden injected formatting requirements when Memmy runs it. */
+  promptContext: z.string().nullish(),
+  /** The full run. */
+  transcript: AssistTranscriptSchema.optional(),
+  /** What the requester's Agent actually received. */
+  delivery: z.string().nullish(),
+  /** The reply the requester's Agent gave after receiving it. */
+  deliveryReply: z.string().nullish(),
+  /**
+   * The requester-side record, before sending (origin) and after receiving (followup). It exists only for Memmy and
+   * DeepSeek Harness requests;
+   * old requests, requests from other Agents or unreadable records give null and the UI falls back to what it showed
+   * before.
+   */
+  origin: AssistTranscriptSchema.nullish(),
+  followup: AssistTranscriptSchema.nullish()
+});
+
+const AssistInboxItemSchema = AssistRequestSchema.extend({
+  /** An active time-limited grant lets the executor's Memmy start right away without asking again. */
+  granted: z.boolean(),
+  grantAgent: z.string().nullable(),
+  grantExpiresAt: z.string().nullish().transform((value) => value ?? null),
+  /** Which Agent ran this investigation last time, since a request awaiting confirmation has none yet and the
+  * notification and confirmation card say so from this. */
+  lastAgent: z.string().nullish().transform((value) => value ?? null),
+  /** The task on this computer that this investigation maps to when Memmy ran it last time, where confirmation
+  * takes place. */
+  conversationId: z.string().nullish().transform((value) => value ?? null)
+});
+
+/** A request from an external Agent has a result the Agent has not collected yet, which the requester's Memmy
+ * announces as a notification. */
+const AssistOutcomeSchema = z.object({
+  requestId: z.string(),
+  projectId: z.string(),
+  threadId: z.string(),
+  status: AssistStatusSchema,
+  title: z.string(),
+  via: z.string(),
+  executor: AssistMemberSchema,
+  failure: z.string().nullable()
+});
+
+/** One investigation in a project, one assist row on the board: only the requester and the executor see it. */
+const AssistThreadSchema = z.object({
+  threadId: z.string(),
+  projectId: z.string(),
+  title: z.string(),
+  via: z.string(),
+  agent: z.string().nullable(),
+  scope: AssistScopeSchema,
+  grant: AssistGrantInfoSchema.nullish().transform((value) => value ?? null),
+  status: AssistStatusSchema,
+  attempt: z.number(),
+  requester: AssistMemberSchema,
+  executor: AssistMemberSchema,
+  mine: z.boolean(),
+  createdAt: z.string().nullable(),
+  lastActiveAt: z.string().nullable(),
+  /** Requests, newest first, so the first entry is the latest attempt. */
+  requests: z.array(AssistRequestSchema),
+  /** The task on this computer that maps to it when the user is the executor and Memmy ran it, opened directly from
+  * the board. */
+  conversationId: z.string().nullish().transform((value) => value ?? null)
+});
+
+const AssistGrantSchema = z.object({
+  projectId: z.string(),
+  projectName: z.string(),
+  grantee: AssistMemberSchema,
+  agent: z.string(),
+  active: z.boolean(),
+  /** Grant duration and expiry, from which project settings shows the time left. */
+  minutes: z.number().nullish().transform((value) => value ?? null),
+  expiresAt: z.string().nullish().transform((value) => value ?? null),
+  createdAt: z.string().nullable(),
+  revokedAt: z.string().nullable()
+});
+
+/** Assist on one Memmy task: either it is running an assist itself or a request was sent from it. */
+const AssistTaskViewSchema = z.object({
+  executing: z.object({
+    thread: AssistThreadSchema,
+    confirm: AssistInboxItemSchema.nullable()
+  }).nullable(),
+  requested: z.array(AssistRequestSchema.extend({ delivered: z.boolean() }))
+});
+
+const AssistExecutionSchema = z.object({
+  requestId: z.string(),
+  threadId: z.string(),
+  projectId: z.string(),
+  agent: z.string(),
+  status: z.enum(["queued", "running", "done", "failed"]),
+  steps: z.array(AssistStepSchema),
+  /** The Memmy task this run belongs to when Memmy runs it; null for an external Agent or an old backend. */
+  conversationId: z.string().nullable().optional().transform((value) => value ?? null),
+  startedAt: z.string(),
+  finishedAt: z.string().nullable(),
+  failure: z.string().nullable()
+});
+
+const AssistAgentSchema = z.object({
+  sourceId: z.string(),
+  name: z.string(),
+  available: z.boolean(),
+  /** `used` for Agents already used in this project, where Memmy always sits; `other` for runnable but unused ones,
+  * collapsed by default in the dialog. */
+  group: z.enum(["used", "other"]).nullish().transform((value) => value ?? "used"),
+  lastActiveAt: z.string().nullish().transform((value) => value ?? null)
+});
+
+/** Whether the user receives assist requests in a project. */
+const AssistReceivingSchema = z.object({
+  projectId: z.string(),
+  enabled: z.boolean(),
+  /** How many waiting requests ended when this was turned off. */
+  closed: z.number().optional()
+});
+
+export type AssistStatus = z.infer<typeof AssistStatusSchema>;
+export type AssistMember = z.infer<typeof AssistMemberSchema>;
+export type AssistStep = z.infer<typeof AssistStepSchema>;
+export type AssistResultItem = z.infer<typeof AssistResultItemSchema>;
+export type AssistRequest = z.infer<typeof AssistRequestSchema>;
+export type AssistInboxItem = z.infer<typeof AssistInboxItemSchema>;
+export type AssistOutcome = z.infer<typeof AssistOutcomeSchema>;
+export type AssistGrant = z.infer<typeof AssistGrantSchema>;
+export type AssistThread = z.infer<typeof AssistThreadSchema>;
+export type AssistTaskView = z.infer<typeof AssistTaskViewSchema>;
+export type AssistExecution = z.infer<typeof AssistExecutionSchema>;
+export type AssistAgent = z.infer<typeof AssistAgentSchema>;
+export type AssistGrantInfo = z.infer<typeof AssistGrantInfoSchema>;
+export type AssistReceiving = z.infer<typeof AssistReceivingSchema>;
+export type AssistTranscriptItem = z.infer<typeof AssistTranscriptItemSchema>;
+/** Safety outcome of one request: the executor's check, the skipped operations and the hidden secret count, with
+ * the requester's check existing only in old data. */
+export type AssistSafety = NonNullable<z.infer<typeof AssistSafetySchema>>;
+
+/** Opens one assist: the full session plus the tasks either side can open on this computer. */
+const AssistThreadDetailSchema = z.object({
+  thread: AssistThreadSchema.extend({
+    /** The task the request was sent from when Memmy sent it, given only to the requester. */
+    sourceTask: z.string().nullish().transform((value) => value ?? null)
+  }),
+  /** Current time of the cloud database, whose offset from the local clock converts session times to local time. */
+  serverTime: z.string().nullish().transform((value) => value ?? null)
+});
+export type AssistThreadDetail = z.infer<typeof AssistThreadDetailSchema>;
+
+/** The assist listing shown on the board. */
+export interface AssistThreadListing {
+  threads: AssistThread[];
+  open: number;
+  retentionDays: number;
+  maxThreads: number | null;
+  prunedAt: string | null;
+}
+/** Candidates shared by the authorization dialog, in-task confirmation and the change in project settings, plus
+ * the one selected by default. */
+export interface AssistAgentChoice {
+  agents: AssistAgent[];
+  defaultAgent: string | null;
+}
+/** How far the executor authorizes this: just this once, or directly for a period. */
+export type AssistScope = "once" | "timed";
+/** The four time-limited grant durations in minutes, one hour by default. */
+export type AssistGrantMinutes = 30 | 60 | 120 | 240;
 
 export interface CollabClient {
   listProjects(): Promise<{
     projects: CollabProject[];
     applications?: CollabApplication[];
-    /** 后台没实现审核结果（旧版本）时不填字段，申请人侧就不提示。 */
+    /** An old backend without review outcomes leaves the field out, so the applicant side stays quiet. */
     decisions?: CollabApplicationDecision[];
-    /** 本人还能创建多少个在线项目，由后端给出上限；旧后端不返回。 */
+    /** How many more online projects the user may create, with the limit set by the backend; old backends omit it. */
     maxOwnedProjects?: number;
-    /** 云端判定可以再体验一次新手引导；旧后端不返回该字段。 */
+    /** The cloud decides the user may go through the onboarding guide again; old backends omit the field. */
     demoEligible?: boolean;
   }>;
   /**
    * Creates the cloud project and returns the directory its tasks run in, absent on a backend without it.
-   * `demo` 只在「本人第一次创建共享项目」时带：是否真的开始演示由云端决定，传了也不代表一定演示。
-   * `localProjectId` 让这次创建可重复：同一个本机项目已经共享过时拿回的是原来那个项目，不会再建一个。
+   * `demo` is sent only when the user creates a shared project for the first time: the cloud decides whether a demo
+   * really starts, so sending it does not guarantee one.
+   * `localProjectId` makes the creation repeatable: when a local project is already shared the original comes back
+   * instead of a second one being created.
    */
   createProject(
     name: string,
     directory?: string,
     options?: { demo?: boolean; localProjectId?: string }
   ): Promise<{ project: CollabProject; localDirectory?: string }>;
-  /** 演示进行中的心跳与步骤上报：云端按它判断演示还活着。旧后端没有这两个接口。 */
+  /** Heartbeat and step reporting while a demo runs, from which the cloud knows the demo is alive. Old backends
+  * have neither endpoint. */
   demoHeartbeat?(projectId: string, step: "1" | "2" | "3" | "finish"): Promise<{ demo: CollabDemo }>;
-  /** 结束演示：云端立即把演示成员移出项目；幂等，发不出去靠云端心跳超时兜底。 */
+  /** Ends the demo and the cloud removes the demo member right away; it is idempotent, and a failed send relies on
+  * the cloud heartbeat timeout. */
   demoEnd?(projectId: string, reason: "finished" | "exited" | "skipped" | "left"): Promise<{ ok: boolean }>;
   /** Records which local Memmy project runs this online project's tasks. */
   bindLocalProject(projectId: string, localProjectId: string): Promise<void>;
   /**
    * Deletes the shared project and keeps the local project, so its tasks stay on this computer.
-   * `instructions` 说背景与规范去了哪里：`saved` 已写成本机项目的，`none` 没有可写回的内容。
+   * `instructions` says where the background and rules went: `saved` means they were written into the local project,
+   * `none` means there was nothing to write back.
    */
   deleteProject(projectId: string): Promise<{ instructions: CollabInstructionsHandover }>;
   /** Renames the project for every member; only the owner may do it, and the cloud enforces that. */
@@ -354,8 +808,20 @@ export interface CollabClient {
    * `chosen` means the person picked the folder, which may already hold their own files and projects.
    */
   ensureWorkingDirectory(projectId: string, name?: string): Promise<{ localDirectory: string; chosen: boolean }>;
-  /** One page of a project's sessions, newest activity first; `total` counts every match. */
-  listSessions(projectId: string, options?: { query?: string; member?: "me" | "others"; offset?: number; limit?: number }): Promise<CollabSessionPage>;
+  /**
+   * One window of a project's sessions: so many members with a few rows each, newest activity first.
+   * `memberId` reads one person's own section, `offsetMembers` moves past members already loaded.
+   */
+  listSessions(projectId: string, options?: {
+    query?: string;
+    member?: "me" | "others";
+    offset?: number;
+    limit?: number;
+    members?: number;
+    perMember?: number;
+    offsetMembers?: number;
+    memberId?: string;
+  }): Promise<CollabSessionPage>;
   /** A session and its turns, for reading it in the app. */
   readSessionDetail(sessionId: string): Promise<{ session: CollabProjectSession; turns: CollabSessionTurn[] }>;
   /**
@@ -378,15 +844,19 @@ export interface CollabClient {
   listAddedAgents(): Promise<AddedAgent[]>;
   /** Removes the agent's memmy-project skill and forgets it; tasks it already joined stay in the project. */
   removeAddedAgent(name: string): Promise<{ text: string }>;
-  /** 在其他 Agent 中使用协作项目的授权状态：「关联会话」与设置页都读它。 */
+  /** Authorization state for using collaboration projects in other Agents, read by linked sessions and the
+  * settings page alike. */
   getAgentAccess(): Promise<CollabAgentAccessView>;
-  /** 授权并安装（`true`）或撤销并移除组件（`false`）。 */
+  /** Authorizes and installs with `true`, or revokes and removes the components with `false`. */
   setAgentAccess(granted: boolean): Promise<{ view: CollabAgentAccessView; results: CollabAgentInstallResult[] }>;
-  /** 已授权但没装上的重新装一次；不传 `sourceIds` 时只补没装的。 */
+  /** Retries installation for authorized Agents that failed it; without `sourceIds` only the missing ones are
+  * installed. */
   installAgentAccess(sourceIds?: readonly string[]): Promise<{ view: CollabAgentAccessView; results: CollabAgentInstallResult[] }>;
-  /** 记下已经在项目里询问过一次。看板不再主动询问，保留它是为了兼容已有云端记录。 */
+  /** Records that the project already asked once. The board no longer asks on its own and this remains for
+  * compatibility with existing cloud records. */
   markAgentAccessAsked(): Promise<CollabAgentAccessView>;
-  /** 设置里逐个开关某个 Agent：关掉不再读取并卸载组件，打开时若已授权就装回去。 */
+  /** Toggles one Agent in settings: turning it off stops reading it and uninstalls the components, while turning
+  * it on reinstalls them when authorized. */
   setAgentEnabled(sourceId: string, enabled: boolean): Promise<{ view: CollabAgentAccessView; results: CollabAgentInstallResult[] }>;
   /** Saves the selection and queues the upload; it returns before the sessions arrive. */
   saveLinks(projectId: string, links: CollabLinks): Promise<CollabSyncResult>;
@@ -394,12 +864,14 @@ export interface CollabClient {
   listProjectTasks(projectId: string): Promise<CollabProjectTask[]>;
   /** Keeps only the listed sessions in the project and queues what is missing. */
   saveProjectTasks(projectId: string, included: readonly string[]): Promise<CollabSyncResult>;
-  /** 一条 Memmy 任务在这个项目里是否共享；输入框旁的开关据此显示当前状态。 */
+  /** Whether one Memmy task is shared in this project, which the switch beside the input box shows. */
   taskSharing(projectId: string, conversationId: string): Promise<CollabTaskSharing>;
-  /** 开关共享：开启后排队上传，关闭会把云端副本一并删掉，本机任务保留。 */
+  /** Toggles sharing: turning it on queues an upload, and turning it off deletes the cloud copy while the local
+  * task stays. */
   setTaskSharing(projectId: string, conversationId: string, shared: boolean): Promise<CollabTaskSharing>;
   getSyncProgress(projectId: string): Promise<CollabSyncProgress>;
   removeSession(projectId: string, sessionId: string): Promise<void>;
+  removeSessions(projectId: string, sessionIds: readonly string[]): Promise<z.infer<typeof SessionDeletionSchema>>;
   /**
    * Uploads newly finished Memmy tasks. `tasks` keeps it to those, which needs no agent scan and is what a board
    * opening can afford; the full sync also covers sessions associated from other agents. `projectId` limits the
@@ -408,13 +880,13 @@ export interface CollabClient {
   syncSessions(options?: { tasksOnly?: boolean; projectId?: string }): Promise<CollabSyncResult>;
   /** Who is in the project; owners and admins also get the join mode's pending requests. */
   listMembers(projectId: string): Promise<CollabMembers>;
-  /** 等自己审核的加入申请，跨项目一次取回。 */
+  /** Join applications awaiting the user's review, fetched across projects in one call. */
   joinRequests(): Promise<CollabManagedJoinRequest[]>;
-  /** 项目关联的知识库：只读列表，附「能不能管理」。 */
+  /** Knowledge bases linked to the project, a read-only list that also says whether the user can manage them. */
   knowledge(projectId: string): Promise<CollabKnowledgeView>;
-  /** 关联一个知识库；云端只接受调用者本来就能访问的库。 */
+  /** Links a knowledge base; the cloud only accepts bases the caller could already access. */
   addKnowledge(projectId: string, baseId: string): Promise<CollabKnowledgeView>;
-  /** 解除关联；云端判定权限（关联人自己或所有者、管理员）。 */
+  /** Removes the link, with the cloud checking permissions: the linker, an owner or an admin. */
   removeKnowledge(projectId: string, baseId: string): Promise<CollabKnowledgeView>;
   /** The person's own invite link to the project. */
   createInvite(projectId: string): Promise<CollabInvite>;
@@ -429,9 +901,84 @@ export interface CollabClient {
   previewInvite(reference: string): Promise<CollabInvitePreview>;
   /** Joins at once or applies, as the project's join mode says; `directory` is where its tasks will run. */
   joinProject(reference: string, directory?: string, nickname?: string): Promise<CollabJoinResult>;
+
+  // ---------- Member assist ----------
+
+  /** The executor's inbox: requests waiting for her authorization or confirmation, and ones already running. */
+  assistInbox(): Promise<{ requests: AssistInboxItem[] }>;
+  /**
+   * Requester side: requests sent by an external Agent that have a result the Agent has not collected yet. After
+   * notifying, call {@link dismissAssistOutcome}.
+   * Optional, so test doubles and old versions may leave it out.
+   */
+  assistOutcomes?(): Promise<AssistOutcome[]>;
+  dismissAssistOutcome?(requestId: string): Promise<void>;
+  /** Whether the user receives assist requests in this project, the switch in project settings. */
+  assistReceiving(projectId: string): Promise<AssistReceiving>;
+  /** Turns receiving assist requests on or off; turning it off ends the grants she gave and closes waiting
+  * requests with an explicit reason. */
+  setAssistReceiving(projectId: string, enabled: boolean): Promise<AssistReceiving>;
+  /**
+   * Candidates for the executor: the Agents that can run on this computer, split into those used in this project
+   * and the others.
+   * With `requester` given, the default is the Agent she picked for this member, and Memmy when she has not.
+   */
+  assistAgents(projectId: string, requester?: string): Promise<AssistAgentChoice>;
+  /** Detail of one request. `withAttachments` asks for attachment bodies, needed to preview them and to write them
+  * out before running, and they are excluded by default. */
+  assistRequest(requestId: string, options?: { withAttachments?: boolean }): Promise<AssistRequest>;
+  /** Allows or rejects. Allowing has to name the executing Agent and the scope, and a time-limited grant carries
+  * minutes. */
+  decideAssist(requestId: string, decision: {
+    action: "allow" | "reject";
+    agent?: string;
+    scope?: AssistScope;
+    minutes?: AssistGrantMinutes;
+  }): Promise<AssistRequest>;
+  /** The executor stops the current run, and the requester sees who stopped it. */
+  stopAssist(requestId: string): Promise<AssistRequest>;
+  /** The executor adds a note on the task page, delivered to the requester as a progress update. */
+  noteAssist(requestId: string, note: string): Promise<void>;
+  /** The requester withdraws a request, or stops one already running. */
+  cancelAssist(requestId: string): Promise<AssistRequest>;
+  /** Starts an assist request; follow-up requests of the same investigation carry `thread`. */
+  createAssistRequest(input: {
+    project: string;
+    member: string;
+    title: string;
+    reason?: string;
+    items: string[];
+    thread?: string;
+    /** The Memmy task this request was sent from, where the result is delivered back. */
+    sourceTask?: string;
+  }): Promise<{ request: AssistRequest; threadId: string; text: string }>;
+  /** Requests running or queued on this computer. */
+  assistExecutions(): Promise<AssistExecution[]>;
+  assistGrants(projectId: string): Promise<{ grants: AssistGrant[] }>;
+  /** Active time-limited grants in this project, used to change a member's executing Agent, one per member. */
+  setAssistGrantAgent(projectId: string, grantee: string, agent: string): Promise<{ grants: AssistGrant[] }>;
+  /** Ends a member's grant, so later requests ask her again. */
+  revokeAssistGrant(projectId: string, grantee: string): Promise<{ grants: AssistGrant[] }>;
+  /**
+   * Assists in the project where the user is requester or executor, one row per investigation, kept 30 days and 7
+   * days when never run. The list holds summaries only.
+   * {@code prunedAt}: older assists were cleared within the last 30 days for exceeding the project limits of
+   * {@code maxThreads} investigations or 200MB.
+   */
+  assistThreads(projectId: string): Promise<AssistThreadListing>;
+  /** Removes a finished assist from the user's own list, hidden only for them and deleted by the cloud once both
+  * sides remove it. */
+  hideAssistThread(projectId: string, threadId: string): Promise<{ threadId: string; removed: "hidden" | "deleted" }>;
+  /** Opens one assist: prompts, runs and replies of its requests plus what the requester received. Only the
+  * requester and the executor may read it. */
+  assistThread(projectId: string, threadId: string): Promise<AssistThreadDetail>;
+  /** Assist on one Memmy task, from which the task page shows the assist bar, request cards and confirmation
+  * cards. */
+  assistTask(chatId: string): Promise<AssistTaskView>;
 }
 
-/** 只取状态部分：安装结果与状态同一个回应，界面把它们分开用。 */
+/** Takes only the state part, since installation results and state share one response and the UI uses them
+ * separately. */
 function toAgentAccessView(result: { granted: boolean; askedInProject: boolean; agents: CollabAgentAccessAgent[] }): CollabAgentAccessView {
   return { granted: result.granted, askedInProject: result.askedInProject, agents: result.agents };
 }
@@ -447,7 +994,7 @@ export function createHttpCollabClient(config: RuntimeConfig): CollabClient {
         status: item.status,
         decidedAt: item.decidedAt ?? null
       }));
-      // 旧后端没有申请列表时也就不带额度，两个字段都不填。
+      // An old backend without an application list carries no quota either, so neither field is filled.
       if (!result.applications) {
         return {
           projects: result.projects,
@@ -535,7 +1082,7 @@ export function createHttpCollabClient(config: RuntimeConfig): CollabClient {
       const result = await requestJson({
         config,
         path: `/api/collab/projects/${encodeURIComponent(projectId)}`,
-        // 旧版本后端不带这个字段：当成没有写回处理，界面就不提这件事。
+        // An old backend does not carry this field, which counts as nothing written back and the UI stays quiet.
         schema: z.object({ ok: z.literal(true), instructions: z.enum(["saved", "none"]).optional() }),
         init: { method: "DELETE" }
       });
@@ -558,14 +1105,23 @@ export function createHttpCollabClient(config: RuntimeConfig): CollabClient {
       if (options?.member) query.set("member", options.member);
       if (options?.offset !== undefined) query.set("offset", String(options.offset));
       if (options?.limit !== undefined) query.set("limit", String(options.limit));
+      if (options?.members !== undefined) query.set("members", String(options.members));
+      if (options?.perMember !== undefined) query.set("perMember", String(options.perMember));
+      if (options?.offsetMembers !== undefined) query.set("offsetMembers", String(options.offsetMembers));
+      if (options?.memberId !== undefined) query.set("memberId", options.memberId);
       const suffix = query.toString();
       const result = await requestJson({
         config,
         path: `/api/collab/projects/${encodeURIComponent(projectId)}/sessions${suffix ? `?${suffix}` : ""}`,
         schema: ProjectSessionsResponseSchema
       });
+      const { limits, ...page } = result;
       // A backend that predates paging sends every session and no total; treat that as one full page.
-      return { ...result, total: result.total ?? result.sessions.length };
+      return {
+        ...page,
+        total: result.total ?? result.sessions.length,
+        sessionsPerMember: limits?.sessionsPerMember ?? DEFAULT_SESSIONS_PER_MEMBER
+      };
     },
 
     async readSessionDetail(sessionId) {
@@ -730,6 +1286,15 @@ export function createHttpCollabClient(config: RuntimeConfig): CollabClient {
       });
     },
 
+    async removeSessions(projectId, sessionIds) {
+      return requestJson({
+        config,
+        path: `/api/collab/projects/${encodeURIComponent(projectId)}/sessions/remove`,
+        schema: SessionDeletionSchema,
+        body: { sessionIds }
+      });
+    },
+
     async listMembers(projectId) {
       return requestJson({ config, path: `/api/collab/projects/${encodeURIComponent(projectId)}/members`, schema: MembersResponseSchema });
     },
@@ -849,6 +1414,199 @@ export function createHttpCollabClient(config: RuntimeConfig): CollabClient {
           ...(directory ? { directory } : {}),
           ...(wanted ? { nickname: wanted } : {})
         }
+      });
+    },
+
+    async assistInbox() {
+      return requestJson({
+        config,
+        path: "/api/collab/assist/inbox",
+        schema: z.object({ requests: z.array(AssistInboxItemSchema) })
+      });
+    },
+
+    async assistOutcomes() {
+      return (await requestJson({
+        config,
+        path: "/api/collab/assist/outcomes",
+        schema: z.object({ outcomes: z.array(AssistOutcomeSchema) })
+      })).outcomes;
+    },
+
+    async dismissAssistOutcome(requestId) {
+      await requestJson({
+        config,
+        path: `/api/collab/assist/outcomes/${encodeURIComponent(requestId)}`,
+        schema: z.object({ ok: z.boolean() }),
+        init: { method: "DELETE" }
+      });
+    },
+
+    async assistReceiving(projectId) {
+      return requestJson({
+        config,
+        path: `/api/collab/projects/${encodeURIComponent(projectId)}/assist/receiving`,
+        schema: AssistReceivingSchema
+      });
+    },
+
+    async setAssistReceiving(projectId, enabled) {
+      return requestJson({
+        config,
+        path: `/api/collab/projects/${encodeURIComponent(projectId)}/assist/receiving`,
+        schema: AssistReceivingSchema,
+        body: { enabled },
+        init: { method: "PUT" }
+      });
+    },
+
+    async assistAgents(projectId, requester) {
+      const query = requester ? `?requester=${encodeURIComponent(requester)}` : "";
+      const result = await requestJson({
+        config,
+        path: `/api/collab/projects/${encodeURIComponent(projectId)}/assist/agents${query}`,
+        schema: z.object({
+          agents: z.array(AssistAgentSchema),
+          defaultAgent: z.string().nullish().transform((value) => value ?? null)
+        })
+      });
+      return { agents: result.agents.filter((agent) => agent.available), defaultAgent: result.defaultAgent };
+    },
+
+    async assistRequest(requestId, options) {
+      // Attachment bodies are excluded by default, since polling every 2 seconds must not carry 2MB each time, and a
+      // preview asks for them explicitly once.
+      const query = options?.withAttachments ? "?attachments=true" : "";
+      return (await requestJson({
+        config,
+        path: `/api/collab/assist/requests/${encodeURIComponent(requestId)}${query}`,
+        schema: z.object({ request: AssistRequestSchema })
+      })).request;
+    },
+
+    async decideAssist(requestId, decision) {
+      return (await requestJson({
+        config,
+        path: `/api/collab/assist/requests/${encodeURIComponent(requestId)}/decision`,
+        schema: z.object({ request: AssistRequestSchema }),
+        body: {
+          action: decision.action,
+          ...(decision.agent ? { agent: decision.agent } : {}),
+          ...(decision.scope ? { scope: decision.scope } : {}),
+          ...(decision.scope === "timed" && decision.minutes ? { minutes: decision.minutes } : {})
+        }
+      })).request;
+    },
+
+    async noteAssist(requestId, note) {
+      await requestJson({
+        config,
+        path: `/api/collab/assist/requests/${encodeURIComponent(requestId)}/note`,
+        schema: OkResponseSchema,
+        body: { note }
+      });
+    },
+
+    async stopAssist(requestId) {
+      return (await requestJson({
+        config,
+        path: `/api/collab/assist/requests/${encodeURIComponent(requestId)}/stop`,
+        schema: z.object({ request: AssistRequestSchema }),
+        body: {}
+      })).request;
+    },
+
+    async cancelAssist(requestId) {
+      return (await requestJson({
+        config,
+        path: `/api/collab/assist/requests/${encodeURIComponent(requestId)}/cancel`,
+        schema: z.object({ request: AssistRequestSchema }),
+        body: {}
+      })).request;
+    },
+
+    async createAssistRequest(input) {
+      return requestJson({
+        config,
+        path: "/api/collab/assist/requests",
+        schema: z.object({ request: AssistRequestSchema, threadId: z.string(), text: z.string() }),
+        body: input
+      });
+    },
+
+    async assistExecutions() {
+      const result = await requestJson({
+        config,
+        path: "/api/collab/assist/executions",
+        schema: z.object({ executions: z.array(AssistExecutionSchema) })
+      });
+      return result.executions;
+    },
+
+    async assistGrants(projectId) {
+      return requestJson({
+        config,
+        path: `/api/collab/projects/${encodeURIComponent(projectId)}/assist/grants`,
+        schema: z.object({ grants: z.array(AssistGrantSchema) })
+      });
+    },
+
+    async setAssistGrantAgent(projectId, grantee, agent) {
+      return requestJson({
+        config,
+        path: `/api/collab/projects/${encodeURIComponent(projectId)}/assist/grants/${encodeURIComponent(grantee)}`,
+        schema: z.object({ grants: z.array(AssistGrantSchema) }),
+        body: { agent },
+        init: { method: "PATCH" }
+      });
+    },
+
+    async revokeAssistGrant(projectId, grantee) {
+      return requestJson({
+        config,
+        path: `/api/collab/projects/${encodeURIComponent(projectId)}/assist/grants/${encodeURIComponent(grantee)}`,
+        schema: z.object({ grants: z.array(AssistGrantSchema) }),
+        init: { method: "DELETE" }
+      });
+    },
+
+    async assistThreads(projectId) {
+      return requestJson({
+        config,
+        path: `/api/collab/projects/${encodeURIComponent(projectId)}/assist/threads`,
+        schema: z.object({
+          threads: z.array(AssistThreadSchema),
+          open: z.number(),
+          retentionDays: z.number(),
+          // An old local backend omits both, which counts as no limit to report.
+          maxThreads: z.number().nullable().optional().transform((value) => value ?? null),
+          prunedAt: z.string().nullable().optional().transform((value) => value ?? null)
+        })
+      });
+    },
+
+    async hideAssistThread(projectId, threadId) {
+      return requestJson({
+        config,
+        path: `/api/collab/projects/${encodeURIComponent(projectId)}/assist/threads/${encodeURIComponent(threadId)}`,
+        schema: z.object({ threadId: z.string(), removed: z.enum(["hidden", "deleted"]) }),
+        init: { method: "DELETE" }
+      });
+    },
+
+    async assistThread(projectId, threadId) {
+      return requestJson({
+        config,
+        path: `/api/collab/projects/${encodeURIComponent(projectId)}/assist/threads/${encodeURIComponent(threadId)}`,
+        schema: AssistThreadDetailSchema
+      });
+    },
+
+    async assistTask(chatId) {
+      return requestJson({
+        config,
+        path: `/api/collab/assist/tasks/${encodeURIComponent(chatId)}`,
+        schema: AssistTaskViewSchema
       });
     }
   };

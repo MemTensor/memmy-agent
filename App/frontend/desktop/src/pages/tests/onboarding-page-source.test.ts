@@ -60,7 +60,7 @@ describe("OnboardingPage source", () => {
     expect(source).toContain("const [firstScanAnimationStartedAt, setFirstScanAnimationStartedAt]");
     expect(source).toContain("setFirstScanAnimationStartedAt(Date.now());");
     expect(source).toContain("Math.max(0, FIRST_SCAN_ANIMATION_MIN_MS - elapsedMs)");
-    expect(source).toContain("async function startFirstScanWithAnimation()");
+    expect(source).toContain("function startFirstScanWithAnimation()");
     expect(source).toContain("async function startFirstScanInBackground()");
     expect(source).toContain('if (!firstReportPayload) {');
     expect(source).toContain('setFirstScanStep("preparing_report");');
@@ -308,9 +308,9 @@ describe("OnboardingPage 赠送活动开关", () => {
     const source = readFileSync(appFrameSourcePath, "utf8");
 
     expect(source).toContain("state.bootstrap?.promotions?.improvementGift === true");
-    expect(source).toContain("&& (state.bootstrap?.promotions?.improvementGiftRewardTokens ?? 0) > 0");
+    expect(source).toContain("&& Number(state.bootstrap?.promotions?.improvementGiftRewardCredits ?? 0) > 0");
     expect(source).toContain(
-      "giftTokens={state.bootstrap?.promotions?.improvementGiftRewardTokens ?? 0}"
+      'giftCredits={state.bootstrap?.promotions?.improvementGiftRewardCredits ?? "0.00"}'
     );
   });
 
@@ -319,7 +319,7 @@ describe("OnboardingPage 赠送活动开关", () => {
 
     expect(modalSource).not.toContain("props.showGift ?? true");
     const gateIndex = modalSource.indexOf("props.showGift");
-    const benefitIndex = modalSource.indexOf('"onboarding.improvement.benefitToken"');
+    const benefitIndex = modalSource.indexOf('"onboarding.improvement.benefitCredits"');
     expect(gateIndex).toBeGreaterThanOrEqual(0);
     expect(benefitIndex).toBeGreaterThan(gateIndex);
   });

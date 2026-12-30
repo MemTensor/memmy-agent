@@ -47,6 +47,7 @@ import { MemoryLayerError, MemoryLayerNetworkError } from "./errors.js";
 import { buildMemoryLayerUrl, MEMORY_LAYER_PATHS } from "./memory-layer-endpoints.js";
 import { retryWithBackoff } from "./retry.js";
 import type { MemoryClient, MemoryRequestContext } from "./types.js";
+import { RETRIEVAL_BUDGET_HEADER, RETRIEVAL_TIMEOUT_MS } from "../../../utils/retrieval-budget.js";
 import { normalizeTimeZoneOffset } from "../../../utils/time-zone.js";
 
 export interface MemoryLayerConfig {
@@ -63,6 +64,12 @@ export interface MemoryLayerConfig {
 export interface CreateHttpMemoryClientOptions {
   /** Fetch impl. */
   fetchImpl?: typeof fetch;
+  /** Only allow fixed operation names and timing into the desktop startup log. */
+  onReadInterrupted?: (event: {
+    operation: "health" | "agentSources" | "agentSourceStatus";
+    reason: "timeout" | "cancelled";
+    elapsedMs: number;
+  }) => void;
   /** Refresh credentials for the pinned service before sending each request. */
   resolveToken?: () => string | undefined;
 }
@@ -100,29 +107,52 @@ export function createHttpMemoryClient(
     } = {}
   ): Promise<Output> {
     const url = appendQuery(buildMemoryLayerUrl(config.baseUrl, pathKey, requestOptions.params), requestOptions.query);
+    const callerSignal = requestOptions.signal ?? requestOptions.context?.signal;
+    const timeoutMs = requestOptions.timeoutMs ?? config.timeoutMs;
+    const retrieval = pathKey === "search" || pathKey === "startTurn";
+    const startedAt = performance.now();
+    const deadlineAt = retrieval ? Math.min(
+      startedAt + Math.min(RETRIEVAL_TIMEOUT_MS, timeoutMs),
+      requestOptions.context?.retrievalDeadlineAt ?? Infinity
+    ) : undefined;
+    const deadline = retrieval ? new AbortController() : undefined;
+    const expire = () => deadline?.abort(new MemoryLayerError(
+      "memory_retrieval_deadline_exceeded", 504, "Memory retrieval deadline exceeded"
+    ));
+    const timer = deadlineAt === undefined ? undefined : setTimeout(expire, Math.max(0, deadlineAt - startedAt));
+    const signal = deadline ? combineAbortSignals(deadline.signal, callerSignal) : callerSignal;
+    function remainingBudget(): number | undefined {
+      if (deadlineAt === undefined) return undefined;
+      const remaining = Math.floor(deadlineAt - performance.now());
+      if (remaining <= 0) expire();
+      deadline?.signal.throwIfAborted();
+      return remaining;
+    }
 
     const json = await retryWithBackoff(
       async () => {
-        const timeoutSignal = AbortSignal.timeout(requestOptions.timeoutMs ?? config.timeoutMs);
         const hasBody = requestOptions.body !== undefined;
         const token = options.resolveToken ? options.resolveToken() : config.token;
+        const body = hasBody ? JSON.stringify(requestOptions.body) : undefined;
+        const remaining = remainingBudget();
         const response = await fetchWithMappedNetworkErrors(fetchImpl, url, {
           method,
           headers: {
             ...(hasBody ? { "content-type": "application/json" } : {}),
             "x-memmy-time-zone": normalizeTimeZoneOffset(requestOptions.context?.timeZone),
+            ...(remaining === undefined ? {} : { [RETRIEVAL_BUDGET_HEADER]: String(remaining) }),
             ...(requestOptions.context?.userId ? { "x-memmy-user-id": requestOptions.context.userId } : {}),
             ...(token ? { authorization: `Bearer ${token}` } : {})
           },
-          body: hasBody ? JSON.stringify(requestOptions.body) : undefined,
-          signal: combineAbortSignals(timeoutSignal, requestOptions.signal ?? requestOptions.context?.signal)
-        }, requestOptions.signal ?? requestOptions.context?.signal);
+          body,
+          signal: retrieval ? signal : combineAbortSignals(AbortSignal.timeout(timeoutMs), callerSignal)
+        }, callerSignal);
 
         if (response.ok) {
           try {
             return await response.json();
           } catch (error) {
-            throw mappedAbortError(error, requestOptions.signal ?? requestOptions.context?.signal) ?? error;
+            throw mappedAbortError(error, callerSignal) ?? error;
           }
         }
 
@@ -152,13 +182,30 @@ export function createHttpMemoryClient(
       },
       {
         maxRetries: requestOptions.maxRetries ?? config.maxRetries,
-        signal: requestOptions.signal ?? requestOptions.context?.signal,
+        signal,
         baseDelayMs: 100,
         factor: 3,
         jitter: 0.2,
-        shouldRetry: error => !requestOptions.signal?.aborted && !requestOptions.context?.signal?.aborted && shouldRetryMemoryLayerError(error)
+        shouldRetry: error => !signal?.aborted && !requestOptions.context?.signal?.aborted && shouldRetryMemoryLayerError(error)
       }
-    );
+    ).catch(error => {
+      if (options.onReadInterrupted && (pathKey === "health" || pathKey === "agentSources" || pathKey === "agentSourceStatus")) {
+        const cancelled = callerSignal?.aborted;
+        if (cancelled || (error instanceof MemoryLayerError && isTimeoutError(error.cause))) {
+          try {
+            options.onReadInterrupted({
+              operation: pathKey,
+              reason: cancelled ? "cancelled" : "timeout",
+              elapsedMs: Math.round(performance.now() - startedAt)
+            });
+          } catch { /* Diagnostic failures must not replace the original error. */ }
+        }
+      }
+      throw error;
+    }).finally(() => {
+      clearTimeout(timer);
+      remainingBudget();
+    });
 
     return responseSchema.parse(json);
   }
@@ -166,9 +213,9 @@ export function createHttpMemoryClient(
   return {
     agentSources: {
       connectionState: (sourceId) => request("GET", "agentSourceConnectionState", z.object({ connectionState: z.enum(["connected", "disconnected"]).nullable(), connectionEvent: z.object({ id: z.string().min(1), revision: z.number().int().positive().max(Number.MAX_SAFE_INTEGER).optional(), state: z.enum(["connected", "disconnected"]), kind: z.enum(["skill", "plugin"]).optional() }).optional() }), { params: { sourceId }, maxRetries: 0 }),
-      list: () => request("GET", "agentSources", MemoryAgentSourceListSchema),
+      list: (signal) => request("GET", "agentSources", MemoryAgentSourceListSchema, { signal }),
       start: (input) => request("POST", "agentSourceScan", AgentSourceScanJobResponseSchema, { body: input, maxRetries: 0 }),
-      status: () => request("GET", "agentSourceStatus", MemoryAgentSourceScanStateSchema),
+      status: (signal) => request("GET", "agentSourceStatus", MemoryAgentSourceScanStateSchema, { signal }),
       results: (jobId, cursor = "0", limit = 100) => request("GET", "agentSourceResults", ScanResultPageSchema, { params: { jobId }, query: { cursor, limit } }),
       pause: (input) => request("POST", "agentSourcePause", MemoryScanControlResponseSchema, { body: input ?? {}, maxRetries: 0 }),
       cancel: (input) => request("POST", "agentSourceCancel", MemoryScanControlResponseSchema, { body: input ?? {}, maxRetries: 0 })
@@ -453,7 +500,8 @@ function isTimeoutError(error: unknown): boolean {
 function shouldRetryMemoryLayerError(error: unknown): boolean {
   return (
     error instanceof MemoryLayerNetworkError ||
-    (error instanceof MemoryLayerError && error.status >= 500 && error.code !== "memory_scan_upgrade_required")
+    (error instanceof MemoryLayerError && error.status >= 500
+      && error.code !== "memory_scan_upgrade_required" && error.code !== "memory_retrieval_deadline_exceeded")
   );
 }
 

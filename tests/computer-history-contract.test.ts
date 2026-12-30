@@ -34,6 +34,20 @@ describe("snapshot contract with the desktop client", () => {
     expect(() => ComputerHistorySnapshotSchema.parse(service().snapshot())).not.toThrow();
   });
 
+  it("accepts recovered diagnostic totals and legacy snapshots without them", () => {
+    const snapshot = clientSnapshot(service().snapshot());
+    const health = snapshot.observation.captureHealth!;
+    expect(health.diagnosticTotals).toEqual([]);
+    health.diagnosticTotals = [{ code: "ax_read_failed", count: 2 }];
+    const parsed = ComputerHistorySnapshotSchema.parse(snapshot).observation.captureHealth;
+    expect(parsed?.issues).toEqual([]);
+    expect(parsed?.diagnosticTotals).toEqual(health.diagnosticTotals);
+    health.diagnosticTotals[0]!.count = -1;
+    expect(ComputerHistorySnapshotSchema.safeParse(snapshot).success).toBe(false);
+    Reflect.deleteProperty(health, "diagnosticTotals");
+    expect(ComputerHistorySnapshotSchema.safeParse(snapshot).success).toBe(true);
+  });
+
   it("accepts a snapshot carrying a history, a workflow and a live segment", () => {
     const instance = service();
     const { markdownDirectory, eventStreamDirectory } = instance.snapshot().privacy;

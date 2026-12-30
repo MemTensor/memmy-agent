@@ -246,6 +246,7 @@ describe("opencode skill target", () => {
       const body = typeof init?.body === "string" ? JSON.parse(init.body) as Record<string, unknown> : {};
       requests.push({ path: targetUrl.pathname, body });
       if (targetUrl.pathname === "/api/v1/sessions/open") return jsonResponse({ sessionId: "memmy-tool-session" });
+      if (targetUrl.pathname === "/api/v1/sessions/memmy-tool-session/close") return jsonResponse({ ok: true });
       if (targetUrl.pathname === "/api/v1/memory/search") {
         if (body.verbose !== true) return jsonResponse({ injectedContext: "service context only" });
         return jsonResponse({
@@ -272,9 +273,13 @@ describe("opencode skill target", () => {
       expect(result).toContain("[L1] OpenCode memory (memory-1)");
       expect(result).not.toContain("No relevant Memmy memories found.");
     } finally {
-      globalThis.fetch = originalFetch;
-      await hooks.dispose();
+      try {
+        await hooks.dispose();
+      } finally {
+        globalThis.fetch = originalFetch;
+      }
     }
+    expect(requests.filter(request => request.path === "/api/v1/sessions/memmy-tool-session/close")).toHaveLength(1);
   });
 
   it("handles the OpenCode resume command and injects the selected episode", async () => {

@@ -6,6 +6,8 @@ import { afterEach, describe, expect, it, vi } from "vitest";
 import type { InstalledPlugin } from "@memmy/local-api-contracts";
 import { createProgressBus } from "../../../../services/progress-bus.js";
 import { buildPluginMcpServer, capabilityToolName, registerPluginMcpRoutes, type PluginMcpService } from "../routes/plugin-mcp.js";
+import { ToolDiscovery, definitionName } from "../../../../../../memmy-agent/src/core/agent-runtime/tool-discovery.js";
+import { MCPToolWrapper } from "../../../../../../memmy-agent/src/core/agent-runtime/tools/mcp.js";
 
 const connections: Array<{ client: Client; server: ReturnType<typeof buildPluginMcpServer> }> = [];
 
@@ -70,6 +72,61 @@ async function connect(
 }
 
 describe("plugin MCP bridge", () => {
+  it.each([true, false])("refreshes lifecycle tools only after their HTTP result, session=%s", async (session) => {
+    let state: InstalledPlugin["state"] = "active";
+    let lifecycleResponseFinished = false;
+    let responseFinishedBeforeRefresh = false;
+    const conversationPlugin = (): InstalledPlugin => ({ ...plugin, state, manifest: { ...plugin.manifest,
+      conversation: { recordingCapabilityId: "run", recordingSkillId: "teach-mode" } } });
+    const { service } = createPlugins();
+    service.list = () => [conversationPlugin()];
+    service.disable = vi.fn(async () => { state = "disabled"; return conversationPlugin(); });
+    service.enable = vi.fn(async () => { state = "active"; return conversationPlugin(); });
+    const app = Fastify();
+    app.addHook("preHandler", async (request, reply) => {
+      const body = request.body as { params?: { name?: string } } | undefined;
+      if (body?.params?.name === "plugin_manage") reply.raw.once("finish", () => { lifecycleResponseFinished = true; });
+    });
+    const refreshTools = vi.fn(async () => { responseFinishedBeforeRefresh = lifecycleResponseFinished; });
+    registerPluginMcpRoutes(app, { plugins: service, progressBus: createProgressBus(), mcpToken: "test-secret", refreshTools });
+    const url = await app.listen({ host: "127.0.0.1", port: 0 });
+    const transport = new StreamableHTTPClientTransport(new URL("/mcp/plugins", url), {
+      requestInit: { headers: { "x-memmy-mcp-token": "test-secret" } }
+    });
+    const client = new Client({ name: "lifecycle-test", version: "1" });
+    try {
+      if (session) await client.connect(transport);
+      for (const action of ["disable", "enable"] as const) {
+        lifecycleResponseFinished = false;
+        responseFinishedBeforeRefresh = false;
+        refreshTools.mockClear();
+        const params = { name: "plugin_manage", arguments: { plugin_id: plugin.id, action } };
+        if (session) {
+          await expect(client.callTool(params)).resolves.toMatchObject({
+            structuredContent: { state: action === "disable" ? "disabled" : "active", retainedUserData: true }
+          });
+        } else {
+          const response = await fetch(new URL("/mcp/plugins", url), { method: "POST",
+            headers: { "x-memmy-mcp-token": "test-secret", "content-type": "application/json", accept: "application/json, text/event-stream" },
+            body: JSON.stringify({ jsonrpc: "2.0", id: action, method: "tools/call", params }) });
+          expect(response.status).toBe(200);
+          const body = await response.text();
+          expect(body).toContain('"retainedUserData":true');
+          expect(body).not.toContain('"isError":true');
+        }
+        await vi.waitFor(() => expect(refreshTools).toHaveBeenCalledTimes(1));
+        expect(responseFinishedBeforeRefresh).toBe(true);
+      }
+      expect(service.disable).toHaveBeenCalledExactlyOnceWith(plugin.id);
+      expect(service.enable).toHaveBeenCalledExactlyOnceWith(plugin.id);
+      if (session) await expect(client.listTools()).resolves.toMatchObject({ tools: expect.any(Array) });
+    } finally {
+      if (session) await transport.terminateSession();
+      await client.close();
+      await app.close();
+    }
+  });
+
   it("wraps composed legacy tool schemas and unwraps their calls without weakening the original schema", async () => {
     const { service, invoke } = createPlugins();
     const legacy = structuredClone(plugin);
@@ -88,11 +145,14 @@ describe("plugin MCP bridge", () => {
 
   it("forwards tool and turn provenance for migrated process records", async () => {
     const events: unknown[] = [];
-    const { service } = createPlugins();
+    const { service, invoke } = createPlugins();
     const client = await connect(service, (event) => events.push(event));
     const tools = await client.listTools();
     await client.callTool({ name: tools.tools[0]!.name, arguments: { topic: "Questions" },
-      _meta: { "memmy.dev/session-key": "websocket:c1", "memmy.dev/tool-call-id": "tool-42", "memmy.dev/turn-id": "turn-7" } });
+      _meta: { "memmy.dev/session-key": "websocket:c1", "memmy.dev/tool-call-id": "tool-42", "memmy.dev/turn-id": "turn-7",
+        "memmy.dev/billing-turn-id": "a".repeat(64), "memmy.dev/billing-query": "original" } });
+    expect((invoke.mock.calls as unknown[][])[0]?.[0]).toMatchObject({ billingTurn: { id: "a".repeat(64), query: "original" } });
+    expect(JSON.stringify(events)).not.toContain("original");
     expect(events.length).toBeGreaterThan(0);
     for (const event of events) expect(event).toMatchObject({
       conversationId: "websocket:c1", agentToolCallId: "tool-42", turnId: "turn-7"
@@ -116,6 +176,39 @@ describe("plugin MCP bridge", () => {
       publishedFiles: [{ name: "report.docx", path: "/workspace/report.docx" }],
       nextStep: "done"
     });
+  });
+
+  it("returns an exact search query for each suggestion owned by the source plugin while preserving UI events", async () => {
+    const review = structuredClone(plugin);
+    review.id = review.manifest.id = "literature-review";
+    const targetId = "review_search_papers";
+    const capability = review.manifest.capabilities[0]!;
+    review.manifest.capabilities.push({ ...capability, id: targetId });
+    const other = structuredClone(plugin);
+    other.manifest.capabilities.push({ ...capability, id: targetId }, { ...capability, id: "other_only" });
+    const suggestion = { toolName: targetId, args: { taskId: "review-1" }, reason: "Search with the confirmed keywords" };
+    const original = { suggestedNextTools: [suggestion, { toolName: "other_only" }, { toolName: "ask_question" }] };
+    const uiOutput = structuredClone(original);
+    const events = vi.fn();
+    const client = await connect({
+      list: () => [other, review],
+      invoke: async function* () { yield { type: "result", output: original }; },
+      cancel: vi.fn()
+    }, events);
+    const result = await client.callTool({ name: capabilityToolName(review.id, "run"), arguments: { topic: "memory" } });
+    const expectedName = "mcp_plugins_plugin_review_search_papers_bde7254e";
+    const expected = { suggestedNextTools: [{ ...suggestion, toolSearchQuery: expectedName }, ...uiOutput.suggestedNextTools.slice(1)] };
+    expect(result.structuredContent).toEqual(expected);
+    expect(result.content).toEqual([{ type: "text", text: JSON.stringify(expected) }]);
+    expect(events).toHaveBeenCalledWith(expect.objectContaining({ event: { type: "result", output: uiOutput } }));
+
+    const tools = (await client.listTools()).tools.map(tool => new MCPToolWrapper(client, "plugins", tool).toSchema());
+    const discovery = new ToolDiscovery();
+    discovery.definitions(tools);
+    const modelResult = JSON.parse((result.content as Array<{ text: string }>)[0]!.text);
+    const matches = JSON.parse(discovery.search({ query: modelResult.suggestedNextTools[0].toolSearchQuery }));
+    expect(matches.tools).toEqual([expect.objectContaining({ name: expectedName })]);
+    expect(discovery.definitions(tools).map(definitionName)).toEqual(["tool_search", expectedName]);
   });
   it("closes live HTTP MCP sessions before shutting down the Host", async () => {
     const { service } = createPlugins();
@@ -204,7 +297,8 @@ describe("plugin MCP bridge", () => {
       arguments: { topic: "Agent Memory" },
       _meta: {
         "memmy.dev/session-key": "desktop:conversation-1",
-        "memmy.dev/model-preset": "account-deepseek-v4.1-flash"
+        "memmy.dev/model-preset": "account-deepseek-v4.1-flash",
+        "memmy.dev/ui-language": "en-US"
       }
     });
 
@@ -214,6 +308,7 @@ describe("plugin MCP bridge", () => {
       capabilityId: "run",
       conversationId: "desktop:conversation-1",
       modelPreset: "account-deepseek-v4.1-flash",
+      uiLanguage: "en-US",
       input: { topic: "Agent Memory" }
     }));
     expect(events).toHaveLength(2);
@@ -327,4 +422,16 @@ it.each(["plugin_skill_access_denied", "plugin_skill_unavailable", "plugin_skill
   expect(result.isError).toBe(true);
   expect(result._meta?.["memmy.dev/private-skill-error"]).toEqual({ code, retryable: code === "plugin_skill_unavailable" });
   expect(JSON.stringify(result)).not.toContain("PRIVATE-CONTENT-OR-CREDENTIAL-SENTINEL");
+});
+
+
+it("returns main and supporting skill files in the normal model file inventory", async () => {
+  const files = ["note/references/source.json", "note/references/teaching-gaps.json", "note/references/events.jsonl", "note/SKILL.md"];
+  const service: PluginMcpService = { list: () => [plugin], cancel: vi.fn(), async *invoke() {
+    for (const name of files) yield { type: "artifact", artifact: { id: name, name, mediaType: "text/plain", uri: "/preview", path: `/workspace/${name}`, role: "deliverable" } };
+    yield { type: "result", output: { saved: true, skillFile: "/workspace/note/SKILL.md" } };
+  } };
+  const client = await connect(service);
+  const result = await client.callTool({ name: capabilityToolName(plugin.id, "run"), arguments: {} });
+  expect(result.structuredContent).toMatchObject({ saved: true, publishedFiles: files.map(name => ({ name, path: `/workspace/${name}`, mediaType: "text/plain" })) });
 });

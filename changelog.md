@@ -1,5 +1,18 @@
 # Changelog
 
+## 1.2.801 - 2026-12-01
+
+### Fixed
+
+- Pass the desktop interface language through the Agent plugin bridge and command runtime so literature review scope questions use the selected interface language, independently of the user message and document output language.
+- Localize keyword, outline, paper-selection and full-text recovery card titles, controls, help, validation and upload messages; preserve edited content when switching the interface language.
+- Localize the legacy DOC conversion warning on literature review source-import cards.
+- Requires Literature Review Plugin 0.5.66 together with this desktop update; updating the plugin alone cannot update an older Host.
+
+### Validation
+
+- Cover the Agent-to-plugin language metadata, command-runtime propagation, English cards with Chinese requests, language switching, retained drafts and submitted-card state.
+
 ## 1.2.401 - 2026-10-23
 
 ### Fixed

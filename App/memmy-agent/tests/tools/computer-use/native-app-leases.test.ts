@@ -87,17 +87,17 @@ describe('one Memmy task sends input to a native app at a time', () => {
     const leases = new NativeAppLeases();
     const first = owner(leases);
     const second = owner(leases);
-    const result = await first.session.invoke('click', { app: 'PowerPoint', element_index: 2 }, 30, context);
+    const result = await first.session.invoke('click', { app: '2049', element_index: 2 }, 30, context);
     expect(first.session.appKeyFor(result)).toBe('app:win32:microsoft.office.powerpnt.exe.15');
     expect(result).toBe(state);
-    const observed = await second.session.invoke('get_app_state', { app: 'PowerPoint' }, 30, context);
+    const observed = await second.session.invoke('get_app_state', { app: '2049' }, 30, context);
     expect(second.session.appKeyFor(observed)).toBe('app:win32:microsoft.office.powerpnt.exe.15');
-    const busy = await second.session.invoke('type_text', { app: 'PowerPoint', text: '第二个文档' }, 30, context);
+    const busy = await second.session.invoke('type_text', { app: '2049', text: '第二个文档' }, 30, context);
     expect(busy).toMatchObject({ isError: true, _meta: { memmyComputerUse: { noActionDispatched: true } } });
     expect(busy.content[0].text).toMatch(/PowerPoint is being used by another Memmy task\. The type_text action was not sent/);
     expect(second.callTool.mock.calls.map(call => call[0])).toEqual(['list_apps', 'get_app_state', 'list_apps']);
     await first.session.close();
-    await second.session.invoke('type_text', { app: 'PowerPoint', text: '第二个文档' }, 30, context);
+    await second.session.invoke('type_text', { app: '2049', text: '第二个文档' }, 30, context);
     expect(second.callTool.mock.calls.at(-1)?.[0]).toBe('type_text');
   });
 
@@ -105,8 +105,8 @@ describe('one Memmy task sends input to a native app at a time', () => {
     const leases = new NativeAppLeases();
     const first = owner(leases);
     const second = owner(leases, 5_000);
-    await first.session.invoke('click', { app: 'PowerPoint', element_index: 2 }, 30, context);
-    const waiting = second.session.invoke('click', { app: 'PowerPoint', element_index: 3 }, 30, context);
+    await first.session.invoke('click', { app: '2049', element_index: 2 }, 30, context);
+    const waiting = second.session.invoke('click', { app: '2049', element_index: 3 }, 30, context);
     await vi.waitFor(() => expect(second.callTool).toHaveBeenCalledWith('list_apps', expect.anything(), 30, expect.anything()));
     expect(second.callTool.mock.calls.map(call => call[0])).toEqual(['list_apps']);
     await first.session.close();
@@ -120,7 +120,7 @@ describe('one Memmy task sends input to a native app at a time', () => {
       seen.push(appLeases);
       return { invoke: async () => ({ content: [] }), close: async () => undefined } as unknown as ManagedOcuSession;
     });
-    for (const turnId of ['first', 'second']) await pool.invoke('get_app_state', { app: 'PowerPoint' }, 30,
+    for (const turnId of ['first', 'second']) await pool.invoke('get_app_state', { app: '2049' }, 30,
       new RequestContext({ messageId: turnId, sessionKey: 'slides-chat', channel: 'websocket', chatId: 'slides-chat' }));
     expect(seen).toHaveLength(2);
     expect(seen[0]).toBe(seen[1]);

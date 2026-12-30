@@ -21,7 +21,7 @@ function harness(process: (job: EvolutionJobRecord) => Promise<void> = async () 
   const resource: typeof resources[number] = { root, db }; resources.push(resource);
   const repos = new Repositories(db.db), concurrency = new WorkerConcurrencyController({}, {});
   const deps: WorkerRunnerDeps = {
-    repos, concurrency, scheduling: { algorithm: "wrr" }, schedulingShadow: { enabled: false },
+    repos, concurrency, scheduling: { algorithm: "wrr" },
     embedder: createCapturingEmbedder([]), capture: { embedAfterCapture: true }, embeddingRetryWorkerId: "episode-review",
     memoryAddEnabled: () => true, memoryBudgetPaused: () => false, memoryBudgetJobConsumes: () => false,
     memoryBudgetModelSources: () => ({ embedding: { mode: "local" } }), memoryBudgetNextWakeAtMs: () => Date.now(),

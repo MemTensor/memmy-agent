@@ -99,7 +99,6 @@ it('presents only the permission needed for the current operation', async () => 
   const f = fixture(); const pending = f.guide.guide('accessibility', helper, f.controls);
   expect(f.state().permissions).toEqual({ accessibility: 'required', screenRecording: 'unknown', inputMonitoring: 'unknown' });
   expect(f.state().requiredPermission).toBe('accessibility');
-  expect(f.state().showActions).toBe(false);
   expect(f.deps.permissionGuideStarted).toHaveBeenCalledExactlyOnceWith('accessibility');
   expect(f.deps.openSettings).toHaveBeenCalledExactlyOnceWith('x-apple.systempreferences:com.apple.preference.security?Privacy_Accessibility');
   expect(await f.guide.guide('accessibility', helper, f.controls)).toBe(false);
@@ -134,7 +133,6 @@ it('never captures on focus return and requires an explicit check and Continue b
   f.action('continue'); expect(f.controls.check).not.toHaveBeenCalled();
   f.action('returned'); f.action('returned'); f.action('returned');
   expect(f.controls.check).not.toHaveBeenCalled();
-  expect(f.state().showActions).toBe(true);
   expect(f.state().permissions.screenRecording).toBe('unknown');
   f.action('recheck'); await vi.waitFor(() => expect(f.state().busy).toBe(false));
   expect(f.state().permissions).toEqual(granted); expect(settled).toBe(false);
@@ -148,7 +146,6 @@ it('verifies and closes the guide once a passive reading shows the permission is
       .mockResolvedValueOnce(granted);
     const pending = f.guide.guide('accessibility', helper, { ...f.controls, observe });
     await vi.advanceTimersByTimeAsync(1800);
-    expect(f.state().showActions).toBe(false);
     expect(f.controls.check).not.toHaveBeenCalled();
     await vi.advanceTimersByTimeAsync(1800);
     await Promise.resolve();
@@ -209,7 +206,6 @@ it.each(['inputMonitoring', 'screenCaptureUnavailable'] as const)('keeps %s open
     const pending = f.guide.guide(reason, helper, { ...f.controls, canContinue: false, observe });
     await vi.advanceTimersByTimeAsync(3600);
     expect(observe).toHaveBeenCalledTimes(2);
-    expect(f.state().showActions).toBe(true);
     expect(f.state().message).toContain('点击“完成”');
     expect(f.controls.check).not.toHaveBeenCalled();
     expect(f.panel.close).not.toHaveBeenCalled();
@@ -247,11 +243,10 @@ it('opens recording settings repeatedly without capturing, requesting access, or
   expect(f.panel.close).not.toHaveBeenCalled();
   f.action('later'); expect(await pending).toBe(false);
 });
-it('reveals manual recovery if System Settings cannot open', async () => {
+it('reports the failure if System Settings cannot open', async () => {
   const f = fixture(); f.deps.openSettings.mockRejectedValue(new Error('unavailable'));
   const pending = f.guide.guide('accessibility', helper, f.controls);
-  await vi.waitFor(() => expect(f.state().showActions).toBe(true));
-  expect(f.state().message).toContain('系统设置未能打开');
+  await vi.waitFor(() => expect(f.state().message).toContain('系统设置未能打开'));
   expect(f.deps.reportError).toHaveBeenCalledOnce();
   f.action('later'); expect(await pending).toBe(false);
 });

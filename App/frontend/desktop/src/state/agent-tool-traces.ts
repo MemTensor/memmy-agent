@@ -19,6 +19,13 @@ export interface AgentToolProgressEvent {
   error?: unknown;
   files?: unknown[];
   embeds?: unknown[];
+  /**
+   * This call really issued a member-assist request: a successful `memmy-project assist ask` carries a marker line in
+   * its output, the runtime recognizes it, writes it onto this field and strips the marker from the output. The UI
+   * uses it to put the body of this turn under the work process instead of guessing from the command text. A call
+   * that is not an assist request has no such field.
+   */
+  assist_request_id?: string;
   function?: {
     name?: unknown;
     arguments?: unknown;
@@ -140,6 +147,10 @@ const TOOL_NAME_ALIASES: Record<string, string> = {
   browser: "browser_use",
   browser_navigate: "browser_use",
   subagent: "subagent",
+  spawn: "subagent",
+  spawn_agent: "subagent",
+  spawnagent: "subagent",
+  spawn_subagent: "subagent",
   task: "subagent",
   askquestion: "ask_question",
   ask_question: "ask_question",
@@ -188,6 +199,21 @@ export function summarizeToolCall(call: unknown): ToolTraceSummary | null {
   const args = parseToolArguments(fn && "arguments" in fn ? fn.arguments : call.arguments);
   const canonicalName = canonicalToolName(rawName);
   return describeToolCall(canonicalName, rawName, args);
+}
+
+export function isSubagentToolEvent(call: unknown): boolean {
+  const summary = summarizeToolCall(call);
+  return summary !== null && canonicalToolName(summary.toolName) === "subagent";
+}
+
+/** Join the launch row to its saved child by identity, never by a reusable label. */
+export function subagentTaskIdForToolEvent(event: AgentToolProgressEvent): string | null {
+  if (!isSubagentToolEvent(event)) return null;
+  const resultId = typeof event.result === "string"
+    ? /^Subagent \[[^\n]*\] started \(id: ([^)]+)\)/u.exec(event.result)?.[1] : undefined;
+  if (resultId) return resultId;
+  const args = parseToolArguments(event.function?.arguments ?? event.arguments);
+  return typeof args.resume_task_id === "string" ? args.resume_task_id : null;
 }
 
 const CANONICAL_TOOL_NAMES = new Set([
@@ -325,7 +351,7 @@ function buildToolSummary(
       return { verb: "Used browser", detail: detail ? truncate(detail, 96) : "", category: "browser" };
     }
     case "subagent": {
-      const detail = firstStringField(args, ["description", "task", "prompt", "subagent_type"]);
+      const detail = firstStringField(args, ["label", "description", "task", "prompt", "subagent_type"]);
       return { verb: "Launched", detail: detail ? truncate(detail, 96) : "subagent", category: "task" };
     }
     case "ask_question": {

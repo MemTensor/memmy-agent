@@ -60,9 +60,12 @@ export function createAgentSourceScanBridge(client: AgentSourceScanClient | unde
     publish(state);
     return state;
   }
-  async function snapshot(fresh = false) {
+  async function snapshot(fresh = false, signal?: AbortSignal) {
     if (!polling || fresh) {
-      const pending = requireClient().status().then(receive).finally(() => { if (polling === pending) polling = undefined; });
+      const pending = requireClient().status(signal).then(state => {
+        signal?.throwIfAborted();
+        return receive(state);
+      }).finally(() => { if (polling === pending) polling = undefined; });
       polling = pending;
     }
     return polling;
@@ -105,11 +108,11 @@ export function createAgentSourceScanBridge(client: AgentSourceScanClient | unde
       await snapshot(true);
       return job;
     },
-    async status(): Promise<AgentSourceScanStatusResponse> {
+    async status(signal?: AbortSignal): Promise<AgentSourceScanStatusResponse> {
       let state: MemoryAgentSourceScanState;
       try {
         // Explicit reads may follow a Memory restart; never reuse a pre-restart poll.
-        state = await snapshot(true);
+        state = await snapshot(true, signal);
       } catch (error) {
         const unavailable = memoryScanUnavailable(error);
         if (!unavailable) throw error;

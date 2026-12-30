@@ -4,7 +4,7 @@ import path from "node:path";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { MessageBus } from "../../../src/core/runtime-messages/index.js";
 import { SessionManager } from "../../../src/core/session/manager.js";
-import { WebSocketChannel } from "../../../src/integrations/channels/websocket.js";
+import { WebSocketChannel } from "../../../src/integrations/channels/providers/websocket/channel.js";
 
 const TASK_FOLDER_NAME = /^\d{4}-\d{2}-\d{2}-\d{2}-\d{2}-\d{2}(-\d+)?$/;
 const oldDataDir = process.env.MEMMY_AGENT_DATA_DIR;
@@ -119,12 +119,13 @@ describe("WebSocket standalone task workspaces", () => {
       path: "/api/webui/seed-chat",
       method: "POST",
       headers: { authorization: "Bearer api-token" },
-      body: JSON.stringify({ user_text: "Organize my latest project", assistant_text: "First report body." }),
+      body: JSON.stringify({ user_text: "Organize my latest project", billing_turn_id: "a".repeat(64), assistant_text: "First report body." }),
     });
 
     expect(response.status).toBe(200);
     const body = JSON.parse(String(response.body));
     const cwd = sessions.get(body.session_key)?.metadata.webuiWorkspaceCwd;
+    expect(sessions.get(body.session_key)?.messages[0]).toMatchObject({ role: "user", billing_query_id: "a".repeat(64) });
     expect(path.dirname(cwd)).toBe(fs.realpathSync(standaloneTaskRoot));
     expect(path.basename(cwd)).toMatch(TASK_FOLDER_NAME);
   });

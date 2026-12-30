@@ -3,7 +3,7 @@ import { CompleteTurnInputSchema, StartTurnInputSchema } from "@memmy/local-api-
 import { z } from "zod";
 import type { FastifyInstance } from "fastify";
 import { withErrorEnvelope } from "../../../../../services/error-envelope.js";
-import { runtimeContextFromRequest } from "../../../../../services/runtime-context.js";
+import { retrievalContextFromRequest, runtimeContextFromRequest } from "../../../../../services/runtime-context.js";
 import type { AgentRuntimeRouteDeps } from "./index.js";
 
 const TurnParamsSchema = z.object({
@@ -16,7 +16,7 @@ export function registerTurnRoutes(app: FastifyInstance, deps: AgentRuntimeRoute
     { preHandler: deps.authenticateRuntimeToken },
     withErrorEnvelope(async (request, reply) => {
       const input = StartTurnInputSchema.parse(request.body);
-      return reply.send(await deps.services.turn.start(input, runtimeContextFromRequest(request, deps.timeZone)));
+      return reply.send(await deps.services.turn.start(input, retrievalContextFromRequest(request, reply, deps.timeZone)));
     })
   );
 

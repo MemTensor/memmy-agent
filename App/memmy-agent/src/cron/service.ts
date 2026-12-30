@@ -2,11 +2,12 @@ import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import { randomUUID } from "node:crypto";
+import { nextScheduleRunAt, type EnterpriseScheduleRule, type EnterpriseScheduleRun } from "@memmy/local-api-contracts";
 import { CronExpressionParser } from "cron-parser";
 import * as lockfile from "proper-lockfile";
 import { CronJob, CronJobState, CronPayload, CronRunRecord, CronSchedule, CronStore } from "./types.js";
 
-export type CronJobCallback = (job: CronJob) => Promise<void | string | null> | void | string | null;
+export type CronJobCallback = (job: CronJob, signal?: AbortSignal) => Promise<void | string | null> | void | string | null;
 
 export class ValueError extends Error {}
 export class RuntimeError extends Error {}
@@ -50,7 +51,7 @@ function validateScheduleForAdd(schedule: CronSchedule): void {
   }
 }
 
-function computeNextRun(schedule: CronSchedule, baseMs = nowMs()): number | null {
+export function computeNextRun(schedule: CronSchedule, baseMs = nowMs()): number | null {
   if (schedule.kind === "at") {
     const at = schedule.atMs ?? (schedule.at ? Date.parse(schedule.at) : null);
     // Keep an overdue deadline so a one-time task can run once after a restart.
@@ -65,6 +66,26 @@ function computeNextRun(schedule: CronSchedule, baseMs = nowMs()): number | null
     return computeCronNextRun(schedule.expr, baseMs, schedule.tz);
   }
   return null;
+}
+
+export function nativeScheduleRule(schedule: CronSchedule): EnterpriseScheduleRule {
+  if (schedule.kind === "at") {
+    const date = new Date(schedule.atMs ?? Date.parse(schedule.at ?? ""));
+    return { kind: "at", at: Number.isFinite(date.getTime()) ? date.toISOString() : schedule.at ?? "" };
+  }
+  if (schedule.kind === "every") return { kind: "every", everySeconds: (schedule.everyMs ?? 0) / 1000 };
+  return { kind: "cron", expression: schedule.expr ?? "" };
+}
+
+export function nextJobTime(job: CronJob, now: number): number | null {
+  if (!job.desktop) return computeNextRun(job.schedule, now);
+  const { definition, anchorMs } = job.desktop;
+  if (definition.maxRuns != null && job.state.scheduledRunCount >= definition.maxRuns) return null;
+  const next = nextScheduleRunAt({
+    ...definition, after: new Date(now), anchor: new Date(anchorMs),
+    lastScheduledStartAt: job.state.lastScheduledStartAt,
+  });
+  return next ? Date.parse(next) : null;
 }
 
 function advanceInterval(schedule: CronSchedule, scheduledForMs: number | null, endedAtMs: number): number | null {
@@ -119,6 +140,8 @@ export class CronService {
   running = false;
   private timerActive = false;
   private readonly activeJobRuns = new Set<{
+    detail: EnterpriseScheduleRun;
+    controller: AbortController;
     sessionKey: string | null;
     system: boolean;
     done: Promise<void>;
@@ -305,7 +328,8 @@ export class CronService {
     const now = nowMs();
     for (const job of this.store.jobs) {
       if (!job.enabled) continue;
-      const computed = computeNextRun(job.schedule, now);
+      if (job.desktop && job.state.nextRunAtMs != null) continue;
+      const computed = nextJobTime(job, now);
       if (job.schedule.kind === "at" || computed == null ||
         job.state.nextRunAtMs == null || !Number.isFinite(job.state.nextRunAtMs)) {
         job.state.nextRunAtMs = computed;
@@ -365,12 +389,30 @@ export class CronService {
     }
   }
 
-  async executeJob(job: CronJob): Promise<void> {
+  activeRun(id: string) {
+    return [...this.activeJobRuns].find(run => run.detail.scheduleId === id);
+  }
+
+  async executeJob(job: CronJob, manual = false): Promise<void> {
     const started = nowMs();
     const schedule = job.schedule;
     const scheduledForMs = job.state.nextRunAtMs;
     let finishRun!: () => void;
+    const startedAt = new Date(started).toISOString();
+    if (!manual) {
+      job.state.scheduledRunCount++;
+      job.state.lastScheduledStartAt = startedAt;
+    }
+    const detail: EnterpriseScheduleRun = {
+      id: randomUUID(), scheduleId: job.id, scheduleName: job.name || job.id, status: "running",
+      trigger: manual ? "manual" : "scheduled", triggeredAt: startedAt, startedAt, finishedAt: null,
+      scheduledAt: manual || scheduledForMs == null ? null : new Date(scheduledForMs).toISOString(),
+      ordinal: manual ? null : job.state.scheduledRunCount, engineRunId: null,
+      sessionKey: job.payload.sessionKey?.startsWith("websocket:") ? job.payload.sessionKey : null,
+      summary: null, errorCode: null, errorMessage: null, artifacts: [], deliveryStatus: "not_requested",
+    };
     const activeRun = {
+      detail, controller: new AbortController(),
       sessionKey: job.payload.sessionKey ?? null,
       system: job.payload.kind === "systemEvent" || job.system === true,
       done: new Promise<void>((resolve) => {
@@ -379,10 +421,14 @@ export class CronService {
     };
     this.activeJobRuns.add(activeRun);
     try {
-      await this.onJob?.(job);
+      const summary = await this.onJob?.(job, activeRun.controller.signal);
+      detail.summary = typeof summary === "string" ? summary : null;
+      detail.status = "completed";
       job.state.lastStatus = "ok";
       job.state.lastError = null;
     } catch (err) {
+      detail.status = "failed";
+      detail.errorMessage = (err instanceof Error ? err.message : String(err)) || "Execution failed";
       job.state.lastStatus = "error";
       job.state.lastError = err instanceof Error ? err.message : String(err);
     } finally {
@@ -391,11 +437,18 @@ export class CronService {
     }
 
     const ended = nowMs();
+    if (activeRun.controller.signal.aborted) {
+      detail.status = "cancelled";
+      job.state.lastStatus = "skipped";
+      job.state.lastError = detail.errorMessage = null;
+    }
+    detail.finishedAt = new Date(ended).toISOString();
     job.state.lastRunAtMs = started;
-    job.updatedAtMs = ended;
+    // Execution history does not invalidate an open editor's configuration version.
+    if (!manual && !job.desktop) job.updatedAtMs = Math.max(ended, job.updatedAtMs);
     job.state.runHistory.push(
       new CronRunRecord({
-        runAtMs: started,
+        detail, runAtMs: started,
         status: job.state.lastStatus ?? "ok",
         durationMs: Math.max(0, ended - started),
         error: job.state.lastError,
@@ -403,15 +456,24 @@ export class CronService {
     );
     job.state.runHistory = job.state.runHistory.slice(-CronService.maxRunHistory);
 
+    if (manual) return;
     // A callback can delete, disable, or reschedule this task. Completion must
     // not resurrect it or replace the deadline selected by that edit.
     if ((this.store && this.store.jobs.find((row) => row.id === job.id) !== job) ||
       !job.enabled || job.schedule !== schedule || job.state.nextRunAtMs !== scheduledForMs) return;
-    if (job.schedule.kind === "at") {
-      if (job.deleteAfterRun && this.store) {
+    if (job.desktop) {
+      job.state.nextRunAtMs = nextJobTime(job, ended);
+      if (job.state.nextRunAtMs == null) {
+        job.enabled = false;
+        const limit = job.desktop.definition.maxRuns;
+        job.state.endReason = limit != null && job.state.scheduledRunCount >= limit ? "limit" : "schedule";
+      }
+    } else if (job.schedule.kind === "at") {
+      if (job.deleteAfterRun && !job.payload.channel && this.store) {
         this.store.jobs = this.store.jobs.filter((row) => row.id !== job.id);
       } else {
         job.enabled = false;
+        job.state.endReason = "schedule";
         job.state.nextRunAtMs = null;
       }
     } else {
@@ -613,9 +675,12 @@ export class CronService {
     const store = this.loadStore();
     const job = store?.jobs.find((row) => row.id === jobId);
     if (!store || !job) return null;
+    if (enabled && job.state.endReason) return null;
+    const next = enabled ? nextJobTime(job, nowMs()) : null;
+    if (enabled && job.desktop && next == null) return null;
     job.enabled = enabled;
-    job.updatedAtMs = nowMs();
-    job.state.nextRunAtMs = enabled ? computeNextRun(job.schedule, nowMs()) : null;
+    job.updatedAtMs = Math.max(job.updatedAtMs + 1, nowMs());
+    job.state.nextRunAtMs = next;
     if (this.running) {
       this.saveStore();
       this.armTimer();
@@ -653,6 +718,13 @@ export class CronService {
     if (schedule != null) {
       validateScheduleForAdd(schedule);
       job.schedule = schedule;
+      if (job.desktop) {
+        const definition = job.desktop.definition;
+        definition.rule = nativeScheduleRule(schedule);
+        definition.timeZone = schedule.tz ?? definition.timeZone;
+        job.desktop.anchorMs = nowMs();
+        if (job.state.endReason === "schedule") job.state.endReason = undefined;
+      }
     }
     if (name != null) job.name = name;
     if (message != null) {
@@ -670,7 +742,7 @@ export class CronService {
     }
 
     job.updatedAtMs = nowMs();
-    if (job.enabled && schedule != null) job.state.nextRunAtMs = computeNextRun(job.schedule, nowMs());
+    if (job.enabled && schedule != null) job.state.nextRunAtMs = nextJobTime(job, nowMs());
     if (this.running) {
       this.saveStore();
       this.armTimer();
@@ -680,7 +752,7 @@ export class CronService {
     return job;
   }
 
-  async runJob(jobId: string, options: { force?: boolean } | boolean = {}): Promise<boolean> {
+  async runJob(jobId: string, options: { force?: boolean; trial?: boolean } | boolean = {}): Promise<boolean> {
     const force = typeof options === "boolean" ? options : (options.force ?? false);
     const wasRunning = this.running;
     this.running = true;
@@ -689,12 +761,13 @@ export class CronService {
       const job = store?.jobs.find((row) => row.id === jobId);
       if (!store || !job) return false;
       if (!force && !job.enabled) return false;
-      await this.executeJob(job);
+      if (this.activeRun(jobId)) return false;
+      await this.executeJob(job, typeof options !== "boolean" && options.trial);
       this.saveStore();
       return true;
     } finally {
-      this.running = wasRunning;
-      if (wasRunning) this.armTimer();
+      if (!wasRunning) this.running = false;
+      else this.armTimer();
     }
   }
 

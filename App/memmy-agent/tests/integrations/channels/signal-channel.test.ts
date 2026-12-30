@@ -12,7 +12,7 @@ import {
   SignalGroupConfig,
   markdownToSignal,
   partitionStyles,
-} from "../../../src/integrations/channels/signal.js";
+} from "../../../src/integrations/channels/providers/signal/channel.js";
 
 const eventSourceMock = vi.hoisted(() => {
   const api: any = { instances: [] as any[] };

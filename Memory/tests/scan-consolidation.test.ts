@@ -227,6 +227,73 @@ describe("unified scan behavior", () => {
 });
 
 describe("scan repair regressions", () => {
+  it("retires a full scan failure only when the initial subset excludes the failed turn", async () => {
+    const start = Date.parse("2026-11-01T00:00:00Z");
+    const messages = Array.from({ length: 1001 }, (_, i) =>
+      turn(String(i), new Date(start + i * 2000).toISOString()).map(message => ({ ...message, conversationId: "history" }))
+    ).flat();
+    const written = new Set<string>();
+    const addMemory = vi.fn(({ requestId }: { requestId: string }) => {
+      const duplicate = written.has(requestId);
+      written.add(requestId);
+      return { id: requestId, duplicate };
+    }).mockImplementationOnce(() => { throw new Error("old write"); });
+    const scan = executor(root(), adapter(messages), service({ addMemory }));
+    const run = async (mode?: "full") => {
+      await scan.startScan({ sourceId: "fixture", mode });
+      return done(scan);
+    };
+    const first = await run("full");
+    expect(first.error).toContain("old write");
+    expect(written.size).toBe(1000);
+    expect((await scan.list()).sources[0]!.lastScannedAt).toBeNull();
+
+    const retry = await run();
+    expect(retry.jobId).toBe(first.jobId);
+    expect(retry.error).toBeNull();
+    expect((await scan.list()).sources[0]!.lastScannedAt).not.toBeNull();
+    expect(written.size).toBe(1000);
+    expect((await run("full")).error).toBeNull();
+    expect(written.size).toBe(1001);
+  });
+
+  it("retires only write failures skipped by the incremental boundary or an unchanged checkpoint", async () => {
+    const directory = root();
+    const messages = turn("saved", "2026-11-10T10:00:00Z");
+    const addMemory = vi.fn(({ requestId }: { requestId: string }) => ({ id: requestId, duplicate: false }));
+    const scan = executor(directory, adapter(messages), service({ addMemory }));
+    const latest = () => JSON.parse(readFileSync(join(directory, "state.json"), "utf8")).sources.fixture.latestSeenAt;
+    const run = async (mode?: "full") => {
+      await scan.startScan({ sourceId: "fixture", mode });
+      return done(scan);
+    };
+    expect((await run("full")).error).toBeNull();
+    const previous = latest();
+
+    messages.push(...turn("older", "2026-11-02T10:00:00Z"));
+    addMemory.mockImplementationOnce(() => { throw new Error("old write"); })
+      .mockImplementationOnce(() => { throw new Error("saved write"); });
+    const failed = await run("full");
+    expect(failed.results?.[0]?.errorCount).toBe(2);
+
+    messages.push(...turn("new", "2026-11-12T10:00:00Z"));
+    addMemory.mockClear().mockImplementationOnce(() => { throw new Error("new write"); });
+    const retry = await run();
+    expect(retry.jobId).toBe(failed.jobId);
+    expect(retry.results?.[0]?.errors).toEqual([{ conversationId: "new", reason: "new write" }]);
+    expect(latest()).toBe(previous);
+    expect((await run()).error).toBeNull();
+    expect(addMemory).toHaveBeenCalledTimes(2);
+    expect(latest()).toBe(messages.at(-1)!.createdAt);
+
+    addMemory.mockClear();
+    expect((await run("full")).error).toBeNull();
+    expect(addMemory).toHaveBeenCalledTimes(3);
+    messages.push(...turn("next", "2026-11-14T10:00:00Z"));
+    expect((await run()).error).toBeNull();
+    expect(latest()).toBe(messages.at(-1)!.createdAt);
+  });
+
   it("keeps retries isolated, resolves only successful items, and restores completion", async () => {
     const directory = root();
     let fail = true;

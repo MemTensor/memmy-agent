@@ -198,7 +198,8 @@ describe("MemoryService / import / processing", () => {
     expect(summaryCall?.messages[0]?.content).toContain("source itself provides an absolute date/time, preserve it");
     expect(summaryCall?.messages[0]?.content).toContain("Use future-query words");
     expect(summaryCall?.messages[0]?.content).toContain("Preserve original speaker/person names");
-    expect(summaryCall?.messages[0]?.content).not.toContain("L1");
+    expect(summaryCall?.messages[0]?.content).toContain('Output MUST be a single JSON object: { "title": "...", "summary": "..." }');
+    expect(summaryCall?.messages[0]?.content).not.toContain("Judge L1 and User Memory independently");
     expect(summaryCall?.messages[0]?.content).not.toContain("<= 200 characters");
     expect(summaryCall?.messages[0]?.content).not.toContain("<= 100 characters");
 

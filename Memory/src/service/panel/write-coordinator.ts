@@ -5,11 +5,12 @@ export class PanelWriteCoordinator {
   private closed = false;
   private waiters: Array<{ resolve: (release: () => void) => void; reject: (error: Error) => void; signal?: AbortSignal; abort: () => void }> = [];
   acquire(signal?: AbortSignal): Promise<() => void> {
-    if (this.closed || signal?.aborted) return Promise.reject(new DOMException("Write admission cancelled", "AbortError"));
+    if (signal?.aborted) return Promise.reject(signal.reason);
+    if (this.closed) return Promise.reject(new DOMException("Write admission cancelled", "AbortError"));
     return new Promise((resolve, reject) => {
       const waiter = { resolve, reject, signal, abort: () => {
         this.waiters = this.waiters.filter(item => item !== waiter);
-        reject(new DOMException("Write admission cancelled", "AbortError"));
+        reject(signal?.reason);
       }};
       signal?.addEventListener("abort", waiter.abort, { once: true });
       this.waiters.push(waiter);
@@ -33,7 +34,7 @@ export class PanelWriteCoordinator {
         if (attempt >= 3 || !isSqliteBusy(error)) throw error;
       } finally { release(); }
       await new Promise<void>((resolve, reject) => {
-        const abort = () => { clearTimeout(timer); reject(new DOMException("Write cancelled", "AbortError")); };
+        const abort = () => { clearTimeout(timer); reject(signal?.reason); };
         const timer = setTimeout(() => { signal?.removeEventListener("abort", abort); resolve(); }, 25 * 2 ** attempt);
         signal?.addEventListener("abort", abort, { once: true });
         if (signal?.aborted) abort();

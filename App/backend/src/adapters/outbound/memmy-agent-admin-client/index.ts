@@ -6,8 +6,17 @@ import type {
 } from "@memmy/local-api-contracts";
 
 export interface MemmyAgentAdminClient {
+  wecomLogin?(action: "start" | "poll" | "cancel" | "disconnect", pollToken?: string, input?: import("@memmy/local-api-contracts").ConnectChannelInput): Promise<import("@memmy/local-api-contracts").ConnectChannelResponse>;
+  dingtalkLogin?(action: "start" | "poll" | "cancel", pollToken?: string): Promise<{
+    status: ChannelStatus; qrCodeDataUrl?: string; pollToken?: string; expiresAt?: string;
+    credentials?: { clientId: string; clientSecret: string };
+  }>;
+  dingtalkOffice?(action: "state" | "start" | "cancel" | "disable", options?: import("@memmy/local-api-contracts").OfficeIntegrationStartOptions): Promise<import("@memmy/local-api-contracts").OfficeIntegrationState>;
+  wecomOffice?(action: "state" | "start" | "cancel" | "disable", options?: import("@memmy/local-api-contracts").OfficeIntegrationStartOptions): Promise<import("@memmy/local-api-contracts").OfficeIntegrationState>;
   /** True for the entire Agent turn, including model thinking and interaction waits. */
   hasActiveTasks?(signal?: AbortSignal): Promise<boolean>;
+  /** Atomically reserves idle runtime task admission until the returned release is called. */
+  tryAcquirePluginUpdateLease?(signal?: AbortSignal): Promise<(() => Promise<void>) | null>;
   getChannelDefinitions(): Promise<ChannelDefinitionsResponse>;
   getChannelConnections(): Promise<ChannelConnectionsResponse>;
   /** Returns the canonical workspace currently bound to a WebUI conversation. */
@@ -25,6 +34,7 @@ export interface MemmyAgentAdminClient {
     appSecret?: string;
     domain?: "feishu" | "lark";
   }>;
+  invokePluginHostService?(pluginId: string, service: string, input: unknown, context?: { dataRoot: string }): Promise<unknown>;
   reloadMcpConfig(): Promise<{ ok: boolean; message: string; requires_restart: boolean }>;
   /**
    * 成员协助：在本机项目下新建一条 Memmy 任务执行另一位成员的请求；带 `chatId` 时续在同一条任务里。

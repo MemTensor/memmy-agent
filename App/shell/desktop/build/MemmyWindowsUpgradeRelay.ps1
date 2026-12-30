@@ -11,6 +11,7 @@ param(
   [Parameter(Mandatory = $true)][string]$ReadyPath,
   [Parameter(Mandatory = $true)][string]$WorkDir,
   [Parameter(Mandatory = $true)][string]$LogPath,
+  [switch]$RequireParentAck,
   [string]$TargetUserDataPathOverride = '',
   [string]$TargetRuntimeHomePathOverride = '',
   [string]$LegacyRuntimeHomePathOverride = '',
@@ -62,6 +63,7 @@ $migrationFailure = ''
 $upgradeVerified = $false
 $relayPhase = 'relay-ready'
 $resolvedReopenAfterInstall = $ReopenAfterInstall
+$shortcutRequested = $false
 $relayStartedAtUtc = (Get-Process -Id $PID -ErrorAction Stop).StartTime.ToUniversalTime().ToString('O')
 $verifiedInstalledVersion = ''
 
@@ -304,48 +306,9 @@ function Wait-MemmyProcessExit([int]$ProcessId, [int]$TimeoutSeconds) {
   }
 }
 
-function Get-MemmyInstallProcesses {
-  $expectedPaths = @($sourceAppExe, $appExe) |
-    ForEach-Object { [System.IO.Path]::GetFullPath($_) } |
-    Select-Object -Unique
-  foreach ($process in @(Get-Process -Name 'Memmy' -ErrorAction SilentlyContinue)) {
-    try {
-      $processPath = [System.IO.Path]::GetFullPath($process.Path)
-      if ($expectedPaths | Where-Object {
-          [string]::Equals($_, $processPath, [System.StringComparison]::OrdinalIgnoreCase)
-        }) {
-        $process
-      }
-    } catch {
-      continue
-    }
-  }
-}
-
 function Wait-MemmyInstallProcessesExit([int]$TimeoutSeconds) {
-  $deadline = [DateTime]::UtcNow.AddSeconds($TimeoutSeconds)
-  $remaining = @(Get-MemmyInstallProcesses)
-  while ($remaining.Count -gt 0 -and [DateTime]::UtcNow -lt $deadline) {
-    Start-Sleep -Milliseconds 250
-    $remaining = @(Get-MemmyInstallProcesses)
-  }
-  if ($remaining.Count -eq 0) {
-    return
-  }
-
-  $remainingIds = @($remaining | ForEach-Object { $_.Id })
-  Write-MemmyUpgradeLog "forcing remaining installed app processes to exit after timeout: $($remainingIds -join ',')"
-  foreach ($process in $remaining) {
-    Stop-Process -Id $process.Id -Force -ErrorAction SilentlyContinue
-  }
-  $forceDeadline = [DateTime]::UtcNow.AddSeconds(10)
-  do {
-    Start-Sleep -Milliseconds 250
-    $remaining = @(Get-MemmyInstallProcesses)
-  } while ($remaining.Count -gt 0 -and [DateTime]::UtcNow -lt $forceDeadline)
-  if ($remaining.Count -gt 0) {
-    throw "installed Memmy processes did not exit: $(@($remaining | ForEach-Object { $_.Id }) -join ',')"
-  }
+  & (Join-Path $PSScriptRoot 'MemmyWindowsInstallGuard.ps1') -SourceDir $normalizedSourceInstallDir -TargetDir $normalizedTargetInstallDir -GraceSeconds $TimeoutSeconds |
+    ForEach-Object { Write-MemmyUpgradeLog $_ }
 }
 
 function Assert-MemmySameVolume([string]$Source, [string]$Destination) {
@@ -529,9 +492,26 @@ try {
   New-Item -ItemType Directory -Path $lockPath -ErrorAction Stop | Out-Null
   $lockAcquired = $true
   Write-MemmyRelayState
-  [System.IO.File]::WriteAllText($ReadyPath, $resolvedReopenAfterInstall)
+  # The original silent installer exits with 1602 on handoff. Only the relay
+  # can reopen after this point, including clicks before the data move.
+  $reopenOffer = Join-Path $lockPath 'reopen-on-click'
+  try {
+    [IO.File]::WriteAllText($reopenOffer, '')
+    $shortcutRequested = Test-Path -LiteralPath "$markerPath.lock\reopen-requested" -PathType Leaf
+  } catch {
+    Write-MemmyUpgradeLog "shortcut reopen unavailable: $($_.Exception.Message)"
+  }
+  # Publish only a closed file so the installer can atomically rename it.
+  [System.IO.File]::WriteAllText("$ReadyPath.tmp", $resolvedReopenAfterInstall)
+  [System.IO.File]::Move("$ReadyPath.tmp", $ReadyPath)
   Write-MemmyUpgradeLog "relay ready reopen=$resolvedReopenAfterInstall"
   Wait-MemmyProcessExit -ProcessId $OriginalInstallerPid -TimeoutSeconds 120
+  if ($RequireParentAck) {
+    if (-not [System.IO.File]::Exists("$ReadyPath.accepted")) {
+      throw 'parent did not acknowledge relay readiness; installation cancelled before migration'
+    }
+    Write-MemmyUpgradeLog "parent accepted relay pid=$OriginalInstallerPid"
+  }
   Wait-MemmyInstallProcessesExit -TimeoutSeconds 20
   Assert-MemmyRelaySourceIsSafe
 
@@ -630,6 +610,9 @@ try {
   }
 } catch {
   $ownershipDenied = $_.Exception.Message -like '*MEMMY_WINDOWS_DATA_OWNERSHIP:*'
+  if ($RequireParentAck -and -not [System.IO.File]::Exists("$ReadyPath.accepted")) {
+    try { [System.IO.File]::WriteAllText("$ReadyPath.failed", '1') } catch { }
+  }
   if ($ownershipDenied) {
     Write-MemmyUpgradeLog 'data ownership denied; retaining lock and refusing recovery or app reopening'
     exit 5
@@ -658,6 +641,10 @@ try {
   }
   $migrationSafe = (-not $migrationPrepared) -or $migrationCompleted -or $migrationRolledBack
   if (-not $ownershipDenied -and $lockAcquired -and (($upgradeVerified -and ($migrationCompleted -or $migrationSkipped)) -or ($dataRestored -and $migrationSafe))) {
+    if ($upgradeVerified -and ($migrationCompleted -or $migrationSkipped)) {
+      Remove-Item -LiteralPath $reopenOffer -Force -ErrorAction SilentlyContinue
+      $shortcutRequested = $shortcutRequested -or [IO.File]::Exists((Join-Path $lockPath 'reopen-requested'))
+    }
     Remove-Item -LiteralPath $lockPath -Recurse -Force -ErrorAction SilentlyContinue
   } elseif ($lockAcquired) {
     Write-MemmyUpgradeLog "active lock retained for automatic recovery $lockPath"
@@ -672,6 +659,8 @@ if ($upgradeVerified -and ($migrationCompleted -or $migrationSkipped)) {
   }
   if ($resolvedReopenAfterInstall -eq '1') {
     Ensure-MemmyInstalledAppStarted
+  } elseif ($shortcutRequested) {
+    Start-MemmyInstalledApp
   }
   Schedule-MemmyStagingCleanup
   exit 0

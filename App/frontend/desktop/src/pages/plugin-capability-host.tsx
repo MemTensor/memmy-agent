@@ -1395,7 +1395,8 @@ export function FileInputCard(props: {
   };
   const [validationError, setValidationError] = useState<string | null>(null);
   const accept = readStrings(payload.accept).join(",");
-  const fileRules = readFileRules(payload.fileRules);
+  const fileRules = readFileRules(payload.fileRules).map((rule) => reviewImport && rule.code === "legacy_doc_requires_conversion"
+    ? { ...rule, message: t("plugin.ui.legacyDocConversion") } : rule);
   const maxFiles = positiveInteger(payload.maxFiles) ?? (payload.multiple === true ? null : 1);
   const minFiles = positiveInteger(payload.minFiles) ?? 0;
   const maxBytes = positiveInteger(payload.maxBytes);
@@ -2331,7 +2332,7 @@ function SandboxedPluginRenderer(props: {
   fallback: ReactNode;
   onUploadFiles?: (files: UploadAgentMediaInput[]) => Promise<UploadedAgentMedia[]>;
 }) {
-  const { t } = useTranslation();
+  const { t, language } = useTranslation();
   const iframeRef = useRef<HTMLIFrameElement>(null);
   const reviewScopeCollapsed = useRef(false);
   const answered = useRef(new Set<string>());
@@ -2367,8 +2368,8 @@ function SandboxedPluginRenderer(props: {
     callId: props.call.callId,
     events: props.call.pluginId === REVIEW_PLUGIN_ID ? reviewPresentationEvents(props.call.events) : props.call.events,
     interactionStates: props.interactionStates,
-    presentation: { maxHeight: heightLimit }
-  }), [props.call, props.interactionStates, heightLimit]);
+    presentation: { maxHeight: heightLimit, language }
+  }), [props.call, props.interactionStates, heightLimit, language]);
 
   useEffect(() => {
     let active = true;

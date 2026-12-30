@@ -4,7 +4,7 @@ import path from "node:path";
 import { afterEach, expect, it, vi } from "vitest";
 import { MessageBus } from "../../../src/core/runtime-messages/index.js";
 import { externalBrowserBridge } from "../../../src/core/agent-runtime/tools/external-browser-bridge.js";
-import { WebSocketChannel } from "../../../src/integrations/channels/websocket.js";
+import { WebSocketChannel } from "../../../src/integrations/channels/providers/websocket/channel.js";
 import { nativeExcelControl } from "../../../src/tools/computer-use/excel-native-control.js";
 
 const originalManaged = process.env.MEMMY_DESKTOP_MANAGED_GATEWAY;

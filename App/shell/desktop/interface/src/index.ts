@@ -21,6 +21,13 @@ export interface DesktopMenuBarIconResult {
   enabled: boolean;
 }
 
+export type MemoryStartupPhase = "starting" | "preparing" | "upgrading" | "authenticating";
+
+export type DesktopMemoryStartupState =
+  | { status: "waiting"; startedAt: number; phase: MemoryStartupPhase; confirmed: boolean }
+  | { status: "ready" }
+  | { status: "failed"; error: string; code?: "credential_rejected" };
+
 export interface DesktopMemoryServiceRestartResult {
   ok: true;
   baseUrl: string;
@@ -104,3 +111,7 @@ export interface DesktopWorkspaceDirectoryResult {
   entries: DesktopWorkspaceDirectoryEntry[];
   truncated: boolean;
 }
+export type DesktopCreditsExportResult =
+  | { status: "saved"; rowCount: number }
+  | { status: "cancelled" }
+  | { status: "failed"; code: "EXPORT_TOO_LARGE" | "EXPORT_RANGE_TOO_LARGE" | "USAGE_DATE_RANGE_TOO_LARGE" | "EXPORT_SAVE_FAILED" | "EXPORT_FAILED" };

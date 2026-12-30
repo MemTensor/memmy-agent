@@ -1,9 +1,14 @@
+import { registerTeachingRecordingControls, unregisterTeachingRecordingControls } from "./teaching-recording-controls.js";
 import { bundledCliInstallDecision, HOMEBREW_CLI_BIN_DIRECTORY, MEMMY_CLI_LAUNCHER_MARKER, PACKAGED_MAC_CLI_COMMANDS, SYSTEM_CLI_BIN_DIRECTORY, USER_CLI_SHELL_PROFILES, memmyCliAppCandidates, renderMemmyCliLauncher } from './cli-auto-install.js';
 import { createMacDmgUpdateInstallScript, createMacDmgUpdateStageScript, type MacUpdateValidationOptions } from './mac-update-scripts.js';
+import {
+  beginMacUpdateSession, consumeMacUpdateWarning, macUpdateFailed, requestMacUpdateReopen, waitForMacUpdateHelper
+} from "./mac-update-session.js";
 import { createDesktopScreenCapture } from './desktop-screen-capture.js';
 import { compareVersionSegments, parseUpdatePackageVersion } from './version-compare.js';
 import { captureMemmyScreen, computerUseApp, memmyPermissionSnapshot, resolveComputerUseBinary, runHelperCommand } from './memmy-screen-permission.js';
 import { desktopSaveFileName } from './save-file-name.js';
+import { saveCreditsCsv } from './credits-export.js';
 import { createComputerUseOnboarding } from './computer-use-onboarding.js';
 import { createComputerUsePIPScreenPermissionGuide } from './computer-use-pip-screen-permission.js';
 import { stopComputerUseAgentForPermissionRestart, stopComputerUseAgentsOnExitSync } from './computer-use-agent-restart.js';
@@ -30,6 +35,8 @@ import { launchExternalBrowserExtensionManager, type ExternalBrowserInstallPrepa
 import { installedExternalBrowsers, probeExternalBrowserInstallation } from './installed-external-browsers.js';
 import { runningExternalBrowsers } from './running-external-browsers.js';
 import { wakeExternalBrowser } from './wake-external-browser.js';
+import { LockScreenRemoteController } from "./lock-screen-remote.js";
+import { createAcPowerSource, createSystemSleepBlock } from "./system-sleep-block.js";
 import { retireLockedMacConsent } from './retire-locked-mac-consent.js';
 import { hasFullDiskAccess } from './full-disk-access.js';
 import { isMacPermissionSystemQuit, isMacSystemSessionQuit, MacPermissionRestartIntent,
@@ -38,11 +45,12 @@ import { isMacPermissionSystemQuit, isMacSystemSessionQuit, MacPermissionRestart
 import { NativeAppAllowAll, nativeAppAccessDecision } from './native-app-allow-all.js';
 import { isComputerUsePermissionPanelFocused, showComputerUsePermissionPanel } from './computer-use-permission-panel.js';
 import { createHttpMemmyAgentAdminClient, createLocalBackend, loadCloudServiceEnv, syncRuntimeConfigForStartup, trackAnalyticsEvent, type BootstrapScenario, type LocalBackend } from "@memmy/backend";
-import { BROWSER_NATIVE_ALLOW_ALL_FILE_ENV, browserUsePatternMatches, parseBrowserTaskSitePermission, resolveCloudServiceBaseUrl,
+import { BROWSER_NATIVE_ALLOW_ALL_FILE_ENV, CreditsUsageExportQuerySchema, browserUsePatternMatches, parseBrowserTaskSitePermission, resolveCloudServiceBaseUrl,
   type BrowserAllowAllState, type BrowserUseCapability, type BrowserUseSiteRule,
   type AccountChannel, type ComputerUsePermissions } from "@memmy/local-api-contracts";
 import type {
   DesktopAppInfo,
+  DesktopCreditsExportResult,
   DesktopImageActionRequest,
   DesktopImageSaveResult,
   DesktopMemoryServiceRestartResult,
@@ -58,7 +66,7 @@ import type {
   DesktopUpdateMode,
   MicrophoneAccessStatus
 } from "@memmy/desktop-interface";
-import { app, BrowserWindow, clipboard, dialog, ipcMain, Menu, nativeImage, nativeTheme, Notification, screen, session, shell, systemPreferences, Tray, type Event as ElectronEvent, type FileFilter, type IpcMainEvent, type MenuItemConstructorOptions, type Rectangle, type WebContents } from "electron";
+import { app, BrowserWindow, clipboard, dialog, ipcMain, Menu, nativeImage, nativeTheme, Notification, powerMonitor, powerSaveBlocker, screen, session, shell, systemPreferences, Tray, type Event as ElectronEvent, type FileFilter, type IpcMainEvent, type MenuItemConstructorOptions, type Rectangle, type WebContents } from "electron";
 import { execFileSync, spawn, spawnSync } from "node:child_process";
 import { createRequire } from "node:module";
 import { randomUUID } from "node:crypto";
@@ -326,6 +334,7 @@ let memoryServiceRestart: Promise<DesktopMemoryServiceRestartResult> | null = nu
 let packagedRendererServer: PackagedRendererStaticServer | null = null;
 let packagedRendererBaseUrl: string | null = null;
 let windowsDataLayout: WindowsDataLayout | null = null;
+let macUpdateSession: Awaited<ReturnType<typeof beginMacUpdateSession>> = null;
 const rendererReadyWebContentsIds = new Set<number>();
 const rendererReadyWaiters = new Map<number, (verified: boolean) => void>();
 const rendererRecoveries = new Map<number, ReturnType<typeof attachRendererRecovery>>();
@@ -346,6 +355,7 @@ let isQuitCleanupComplete = false;
 let stopMemoryServiceForCurrentQuit = false;
 let quitCleanupForceExitTimer: ReturnType<typeof setTimeout> | null = null;
 let areIpcHandlersRegistered = false;
+let lockScreenRemote: LockScreenRemoteController | undefined;
 let isBootReady = false;
 let bootStage = "pending";
 let bootStartedAt = 0;
@@ -383,6 +393,7 @@ const WINDOWS_UPDATE_INSTALL_FORCE_EXIT_DELAY_MS = 4000;
 const WINDOWS_UPDATE_INSTALL_PROCESS_POLL_MS = 250;
 const WINDOWS_PREPARED_UPDATE_RELAUNCH_DELAY_MS = 500;
 const APP_QUIT_CLEANUP_FORCE_EXIT_DELAY_MS = 5000;
+const WINDOWS_UPDATE_HANDOFF_QUIT_DEADLINE_MS = 120_000;
 const APP_QUIT_ANALYTICS_GRACE_MS = 150;
 const SINGLE_INSTANCE_LOCK_RETRY_INTERVAL_MS = 500;
 const SINGLE_INSTANCE_LOCK_WAIT_DEADLINE_MS = 10000;
@@ -439,6 +450,7 @@ interface PreparedRequiredUpdate {
   downloadUrl?: string;
   latestVersion?: string;
   showUpdatePrompt?: boolean;
+  manualRetryOnly?: boolean;
 }
 
 interface BackgroundUpdateInstallOptions {
@@ -575,7 +587,14 @@ async function boot(): Promise<void> {
       // Publish the service handles before waiting so quit can cancel gateway startup.
       // The first window is created only after the gateway can accept tasks.
       deferAgentGatewayStartup: true,
+      readPersonalTools: () => localBackend?.getPersonalToolConfigs() ?? [],
       deferBrowserPreparation: process.platform === "win32",
+      onMemoryStartup: (state) => {
+        if (state.status === "failed" && state.code === "credential_rejected") {
+          writeProcessDiagnostic(state.error);
+        }
+        if (mainWindow && !mainWindow.isDestroyed()) mainWindow.webContents.send("memmy:memory-startup", state);
+      },
       onStartupStage: (stage, elapsedMs) => {
         bootStage = `runtime-services:${stage}`;
         void writePackagedStartupLog(`boot:runtime-stage:${JSON.stringify({ stage, elapsedMs })}`);
@@ -1539,7 +1558,11 @@ async function startLocalApi(services: ManagedRuntimeServices | null): Promise<D
   }
   memoryServiceControl = memoryControl;
   const desktopInstallFingerprint = app.isPackaged ? await resolveDesktopInstallFingerprint() : undefined;
+  const desktopVersion = resolveDesktopAppVersion();
+  // A long outage can produce many retries. Record each interruption kind once per launch.
+  const reportedMemoryReads = new Set<string>();
   localBackend = await createLocalBackend({
+    desktopVersion: desktopVersion === process.versions.electron ? undefined : desktopVersion,
     // databasePath: the desktop-side local SQLite database path.
     databasePath,
     // bootstrapScenario: overrides the first-launch state during development/debugging.
@@ -1557,6 +1580,14 @@ async function startLocalApi(services: ManagedRuntimeServices | null): Promise<D
       ?? (app.isPackaged ? join(process.resourcesPath, "bundled-plugins") : undefined),
     memoryBaseUrl: memoryControl.baseUrl,
     memoryReady: services?.memory.ready,
+    onMemoryReadInterrupted(event) {
+      const key = `${event.operation}:${event.reason}`;
+      if (reportedMemoryReads.has(key)) return;
+      reportedMemoryReads.add(key);
+      void writePackagedStartupLog(`boot:memory-read:${JSON.stringify(event)}`);
+    },
+    agentGatewayReady: services?.agentGatewayReady,
+    personalToolsChanged: () => services?.syncPersonalTools() ?? Promise.resolve(),
     skipAgentMcpReload: Boolean(services),
     runtimeConfigPath: process.env.MEMMY_HOME ? join(process.env.MEMMY_HOME, "runtime.json") : undefined
   });
@@ -1667,6 +1698,7 @@ async function guideMemmySystemPermission(permission: "accessibility" | "inputMo
 }
 
 function registerIpcHandlers(): void {
+  registerTeachingRecordingControls(() => mainWindow, () => runtimeConfig);
   if (areIpcHandlersRegistered) {
     return;
   }
@@ -1678,6 +1710,9 @@ function registerIpcHandlers(): void {
   ipcMain.on("memmy:renderer-ready", (event) => {
     const senderId = event.sender.id;
     rendererReadyWebContentsIds.add(senderId);
+    if (macUpdateSession && mainWindow && !mainWindow.isDestroyed() && event.sender === mainWindow.webContents) {
+      confirmMacUpdateWindow(mainWindow);
+    }
     rendererReadyWaiters.get(senderId)?.(true);
     rendererRecoveries.get(senderId)?.markReady();
     // 界面已能收邀请：把启动前排队的那几条发出去。
@@ -1951,6 +1986,43 @@ function registerIpcHandlers(): void {
     saveDesktopFile(request, event.sender.getURL(), BrowserWindow.fromWebContents(event.sender))
   ));
 
+  let activeCreditsExport: { id: string; controller: AbortController } | undefined;
+  ipcMain.handle("memmy:save-credits-export", async (event, id: unknown, input: unknown): Promise<DesktopCreditsExportResult> => {
+    const owner = mainWindow;
+    const runtime = runtimeConfig;
+    const query = CreditsUsageExportQuerySchema.safeParse(input);
+    if (!owner || owner.isDestroyed() || event.sender !== owner.webContents || event.senderFrame !== event.sender.mainFrame
+      || !runtime || typeof id !== "string" || !/^[a-f\d-]{36}$/i.test(id) || !query.success
+      || (query.data.domain !== "agent" && query.data.domain !== "memory") || !query.data.from || !query.data.to) {
+      return { status: "failed", code: "EXPORT_FAILED" };
+    }
+    activeCreditsExport?.controller.abort();
+    const controller = new AbortController();
+    activeCreditsExport = { id, controller };
+    const abort = () => controller.abort();
+    event.sender.once("destroyed", abort);
+    event.sender.once("did-start-navigation", abort);
+    event.sender.once("render-process-gone", abort);
+    try {
+      const selected = await dialog.showSaveDialog(owner, {
+        defaultPath: `memmy-usage-${query.data.domain}.csv`,
+        filters: [{ name: "CSV", extensions: ["csv"] }]
+      });
+      if (selected.canceled || !selected.filePath || controller.signal.aborted) return { status: "cancelled" };
+      return await saveCreditsCsv(runtime, query.data, selected.filePath, controller.signal);
+    } finally {
+      event.sender.removeListener("destroyed", abort);
+      event.sender.removeListener("did-start-navigation", abort);
+      event.sender.removeListener("render-process-gone", abort);
+      if (activeCreditsExport?.controller === controller) activeCreditsExport = undefined;
+    }
+  });
+  ipcMain.on("memmy:cancel-credits-export", (event, id: unknown) => {
+    if (mainWindow?.webContents === event.sender && event.senderFrame === event.sender.mainFrame && activeCreditsExport?.id === id) {
+      activeCreditsExport?.controller.abort();
+    }
+  });
+
   ipcMain.handle("memmy:notify-task-done", (_event, payload: { title: string; body: string; silent: boolean; deliveryId?: string }) => {
     showTaskDoneNotification(payload);
   });
@@ -1962,6 +2034,12 @@ function registerIpcHandlers(): void {
 
   ipcMain.handle("memmy:install-cli-tools", async () => installCliTools());
 
+  ipcMain.handle("memmy:watch-memory-startup", (event, visible: boolean) => {
+    if (!mainWindow || event.sender !== mainWindow.webContents) return null;
+    const startup = runtimeServices?.memory.startup;
+    startup?.setVisible(visible === true);
+    return startup?.state ?? null;
+  });
   ipcMain.handle("memmy:restart-memory-service", async () => restartMemoryService());
 
   ipcMain.handle("memmy:open-logs-directory", async () => {
@@ -1974,6 +2052,28 @@ function registerIpcHandlers(): void {
 
   ipcMain.handle("memmy:set-log-level", (_event, level: LogLevel) => {
     applyAndPersistLogLevel(level);
+  });
+
+  const remote = new LockScreenRemoteController(
+    app.getPath("userData"),
+    powerSaveBlocker,
+    createSystemSleepBlock(process.platform, {
+      power: createAcPowerSource(powerMonitor),
+      report: (error) => console.warn("[lock-screen-remote] Could not block system sleep", error),
+      onBattery: () => console.info("[lock-screen-remote] Windows system sleep request suspended on battery"),
+      onReady: () => console.info("[lock-screen-remote] Windows system sleep request active")
+    })
+  );
+  lockScreenRemote = remote;
+  try { remote.apply(); }
+  catch (error) { console.warn("[lock-screen-remote] Could not restore power preference", error); }
+  ipcMain.handle("memmy:lock-screen-remote:get", () => remote.apply());
+  ipcMain.handle("memmy:lock-screen-remote:set", (event, enabled: unknown) => {
+    if (!mainWindow || mainWindow.isDestroyed() || event.sender !== mainWindow.webContents
+      || event.senderFrame !== event.sender.mainFrame || typeof enabled !== "boolean") {
+      throw new Error("Invalid lock-screen remote request");
+    }
+    return remote.set(enabled);
   });
 
   ipcMain.handle("memmy:get-launch-at-login", () => (
@@ -2220,6 +2320,26 @@ async function installPreparedRequiredUpdateBeforeBoot(): Promise<boolean> {
     return waitForWindowsPreparedRequiredUpdateBeforeBoot();
   }
 
+  const marker = resolvePreparedRequiredUpdatePath();
+  const lock = resolvePreparedRequiredUpdateLockPath();
+  // Handle the replacement before reading the old prepared marker or starting migrations.
+  macUpdateSession = await beginMacUpdateSession(process.argv, lock, resolveDesktopAppVersion());
+  if (macUpdateSession) return false;
+  if (await requestMacUpdateReopen(lock)) {
+    await writePackagedStartupLog("boot:mac-update-reopen-requested");
+    app.exit(0);
+    return true;
+  }
+  if (await consumeMacUpdateWarning(marker)) {
+    const chinese = resolveDefaultDesktopDisplayLanguage() === "zh-CN";
+    void dialog.showMessageBox({
+      type: "warning",
+      message: chinese ? "上次 Memmy 静默更新未完成" : "The last Memmy background update did not finish",
+      detail: chinese ? "请在设置中检查更新。若问题持续，请联系支持并提供 mac-update-install.log。"
+        : "Check for updates in Settings. If this continues, contact support with mac-update-install.log."
+    }).catch(error => console.warn("Mac update warning failed:", error));
+  }
+
   try {
     const preparedUpdate = await readPreparedRequiredUpdate();
     if (!preparedUpdate) {
@@ -2228,6 +2348,10 @@ async function installPreparedRequiredUpdateBeforeBoot(): Promise<boolean> {
       return false;
     }
 
+    if (await macUpdateFailed(marker, preparedUpdate.filePath)) {
+      await writePackagedStartupLog("boot:mac-update-awaiting-manual-retry");
+      return false;
+    }
     const targetVersion = preparedUpdate.latestVersion ?? "unknown";
     const attemptedVersion = await readPreparedRequiredUpdateAttempt();
     if (attemptedVersion !== null && attemptedVersion === targetVersion) {
@@ -2259,7 +2383,9 @@ async function installPreparedRequiredUpdateBeforeBoot(): Promise<boolean> {
     // Record the target version of this attempt; if this install still fails, the next launch uses
     // it to self-heal and open a window normally.
     await writePreparedRequiredUpdateAttempt(targetVersion);
-    const installResult = await openBackgroundUpdateInstaller(safeFilePath);
+    const installResult = await openBackgroundUpdateInstaller(safeFilePath, {
+      quitCurrentApp: true, openAfterInstall: true, expectedVersion: preparedUpdate.latestVersion
+    });
     return Boolean(installResult.willQuit);
   } catch (error) {
     console.warn("prepared required app update skipped:", error);
@@ -2274,26 +2400,33 @@ async function installPreparedRequiredUpdateBeforeBoot(): Promise<boolean> {
 /**
  * Hands off an already prepared managed update before boot on Windows.
  *
- * Silent updates show an "update in progress" prompt; forced/manual updates just exit silently,
- * which the user perceives as clicking the icon with no response.
+ * A shortcut can initiate a prepared install before the first window exists.
+ * Keep login launches silent and preserve the prior policy for other callers.
  *
  * @returns True when the background update install has been started and the current boot exits.
  */
 async function waitForWindowsPreparedRequiredUpdateBeforeBoot(): Promise<boolean> {
   const lockPath = resolvePreparedRequiredUpdateLockPath();
+  const fromShortcut = process.argv.includes("--memmy-shortcut");
+  const fromLogin = process.argv.includes("--memmy-login");
+  let preparedUpdate: PreparedRequiredUpdate | null = null;
 
   try {
     if (existsSync(lockPath)) {
       await writePackagedStartupLog("boot:prepared-required-update waiting-for-lock win32");
-      if (existsSync(resolveWindowsUpdatePromptMarkerPath())) {
-        await showWindowsUpdateInProgressMessage();
+      if (!fromLogin && (fromShortcut || existsSync(resolveWindowsUpdatePromptMarkerPath()))) {
+        // The lock may have appeared after the launcher's fast path check.
+        if (fromShortcut) {
+          await rename(join(lockPath, "reopen-on-click"), join(lockPath, "reopen-requested")).catch(() => undefined);
+        }
+        await showWindowsUpdateInProgressMessage(existsSync(join(lockPath, "reopen-requested")));
       }
       app.exit(0);
       return true;
     }
 
-    const preparedUpdate = await readPreparedRequiredUpdate();
-    if (!preparedUpdate) {
+    preparedUpdate = await readPreparedRequiredUpdate();
+    if (!preparedUpdate || preparedUpdate.manualRetryOnly) {
       await clearPreparedRequiredUpdateAttempt();
       return false;
     }
@@ -2311,32 +2444,72 @@ async function waitForWindowsPreparedRequiredUpdateBeforeBoot(): Promise<boolean
     await access(safeFilePath, fsConstants.R_OK);
     await writePackagedStartupLog(`boot:prepared-required-update win32 ${targetVersion}`);
     await writePreparedRequiredUpdateAttempt(targetVersion);
-    const showUpdatePrompt = preparedUpdate.showUpdatePrompt === true;
+    const showUpdatePrompt = !fromLogin && (fromShortcut || preparedUpdate.showUpdatePrompt === true);
     const installResult = await openBackgroundUpdateInstaller(safeFilePath, {
       quitCurrentApp: true,
-      openAfterInstall: true,
+      openAfterInstall: !fromLogin,
       expectedVersion: preparedUpdate.latestVersion,
       showUpdatePrompt
     });
     if (showUpdatePrompt && await waitForPreparedRequiredUpdateLockStart()) {
-      await showWindowsUpdateInProgressMessage();
+      await showWindowsUpdateInProgressMessage(true);
     }
     return Boolean(installResult.willQuit);
   } catch (error) {
     console.warn("windows prepared update wait skipped:", error);
-    await clearPreparedRequiredUpdate();
-    await clearPreparedRequiredUpdateAttempt();
     await writePackagedStartupLog(`boot:prepared-required-update wait skipped win32\n${formatStartupError(error)}`);
+    const retryUpdate = error instanceof WindowsUpdateHandoffError ? preparedUpdate : null;
+    try {
+      if (retryUpdate) {
+        await keepWindowsUpdateForManualRetry(retryUpdate);
+      } else {
+        await clearPreparedRequiredUpdate();
+      }
+      await clearPreparedRequiredUpdateAttempt();
+    } catch (recoveryError) {
+      await writePackagedStartupLog(`boot:prepared-required-update recovery failed win32\n${formatStartupError(recoveryError)}`);
+    }
+    if (retryUpdate) {
+      void showWindowsUpdateRetryMessage().catch((promptError) => {
+        void writePackagedStartupLog(`windows-update-retry-prompt failed: ${String(promptError)}`);
+      });
+    }
     return false;
   }
+}
+
+/** Keep the verified package for the Settings action without retrying on every quit and launch. */
+async function keepWindowsUpdateForManualRetry(prepared: PreparedRequiredUpdate): Promise<void> {
+  const marker = resolvePreparedRequiredUpdatePath();
+  const temporaryPath = `${marker}.${randomUUID()}.tmp`;
+  try {
+    await writeFile(temporaryPath, JSON.stringify({ ...prepared, manualRetryOnly: true }, null, 2), { flag: "wx" });
+    await rename(temporaryPath, marker);
+  } finally {
+    await rm(temporaryPath, { force: true });
+  }
+}
+
+async function showWindowsUpdateRetryMessage(): Promise<void> {
+  const chinese = resolveWindowsUpdatePromptLanguageFromAppSettings() === "zh-CN";
+  await dialog.showMessageBox({
+    type: "warning",
+    title: "Memmy",
+    message: chinese ? "无法启动更新安装程序" : "The update installer could not start",
+    detail: chinese
+      ? "安装包已保留。请打开「设置」里的「关于」，点击「重启安装」重试。"
+      : "The downloaded update is saved. To retry, open Settings → About and select “Restart to install”.",
+    buttons: [chinese ? "知道了" : "OK"]
+  });
 }
 
 /**
  * Native prompt shown while the Windows update lock exists.
  *
+ * @param reopening Whether this install will reopen Memmy on success.
  * @returns True when the auto-dismissable prompt has been started successfully.
  */
-async function showWindowsUpdateInProgressMessage(): Promise<boolean> {
+async function showWindowsUpdateInProgressMessage(reopening = false): Promise<boolean> {
   if (process.platform !== "win32") {
     return false;
   }
@@ -2347,8 +2520,14 @@ async function showWindowsUpdateInProgressMessage(): Promise<boolean> {
     return false;
   }
 
-  const languagePath = await ensureWindowsUpdatePromptLanguageFile();
-  return startWindowsUpdatePromptProcess(powerShellPath, promptScriptPath, languagePath);
+  try {
+    const languagePath = await ensureWindowsUpdatePromptLanguageFile();
+    return await startWindowsUpdatePromptProcess(powerShellPath, promptScriptPath, languagePath, reopening);
+  } catch (error) {
+    // The installer still owns the update if the progress prompt cannot be shown.
+    await writePackagedStartupLog(`windows-update-prompt-failed:${String(error)}`);
+    return false;
+  }
 }
 
 /**
@@ -2357,9 +2536,10 @@ async function showWindowsUpdateInProgressMessage(): Promise<boolean> {
  * @param powerShellPath The system PowerShell path.
  * @param promptScriptPath The prompt script path.
  * @param languagePath The language file path.
+ * @param reopening Whether the prompt should announce automatic reopening.
  * @returns True when the script starts successfully or exits quickly with a normal code.
  */
-async function startWindowsUpdatePromptProcess(powerShellPath: string, promptScriptPath: string, languagePath: string): Promise<boolean> {
+async function startWindowsUpdatePromptProcess(powerShellPath: string, promptScriptPath: string, languagePath: string, reopening: boolean): Promise<boolean> {
   return new Promise((resolvePromise) => {
     const promptProcess = spawn(powerShellPath, [
       "-STA",
@@ -2370,6 +2550,8 @@ async function startWindowsUpdatePromptProcess(powerShellPath: string, promptScr
       "Hidden",
       "-File",
       promptScriptPath,
+      "-Mode",
+      reopening ? "Reopening" : "Updating",
       "-LockPath",
       resolvePreparedRequiredUpdateLockPath(),
       "-AppExe",
@@ -2600,7 +2782,9 @@ async function installPreparedRequiredUpdateOnQuit(): Promise<void> {
 
   try {
     const preparedUpdate = await readPreparedRequiredUpdate();
-    if (!preparedUpdate) {
+    if (!preparedUpdate || (process.platform === "win32" && preparedUpdate.manualRetryOnly)) return;
+    if (process.platform === "darwin"
+        && (macUpdateSession || await macUpdateFailed(resolvePreparedRequiredUpdatePath(), preparedUpdate.filePath))) {
       return;
     }
 
@@ -2610,18 +2794,22 @@ async function installPreparedRequiredUpdateOnQuit(): Promise<void> {
     await writePackagedStartupLog(`quit:prepared-required-update ${preparedUpdate.latestVersion ?? "unknown"}`);
     const installOptions: BackgroundUpdateInstallOptions = {
       quitCurrentApp: false,
-      // Since the user has already quit, the silent update only replaces the install directory; the
-      // user opens the new version manually next time.
+      // Remain closed unless the user requests a reopen during this install.
       openAfterInstall: false,
       showUpdatePrompt: preparedUpdate.showUpdatePrompt === true
     };
     if (process.platform === "win32") {
       installOptions.expectedVersion = preparedUpdate.latestVersion;
+      // Signature verification and the helper handshake can outlast ordinary quit cleanup.
+      armQuitCleanupForceExitTimer(WINDOWS_UPDATE_HANDOFF_QUIT_DEADLINE_MS);
+      try {
+        await openBackgroundUpdateInstaller(safeFilePath, installOptions);
+      } finally {
+        armQuitCleanupForceExitTimer();
+      }
+      return;
     }
-    const installResult = await openBackgroundUpdateInstaller(safeFilePath, installOptions);
-    if (process.platform === "darwin" && installResult.background && !(await waitForPreparedRequiredUpdateLockStart())) {
-      await writePackagedStartupLog("quit:prepared-required-update lock-start-timeout");
-    }
+    await openBackgroundUpdateInstaller(safeFilePath, { ...installOptions, expectedVersion: preparedUpdate.latestVersion });
   } catch (error) {
     console.warn("prepared required app update on quit skipped:", error);
     if (isMissingFileError(error)) {
@@ -2820,6 +3008,7 @@ function isPreparedRequiredUpdate(value: unknown): value is PreparedRequiredUpda
     && value.preparedAt.trim().length > 0
     && (value.downloadUrl === undefined || typeof value.downloadUrl === "string")
     && (value.latestVersion === undefined || typeof value.latestVersion === "string")
+    && (value.manualRetryOnly === undefined || typeof value.manualRetryOnly === "boolean")
     && (value.showUpdatePrompt === undefined || typeof value.showUpdatePrompt === "boolean");
 }
 
@@ -2968,11 +3157,11 @@ async function reopenInstalledAppAfterPreparedUpdate(): Promise<boolean> {
     }
 
     await writePackagedStartupLog(`boot:prepared-required-update reopen ${destinationAppPath}`);
-    const opener = spawn("/usr/bin/open", ["-n", destinationAppPath], {
-      detached: true,
-      stdio: "ignore"
+    await new Promise<void>((resolve, reject) => {
+      const opener = spawn("/usr/bin/open", ["-n", destinationAppPath], { stdio: "ignore" });
+      opener.once("error", reject);
+      opener.once("close", code => code === 0 ? resolve() : reject(new Error(`Memmy open failed (${code})`)));
     });
-    opener.unref();
     setTimeout(() => {
       app.exit(0);
     }, 100);
@@ -3392,7 +3581,8 @@ async function installMacDmgUpdateInBackground(
   if (!destinationAppPath) {
     throw new Error("Cannot resolve installed Memmy.app path for background update");
   }
-  const helperPath = join(updatesDirectory, `install-mac-update-${Date.now()}.zsh`);
+  const token = randomUUID();
+  const helperPath = join(updatesDirectory, `install-mac-update-${token}.zsh`);
   const logPath = join(updatesDirectory, "mac-update-install.log");
   const markerPath = resolvePreparedRequiredUpdatePath();
   const stagedAppPath = resolveStagedMacUpdateAppPath(filePath);
@@ -3402,10 +3592,20 @@ async function installMacDmgUpdateInBackground(
   await writeFile(helperPath, createMacDmgUpdateInstallScript(macUpdateValidationOptions(options.expectedVersion)), { mode: 0o700 });
   await chmod(helperPath, 0o700).catch(() => undefined);
 
-  const helper = spawn("/bin/zsh", [helperPath, filePath, destinationAppPath, logPath, String(process.pid), options.openAfterInstall ? "1" : "0", markerPath, stagedAppArg, stagedReadyArg], {
+  const helper = spawn("/bin/zsh", [helperPath, filePath, destinationAppPath, logPath, String(process.pid), options.openAfterInstall ? "1" : "0",
+    markerPath, stagedAppArg, stagedReadyArg, token, resolveDefaultDesktopDisplayLanguage()
+  ], {
     detached: true,
     stdio: "ignore"
   });
+  try {
+    await waitForMacUpdateHelper(helper, `${markerPath}.lock`, token);
+  } catch (error) {
+    if (!options.openAfterInstall) {
+      await writePackagedStartupLog(`quit:prepared-required-update lock-start-timeout-or-failure ${formatStartupError(error)}`);
+    }
+    throw error;
+  }
   helper.unref();
   isManagedUpdateInstallerRunning = true;
   if (options.quitCurrentApp) {
@@ -3556,6 +3756,8 @@ async function runHelperScript(helperPath: string, args: string[]): Promise<void
   });
 }
 
+class WindowsUpdateHandoffError extends Error {}
+
 /**
  * Silently installs a Windows update in the background.
  *
@@ -3569,54 +3771,54 @@ async function installWindowsUpdateInBackground(
   const verification = await validateWindowsDownloadedUpdate(filePath, options.expectedVersion);
   if (!verification) throw new Error("Cannot validate the Windows update installer");
   const updatesDirectory = resolveUpdatesDirectory();
-  await mkdir(updatesDirectory, { recursive: true });
-  const helperPath = join(updatesDirectory, `install-win-update-${Date.now()}.ps1`);
-  const launcherPath = join(updatesDirectory, `launch-win-update-${Date.now()}.ps1`);
+  const attemptId = randomUUID();
+  const helperPath = join(updatesDirectory, `install-win-update-${attemptId}.ps1`);
+  const launcherPath = join(updatesDirectory, `launch-win-update-${attemptId}.ps1`);
+  const pendingPath = `${helperPath}.pending`;
+  const readyPath = `${helperPath}.ready`;
   const logPath = join(updatesDirectory, "win-update-install.log");
-  if (options.showUpdatePrompt) {
-    await writeWindowsUpdatePromptLanguage(resolveWindowsUpdatePromptLanguageFromAppSettings());
-    await writeWindowsUpdatePromptMarker();
-  } else {
-    await clearWindowsUpdatePromptMarker().catch(() => undefined);
-  }
-  await writeFile(helperPath, windowsUpdatePowerShellFile(createWindowsUpdateInstallScript(verification)), { mode: 0o700 });
-  await writeFile(launcherPath, createWindowsUpdateLauncherFile([
-    windowsUpdatePowerShellExecutable(),
-    "-NoProfile",
-    "-ExecutionPolicy",
-    "Bypass",
-    "-WindowStyle",
-    "Hidden",
-    "-File",
-    helperPath,
-    filePath,
-    process.execPath,
-    logPath,
-    String(process.pid),
-    options.openAfterInstall ? "1" : "0",
-    resolvePreparedRequiredUpdatePath(),
-    verification.version
-  ]));
-  await appendFile(logPath, `[${new Date().toISOString()}] queued Memmy Windows update helper "${helperPath}"\n`).catch(() => undefined);
-
-  const helper = spawn(windowsUpdatePowerShellExecutable(), [
-    "-NoProfile",
-    "-ExecutionPolicy",
-    "Bypass",
-    "-WindowStyle",
-    "Hidden",
-    "-File",
-    launcherPath
-  ], {
-    detached: true,
-    stdio: "ignore",
-    windowsHide: true
-  });
   try {
-    await waitForWindowsUpdateLauncher(helper);
+    await mkdir(updatesDirectory, { recursive: true });
+    await writeFile(helperPath, windowsUpdatePowerShellFile(createWindowsUpdateInstallScript(verification)), { mode: 0o700 });
+    await writeFile(launcherPath, createWindowsUpdateLauncherFile([
+      windowsUpdatePowerShellExecutable(),
+      "-NoProfile",
+      "-ExecutionPolicy",
+      "Bypass",
+      "-WindowStyle",
+      "Hidden",
+      "-File",
+      helperPath,
+      filePath,
+      process.execPath,
+      logPath,
+      String(process.pid),
+      options.openAfterInstall ? "1" : "0",
+      resolvePreparedRequiredUpdatePath(),
+      verification.version
+    ]));
+    await appendFile(logPath, `[${new Date().toISOString()}] queued Memmy Windows update helper "${helperPath}"\n`).catch(() => undefined);
+    await writeFile(pendingPath, "", { flag: "wx", mode: 0o600 });
+    // The short-lived launcher must stay attached. The install helper it starts outlives Memmy.
+    const launcher = spawn(windowsUpdatePowerShellExecutable(), [
+      "-NoProfile", "-ExecutionPolicy", "Bypass", "-WindowStyle", "Hidden", "-File", launcherPath
+    ], { stdio: "ignore", windowsHide: true });
+    await waitForWindowsUpdateLauncher(launcher, readyPath);
+    // Even a silent install can receive a subsequent user-initiated shortcut click.
+    await writeWindowsUpdatePromptLanguage(resolveWindowsUpdatePromptLanguageFromAppSettings()).catch(() => undefined);
+    if (options.showUpdatePrompt) {
+      await writeWindowsUpdatePromptMarker();
+    } else {
+      await clearWindowsUpdatePromptMarker().catch(() => undefined);
+    }
+    await rename(readyPath, `${readyPath}.accepted`);
   } catch (error) {
+    // Revoke the offer first, then any ready token the helper claimed just before cancellation.
+    await rm(pendingPath, { force: true }).catch(() => undefined);
+    await rm(readyPath, { force: true }).catch(() => undefined);
+    await Promise.allSettled([rm(launcherPath, { force: true }), rm(helperPath, { force: true })]);
     await appendFile(logPath, `[${new Date().toISOString()}] failed to start Memmy Windows update helper: ${String(error)}; launcher log: ${launcherPath}.log\n`).catch(() => undefined);
-    throw error;
+    throw new WindowsUpdateHandoffError(`Windows update helper did not take over: ${String(error)}`, { cause: error });
   }
   isManagedUpdateInstallerRunning = true;
   if (options.quitCurrentApp) {
@@ -3685,6 +3887,33 @@ try {
       exit 0
     }
   }
+
+  if ($lockAcquired) {
+    $reopenOffer = Join-Path $lockPath 'reopen-on-click'
+    $reopenRequest = Join-Path $lockPath 'reopen-requested'
+    try {
+      $owner = @{ pid = $PID; started = (Get-Process -Id $PID).StartTime.ToUniversalTime().ToString('o') }
+      [IO.File]::WriteAllText($reopenOffer, ($owner | ConvertTo-Json -Compress))
+    } catch {
+      Write-MemmyUpdateLog ('shortcut reopen unavailable: ' + $_.Exception.Message)
+    }
+  }
+
+  # Only the helper holding the update lock can acknowledge this attempt. If Memmy
+  # timed out, the pending token is gone and a late helper must not run Setup.
+  $readyPath = "$PSCommandPath.ready"
+  $acceptedPath = "$readyPath.accepted"
+  [System.IO.File]::Move("$PSCommandPath.pending", $readyPath)
+  $handoffDeadline = [DateTime]::UtcNow.AddSeconds(30)
+  while ([System.IO.File]::Exists($readyPath)) {
+    if ([DateTime]::UtcNow -ge $handoffDeadline -or -not (Get-Process -Id $AppPid -ErrorAction SilentlyContinue)) {
+      [System.IO.File]::Delete($readyPath)
+      break
+    }
+    Start-Sleep -Milliseconds 100
+  }
+  if (-not [System.IO.File]::Exists($acceptedPath)) { throw 'Memmy did not confirm this update handoff' }
+  [System.IO.File]::Delete($acceptedPath)
 
   $appDir = Split-Path -Parent $AppExe
   Write-MemmyUpdateLog "install dir $appDir"
@@ -3781,12 +4010,6 @@ try {
   if ($installExit -eq 0 -and $MarkerPath) {
     Remove-Item -LiteralPath $MarkerPath -Force -ErrorAction SilentlyContinue
   }
-  if ($installExit -eq 0 -and $OpenAfterInstall -eq '1') {
-    $started = Start-MemmyAfterUpdate -ExePath $AppExe -WorkingDir $appDir
-    if (-not $started) {
-      Write-MemmyUpdateLog 'failed to start app after install'
-    }
-  }
 } catch {
   Write-MemmyUpdateLog ('unexpected error: ' + ($_ | Out-String))
   $installExit = 1
@@ -3794,15 +4017,26 @@ try {
   if ($null -ne $MemmyInstallerVerificationHandle) {
     $MemmyInstallerVerificationHandle.Dispose()
   }
-  if ($lockAcquired -and $lockPath) {
-    Remove-Item -LiteralPath $lockPath -Force -ErrorAction SilentlyContinue
-  }
   if ($lockAcquired -and $promptMarkerPath) {
     Remove-Item -LiteralPath $promptMarkerPath -Force -ErrorAction SilentlyContinue
+  }
+  if ($lockAcquired -and $lockPath) {
+    # Deleting the offer races atomically with the shortcut's rename. Never
+    # carry an old request into a retry, even when this install failed.
+    Remove-Item -LiteralPath $reopenOffer -Force -ErrorAction SilentlyContinue
+    if (Test-Path -LiteralPath $reopenRequest -PathType Leaf) {
+      $OpenAfterInstall = '1'
+      Remove-Item -LiteralPath $reopenRequest -Force -ErrorAction SilentlyContinue
+    }
+    Remove-Item -LiteralPath $lockPath -Force -ErrorAction SilentlyContinue
   }
   Remove-Item -LiteralPath $PSCommandPath -Force -ErrorAction SilentlyContinue
 }
 
+if ($installExit -eq 0 -and $OpenAfterInstall -eq '1') {
+  $started = Start-MemmyAfterUpdate -ExePath $AppExe -WorkingDir $appDir
+  if (-not $started) { Write-MemmyUpdateLog 'failed to start app after install' }
+}
 exit $installExit
 `;
 }
@@ -4328,6 +4562,15 @@ function watchStartupRenderer(targetWindow: BrowserWindow | null): void {
   targetWindow.webContents.on("render-process-gone", handleGone);
 }
 
+function confirmMacUpdateWindow(window: BrowserWindow): void {
+  if (!macUpdateSession || window !== mainWindow || isQuitting || isStartupFailureReported) return;
+  void macUpdateSession(window, rendererReadyWebContentsIds).then(confirmed => {
+    if (confirmed) macUpdateSession = null;
+  }).catch(error => {
+    void writePackagedStartupLog(`boot:mac-update-receipt-failed ${formatStartupError(error)}`);
+  });
+}
+
 function createInitialWindow(): BrowserWindow | null {
   if (resolveInitialWindowMode() === "pet") {
     setPetWindowMode(true);
@@ -4409,6 +4652,7 @@ function isWindowsDataMigrationConsistencyError(error: unknown): boolean {
  * @returns The window mode this launch should create.
  */
 function resolveInitialWindowMode(): DesktopWindowMode {
+  if (macUpdateSession) return "full";
   try {
     const settings = localBackend?.getAppSettings();
     if (!settings) {
@@ -4732,6 +4976,10 @@ function createMainWindow(target: RendererRouteTarget | null = null): BrowserWin
     webPreferences: { ...createWebPreferences(), webviewTag: true }
   });
   mainWindow = targetMainWindow;
+  if (macUpdateSession) {
+    targetMainWindow.on("show", () => confirmMacUpdateWindow(targetMainWindow));
+    targetMainWindow.on("restore", () => confirmMacUpdateWindow(targetMainWindow));
+  }
   attachShellRendererRecovery(targetMainWindow, "full");
 
   hideInWindowMenuBar(targetMainWindow);
@@ -6419,7 +6667,7 @@ function relaunchAfterQuitCleanupIfRequested(): void {
   app.relaunch({ args });
 }
 
-function armQuitCleanupForceExitTimer(): void {
+function armQuitCleanupForceExitTimer(timeoutMs = APP_QUIT_CLEANUP_FORCE_EXIT_DELAY_MS): void {
   clearQuitCleanupForceExitTimer();
   // cleanupBeforeQuit clears the global while its asynchronous service close is pending.
   const services = runtimeServices;
@@ -6437,7 +6685,7 @@ function armQuitCleanupForceExitTimer(): void {
     }
     relaunchAfterQuitCleanupIfRequested();
     app.exit(0);
-  }, APP_QUIT_CLEANUP_FORCE_EXIT_DELAY_MS);
+  }, timeoutMs);
   quitCleanupForceExitTimer.unref?.();
 }
 
@@ -6525,9 +6773,14 @@ async function cleanupBeforeQuit(): Promise<void> {
   ipcMain.removeHandler("memmy:save-file");
   ipcMain.removeHandler("memmy:export-memory-database");
   ipcMain.removeHandler("memmy:install-cli-tools");
+  ipcMain.removeHandler("memmy:watch-memory-startup");
   ipcMain.removeHandler("memmy:restart-memory-service");
   ipcMain.removeHandler("memmy:open-logs-directory");
   ipcMain.removeHandler("memmy:export-diagnostics-report");
+  ipcMain.removeHandler("memmy:lock-screen-remote:get");
+  ipcMain.removeHandler("memmy:lock-screen-remote:set");
+  lockScreenRemote?.dispose();
+  lockScreenRemote = undefined;
   ipcMain.removeHandler("memmy:get-launch-at-login");
   ipcMain.removeHandler("memmy:set-launch-at-login");
   ipcMain.removeHandler("memmy:get-microphone-access-status");
@@ -6549,6 +6802,7 @@ async function cleanupBeforeQuit(): Promise<void> {
   ipcMain.removeListener("memmy:stop-pet-window-drag", handleStopPetWindowDrag);
   ipcMain.removeListener("memmy:update-pet-window-layout", handleUpdatePetWindowLayout);
   ipcMain.removeListener("memmy:analytics-client-id", handleAnalyticsClientId);
+  unregisterTeachingRecordingControls();
   areIpcHandlersRegistered = false;
   destroyMenuBarTray();
   const services = runtimeServices;

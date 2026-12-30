@@ -1,6 +1,6 @@
 import type { MemoryStatsRow } from "../types.js";
 
-export function panelSourceForStatsRow(memory: Pick<MemoryStatsRow, "infoSource" | "internalSource" | "sessionId" | "conversationId" | "agentId" | "appId">): string {
+export function panelSourceForStatsRow(memory: Pick<MemoryStatsRow, "infoSource" | "internalSource" | "sessionId" | "conversationId" | "agentId" | "appId">, sessionSource?: string): string {
   const explicitSources = [memory.infoSource, memory.internalSource];
   const explicitSource = firstString(...explicitSources.map(panelNormalizeExplicitSource));
   if (explicitSource) return explicitSource;
@@ -9,7 +9,8 @@ export function panelSourceForStatsRow(memory: Pick<MemoryStatsRow, "infoSource"
     panelNormalizeKnownSource(memory.sessionId),
     panelNormalizeKnownSource(memory.conversationId),
     panelNormalizeSourceAgent(memory.agentId),
-    panelNormalizeSourceAgent(memory.appId)
+    panelNormalizeSourceAgent(memory.appId),
+    panelNormalizeSourceAgent(sessionSource)
   );
   if (hostSource) return hostSource;
   return explicitSources.some(panelIsInternalSourceValue) ? "memmy" : "unknown";
@@ -43,7 +44,7 @@ function panelIsInternalSourceValue(value: unknown): boolean {
   return typeof value === "string" && panelIsInternalSource(value.trim().toLowerCase());
 }
 
-function panelIsInternalSource(value: string): boolean {
+export function panelIsInternalSource(value: string): boolean {
   return /^(?:turn|worker|panel|system|feedback|memory|session|episode|recall|skill_trial|l2_candidate)(?:[.:_-]|$)/.test(value);
 }
 

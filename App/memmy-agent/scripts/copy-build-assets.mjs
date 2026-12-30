@@ -35,6 +35,22 @@ const staleFiles = [
   "dist/tools/computer-use/replay-cua.sh",
 ];
 
+// tsc leaves compiled modules and directories behind when integration sources move.
+for (const area of ["channels", "office"]) {
+  const relative = path.join("integrations", area);
+  const output = path.join("dist", relative);
+  if (!fs.existsSync(output)) continue;
+  for (const file of fs.readdirSync(output, { withFileTypes: true })) {
+    if (file.isDirectory() && !fs.existsSync(path.join("src", relative, file.name))) {
+      staleDirectories.push(path.join(output, file.name));
+      continue;
+    }
+    const stem = file.name.replace(/\.(?:d\.ts|js(?:\.map)?)$/, "");
+    if (file.isFile() && stem !== file.name && !fs.existsSync(path.join("src", relative, stem + ".ts"))) {
+      staleFiles.push(path.join(output, file.name));
+    }
+  }
+}
 for (const target of staleDirectories) fs.rmSync(target, { recursive: true, force: true });
 for (const target of staleFiles) fs.rmSync(target, { force: true });
 // Remove earlier Office-enabled outputs as well as excluding fresh copies.
@@ -53,6 +69,12 @@ for (const source of ["src/templates", "src/skills", "src/tools"]) {
       && !entry.endsWith(".ts") && path.basename(entry) !== ".gitkeep",
   });
 }
+
+// Standalone Agent builds must carry the same recorder as Memmy Computer Use.app.
+fs.copyFileSync(
+  new URL("../../native-computer-use/apps/OpenComputerUse/Sources/MemmyComputerHistoryKit/HistoryRecorder.swift", import.meta.url),
+  "dist/tools/computer-history/mac/human-recorder.swift",
+);
 
 // Both current and pre-migration renderers can survive an incremental build.
 for (const renderer of ["office-rendering", "docx-rendering"]) {

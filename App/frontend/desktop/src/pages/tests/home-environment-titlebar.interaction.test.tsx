@@ -304,8 +304,11 @@ describe("Windows chrome spacing and the HomePage thread side panel", () => {
     }
 
     const assertMenuSpacing = (sidebarHidden: boolean) => {
+      // Windows settings content must start below the 46px draggable content
+      // toolbar, otherwise native dragging swallows header actions such as
+      // the model library "add configuration" button.
       const expected = platform === "win32"
-        ? paused ? 56 : 24
+        ? paused || page === "settings" ? 56 : 24
         : page === "settings" ? 56 : sidebarHidden ? 46 : 24;
       if (platform === "darwin" && page === "tools") {
         // Happy DOM discards variable-based calc styles. Check the rendered
@@ -314,6 +317,11 @@ describe("Windows chrome spacing and the HomePage thread side panel", () => {
         expect(toolsPageSource).toContain("topBarInsetOffsetPx={-20}");
       } else {
         expect(readTopPadding(pageContent)).toBe(expected);
+      }
+      if (platform === "win32" && page === "tools") {
+        // The Windows chrome has its own row. Only the page's 24px menu gap
+        // should remain; AppFrame must not add a second toolbar inset.
+        expect(pageContent.parentElement?.style.paddingTop).toBe("");
       }
       if (platform === "win32" && paused) {
         // Reserve the entire 46px content toolbar plus 10px before real menu

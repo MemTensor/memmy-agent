@@ -1,17 +1,28 @@
 /**
- * 引导的宿主：挂在应用根部，负责推进引导与调用云端的协作接口。
+ * Host of the guide: mounted at the app root, it advances the guide and calls the cloud collaboration APIs.
  *
- * 蒙版与卡片在 {@link CollabDemoGuideOverlay}；这里做三件事：
- * 1. 该换页面时换页面（退回任务里的屏时把对话页拉回来，退回看板上的屏时回看板）；看板导览全程不换页；
- * 2. 演示一停就叫云端结束，并在离开看板或关窗时尽力发送；
- * 3. 演示结束后立刻重读项目列表，蒙版下面不会留着旧数据。
+ * The overlay and cards live in {@link CollabDemoGuideOverlay}; four things happen here:
+ * 1. poll the assist APIs according to the current sub-state — the step-two result, the step-three request
+ *    and its outcome — instead of letting a timer guess the step;
+ * 2. switch pages when needed (return to that task before asking the member for help, go back to project
+ *    settings on the board afterwards), while the board tour never switches pages;
+ * 3. tell the cloud to end the demo when it stops, sending best-effort when the board is left or the window closes;
+ * 4. after the completion dialog closes, put the user back on this project's assist board with both records in view.
  */
 import { useEffect, useRef, useState, useSyncExternalStore } from "react";
 import type { CollabClient } from "../../api/collab-client.js";
+import { requestAssistFocus } from "../../app/collab-assist-focus.js";
+import {
+  cancelDemoAskRequest,
+  demoAskStatusIsOpen,
+  openDemoAskTask,
+  startDemoGuideAsk
+} from "../../app/collab-demo-ask.js";
 import { requestDemoGuideInvite } from "../../app/collab-demo-guide-invite.js";
 import {
   demoGuideBackTarget,
   demoGuideLivesOnTaskPage,
+  demoGuideStepNumberOf,
   dispatchDemoGuide,
   endDemoGuide,
   getDemoGuideState,
@@ -23,22 +34,39 @@ import { useTranslation } from "../../i18n/use-translation.js";
 import { CollabDemoGuideOverlay } from "./collab-demo-guide-overlay.js";
 import styles from "./collab-demo-guide.module.css";
 
+/** Polling interval while waiting for the step-two result and the step-three request or outcome: fast enough without
+ * hammering the local API. */
+export const DEMO_GUIDE_POLL_MS = 1_500;
+
+/** How long to wait for the demo member's request: a timeout counts as this step not finishing and keeps nobody
+ * stuck inside the overlay. */
+const HELP_REQUEST_TIMEOUT_MS = 30_000;
+
+/**
+ * How long to wait for a result after the step-two request is created; past this the guide stops waiting.
+ *
+ * The cloud replay usually finishes in a dozen seconds and the local side delivers every 5 seconds, so together
+ * they stay well under this limit.
+ */
+export const ASK_FINISH_TIMEOUT_MS = 60_000;
+
+
 export function CollabDemoGuideHost(props: {
   collab: CollabClient | null;
-  /** 当前路由：只在看板与对话页之间时不算离开。 */
+  /** Current route: only moving between the board and the conversation page does not count as leaving. */
   route: string;
-  /** 打开某个本机项目的看板。 */
+  /** Opens the board of a local project. */
   openBoard: (localProjectId: string) => void;
-  /** 回对话页（当前那条任务）：接续成员的任务要继续在任务里发消息。 */
+  /** Returns to the conversation page of the current task, since messages continue there after linking tasks. */
   openTaskPage: () => void;
-  /** 当前开着的看板是哪个本机项目（不在看板时为空）：换到别的项目就算离开。 */
+  /** Local project whose board is open, empty elsewhere: switching to another project counts as leaving. */
   boardProjectId: string | null;
-  /** 一次性提示（如「体验已结束」）：引导跨页面，提示也由自己显示。 */
+  /** One-off notice such as the demo has ended: the guide spans pages, so it shows notices itself. */
   onNotice: (message: string) => void;
 }) {
   const { t } = useTranslation();
   const state = useSyncExternalStore(subscribeDemoGuide, getDemoGuideState, getDemoGuideState);
-  /** 上层每次渲染都给新的函数：放进 ref，回调里用到的永远是最新那个。 */
+  /** The parent passes a new function on every render, so it goes into a ref and polling does not restart. */
   const openBoardRef = useRef(props.openBoard);
   openBoardRef.current = props.openBoard;
   const openTaskPageRef = useRef(props.openTaskPage);
@@ -47,11 +75,19 @@ export function CollabDemoGuideHost(props: {
   noticeRef.current = props.onNotice;
   const collabRef = useRef(props.collab);
   collabRef.current = props.collab;
-  /** 演示是否带着一个云端项目：从有到无（完成 / 退出 / 离开 / 心跳超时）要立刻把看板数据重读一遍。 */
+  /** Id of the step-three request: it identifies the task to open after allowing, and the detail to expand on the
+  * board once it finishes. */
+  const helpThreadRef = useRef<string | null>(null);
+  const helpSinceRef = useRef<number | null>(null);
+  /** When this request was first seen: once the limit passes without a result the guide stops waiting. */
+  const askRequestSinceRef = useRef<{ id: string; at: number } | null>(null);
+  /** Whether the demo carries a cloud project: when that goes from true to false, through completion, exiting,
+  * leaving or a heartbeat timeout, the board data is reloaded at once. */
   const demoOwnedProjectRef = useRef(false);
-  /** 云端说演示已结束时已经提示过，避免每次重画都再提示一次。 */
+  /** Whether the cloud-ended demo was already reported, so a repaint does not report it again. */
   const cloudEndedNoticedRef = useRef(false);
-  /** 引导自己的一句话提示（如「体验已结束」）：蒙版可能在任何页面，提示不依赖看板。 */
+  /** A one-line notice from the guide, such as the demo has ended: the overlay can be on any page, so the notice
+  * does not depend on the board. */
   const [notice, setNotice] = useState<string | null>(null);
   useEffect(() => {
     if (notice === null) return undefined;
@@ -59,9 +95,11 @@ export function CollabDemoGuideHost(props: {
     return () => clearTimeout(timer);
   }, [notice]);
 
-  // 演示期间离开看板与对话页（去了设置、首页等），或者在看板里换到了别的项目：按「离开」结束，小饭团随之退出。
-  // 只在演示项目的看板真正打开过之后才判断：刚创建时本机项目还没绑好、页面还停在旧看板或别的页面，
-  // 那一小段时间不是「离开」，否则从别的项目看板上新建时演示会在一秒内被结束。
+  // Leaving the board and the conversation page during the demo (settings, home and so on) or switching to another
+  // project on the board ends it as leaving, and the demo member leaves with it.
+  // This is judged only after the demo project's board has really opened: right after creation the local project
+  // is not bound yet and the page still sits on an old board or elsewhere,
+  // and that short stretch is not leaving, or a demo started from another project's board would end within a second.
   const demoBoardSeenRef = useRef(false);
   useEffect(() => {
     if (state.status !== "active") {
@@ -83,7 +121,8 @@ export function CollabDemoGuideHost(props: {
     }
   }, [props.route, props.boardProjectId, state.status, state.localProjectId]);
 
-  // 关窗或退出 Memmy：尽力发送一次结束，发不出去靠云端的心跳超时兜底。
+  // Closing the window or quitting Memmy sends one best-effort ending; a failure relies on the cloud heartbeat
+  // timeout.
   useEffect(() => {
     if (state.status !== "active") return undefined;
     const leave = () => {
@@ -97,9 +136,174 @@ export function CollabDemoGuideHost(props: {
     };
   }, [state.status]);
 
+  // Step two sends inside that task: the one left by step one, or a demo project draft opened when step one was
+  // skipped.
+  // Each phase navigates once, so stepping away briefly and coming back does not drag the user back again.
+  const navigatedPhaseRef = useRef<string | null>(null);
+  useEffect(() => {
+    if (state.status !== "active") {
+      navigatedPhaseRef.current = null;
+      return;
+    }
+    // The step-two input box, request card and result all live in that task, so switching the route is not enough:
+    // the task has to be really opened.
+    // Switching tasks takes back the sentence already typed, so it is filled in again after opening.
+    if (state.phase === "ask-compose" && navigatedPhaseRef.current !== "ask-compose") {
+      navigatedPhaseRef.current = "ask-compose";
+      void openDemoAskTask({ taskChatId: state.taskChatId, localProjectId: state.localProjectId })
+        .then((opened) => {
+          if (opened) dispatchDemoGuide({ type: "refill" });
+        });
+    }
+  }, [state.status, state.phase, state.taskChatId, state.localProjectId]);
+
+  // Leaving step two, asking the member for help, returns to the board: the step-three request is accepted there.
+  // Only the moment the wait-for-request screen appears is considered, so stepping away is not undone.
+  const openedBoardForWaitRef = useRef<string | null>(null);
+  useEffect(() => {
+    if (state.status !== "active" || state.phase !== "help-waiting") {
+      openedBoardForWaitRef.current = null;
+      return;
+    }
+    if (!state.localProjectId) return;
+    if (openedBoardForWaitRef.current === state.localProjectId) return;
+    openedBoardForWaitRef.current = state.localProjectId;
+    if (props.route === "/collab") return;
+    openBoardRef.current(state.localProjectId);
+  }, [state.phase, state.status, state.localProjectId, props.route]);
+
+  // Waiting for the step-two result or the step-three request: read at a fixed interval and advance on a hit.
+  useEffect(() => {
+    if (state.status !== "active" || !props.collab) return undefined;
+    const phase = state.phase;
+    if (phase !== "ask-waiting" && phase !== "help-waiting" && phase !== "help-dialog" && phase !== "help-running") return undefined;
+    if (!state.projectId) return undefined;
+    const client = props.collab;
+    const projectId = state.projectId;
+    const memberUserId = state.memberUserId;
+    /** The request step two sent this time: only it counts, instead of guessing the latest investigation. */
+    const askRequestId = state.askRequestId;
+    const askThreadId = state.askThreadId;
+    let cancelled = false;
+
+    /** Step two: how far the request the guide itself sent has got. */
+    const readAskOutcome = async (requestId: string, threadId: string) => {
+      const detail = await client.assistThread(projectId, threadId);
+      const latest = detail.thread.requests.find((item) => item.id === requestId);
+      if (!latest) {
+        // The request is gone, through the demo ending or cloud cleanup: this step has no result to wait for.
+        dispatchDemoGuide({ type: "fail", reason: t("collab.demo.failed.request") });
+        return;
+      }
+      const seen = askRequestSinceRef.current;
+      // This request is read for the first time, so record the time and start the limit from there.
+      const first = seen?.id !== latest.id;
+      const since = first ? Date.now() : seen!.at;
+      askRequestSinceRef.current = { id: latest.id, at: since };
+      if (latest.status === "done") {
+        // Being written does not make the step succeed: the local side delivers the result to that task every 5 seconds,
+        // and `deliveredAt` only has a value after delivery,
+        // which is also when the Agent turn in that task starts replying. Delivery is the evidence that the result
+        // really arrived.
+        if (latest.deliveredAt) dispatchDemoGuide({ type: "assist-delivered" });
+      } else if (!demoAskStatusIsOpen(latest.status)) {
+        // Finished without a result: cancelled, stopped, rejected, failed and expired all mean it did not succeed.
+        const stopped = latest.status === "stopped" || latest.status === "cancelled";
+        dispatchDemoGuide({
+          type: "fail",
+          reason: t(stopped ? "collab.demo.failed.stopped" : "collab.demo.failed.request")
+        });
+        return;
+      }
+      // The replay usually finishes in a dozen seconds; without a result the guide stops waiting, and a turn
+      // that already delivered is not treated as timed out.
+      if (!latest.deliveredAt && Date.now() - since > ASK_FINISH_TIMEOUT_MS) {
+        dispatchDemoGuide({ type: "fail", reason: t("collab.demo.failed.timeout") });
+      }
+    };
+
+    /** Step three: the request the demo member sent, and its outcome. */
+    const readHelp = async () => {
+      const listing = await client.assistThreads(projectId);
+      const thread = listing.threads.find((item) => item.executor.mine && item.requester.userId === memberUserId);
+      if (!thread) return;
+      helpThreadRef.current = thread.threadId;
+      const latest = thread.requests[0];
+      if (!latest) return;
+      if (phase === "help-dialog") {
+        if (latest.status === "running" || latest.status === "confirm") {
+          dispatchDemoGuide({ type: "help-decided", allow: true });
+          // After allowing, the guide enters that Memmy task, opened by the assist host, which knows its id:
+          // the user is no longer kept on the assist board here.
+          if (isDemoGuideActive()) return;
+          // An external Agent runs it without a Memmy task, so go back to the board and expand this assist.
+          requestAssistFocus({ projectId, threadId: thread.threadId });
+          if (state.localProjectId) openBoardRef.current(state.localProjectId);
+          return;
+        }
+        if (latest.status === "rejected" || latest.status === "expired" || latest.status === "cancelled") {
+          dispatchDemoGuide({ type: "help-decided", allow: false });
+        }
+        return;
+      }
+      if (phase === "help-running") {
+        if (latest.status === "done") {
+          dispatchDemoGuide({ type: "help-finished" });
+          return;
+        }
+        if (latest.status === "failed" || latest.status === "stopped") {
+          dispatchDemoGuide({ type: "fail", reason: latest.failure || t("collab.demo.failed.help") });
+        }
+      }
+    };
+
+    /** Step three: wait for the demo member to send that request. */
+    const readHelpRequest = async () => {
+      const inbox = await client.assistInbox();
+      const found = inbox.requests.some((item) => item.requester.userId === memberUserId);
+      if (found) {
+        helpSinceRef.current = null;
+        dispatchDemoGuide({ type: "help-request-seen" });
+        return;
+      }
+      // Thirty seconds without a request means this step failed, so a retry and a skip are offered to keep nobody stuck.
+      const started = helpSinceRef.current ?? Date.now();
+      helpSinceRef.current = started;
+      if (Date.now() - started > HELP_REQUEST_TIMEOUT_MS) {
+        dispatchDemoGuide({ type: "fail", reason: t("collab.demo.failed.noRequest", { name: state.memberName }) });
+      }
+    };
+
+    const run = async () => {
+      try {
+        if (phase === "ask-waiting") {
+          // Without a recorded request id nothing is guessed: the guide creates the request itself, so no id means it has
+          // not been sent.
+          if (askRequestId && askThreadId) await readAskOutcome(askRequestId, askThreadId);
+        } else if (phase === "help-waiting") await readHelpRequest();
+        else await readHelp();
+      } catch {
+        // The local API is briefly unavailable; the next round reads again.
+      }
+    };
+
+    void run();
+    const timer = setInterval(() => {
+      if (cancelled) return;
+      if (typeof document !== "undefined" && document.visibilityState === "hidden") return;
+      void run();
+    }, DEMO_GUIDE_POLL_MS);
+    return () => {
+      cancelled = true;
+      clearInterval(timer);
+    };
+  }, [state.status, state.phase, state.projectId, state.memberUserId, state.localProjectId, state.memberName, state.askRequestId, state.askThreadId, props.collab, t]);
+
   /**
-   * 演示带着一个云端项目、随后收场（完成 / 退出 / 离开 / 心跳超时）：立刻重读项目列表，
-   * 成员数与任务列表不必等下一次轮询，蒙版下面不会留着「2 位成员」。
+   * The demo carried a cloud project and then ended, through completion, exiting, leaving or a heartbeat timeout:
+   * reload the project list at once,
+   * so the member count and task list need not wait for the next poll and the stale member count does not linger
+   * under the overlay.
    */
   useEffect(() => {
     const owning = (state.status === "active" || state.status === "complete") && Boolean(state.projectId);
@@ -110,7 +314,8 @@ export function CollabDemoGuideHost(props: {
     if (client) void loadCollabProjects(client);
   }, [state.status, state.projectId]);
 
-  // 心跳或请求说演示已结束（云端返回 `demo: null`）：直接收场，并告诉用户体验已经结束。
+  // A heartbeat or request says the demo ended, because the cloud returned `demo: null`: wind down and tell the
+  // user the demo has ended.
   useEffect(() => {
     if (!state.cloudEnded || cloudEndedNoticedRef.current) return;
     cloudEndedNoticedRef.current = true;
@@ -118,73 +323,172 @@ export function CollabDemoGuideHost(props: {
     noticeRef.current(t("collab.demo.ended"));
   }, [state.cloudEnded, t]);
 
-  /** 退回上一屏时要重新填进输入框的那句话：退到输入框那一屏才给句子，其余屏不带。 */
+  // A step change restarts the clock: step three counts from turning receiving on.
+  // A retry, which clears the error, also restarts it, otherwise the same message would show right after a retry.
+  useEffect(() => {
+    helpSinceRef.current = null;
+  }, [state.phase, state.error]);
+
+  // A screen change or another step-two send makes the previous request's appearance time irrelevant.
+  // It is not cleared with the error: after a wait-too-long report every tick still reads the same request, and
+  // clearing it would start the wait over.
+  useEffect(() => {
+    askRequestSinceRef.current = null;
+  }, [state.phase, state.askAttempt]);
+
+  // The second line pre-fills exactly what the user sees: the ask-<member>-to-do part comes from the cloud script
+  // and is not duplicated here.
+  const askPrefill = () => t("collab.demo.prefill.ask", { name: state.memberName, ask: state.copy.askSentence });
+
+  /** The line to fill into the input box again after going back: each target screen supplies its own and other
+  * screens supply none. */
   const backPrefill = () => {
     const target = demoGuideBackTarget(state);
     if (target === "compose") return t("collab.demo.prefill.task", { name: state.memberName, next: state.copy.taskNext });
+    if (target === "ask-compose") return askPrefill();
     return undefined;
   };
 
   /**
-   * 退回上一屏时把页面恢复到那一屏该有的样子。
+   * Cancels the request step two already sent.
    *
-   * 退回去的那一屏在哪个页面，就先把人放回那个页面：任务里的屏留在看板上、看板上的屏留在任务页，
-   * 蒙版都会因为找不到锚点而一片空白（看起来就是「引导消失了」）。
+   * @param tellWhenFailed Whether to speak up when the cancellation fails: going back has to tell the user it may
+   *   already have been sent, while skipping this step needs no further warning.
+   */
+  const recallAskRequest = async (tellWhenFailed: boolean) => {
+    const client = props.collab;
+    const projectId = state.projectId;
+    const memberUserId = state.memberUserId;
+    if (!client || !projectId || !memberUserId) return;
+    const cancelled = await cancelDemoAskRequest(client, projectId, memberUserId);
+    // Say so when the cancellation fails, because it already ran or the local API is unreachable; never pretend it
+    // was withdrawn.
+    if (!cancelled && tellWhenFailed) setNotice(t("collab.demo.recallFailed"));
+  };
+
+  /**
+   * Re-sends the step-two request after a failure, taking the same path as the first send, as `collab-demo-ask` has.
+   *
+   * A resend after a cancel counts as already sent and the replay costs nothing, so another send is fine; the task
+   * stays the recorded one,
+   * the result goes back to the same task, exactly as with the first send.
+   */
+  const retryAsk = async () => {
+    const client = props.collab;
+    if (!client) return;
+    await startDemoGuideAsk({
+      client,
+      sentence: askPrefill(),
+      failureReason: t("collab.demo.failed.request")
+    });
+  };
+
+  /**
+   * Going back undoes what this step already did and restores the page and dialog to what that screen expects.
+   *
+   * The screen changes before anything is undone, since undoing is asynchronous and no stopping message should
+   * flash first.
+   * The Agent turn is stopped afterwards, on the home page, so when it ends it matches no screen and cannot read as
+   * done or as failed.
    */
   const onBack = () => {
+    const phase = state.phase;
     const target = demoGuideBackTarget(state);
     dispatchDemoGuide({ type: "back", prefill: backPrefill() });
-    if (!target) return;
-    if (demoGuideLivesOnTaskPage(target)) {
-      if (props.route !== "/main") openTaskPageRef.current();
-    } else if (props.route !== "/collab" && state.localProjectId) {
-      openBoardRef.current(state.localProjectId);
+    // Put the user back on the page that screen belongs to first: a task screen left on the board, or a board
+    // screen left on the task page,
+    // leaves the overlay blank because its anchors are missing, which looks like the guide vanished.
+    if (target) {
+      if (demoGuideLivesOnTaskPage(target)) {
+        if (props.route !== "/main") openTaskPageRef.current();
+      } else if (props.route !== "/collab" && state.localProjectId) {
+        openBoardRef.current(state.localProjectId);
+      }
     }
+    // The step-two request exists, so cancel it; otherwise the cloud writes the result back anyway and a resend adds
+    // another copy.
+    if (phase === "ask-waiting") {
+      void recallAskRequest(true);
+      return;
+    }
+    // Receive-assist is not undone here: it is on by default and step three turns it on again when waiting,
+    // so turning it off on the way back would break the user's own setting.
   };
 
   return (
     <>
-      <CollabDemoGuideOverlay
-        state={state}
-        onSkipJoinEntry={() => dispatchDemoGuide({ type: "skip-join-entry" })}
-        onBack={onBack}
-        onNext={() => dispatchDemoGuide(state.phase === "joined"
-          // 加入那一屏的主按钮是「继续」：与旧的「开始体验」同一个事件，进看板导览。
+    <CollabDemoGuideOverlay
+      state={state}
+      onSkipJoinEntry={() => dispatchDemoGuide({ type: "skip-join-entry" })}
+      onBack={onBack}
+      onNext={() => {
+        dispatchDemoGuide(state.phase === "joined"
+          // The primary button on the joined screen continues, using the same event that used to start the demo, and
+          // enters the board tour.
           ? { type: "joined-confirmed" }
-          : { type: "next" })}
-        onSkip={() => dispatchDemoGuide(state.phase === "tour-associate-pick"
-          // 「关联会话」不是一步，而是导览里的一站：跳过它只往下一站走，不结束整轮演示。
+          : {
+            type: "next",
+            // Step one done leads straight to asking the member for help, filling that line on entering the step;
+            // the tour and pre-project screens pre-fill nothing.
+            prefill: state.phase === "reply-done" ? askPrefill() : undefined
+          });
+      }}
+      onSkip={() => {
+        const phase = state.phase;
+        dispatchDemoGuide(phase === "tour-associate-pick"
+          // The linked-session stop is not a step but a tour stop: skipping moves on without ending the whole run.
           ? { type: "pass" }
-          : { type: "skip" })}
-        onGrant={() => dispatchDemoGuide({ type: "grant-access" })}
-        onExit={() => void endDemoGuide("exited")}
-        onRetry={() => dispatchDemoGuide({ type: "retry" })}
-        onCloseComplete={() => {
-          // 完成弹窗关掉：回这个项目的看板（刚才是从任务页过来的）。
-          const localProjectId = state.localProjectId;
-          dispatchDemoGuide({ type: "close-complete" });
-          if (!localProjectId) return;
-          openBoardRef.current(localProjectId);
-        }}
-        onInvite={() => {
-          requestDemoGuideInvite();
-          if (state.localProjectId) openBoardRef.current(state.localProjectId);
-          dispatchDemoGuide({ type: "close-complete" });
-        }}
-      />
-      {notice ? <div className={styles.notice} role="status">{notice}</div> : null}
+          : {
+            type: "skip",
+            // Skipping step one goes straight to asking the member for help and fills that line; the tour and the later
+            // steps pre-fill nothing.
+            prefill: demoGuideStepNumberOf(phase) === 1 ? askPrefill() : undefined
+          });
+        // The step-two request may already run in the cloud, so cancel it too, or its result would return to the task
+        // by itself.
+        // A failed cancellation must not block the user, who has already skipped.
+        if (phase === "ask-compose" || phase === "ask-waiting") void recallAskRequest(false);
+      }}
+      onGrant={() => dispatchDemoGuide({ type: "grant-access" })}
+      onExit={() => void endDemoGuide("exited")}
+      onRetry={() => {
+        // After a step-two failure the request is sent again through the same path as the first send, and the replay
+        // costs nothing.
+        if (state.phase === "ask-compose" || state.phase === "ask-waiting") {
+          void retryAsk();
+          return;
+        }
+        dispatchDemoGuide({ type: "retry" });
+      }}
+      onCloseComplete={() => {
+        // The completion dialog closes and the user returns to this project's board.
+        // The assist detail is not expanded again: once the demo ends the demo member's sessions and assist records are
+        // deleted,
+        // and expanding something just deleted would only show an empty view.
+        const localProjectId = state.localProjectId;
+        dispatchDemoGuide({ type: "close-complete" });
+        if (!localProjectId) return;
+        openBoardRef.current(localProjectId);
+      }}
+      onInvite={() => {
+        requestDemoGuideInvite();
+        if (state.localProjectId) openBoardRef.current(state.localProjectId);
+        dispatchDemoGuide({ type: "close-complete" });
+      }}
+    />
+    {notice ? <div className={styles.notice} role="status">{notice}</div> : null}
     </>
   );
 }
 
-/** 演示是否正压在这个项目上：看板据此压住授权询问与就地提示。 */
+/** Whether the demo currently sits on this project; the board uses it to hold back authorization prompts. */
 export function useDemoGuideActiveFor(localProjectId: string | null): boolean {
   const state = useSyncExternalStore(subscribeDemoGuide, getDemoGuideState, getDemoGuideState);
   if (!localProjectId || state.status !== "active") return false;
   return state.localProjectId === localProjectId;
 }
 
-/** 全局是否在演示中：其他大卡与提示据此不出现。 */
+/** Whether any demo is running globally; other launch cards and notices stay away while it is. */
 export function useDemoGuideActive(): boolean {
   const state = useSyncExternalStore(subscribeDemoGuide, getDemoGuideState, getDemoGuideState);
   return state.status === "active";

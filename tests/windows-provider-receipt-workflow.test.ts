@@ -62,7 +62,7 @@ describe('Windows provider receipt workflow', () => {
 
     expect(workflow.on.pull_request.paths).toEqual(expect.arrayContaining([
       'App/memmy-agent/src/core/session/webui-title.ts',
-      'App/memmy-agent/src/integrations/channels/websocket.ts',
+      'App/memmy-agent/src/integrations/channels/providers/websocket/channel.ts',
       'App/memmy-agent/src/entrypoints/cli/commands.ts',
       'App/memmy-agent/tests/core/session/webui-title.test.ts',
       'App/memmy-agent/tests/integrations/channels/websocket-envelope-media.test.ts',

@@ -4,7 +4,7 @@ import os from "node:os";
 import path from "node:path";
 import { MessageBus } from "../../../src/core/runtime-messages/queue.js";
 import { OutboundMessage } from "../../../src/core/runtime-messages/events.js";
-import { WebSocketChannel } from "../../../src/integrations/channels/websocket.js";
+import { WebSocketChannel } from "../../../src/integrations/channels/providers/websocket/channel.js";
 import { issueToken, issueTokenOk, WsMessage, WsTestClient } from "./ws-test-client.js";
 
 const running: WebSocketChannel[] = [];

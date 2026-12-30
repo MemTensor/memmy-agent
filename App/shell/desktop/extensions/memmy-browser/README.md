@@ -38,7 +38,7 @@ separate browser closes when Memmy exits normally.
 3. Leave Memmy open. The extension connects on its own. Ordinary web pages in
    that browser can then be operated, including pages opened later.
 
-The extension attaches the Chromium debugger to a page only while Memmy runs a
+For Computer Use, the extension attaches the Chromium debugger to a page while Memmy runs a
 command there and releases it 15 seconds after the last command. Chrome and Edge
 show their system "started debugging this browser" bar when attached; its wording
 and disappearance are controlled by the browser. Memmy cannot replace that text
@@ -55,14 +55,6 @@ similar constraints for self-hosted distribution. The browser's own **Load
 unpacked** choice remains the user's confirmation step. The Memmy built-in
 Electron browser uses its own bridge and does not load this extension: Electron
 does not list the required `chrome.debugger` API among supported extension APIs.
-
-The managed profile uses the programmatic CDP `Extensions.loadUnpacked`
-method with `--remote-debugging-pipe` and
-`--enable-unsafe-extension-debugging`. The debugging pipe is retained inside
-Memmy's process. A browser left running after an abnormal Memmy crash may
-need to be closed before automatic setup can restart the same profile.
-Chrome-branded builds also removed
-the older `--load-extension` startup switch in Chrome 137.
 
 References: [Chrome distribution](https://developer.chrome.com/docs/extensions/how-to/distribute/),
 [Chrome local loading](https://developer.chrome.com/docs/extensions/get-started/tutorial/hello-world/#load-unpacked),

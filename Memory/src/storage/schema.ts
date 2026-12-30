@@ -5,8 +5,8 @@ import type Database from "better-sqlite3";
 import { installQueueSchedulingSchema } from "./queue-scheduling-schema.js";
 import { memoryCaptureQaHash, normalizeMemoryCaptureSource } from "../utils/memory-capture-claim.js";
 
-export const SCHEMA_VERSION = 15;
-export const SCHEMA_MIGRATION_ID = "015_isolated_panel_cache";
+export const SCHEMA_VERSION = 16;
+export const SCHEMA_MIGRATION_ID = "016_embedding_credit_checkpoints";
 const API_LOG_SOURCE_AGENT_MIGRATION_FROM_VERSION = 2;
 const PROCESSING_TAGS = new Set([
   "摘要排队中",
@@ -671,6 +671,7 @@ const statements = [
     vector_field TEXT NOT NULL CHECK (vector_field IN ('vec_summary', 'vec_action', 'vec')),
     source_text TEXT NOT NULL,
     embed_role TEXT NOT NULL DEFAULT 'document' CHECK (embed_role IN ('document', 'query')),
+    model_steps_json TEXT NOT NULL DEFAULT '{}' CHECK (json_valid(model_steps_json)),
     status TEXT NOT NULL DEFAULT 'pending'
       CHECK (status IN ('pending', 'in_progress', 'failed', 'succeeded')),
     attempts INTEGER NOT NULL DEFAULT 0,
@@ -834,7 +835,7 @@ export function migrate(db: Database.Database): void {
   const hasMemories = tableExists(db, "memories");
   const version = currentSchemaVersion(db);
 
-  if (hasMemories && version !== SCHEMA_VERSION && version !== 2 && version !== 3 && version !== 4 && version !== 5 && version !== 6 && version !== 7 && version !== 8 && version !== 9 && version !== 10 && version !== 11 && version !== 12 && version !== 13 && version !== 14) {
+  if (hasMemories && (version < 2 || version > SCHEMA_VERSION)) {
     throw new Error(
       `Unsupported memory database schema version ${version}; the database was left unchanged`
     );
@@ -875,6 +876,7 @@ export function migrate(db: Database.Database): void {
       }
       if (tableExists(db, "embedding_retry_queue")) {
         const needsLeaseCountBackfill = !columnExists(db, "embedding_retry_queue", "lease_count");
+        addColumnIfMissing(db, "embedding_retry_queue", "model_steps_json", "TEXT NOT NULL DEFAULT '{}' CHECK (json_valid(model_steps_json))");
         addColumnIfMissing(db, "embedding_retry_queue", "blocked_reason", "TEXT");
         addColumnIfMissing(db, "embedding_retry_queue", "lease_token", "TEXT");
         addColumnIfMissing(db, "embedding_retry_queue", "lease_count", "INTEGER NOT NULL DEFAULT 0 CHECK (lease_count >= 0)");
@@ -934,6 +936,32 @@ export function migrate(db: Database.Database): void {
       ).run();
 
       installQueueSchedulingSchema(db);
+      // Only unresolved turns participate in the ordering probe. Never walk completed
+      // sessions or parse every historical payload while previewing a candidate.
+      db.exec(`CREATE INDEX IF NOT EXISTS idx_pending_turn_order ON raw_turns(session_id, created_at)
+        WHERE deleted_at IS NULL AND redacted_at IS NULL
+        AND json_extract(message_payload_json, '$.episode_assignment.status') IN ('pending', 'selected', 'applying');
+        CREATE INDEX IF NOT EXISTS idx_active_turn_judgments ON evolution_jobs(session_id, CAST(json_extract(payload_json, '$.turnAt') AS TEXT))
+        WHERE job_type = 'trace_summary' AND status IN ('queued', 'leased', 'failed')
+          AND COALESCE(json_extract(payload_json, '$.turnJudge'), 0) = 1;
+        CREATE INDEX IF NOT EXISTS idx_active_scope_predecessors ON evolution_jobs(job_type, scope_key, scope_seq)
+        WHERE status IN ('queued', 'leased', 'failed') AND scope_key IS NOT NULL;
+        CREATE INDEX IF NOT EXISTS idx_turn_judge_history ON evolution_jobs(json_extract(payload_json,'$.rawTurnId'), created_at)
+          WHERE job_type='trace_summary' AND json_extract(payload_json,'$.turnJudge')=1;
+        CREATE INDEX IF NOT EXISTS idx_turn_recovery ON evolution_jobs(id)
+          WHERE (job_type='episode_finalize' AND status='queued')
+            OR (job_type IN ('episode_assignment','episode_finalize') AND status='dead_letter');
+        CREATE INDEX IF NOT EXISTS idx_pending_observations ON evolution_jobs(id)
+          WHERE job_type='observation_extract' AND status IN ('queued','failed');
+        CREATE INDEX IF NOT EXISTS idx_observation_aggregates ON memories(user_id)
+          WHERE memory_layer='L1' AND deleted_at IS NULL
+            AND json_array_length(properties_json, '$.internal_info.external_evidence.parentSourceRecordIds')>0;
+        CREATE INDEX IF NOT EXISTS idx_active_processing_repair ON memory_processing_state(memory_id)
+          WHERE state IN ('summary_pending','summarizing','embedding_pending','embedding');
+        CREATE INDEX IF NOT EXISTS idx_failed_extractions ON memory_processing_state(memory_id)
+          WHERE stage='summary' AND state='failed' AND error_code='invalid_model_request';
+        CREATE INDEX IF NOT EXISTS idx_credit_waiting ON evolution_jobs(id) WHERE status='queued'
+          AND json_extract(payload_json, '$.creditState') = 'PAUSED_CREDIT';`);
 
       // This boundary belongs to the Memory database and is shared by Hook and scanners.
       db.prepare(`INSERT INTO runtime_kv (key, value_json, updated_at)

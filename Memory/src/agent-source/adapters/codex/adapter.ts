@@ -1,6 +1,7 @@
 /** Adapter module. */
 import { access } from "node:fs/promises";
 import { resolveCodexSessionsDirectory } from "../../agent-paths.js";
+import { readSessionFile } from "../session-file-io.js";
 import { streamConversationWindow, remainingMessageCapacity } from "../conversation-window.js";
 import { redactSecrets } from "../secret-redactor.js";
 import type { ConversationMessage, ScanOptions, SourceAdapter, SourceDescriptor } from "../types.js";
@@ -70,13 +71,13 @@ export function createCodexSourceAdapter(deps: CreateCodexSourceAdapterDeps = {}
           message: session.sessionFilePath
         });
 
-        for await (const rawMessage of streamConversationWindow(
+        for await (const rawMessage of readSessionFile(session.sessionFilePath, streamConversationWindow(
           readCodexRollout(session.sessionFilePath, options.signal),
           options.since,
           options.signal,
           remainingMessageCapacity(options.maxMessages, emittedMessages),
           options.fullHistory
-        )) {
+        ), sessionsRoot)) {
           throwIfAborted(options.signal);
           options.onProgress?.({ sourceId: descriptor.sourceId, phase: "redact", current: emittedMessages, total: emittedMessages + 1 });
           emittedMessages += 1;

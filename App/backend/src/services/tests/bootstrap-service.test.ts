@@ -1,9 +1,70 @@
 /** Bootstrap service tests. */
-import { describe, expect, it } from "vitest";
+import { describe, expect, it, vi } from "vitest";
 import type { AppStateStore } from "../../infrastructure/app-state-store/index.js";
 import { createBootstrapService } from "../bootstrap-service.js";
+import { MEMMY_VERSION } from "../../project-version.js";
 
 describe("BootstrapService", () => {
+  it("returns while Memory is pending, shares the check per user, and retries after a late timeout", async () => {
+    let userId = "first";
+    let reject!: (reason: Error) => void;
+    const health = vi.fn()
+      .mockImplementationOnce(() => new Promise((_resolve, fail) => { reject = fail; }))
+      .mockResolvedValue({ ok: true });
+    const service = createBootstrapService({
+      ...createUnauthenticatedOptions({}), getMemoryUserId: () => userId, timeZone: "+02:00",
+      memoryClient: { health } as never
+    });
+    const first = await service.getBootstrap();
+    expect(first.health).toEqual({ localApi: "ok", memory: "checking", cloud: "ok" });
+    expect((await service.getBootstrap()).health.memory).toBe("checking");
+    expect(health).toHaveBeenCalledTimes(1);
+    userId = "second";
+    expect((await service.getBootstrap()).health.memory).toBe("ok");
+    expect(health).toHaveBeenLastCalledWith({ userId: "second", timeZone: "+02:00" });
+    reject(new Error("memory layer timeout"));
+    userId = "first";
+    expect((await service.getBootstrap()).health.memory).toBe("ok");
+    expect(health).toHaveBeenCalledTimes(3);
+    expect(first.health.memory).toBe("checking");
+  });
+
+  it("tolerates a synchronous failure of the optional health check", async () => {
+    const service = createBootstrapService({
+      ...createUnauthenticatedOptions({}),
+      memoryClient: { health() { throw new Error("unreachable"); } } as never
+    });
+    expect((await service.getBootstrap()).health.memory).toBe("unavailable");
+  });
+
+  it("includes published content using the actual client version and tolerates an old cloud", async () => {
+    const getDesktopContent = vi.fn(async (query: { locale: string }) => ({ locale: query.locale, agreements: [], pages: [], promotions: [] }));
+    const options = createUnauthenticatedOptions({ getDesktopContent });
+    await expect(createBootstrapService(options).getBootstrap()).resolves.toHaveProperty("desktopContent.promotions", []);
+    expect(getDesktopContent).toHaveBeenCalledWith(expect.objectContaining({ clientVersion: MEMMY_VERSION,
+      locale: expect.stringMatching(/^(zh-CN|en-US)$/), region: expect.stringMatching(/^(CN|INTL)$/) }));
+    const legacy = await createBootstrapService(createUnauthenticatedOptions({})).getBootstrap();
+    expect(legacy.desktopContent).toBeUndefined();
+  });
+  it("includes the remote lottery status in bootstrap for logged-out clients", async () => {
+    const lotteryStatus = {
+      shouldShow: true,
+      startAt: 1790121600000,
+      endAt: 1790812800000,
+      serverNow: 1790456789000,
+      landingUrl: "https://memmy.cn/activity/mid-autumn"
+    };
+    const service = createBootstrapService(createUnauthenticatedOptions({
+      async getLotteryStatus() {
+        return lotteryStatus;
+      }
+    }));
+
+    await expect(service.getBootstrap()).resolves.toMatchObject({
+      lotteryStatus
+    });
+  });
+
   it("refreshes token usage from cloud for authenticated account sessions", async () => {
     const calls: unknown[] = [];
     const cloudTokenUsage = {

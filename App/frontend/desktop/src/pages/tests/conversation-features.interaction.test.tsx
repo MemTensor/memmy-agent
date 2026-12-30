@@ -30,7 +30,7 @@ vi.mock("../../app/providers.js", () => ({ useApiClients: () => ({ clients: clie
 vi.mock("../../state/app-state.js", () => ({ useAppState: () => ({
   state: { agent: { currentChatId: mocks.chatId, currentSessionKey: mocks.chatId ? `websocket:${mocks.chatId}` : null, isSending: mocks.sending,
     messages: mocks.messages, activeTurnIdByChatId: mocks.activeTurnIdByChatId, stopInFlightByChatId: mocks.stopInFlightByChatId },
-    account: { userId: "test-user" }, bootstrap: { app: { userMode: "account" } } }, dispatch: mocks.dispatch
+    account: { userId: "test-user" }, bootstrap: { app: { userMode: "account" } }, navigation: { currentPath: "/main" } }, dispatch: mocks.dispatch
 }) }));
 vi.mock("../recording-entry.js", async (original) => {
   const actual = await original<typeof import("../recording-entry.js")>();
@@ -95,8 +95,10 @@ describe("conversation feature integration", () => {
     } }]);
     await act(async () => render(language));
     expect(features.commandItems).toEqual([{
-      command: "/literature-review", title, description, argHint, icon: "activity", synthetic: true
+      command: "/literature-review", title, description, argHint, icon: "activity", synthetic: true, group: "plugin",
+      skillName: "literature-review"
     }]);
+    expect(features.commandSkillIds).toEqual(["literature-review"]);
   });
 
   it("keeps legal shortcuts out of empty and unrelated conversations", async () => {

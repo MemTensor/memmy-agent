@@ -146,6 +146,7 @@ describe("isolated passive browser History transport", () => {
     test.tab.url = "https://work.test/form?query=fixture";
     test.handlers.update(7, { url: test.tab.url }, { ...test.tab });
     expect(test.revocations).toHaveLength(0);
+    expect(await test.configure(sender({ url: test.tab.url }))).toMatchObject({ leaseId: configuration.leaseId });
     expect(await test.emit(configuration, sender({ url: test.tab.url }))).toEqual({ accepted: true });
     test.handlers.update(7, { status: "loading" }, { ...test.tab });
     expect(test.revocations).toHaveLength(1);
@@ -154,6 +155,18 @@ describe("isolated passive browser History transport", () => {
     test.handlers.update(7, { url: test.tab.url, status: "loading" }, { ...test.tab });
     expect(test.revocations).toHaveLength(2);
     expect(await test.emit(renewed, sender({ url: test.tab.url }))).toEqual({ accepted: false });
+    test.background.close();
+  });
+
+  it("ends the old grant when authorization fails on an in-page URL change", async () => {
+    const test = harness(); test.permit(); const first = await test.configure();
+    test.tab.url += "?q=restricted";
+    const current = sender({ url: test.tab.url });
+    test.setAllowed(false);
+    expect(await test.emit(first, current)).toEqual({ accepted: false });
+    test.setAllowed(true);
+    expect((await test.configure(current)).leaseId).not.toBe(first.leaseId);
+    expect(await test.emit(first, current)).toEqual({ accepted: false });
     test.background.close();
   });
 
@@ -255,6 +268,29 @@ describe("isolated passive browser History transport", () => {
     expect(stop.mock.calls.length).toBeGreaterThan(beforeExpiry);
     listener({ type: "memmy_history_revoke" }, { id: "extension-id" }, vi.fn());
     expect(stop.mock.calls.length).toBeGreaterThan(beforeExpiry + 1);
+  });
+
+  it("binds delayed sensor callbacks to the original lease across replacement", async () => {
+    vi.useFakeTimers();
+    let leaseId = "first";
+    const events: any[] = [];
+    const install = vi.fn<(config: any, publish: (event: any) => void) => void>();
+    const chrome = { runtime: { onMessage: { addListener: vi.fn() }, sendMessage: async (message: any) => {
+      if (message.type === "memmy_history_event") { events.push(message); return { accepted: true }; }
+      return { enabled: true, generation: "shared", documentId: "doc", leaseId, captureText: true, expiresAt: Date.now() + 1500 };
+    } } };
+    const sandbox = vm.createContext({ chrome, Date, setTimeout, clearTimeout, addEventListener: vi.fn(),
+      __memmyInstallBrowserHistorySensor: install, __memmyBrowserHistorySensor: { stop: vi.fn() } });
+    vm.runInContext(fs.readFileSync(path.join(extension, "history-content.js"), "utf8"), sandbox);
+    await vi.advanceTimersByTimeAsync(600);
+    expect(install).toHaveBeenCalledTimes(1);
+    leaseId = "second";
+    await vi.advanceTimersByTimeAsync(600);
+    expect(install).toHaveBeenCalledTimes(2);
+    const payload = { generation: "shared" };
+    install.mock.calls[0]![1](payload);
+    install.mock.calls[1]![1](payload);
+    expect(events.map(message => message.leaseId)).toEqual(["second"]);
   });
 
   it("reports the browser's ancestor frame origins with its lease request without reading the DOM", () => {

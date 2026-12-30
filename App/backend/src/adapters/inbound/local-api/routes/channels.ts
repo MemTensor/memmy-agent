@@ -1,5 +1,6 @@
 /** Channels module. */
 import {
+  OfficeIntegrationStateSchema, OfficeIntegrationStartOptionsSchema,
   ChannelConnectionsResponseSchema,
   ChannelDefinitionsResponseSchema,
   ChannelProviderSchema,
@@ -30,6 +31,14 @@ const ChannelPollParamsSchema = ChannelProviderParamsSchema.extend({
 
 /** Registers register channel routes. */
 export function registerChannelRoutes(app: FastifyInstance, options: RegisterChannelRoutesOptions): void {
+  app.post("/api/v1/channels/:provider/office/:action", { preHandler: options.authenticateRuntimeToken },
+    withErrorEnvelope(async (request, reply) => {
+      const { provider, action } = z.object({ provider: z.enum(["dingtalk", "wecom"]), action: z.enum(["state", "start", "cancel", "disable"]) }).parse(request.params);
+      const input = OfficeIntegrationStartOptionsSchema.parse(request.body ?? {});
+      const office = provider === "wecom" ? options.channels.wecomOffice : options.channels.dingtalkOffice;
+      if (!office) throw new Error(`${provider} office integration is unavailable`);
+      return reply.send(OfficeIntegrationStateSchema.parse(await office(action, input)));
+    }));
   app.get(
     "/api/v1/channels/definitions",
     { preHandler: options.authenticateRuntimeToken },
@@ -68,6 +77,13 @@ export function registerChannelRoutes(app: FastifyInstance, options: RegisterCha
       return reply.send(response);
     })
   );
+
+  app.post("/api/v1/channels/:provider/cancel", { preHandler: options.authenticateRuntimeToken },
+    withErrorEnvelope(async (request, reply) => {
+      const { provider } = ChannelProviderParamsSchema.parse(request.params);
+      if (!options.channels.cancelPendingConnect) throw Error("QR cancellation unavailable");
+      return reply.send(OkResponseSchema.parse(await options.channels.cancelPendingConnect(provider)));
+    }));
 
   app.post(
     "/api/v1/channels/:provider/disconnect",

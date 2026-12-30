@@ -42,6 +42,31 @@ describe("WindowDragRegion", () => {
     );
   });
 
+  it("clips schedule buttons to the scrolling page below the native title bar", async () => {
+    vi.stubGlobal("IS_REACT_ACT_ENVIRONMENT", true);
+    const page = document.createElement("div");
+    page.className = "schedule-page";
+    page.getBoundingClientRect = () => new DOMRect(260, 30, 800, 500);
+    const button = page.appendChild(document.createElement("button"));
+    let top = 22;
+    button.getBoundingClientRect = () => new DOMRect(300, top, 110, 32);
+    const container = document.createElement("div");
+    document.body.append(page, container);
+    root = createRoot(container);
+    await act(async () => {
+      root!.render(<WindowDragRegion dynamicExclusionSelector={resolveWindowDragExclusionSelector("/scheduled-tasks")} />);
+    });
+    const exclusion = () => container.querySelector<HTMLElement>(".window-drag-exclusion--dynamic");
+    expect(exclusion()?.style.top).toBe("30px");
+    expect(exclusion()?.style.height).toBe("24px");
+    top = -8;
+    await act(async () => {
+      page.dispatchEvent(new Event("scroll"));
+      await new Promise<void>(resolve => window.requestAnimationFrame(() => resolve()));
+    });
+    expect(exclusion()).toBeNull();
+  });
+
   it("keeps the entire tools tab strip clickable across window resizing", async () => {
     vi.stubGlobal("IS_REACT_ACT_ENVIRONMENT", true);
     const tabs = document.createElement("div");

@@ -75,15 +75,38 @@ function Clean([object]$value, [int]$limit=320) {
 function Skip([string]$reason='') { return @{ok=$true;skipped=$true;reason=$reason;readFailures=0} }
 function AppId([string]$name) { return 'win32.'+($name.ToLowerInvariant() -replace '[^a-z0-9._-]','-') }
 function IsWeChatProcess([string]$id) {return $id -match '^win32\.(wechat|weixin)'}
-function ConsentAllowed([string]$file) {
-  if (-not $file) { return $false }
+function HistoryConsentId([string]$file) {
+  if (-not $file) { return $null }
   try {
     # Bounded and reread for every command; a CLI flag never grants consent.
     $info=Get-Item -LiteralPath $file -ErrorAction Stop
-    if ($info.Length -gt 8192) { return $false }
+    if ($info.Length -gt 8192) { return $null }
     $state=[IO.File]::ReadAllText($file,[Text.Encoding]::UTF8) | ConvertFrom-Json
-    return $state.version -eq 1 -and $state.enabled -eq $true -and [bool]$state.consentId
-  } catch { return $false }
+    if ($state.version -eq 1 -and $state.enabled -eq $true -and $state.consentId) {return [string]$state.consentId}
+  } catch {}
+  return $null
+}
+function ConsentAllowed([string]$file) {return [bool](HistoryConsentId $file)}
+function LiveTeachSession([string]$sessionId,[string]$nonce) {
+  if ($sessionId -notmatch '^[0-9a-f]{8}(-[0-9a-f]{4}){3}-[0-9a-f]{12}$') { return $null }
+  if ($nonce -cnotmatch '^[a-f0-9]{32}$') {return $null}
+  try {
+    $binding=Get-Item -LiteralPath (Join-Path $env:USERPROFILE ".memmy\computer-history\foreground-streams\$nonce") -ErrorAction Stop
+    if ($binding.Length -gt 8192 -or ($binding.Attributes -band [IO.FileAttributes]::ReparsePoint)) {return $null}
+    $folder=[IO.File]::ReadAllText($binding.FullName)
+    if ([IO.Path]::GetFileName($folder) -cne $sessionId) {return $null}
+    $file=Join-Path $folder 'session.json'
+    $info=Get-Item -LiteralPath $file -ErrorAction Stop
+    if ($info.Length -gt 200000 -or ($info.Attributes -band [IO.FileAttributes]::ReparsePoint)) {return $null}
+    $dir=$info.Directory
+    while ($dir) {
+      if ($dir.Attributes -band [IO.FileAttributes]::ReparsePoint) {throw 'Invalid session directory'}
+      $dir=$dir.Parent
+    }
+    $state=[IO.File]::ReadAllText($file) | ConvertFrom-Json
+    if ($state.pluginId -ceq 'teach-mode' -and $state.id -ceq $sessionId -and $state.state -ceq 'recording' -and $null -eq $state.endedAt) {return $sessionId}
+  } catch {}
+  return $null
 }
 function Url([string]$raw) {
   if (-not $raw) { return '' }; $raw=$raw.Trim()
@@ -390,7 +413,7 @@ if ($SelfTest) {
   '{"runtimeId":"MemmyWindowsHistoryRuntimeV1","pureSelfTest":true,"desktopAccess":false,"workerApiCompiled":true,"snapshotTraversalChecked":true}'
   exit 0
 }
-$script:lastGeneration=0;$script:subscribedWindow='';$script:lastFull=[DateTime]::MinValue;$script:lastObservedWindow='';$script:targetCache=$null
+$script:lastWeChatScope='';$script:lastGeneration=0;$script:subscribedWindow='';$script:lastFull=[DateTime]::MinValue;$script:lastObservedWindow='';$script:targetCache=$null
 try {[HistorySignals]::Start()} catch {}
 function Capture($request) {
   # Hold the previous immutable cache. A full tree captured after this click
@@ -409,9 +432,20 @@ function Capture($request) {
     $maxAge=if ($act.kind -eq 'keyboard.keydown') {1500} else {500}
     if ($age -lt 0 -or $age -gt $maxAge -or $act.expectedScope -ne [HistorySignals]::ScopeGeneration) {return Skip 'action_origin_expired'}
   }
-  if ($act.kind -eq 'probe' -and -not $request.full -and $windowId -eq $script:lastObservedWindow -and [HistorySignals]::Generation -eq $script:lastGeneration) {return Skip 'unchanged'}
   $process=Get-Process -Id $processId -ErrorAction Stop;$name=Clean $process.ProcessName 128;$id=AppId $name
-  if ((IsWeChatProcess $id) -and -not (ConsentAllowed $request.consentPath)) {return Skip 'wechat_consent_required'}
+  if (IsWeChatProcess $id) {
+    $permittedTeach=LiveTeachSession $request.teach $request.nonce
+    $permittedHistory=if ($request.history) {HistoryConsentId $request.consentPath}
+    if (-not $permittedTeach -and -not $permittedHistory) {return Skip 'wechat_consent_required'}
+    # Cached target labels may have been observed for a different consumer.
+    # Refresh the tree when the set of permitted recipients changes.
+    $scope="$permittedTeach/$permittedHistory"
+    if ($script:lastWeChatScope -cne $scope) {
+      $previousCache=$null;$script:targetCache=$null;$request.full=$true;$script:lastFull=[DateTime]::MinValue
+      $script:lastWeChatScope=$scope
+    }
+  }
+  if ($act.kind -eq 'probe' -and -not $request.full -and $windowId -eq $script:lastObservedWindow -and [HistorySignals]::Generation -eq $script:lastGeneration) {return Skip 'unchanged'}
   $titleBuffer=New-Object System.Text.StringBuilder 1024;[void][HistoryNative]::GetWindowText($hwnd,$titleBuffer,$titleBuffer.Capacity);$title=Clean $titleBuffer.ToString() 500
   $browser=$name -match '^(msedge|chrome|firefox|brave|vivaldi|opera|chromium|arc|quark)$'
   $deadline=[DateTime]::UtcNow.AddMilliseconds(2000)
@@ -492,7 +526,11 @@ function Capture($request) {
     $latest=BrowserContext $root (Clean $latestBuffer.ToString() 500) $windowId $processId ([DateTime]::UtcNow.AddMilliseconds(500))
     if ($latest.url -ne $context.url) {return Skip 'navigation_changed'}
   }
-  if ((IsWeChatProcess $id) -and -not (ConsentAllowed $request.consentPath)) {return Skip 'wechat_consent_required'}
+  if (IsWeChatProcess $id) {
+    if ($permittedTeach -and $permittedTeach -ceq (LiveTeachSession $request.teach $request.nonce)) {$event.weChatTeachSession=$permittedTeach}
+    if ($permittedHistory -and $permittedHistory -ceq (HistoryConsentId $request.consentPath)) {$event.weChatHistoryConsent=$permittedHistory}
+    if (-not $event.weChatTeachSession -and -not $event.weChatHistoryConsent) {return Skip 'wechat_consent_required'}
+  }
   if ($isAction -and $act.expectedScope -ne [HistorySignals]::ScopeGeneration) {return Skip 'action_origin_changed'}
   if ($act.kind -in @('mouse.click','mouse.context_menu') -and $act.expectedContent -ne [HistorySignals]::Generation) {$event.mouse.target=@{role='AXUnknown'}}
   if ($full -and $snapshotGeneration -eq [HistorySignals]::Generation) {

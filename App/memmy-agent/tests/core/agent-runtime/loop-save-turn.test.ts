@@ -1,4 +1,5 @@
 import fs from "node:fs";
+import { billingScope } from "../../../src/providers/billing-turn.js";
 import { ToolCallRequest } from "../../../src/providers/base.js";
 import os from "node:os";
 import path from "node:path";
@@ -247,6 +248,28 @@ describe("AgentLoop turn persistence", () => {
     await loop.stateSave(ctx);
 
     expect(rawArchive).toHaveBeenCalledWith(archived, { sessionKey: "websocket:file-cap" });
+  });
+
+  it("bills a delayed subagent response to its originating message even after a newer turn", async () => {
+    const loop = makeLoop();
+    prepareProcessLoop(loop);
+    const key = "cli:owner";
+    const owner = { id: "a".repeat(64), query: "first" };
+    const later = { id: "b".repeat(64), query: "second" };
+    const session = loop.sessions.getOrCreate(key);
+    session.addMessage("user", owner.query, { billing_query_id: owner.id });
+    session.addMessage("user", later.query, { billing_query_id: later.id });
+    loop.sessions.save(session);
+    const seen: unknown[] = [];
+    (loop as any).runAgentLoop = vi.fn(async (messages: Record<string, any>[]) => {
+      seen.push(billingScope.getStore()?.turn);
+      return ["done", [], [...messages, { role: "assistant", content: "done" }], "stop", false];
+    });
+    // The durable queue can restore the owner from its ID without carrying the user's text in metadata.
+    const notice = new InboundMessage({ channel: "system", chatId: key, senderId: "subagent", content: "task complete",
+      metadata: { injectedEvent: "subagentResult", subagentBillingTurnId: owner.id }, sessionKeyOverride: key });
+    await billingScope.run({ turn: later }, () => loop.processMessage(notice, key));
+    expect(seen).toEqual([owner]);
   });
 
   it("tags system turn file-cap archives with the final override key", async () => {

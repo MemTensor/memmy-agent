@@ -664,6 +664,39 @@ describe("ComputerHistorySubPage", () => {
     expect(onOpenMemory).toHaveBeenCalledExactlyOnceWith("memory-observation-1");
   });
 
+  it("keeps the processing hint until skipped, then shows the available description", async () => {
+    vi.useFakeTimers();
+    const base = { ...snapshot().histories[0]!, description: "Saved activity details." };
+    const getComputerHistory = vi.fn().mockResolvedValueOnce(snapshot({ histories: [{ ...base, summaryStatus: "pending" }] }))
+      .mockResolvedValue(snapshot({ histories: [{ ...base, summaryStatus: "skipped" }] }));
+    await renderWith(snapshot(), { getComputerHistory });
+    expect(container.querySelector(".ch-entry__summary")?.textContent).toBe(base.description);
+    expect(container.querySelector(".ch-entry__summary[role=status]")?.textContent).toContain("原始活动已保存，摘要正在整理或更新");
+    await act(async () => vi.advanceTimersByTimeAsync(5000));
+    expect(container.querySelector(".ch-entry__summary")?.textContent).toBe(base.description);
+    expect(container.querySelector(".ch-entry__summary[role=status]")).toBeNull();
+  });
+
+  it("renders each L1 verbatim and folds the segment when its closed rollup first appears", async () => {
+    vi.useFakeTimers();
+    const base = snapshot().histories[0]!;
+    const segment = { ...base, title: "分段原题", description: "分段的 L1 正文。", memoryId: "segment-l1" };
+    const rollup = { ...base, id: "window", sourceType: "rollup" as const, summaryWindow: "6h" as const,
+      coveredHistoryIds: [segment.id], title: "Six-hour review", description: "A distinct consolidated decision.", memoryId: "window-l1" };
+    const getComputerHistory = vi.fn().mockResolvedValueOnce(snapshot({ histories: [segment] }))
+      .mockResolvedValue(snapshot({ histories: [rollup, segment] }));
+    const onOpenMemory = vi.fn();
+    await renderWith(snapshot(), { getComputerHistory }, { onOpenMemory });
+    for (const row of [segment, rollup]) {
+      expect(container.querySelector(".ch-entry h3")?.textContent).toBe(row.title);
+      expect(container.querySelector(".ch-entry__summary")?.textContent).toBe(row.description);
+      expect(container.querySelectorAll(".ch-entry h3")).toHaveLength(1);
+      act(() => container.querySelector<HTMLButtonElement>(`[aria-label="在记忆中查看${row.title}"]`)!.click());
+      expect(onOpenMemory).toHaveBeenLastCalledWith(row.memoryId);
+      await act(async () => vi.advanceTimersByTimeAsync(5000));
+    }
+  });
+
   it("lets a user exclude an installed application from History", async () => {
     const saved = { observation: {
       defaultApplicationBehavior: "observe" as const, defaultURLBehavior: "observe" as const,
@@ -767,10 +800,31 @@ describe("ComputerHistorySubPage", () => {
     expect(client.startComputerHistoryObservation).toHaveBeenCalledOnce();
   });
 
-  it("restores setup after app restart and automatically turns recording on after fresh permission checks", async () => {
+  it.each(["stop", "poll"])("does not reopen permission setup on %s when only Input Monitoring is missing", async (action) => {
+    vi.useFakeTimers();
+    const permissions = { supported: true, accessibility: true, inputMonitoring: false };
+    const stopped = snapshot({ observation: { ...snapshot().observation, state: "stopped", permissions } });
+    const running = snapshot({ observation: { ...snapshot().observation, state: "running", permissions } });
+    const client = await renderWith(running, {
+      stopComputerHistoryObservation: vi.fn().mockResolvedValue(stopped),
+      checkComputerHistoryPermissions: vi.fn().mockResolvedValue(permissions),
+    });
+    if (action === "stop") {
+      await act(async () => container.querySelector<HTMLButtonElement>('[role="switch"]')!.click());
+      expect(client.stopComputerHistoryObservation).toHaveBeenCalledOnce();
+    } else {
+      vi.mocked(client.getComputerHistory).mockResolvedValue(stopped);
+      await act(async () => vi.advanceTimersByTimeAsync(5000));
+    }
+    expect(container.querySelector('[role="switch"]')?.getAttribute("aria-checked")).toBe("false");
+    expect(document.querySelector(".ch__permission-dialog")).toBeNull();
+    expect(readHistoryPermissionSetup()).toBeNull();
+  });
+
+  it.each([true, false])("restores setup after app restart with Input Monitoring=%s", async (inputMonitoring) => {
     saveHistoryPermissionSetup("start", "old-process");
     window.memmy = { getComputerHistoryPermissionSessionId: vi.fn().mockResolvedValue("new-process") } as unknown as NonNullable<Window["memmy"]>;
-    const ready = { supported: true, accessibility: true, inputMonitoring: true };
+    const ready = { supported: true, accessibility: true, inputMonitoring };
     const client = await renderWith(snapshot(), {
       checkComputerHistoryPermissions: vi.fn().mockResolvedValue(ready),
       openComputerHistoryPermission: vi.fn(),

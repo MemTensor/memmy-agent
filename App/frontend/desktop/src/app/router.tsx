@@ -1,3 +1,5 @@
+import { writeSettingsTabHash } from "../pages/settings-nav.js";
+import { useCreditAccount } from "./use-credit-account.js";
 /** Router module. */
 import { lazy, Suspense, useCallback, useEffect, useRef, useState } from "react";
 import {
@@ -69,12 +71,25 @@ import { PetStartupScreen } from "../pages/pet-startup-screen.js";
 import { StartupScreen } from "../pages/startup-screen.js";
 import { TokenDetailPage } from "../pages/token-detail-page.js";
 import { WelcomePage } from "../pages/welcome-page.js";
+import { CreditsCheckinPage, CreditsSourceDetailPage } from "../pages/credits-in-app.js";
+import { CreditsPlansPage } from "../pages/credits-commerce.js";
+import { CreditsRedeemPage } from "../pages/credits-redeem-page.js";
+import { creditErrorScenario, isCreditsPreviewMode } from "./credits-preview-mode.js";
+import { useCreditsExhaustedPrompt, hasCreditsExhaustedPreview } from "./credits-exhausted-prompt.js";
+import { useCreditDemo } from "./use-credit-demo.js";
+import { CreditsExhaustedModal } from "../components/credits-exhausted-modal.js";
+import { creditCycleWindow } from "./credits-preview-quota.js";
 
 // These pages are not needed to show the startup, sign-in, or chat screens.
+const CreditsLimitsPage = lazy(() => import("../pages/credits-error-previews.js").then(({ CreditsLimitsPage }) => ({ default: CreditsLimitsPage })));
+const CreditsMemoryPausedPage = lazy(() => import("../pages/credits-error-previews.js").then(({ CreditsMemoryPausedPage }) => ({ default: CreditsMemoryPausedPage })));
+const CreditsKnowledgeLimitPage = lazy(() => import("../pages/credits-error-previews.js").then(({ CreditsKnowledgeLimitPage }) => ({ default: CreditsKnowledgeLimitPage })));
 const MemoryPage = lazy(() => import("../pages/memory-page.js").then(({ MemoryPage }) => ({ default: MemoryPage })));
 const KnowledgePage = lazy(() => import("../pages/knowledge-page.js").then(({ KnowledgePage }) => ({ default: KnowledgePage })));
+const SchedulesPage = lazy(() => import("../pages/schedules-page.js").then(({ SchedulesPage }) => ({ default: SchedulesPage })));
 const CollabPage = lazy(() => import("../pages/collab-page.js").then(({ CollabPage }) => ({ default: CollabPage })));
 const SettingsPage = lazy(() => import("../pages/settings-page.js").then(({ SettingsPage }) => ({ default: SettingsPage })));
+const PluginsPage = lazy(() => import("../pages/plugins-page.js").then(({ PluginsPage }) => ({ default: PluginsPage })));
 const ToolsPage = lazy(() => import("../pages/tools-page.js").then(({ ToolsPage }) => ({ default: ToolsPage })));
 
 function readWorkspaceGuidanceOverlay(step: DeferredGuidanceStep | null): Extract<DeferredGuidanceStep, "product_tour" | "nickname"> | null {
@@ -103,6 +118,24 @@ export function AppRouter(props: { onRetry: () => void }) {
   const [petGuideRequest, setPetGuideRequest] = useState<MainWindowActionRequest | null>(null);
   const [preserveHomeBrowser, setPreserveHomeBrowser] = useState(false);
   const isPetWindowContext = isPetWindow(state.navigation.currentPath);
+  const creditsPreview = isCreditsPreviewMode();
+  const creditDemo = useCreditDemo(creditsPreview);
+  const creditAccount = useCreditAccount();
+  const creditsExhausted = useCreditsExhaustedPrompt({
+    enabled: state.bootstrap?.app.userMode === "account" && !isPetWindowContext,
+    userId: state.account.userId,
+    balance: creditAccount.live ? creditAccount.summary?.account.balance : undefined,
+    spendable: creditAccount.live ? creditAccount.summary?.account.spendable : undefined,
+    preview: typeof window !== "undefined" && hasCreditsExhaustedPreview(window.location?.search ?? "")
+  });
+
+  function dismissCreditsExhausted() {
+    creditsExhausted.dismiss();
+    if (typeof window === "undefined") return;
+    const url = new URL(window.location.href);
+    url.searchParams.delete("credits-exhausted");
+    window.history.replaceState(window.history.state, "", url);
+  }
   const windowDragRegion = !isPetWindowContext ? (
     <WindowDragRegion
       dynamicExclusionSelector={resolveWindowDragExclusionSelector(state.navigation.currentPath)}
@@ -186,9 +219,10 @@ export function AppRouter(props: { onRetry: () => void }) {
   }, [currentPath]);
   useEffect(() => {
     if (workspaceGuidanceStep === "nickname") {
-      setDeferredNickname((current) => current || randomNickname(language));
+      // Keep a returning user's existing nickname; only brand-new accounts get a random one.
+      setDeferredNickname((current) => current || state.account.nickname || randomNickname(language));
     }
-  }, [workspaceGuidanceStep, language]);
+  }, [workspaceGuidanceStep, language, state.account.nickname]);
 
   useEffect(() => {
     if (!guidanceWorkspaceReady || deferredGuidanceStep !== "improvement") return;
@@ -238,7 +272,7 @@ export function AppRouter(props: { onRetry: () => void }) {
     // Persist nickname step before navigating so the path-change effect does not
     // re-read stale `product_tour` and remount the tour on /tools.
     writeDeferredGuidanceStep(storage, "nickname");
-    setDeferredNickname(randomNickname(language));
+    setDeferredNickname(state.account.nickname || randomNickname(language));
     dispatch(appActions.navigate("/main"));
   }
 
@@ -297,7 +331,7 @@ export function AppRouter(props: { onRetry: () => void }) {
       )}
       {currentPath === "/main" ? null : (
         <Suspense fallback={<StartupScreen />}>
-          {renderRoute(currentPath)}
+          {renderRoute(currentPath, creditsPreview || state.bootstrap?.app.userMode === "account")}
         </Suspense>
       )}
       {windowDragRegion}
@@ -334,6 +368,27 @@ export function AppRouter(props: { onRetry: () => void }) {
         />
       )}
       {petGuideRequest && <PetGuideModal onChoice={handlePetGuideChoice} />}
+      {creditsExhausted.open && state.bootstrap?.app.userMode === "account" && !isPetWindowContext && (
+        <CreditsExhaustedModal
+          plan={creditAccount.live ? creditAccount.summary ? creditAccount.summary.plan.code === "PRO" ? "pro" : "free" : null : creditDemo.demo.plan}
+          nextReset={creditAccount.live ? creditAccount.summary?.plan.cycleEnd ? new Date(creditAccount.summary.plan.cycleEnd) : null : creditCycleWindow(creditDemo.demo, creditDemo.now).end}
+          onApplyMore={() => {
+            dismissCreditsExhausted();
+            dispatch(appActions.navigate("/plans"));
+          }}
+          onUseOwnModel={() => {
+            dismissCreditsExhausted();
+            writeSettingsTabHash("model");
+            dispatch(appActions.navigate("/settings"));
+          }}
+          onViewDetails={() => {
+            dismissCreditsExhausted();
+            writeSettingsTabHash("tokens");
+            dispatch(appActions.navigate("/settings"));
+          }}
+          onDismiss={dismissCreditsExhausted}
+        />
+      )}
       <GlobalUpdateDialog
         suspended={
           isPetWindowContext
@@ -373,10 +428,26 @@ function hasReloadRestoreRoute(): boolean {
 }
 
 /** Renders render route. */
-function renderRoute(path: AppRoutePath) {
+function renderRoute(path: AppRoutePath, creditsEnabled: boolean) {
   switch (path) {
     case "/token-detail":
       return <TokenDetailPage />;
+    case "/credit-purchase-details":
+      return creditsEnabled ? <CreditsPlansPage /> : <SettingsPage />;
+    case "/credit-reward-details":
+      return creditsEnabled ? <CreditsSourceDetailPage source="reward" /> : <SettingsPage />;
+    case "/credit-packs":
+      return creditsEnabled ? <CreditsPlansPage /> : <SettingsPage />;
+    case "/redeem":
+      return creditsEnabled ? <CreditsRedeemPage /> : <SettingsPage />;
+    case "/credit-checkout":
+      return creditsEnabled ? <CreditsPlansPage /> : <SettingsPage />;
+    case "/plans":
+      return creditsEnabled ? <CreditsPlansPage /> : <SettingsPage />;
+    case "/checkin":
+      return isCreditsPreviewMode() ? <CreditsCheckinPage /> : <SettingsPage />;
+    case "/limits":
+      return isCreditsPreviewMode() ? <CreditsLimitsPage /> : <SettingsPage />;
     case "/login":
       return <LoginPage />;
     case "/api-key":
@@ -387,12 +458,16 @@ function renderRoute(path: AppRoutePath) {
       return <ApiKeyOptionalPage />;
     case "/onboarding":
       return <OnboardingPage />;
+    case "/plugins":
+      return <PluginsPage />;
     case "/tools":
       return <ToolsPage />;
     case "/memory":
-      return <MemoryPage />;
+      return creditErrorScenario() === "memory" ? <CreditsMemoryPausedPage /> : <MemoryPage />;
+    case "/scheduled-tasks":
+      return <SchedulesPage />;
     case "/knowledge":
-      return <KnowledgePage />;
+      return creditErrorScenario() === "knowledge" ? <CreditsKnowledgeLimitPage /> : <KnowledgePage />;
     case "/collab":
       return <CollabPage />;
     case "/memory-sources":

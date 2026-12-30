@@ -3,6 +3,7 @@ import http from "node:http";
 import { WebSocket, WebSocketServer } from "ws";
 import { browserHistoryConfiguration, BROWSER_HISTORY_CONFIG_TTL_MS } from "../../../tools/computer-history/browser-history-bridge.js";
 import type { BrowserHistoryCaptureIntent, BrowserHistoryTrustedContext } from "../../../tools/computer-history/browser-semantic-history.js";
+import { DEFAULT_OBSERVATION_SETTINGS } from "../../../tools/computer-history/mac/observation-settings.js";
 
 // Derived from the public key in the packaged MV3 manifest. The private key is
 // not needed to load an unpacked extension and is deliberately not distributed.
@@ -129,6 +130,11 @@ export class ExternalBrowserBridge {
   private readonly playwrightListeners = new Map<string, Set<(event: ExternalBrowserPlaywrightEvent) => void>>();
   private browserHistoryIntentProvider: (() => BrowserHistoryCaptureIntent) | null = null;
   private readonly browserHistoryListeners = new Set<(payload: unknown, context: BrowserHistoryTrustedContext) => void>();
+  private readonly teachingBrowserHistoryListeners = new Set<{
+    onEvent: (payload: unknown, context: BrowserHistoryTrustedContext) => void;
+    onDisconnect?: (connectionId: string, lastConnection: boolean) => void;
+  }>();
+  private teachingBrowserGeneration: string | null = null;
   private readonly browserHistoryInputs = new Map<string, { connectionId: string; tabId: number; sentAt: number }>();
   private nextId = 1;
   private port = 0;
@@ -260,22 +266,33 @@ export class ExternalBrowserBridge {
   async refreshTabs(browser?: "chrome" | "edge"): Promise<void> {
     const clients = [...this.clients.entries()].filter(([, client]) => client.authorized
       && (!browser || client.browser === browser) && client.socket.readyState === WebSocket.OPEN);
-    await Promise.all(clients.map(([connectionId, client]) => {
-      const id = `${connectionId}:${this.nextId++}`;
-      return new Promise<unknown>((resolve, reject) => {
-        const timer = setTimeout(() => {
-          this.pending.delete(id);
-          reject(new Error("Browser extension page refresh timed out"));
-        }, 4_000);
-        timer.unref?.();
-        this.pending.set(id, { resolve, reject, timer, cleanup: () => undefined });
-        try { client.socket.send(JSON.stringify({ type: "refresh_tabs", id })); }
-        catch (error) {
-          clearTimeout(timer); this.pending.delete(id);
-          reject(error instanceof Error ? error : new Error("External browser disconnected"));
-        }
-      });
-    }));
+    await Promise.all(clients.map(([connectionId, client]) =>
+      this.requestExtensionControl(connectionId, client, "refresh_tabs")));
+  }
+
+  async checkpointTeachingBrowserHistory(): Promise<boolean> {
+    const clients = [...this.clients.entries()].filter(([, client]) => client.authorized && client.capabilities.has("browserHistory"));
+    const results = await Promise.allSettled(clients.map(([connectionId, client]) =>
+      client.capabilities.has("browserHistoryCheckpoint")
+        ? this.requestExtensionControl(connectionId, client, "browser_history_checkpoint") : false));
+    return results.every(result => result.status === "fulfilled" && result.value === true);
+  }
+
+  private requestExtensionControl(connectionId: string, client: Client, type: "refresh_tabs" | "browser_history_checkpoint") {
+    const id = `${connectionId}:${this.nextId++}`;
+    return new Promise<unknown>((resolve, reject) => {
+      const timer = setTimeout(() => {
+        this.pending.delete(id);
+        reject(new Error(type === "refresh_tabs" ? "Browser extension page refresh timed out" : "Browser History checkpoint timed out"));
+      }, 4_000);
+      timer.unref?.();
+      this.pending.set(id, { resolve, reject, timer, cleanup: () => undefined });
+      try { client.socket.send(JSON.stringify({ type, id })); }
+      catch (error) {
+        clearTimeout(timer); this.pending.delete(id);
+        reject(error instanceof Error ? error : new Error("External browser disconnected"));
+      }
+    });
   }
 
   /** Opens a background tab beside the source tab, or in the browser's current window, and resolves once it is offered. */
@@ -347,11 +364,43 @@ export class ExternalBrowserBridge {
     return () => { this.browserHistoryListeners.delete(listener); };
   }
 
-  private browserHistoryIntent(): BrowserHistoryCaptureIntent {
+  /** Teach Mode can observe the authenticated browser stream without changing History's policy. */
+  subscribeTeachingBrowserHistory(onEvent: (payload: unknown, context: BrowserHistoryTrustedContext) => void,
+    onDisconnect?: (connectionId: string, lastConnection: boolean) => void): () => void {
+    const listener = { onEvent, onDisconnect };
+    if (!this.teachingBrowserHistoryListeners.size) this.teachingBrowserGeneration = `teach:${randomBytes(16).toString("hex")}`;
+    this.teachingBrowserHistoryListeners.add(listener);
+    this.refreshBrowserHistoryIntent();
+    return () => {
+      this.teachingBrowserHistoryListeners.delete(listener);
+      if (!this.teachingBrowserHistoryListeners.size) this.teachingBrowserGeneration = null;
+      this.refreshBrowserHistoryIntent();
+    };
+  }
+
+  teachingBrowserCaptureIntent(): BrowserHistoryCaptureIntent {
+    return this.teachingBrowserHistoryListeners.size ? this.browserHistoryIntent()
+      : { enabled: false, generation: null, settings: null, captureText: false };
+  }
+
+  hasBrowserHistoryConnection(): boolean {
+    return [...this.clients.values()].some(client => client.authorized && client.browser
+      && client.capabilities.has("browserHistory") && client.socket.readyState === WebSocket.OPEN);
+  }
+
+  private historyIntent(): BrowserHistoryCaptureIntent {
     try {
       if (this.browserHistoryIntentProvider) return this.browserHistoryIntentProvider();
     } catch { /* Unavailable recording settings revoke page observation. */ }
     return { enabled: false, generation: null, settings: null, captureText: false };
+  }
+
+  private browserHistoryIntent(): BrowserHistoryCaptureIntent {
+    const history = this.historyIntent();
+    if (!this.teachingBrowserHistoryListeners.size) return history;
+    return { enabled: true, generation: history.enabled && history.generation
+      ? history.generation : this.teachingBrowserGeneration,
+      settings: DEFAULT_OBSERVATION_SETTINGS, captureText: true };
   }
 
   private sendBrowserHistoryIntent(client: Client): void {
@@ -359,6 +408,7 @@ export class ExternalBrowserBridge {
     const intent = this.browserHistoryIntent();
     try {
       client.socket.send(JSON.stringify({ type: "browser_history_intent", enabled: intent.enabled === true,
+        ...(this.teachingBrowserGeneration ? { teachingGeneration: this.teachingBrowserGeneration } : {}),
         generation: intent.enabled ? intent.generation : null, captureText: intent.enabled && intent.captureText,
         expiresAt: Date.now() + BROWSER_HISTORY_CONFIG_TTL_MS }));
     } catch { /* The content sensor also stops when its short authorization expires. */ }
@@ -501,7 +551,7 @@ export class ExternalBrowserBridge {
         const config = context ? browserHistoryConfiguration(this.browserHistoryIntent(), context)
           : { enabled: false, generation: null, expiresAt: Date.now(), captureText: false };
         socket.send(JSON.stringify({ type: "browser_history_config", id: message.id, ...config }));
-      } else if (message.type === "browser_history") {
+      } else if (message.type === "browser_history" || message.type === "browser_teaching_history") {
         if (!client.capabilities.has("browserHistory")) return;
         const context = this.browserHistoryContext(client, connectionId, message);
         const intent = this.browserHistoryIntent();
@@ -515,8 +565,20 @@ export class ExternalBrowserBridge {
             context.actorEvidence = { kind: "memmy_command", commandId: evidence.commandId };
           }
         }
-        for (const listener of this.browserHistoryListeners) {
-          try { listener(message.payload, context); } catch { /* Optional recording cannot interrupt page control. */ }
+        if (message.type === "browser_history") {
+          for (const listener of this.browserHistoryListeners) {
+            try { listener(message.payload, context); } catch { /* Optional recording cannot interrupt page control. */ }
+          }
+        }
+        let teachingContext = context;
+        if (message.teachingGeneration !== undefined || message.type === "browser_teaching_history") {
+          if (!this.teachingBrowserGeneration || message.teachingGeneration !== this.teachingBrowserGeneration
+            || typeof message.leaseStartedAt !== "number" || !Number.isSafeInteger(message.leaseStartedAt)
+            || message.leaseStartedAt <= 0 || message.leaseStartedAt > Date.now()) return;
+          teachingContext = { ...context, teachingLeaseStartedAt: message.leaseStartedAt };
+        }
+        for (const listener of this.teachingBrowserHistoryListeners) {
+          try { listener.onEvent(message.payload, teachingContext); } catch { /* An optional Teach channel cannot interrupt History. */ }
         }
       } else if (message.type === "playwright_event") {
         const tabId = message.tabId;
@@ -620,6 +682,11 @@ export class ExternalBrowserBridge {
       if (client.authorized && client.browser) this.recordConnection({ stage: 'disconnected',
         browser: client.browser, extensionVersion: client.extensionVersion, closeCode: code }, connectionPort);
       this.clients.delete(connectionId);
+      const lostLastBrowser = !!(client.authorized && client.browser && client.capabilities.has("browserHistory"))
+        && !this.hasBrowserHistoryConnection();
+      for (const listener of this.teachingBrowserHistoryListeners) {
+        try { listener.onDisconnect?.(connectionId, lostLastBrowser); } catch { /* Isolate source failures. */ }
+      }
       for (const [id, input] of this.browserHistoryInputs) if (input.connectionId === connectionId) this.browserHistoryInputs.delete(id);
       for (const [id, pending] of this.pending) {
         if (!id.startsWith(`${connectionId}:`)) continue;
@@ -653,8 +720,10 @@ export class ExternalBrowserBridge {
     this.pending.clear();
     this.clients.clear();
     this.browserHistoryInputs.clear();
+    this.teachingBrowserGeneration = null;
     this.webSockets.close();
     if (this.server.listening) await new Promise<void>(resolve => this.server.close(() => resolve()));
+    this.teachingBrowserHistoryListeners.clear();
     this.port = 0;
   }
 }

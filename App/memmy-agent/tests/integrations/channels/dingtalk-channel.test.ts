@@ -1,889 +1,299 @@
-import fs from "node:fs";
-import dns from "node:dns/promises";
+import fs from "node:fs/promises";
+import { lookup } from "node:dns/promises";
+vi.mock("node:dns/promises", () => ({ lookup: vi.fn() }));
 import os from "node:os";
 import path from "node:path";
 import { afterEach, describe, expect, it, vi } from "vitest";
-import { OutboundMessage } from "../../../src/core/runtime-messages/index.js";
-import { MessageBus } from "../../../src/core/runtime-messages/queue.js";
+import { InboundMessage, OutboundMessage, MessageBus } from "../../../src/core/runtime-messages/index.js";
+import { SessionManager } from "../../../src/core/session/manager.js";
+import { ImSessionRouter } from "../../../src/integrations/channels/runtime/session-router.js";
 import {
   DingtalkChannel,
-  DingtalkConfig,
-  MemmyDingTalkHandler,
-} from "../../../src/integrations/channels/dingtalk.js";
+  dingtalkPermissionHint,
+} from "../../../src/integrations/channels/providers/dingtalk/channel.js";
+import { sendDingTalkMessage } from "../../../src/integrations/channels/providers/dingtalk/delivery.js";
+import { readMessageMedia } from "../../../src/integrations/channels/transport/media.js";
 
-const dingtalkSdkMock = vi.hoisted(() => {
-  const api: any = {
-    instances: [] as any[],
-    EventAck: { SUCCESS: "SUCCESS" },
-    TOPIC_ROBOT: "/v1.0/im/bot/messages/get",
-  };
-  function DWClient(this: any, opts: any) {
-    this.opts = opts;
-    this.callbacks = {} as Record<string, any>;
-    this.registerCallbackListener = vi.fn((topic: string, cb: any) => {
-      this.callbacks[topic] = cb;
-      return this;
-    });
-    this.socketCallBackResponse = vi.fn();
-    this.start = vi.fn(async () => undefined);
-    this.connect = vi.fn(async () => undefined);
-    this.disconnect = vi.fn(async () => undefined);
-    this.close = vi.fn(async () => undefined);
-    this.on = vi.fn();
-    api.instances.push(this);
-  }
-  api.DWClient = vi.fn(DWClient);
-  api.reset = () => {
-    api.instances = [];
-    api.DWClient.mockClear();
-    api.DWClient.mockImplementation(DWClient);
-  };
-  return api;
-});
-
+const sdk = vi.hoisted(() => ({ clients: [] as any[] }));
 vi.mock("dingtalk-stream", () => ({
-  DWClient: dingtalkSdkMock.DWClient,
-  EventAck: dingtalkSdkMock.EventAck,
-  TOPIC_ROBOT: dingtalkSdkMock.TOPIC_ROBOT,
+  TOPIC_ROBOT: "/v1.0/im/bot/messages/get",
+  DWClient: class {
+    callback: any;
+    registerCallbackListener = vi.fn((_topic, callback) => {
+      this.callback = callback;
+    });
+    socketCallBackResponse = vi.fn();
+    connect = vi.fn(async () => undefined);
+    disconnect = vi.fn(async () => undefined);
+    constructor(readonly config: any) {
+      sdk.clients.push(this);
+    }
+  },
 }));
-
-const oldConfig = process.env.MEMMY_CONFIG;
+const channels: DingtalkChannel[] = [];
 const roots: string[] = [];
-
-function tmpRoot(): string {
-  const root = fs.mkdtempSync(path.join(os.tmpdir(), "memmy-dingtalk-"));
-  roots.push(root);
-  process.env.MEMMY_CONFIG = path.join(root, "config.yaml");
-  return root;
-}
-
-afterEach(() => {
+afterEach(async () => {
+  await Promise.all(channels.splice(0).map((channel) => channel.stop()));
+  await Promise.all(roots.splice(0).map((root) => fs.rm(root, { recursive: true, force: true })));
+  sdk.clients = [];
   vi.restoreAllMocks();
-  dingtalkSdkMock.reset();
-  process.env.MEMMY_CONFIG = oldConfig;
-  for (const root of roots.splice(0)) fs.rmSync(root, { recursive: true, force: true });
+  vi.unstubAllGlobals();
+  vi.unstubAllEnvs();
+});
+async function fixture(allowFrom = ["*"]) {
+  const bus = new MessageBus();
+  const channel = new DingtalkChannel(
+    { enabled: true, clientId: "app", clientSecret: "secret", allowFrom },
+    bus,
+  );
+  channels.push(channel);
+  const inbound = vi.spyOn(bus, "publishInbound");
+  const fetcher = vi.fn(async (url: any, _init?: RequestInit) =>
+    Response.json(String(url).includes("accessToken") ? { accessToken: "token" } : { errcode: 0 }),
+  );
+  vi.stubGlobal("fetch", fetcher);
+  await channel.start();
+  return { channel, inbound, client: sdk.clients.at(-1), fetcher };
+}
+const packet = (data: object) => ({
+  headers: { messageId: "callback-1" },
+  data: JSON.stringify(data),
 });
 
-class FakeResponse {
-  statusCode: number;
-  body: any;
-  content: Buffer;
-  headers: Record<string, string>;
-  url: string;
-  text: string;
-  constructor(
-    statusCode = 200,
-    body: any = {},
-    {
-      content = Buffer.alloc(0),
-      headers = { "content-type": "application/json" },
-      url = "https://example.com/file",
-    }: { content?: Buffer; headers?: Record<string, string>; url?: string } = {},
-  ) {
-    this.statusCode = statusCode;
-    this.body = body;
-    this.content = content;
-    this.headers = headers;
-    this.url = url;
-    this.text = content.length ? content.toString("utf8") : JSON.stringify(body);
-  }
-  json(): any {
-    return this.body;
-  }
-  raiseForStatus(): void {
-    if (this.statusCode >= 400) throw new Error(`HTTP ${this.statusCode}`);
-  }
-}
-
-class FakeHttp {
-  calls: any[] = [];
-  responses: FakeResponse[];
-  constructor(responses: FakeResponse[] = []) {
-    this.responses = [...responses];
-  }
-  next(): FakeResponse {
-    return this.responses.shift() ?? new FakeResponse();
-  }
-  async post(url: string, kwargs: any = {}): Promise<FakeResponse> {
-    this.calls.push({ method: "POST", url, ...kwargs });
-    return this.next();
-  }
-  async get(url: string, kwargs: any = {}): Promise<FakeResponse> {
-    this.calls.push({ method: "GET", url, ...kwargs });
-    return this.next();
-  }
-}
-
-class NetworkErrorHttp {
-  calls: any[] = [];
-  async post(url: string, kwargs: any = {}): Promise<never> {
-    this.calls.push({ method: "POST", url, ...kwargs });
-    throw new Error("Connection refused");
-  }
-  async get(url: string, kwargs: any = {}): Promise<never> {
-    this.calls.push({ method: "GET", url, ...kwargs });
-    throw new Error("Connection refused");
-  }
-}
-
-function makeChannel(http?: FakeHttp): DingtalkChannel {
-  const channel = new DingtalkChannel(
-    new DingtalkConfig({
-      enabled: true,
-      clientId: "app",
-      clientSecret: "secret",
-      allowFrom: ["*"],
-    }),
-    new MessageBus(),
-  );
-  if (http) channel.http = http;
-  channel.validateRemoteMediaUrl = async (mediaRef: string) => !mediaRef.includes("127.0.0.1");
-  channel.validateResolvedRemoteMediaUrl = async (mediaRef: string) =>
-    !mediaRef.includes("127.0.0.1");
-  return channel;
-}
-
-function allowTestRemoteMedia(channel: DingtalkChannel): DingtalkChannel {
-  channel.validateRemoteMediaUrl = async (mediaRef: string) => !mediaRef.includes("127.0.0.1");
-  channel.validateResolvedRemoteMediaUrl = async (mediaRef: string) =>
-    !mediaRef.includes("127.0.0.1");
-  return channel;
-}
-
-function allowInitialRemoteMedia(channel: DingtalkChannel): DingtalkChannel {
-  channel.validateRemoteMediaUrl = async () => true;
-  return channel;
-}
-
-function fakeResolve(host: string, results: string[]) {
-  return vi.spyOn(dns, "lookup").mockImplementation(async (hostname: string) => {
-    if (hostname === host)
-      return results.map((address) => ({ address, family: address.includes(":") ? 6 : 4 })) as any;
-    throw new Error(`cannot resolve ${hostname}`);
+describe("DingTalk connector", () => {
+  it.each(["1", "2"])("routes rich text from conversation type %s into its own DingTalk session", async (conversationType) => {
+    const { client, inbound } = await fixture();
+    const root = await fs.mkdtemp(path.join(os.tmpdir(), "ding-rich-text-"));
+    roots.push(root);
+    const sessions = new SessionManager(root);
+    const router = new ImSessionRouter(sessions);
+    const chatId = conversationType === "2" ? "group:team" : "alice";
+    const reply = vi.fn(async () => undefined);
+    const wecom = await router.route(new InboundMessage({ channel: "wecom", chatId, content: "hi" }), reply);
+    const text = "测试 IM 子任务，测试标记为 zebra。\n请启动 zebra-A 和 zebra-B。";
+    await client.callback(packet({
+      senderStaffId: "alice", conversationType, conversationId: "team", msgId: "rich-1",
+      msgtype: "richText", text: { content: "" },
+      content: { richText: [
+        { type: "text", text: "测试 IM 子任务，测试标记为 zebra。\n" },
+        null, { type: "text", text: 123 },
+        { type: "text", text: "请启动 zebra-A 和 zebra-B。" },
+      ] },
+    }));
+    expect(inbound).toHaveBeenCalledOnce();
+    const message = inbound.mock.calls[0]![0];
+    expect(message).toMatchObject({ channel: "dingtalk", chatId, content: text });
+    const routed = await router.route(message, reply);
+    expect(routed?.sessionKey).toMatch(/^dingtalk:/);
+    expect(routed?.sessionKey).not.toBe(wecom?.sessionKey);
+    expect(sessions.get(routed!.sessionKey)?.metadata.imRoute).toEqual({ channel: "dingtalk", chatId });
+    expect(client.socketCallBackResponse).toHaveBeenCalledOnce();
   });
-}
-
-describe("DingtalkChannel", () => {
-  it("creates the default dingtalk-stream client on start", async () => {
-    vi.spyOn(globalThis, "fetch").mockResolvedValue(new Response("{}", { status: 200 }));
-    const channel = makeChannel();
-
-    await channel.start();
-
-    expect(dingtalkSdkMock.DWClient).toHaveBeenCalledWith({
-      clientId: "app",
-      clientSecret: "secret",
-    });
-    expect(dingtalkSdkMock.instances[0].registerCallbackListener).toHaveBeenCalledWith(
+  it("registers the robot callback and preserves direct/group identity and metadata", async () => {
+    const { client, inbound } = await fixture();
+    expect(client.config).toEqual({ clientId: "app", clientSecret: "secret", debug: false });
+    expect(client.registerCallbackListener).toHaveBeenCalledWith(
       "/v1.0/im/bot/messages/get",
       expect.any(Function),
     );
-    expect(dingtalkSdkMock.instances[0].start).toHaveBeenCalled();
-    expect(channel.running).toBe(true);
-    await channel.stop();
-  });
-
-  it("routes robot callback messages (CALLBACK topic, JSON string payload) into the bus and acks", async () => {
-    vi.spyOn(globalThis, "fetch").mockResolvedValue(new Response("{}", { status: 200 }));
-    const bus = new MessageBus();
-    const channel = new DingtalkChannel(
-      new DingtalkConfig({
-        enabled: true,
-        clientId: "app",
-        clientSecret: "secret",
-        allowFrom: ["*"],
+    await client.callback(
+      packet({
+        senderStaffId: "alice",
+        senderNick: "Alice",
+        conversationType: 2,
+        conversationId: "team",
+        text: { content: "hello" },
+        msgId: "m1",
+        sessionWebhook: "https://oapi.dingtalk.com/robot/send",
       }),
-      bus,
     );
-
-    await channel.start();
-    const instance = dingtalkSdkMock.instances[0];
-    const robotCallback = instance.callbacks["/v1.0/im/bot/messages/get"];
-    expect(robotCallback).toBeTypeOf("function");
-
-    await robotCallback({
-      headers: { topic: "/v1.0/im/bot/messages/get", messageId: "m1" },
-      data: JSON.stringify({
-        text: { content: "hi memmy" },
-        senderStaffId: "user1",
-        senderNick: "Alice",
-        conversationType: "2",
-        conversationId: "cid1",
+    expect(inbound.mock.calls[0]?.[0]).toMatchObject({
+      senderId: "alice",
+      chatId: "group:team",
+      content: "hello",
+      metadata: { message_id: "m1", sessionWebhook: "https://oapi.dingtalk.com/robot/send" },
+    });
+    await client.callback(
+      packet({
+        data: { senderId: "bob", conversationType: "1", content: { recognition: "voice" } },
       }),
+    );
+    expect(inbound.mock.calls[1]?.[0]).toMatchObject({
+      senderId: "bob",
+      chatId: "bob",
+      content: "voice",
     });
-
-    const msg = await bus.consumeInbound();
-    expect(msg.content).toBe("hi memmy");
-    expect(msg.senderId).toBe("user1");
-    expect(msg.chatId).toBe("group:cid1");
-    expect(instance.socketCallBackResponse).toHaveBeenCalledWith("m1", {});
-    await channel.stop();
+    expect(client.socketCallBackResponse).toHaveBeenCalledTimes(2);
   });
-
-  it("routes group messages with sender id preserved", async () => {
-    const bus = new MessageBus();
-    const channel = new DingtalkChannel(
-      new DingtalkConfig({ clientId: "app", clientSecret: "secret", allowFrom: ["user1"] }),
-      bus,
+  it("acknowledges malformed events and denies unapproved attachment downloads", async () => {
+    const { client, inbound, fetcher } = await fixture(["allowed"]);
+    await client.callback({ headers: { messageId: "bad" }, data: "{" });
+    await client.callback(
+      packet({ senderId: "denied", content: { downloadCode: "private", fileName: "file.pdf" } }),
     );
-
-    await channel.onMessage("hello", "user1", "Alice", "2", "conv123");
-
-    const msg = await bus.consumeInbound();
-    expect(msg.senderId).toBe("user1");
-    expect(msg.chatId).toBe("group:conv123");
-    expect(msg.metadata).toMatchObject({
-      conversationType: "2",
-      senderName: "Alice",
-      platform: "dingtalk",
+    expect(inbound).not.toHaveBeenCalled();
+    expect(fetcher).not.toHaveBeenCalled();
+    expect(client.socketCallBackResponse).toHaveBeenCalledTimes(2);
+  });
+  it("deduplicates callbacks and preserves text if an attachment cannot be read", async () => {
+    const { client, inbound, fetcher } = await fixture();
+    fetcher.mockRejectedValue(new Error("download unavailable"));
+    const message = packet({
+      senderId: "alice",
+      msgId: "same",
+      text: { content: "please read" },
+      content: { downloadCode: "file" },
     });
-  });
-
-  it("handler forwards text and recognition content", async () => {
-    const bus = new MessageBus();
-    const channel = new DingtalkChannel(
-      new DingtalkConfig({ clientId: "app", clientSecret: "secret", allowFrom: ["user1"] }),
-      bus,
+    await client.callback(message);
+    await client.callback(message);
+    expect(inbound).toHaveBeenCalledTimes(1);
+    expect(inbound.mock.calls[0]?.[0].content).toBe(
+      "please read\n[Attachment could not be read. Send the attachment again.]",
     );
-    const handler = new MemmyDingTalkHandler(channel);
-
-    await handler.process({
-      data: {
-        text: { content: "" },
-        content: { recognition: "voice transcript" },
-        senderStaffId: "user1",
-        senderNick: "Alice",
-        conversationType: "1",
-      },
-    });
-
-    const msg = await bus.consumeInbound();
-    expect(msg.content).toBe("voice transcript");
-    expect(msg.senderId).toBe("user1");
+    expect(client.socketCallBackResponse).toHaveBeenCalledTimes(2);
   });
-
-  it("handler processes file messages with downloaded paths", async () => {
-    const bus = new MessageBus();
-    const channel = new DingtalkChannel(
-      new DingtalkConfig({ clientId: "app", clientSecret: "secret", allowFrom: ["user1"] }),
-      bus,
-    );
-    channel.downloadDingtalkFile = async (code, filename, senderId) =>
-      `/tmp/memmy-dingtalk/${senderId}/${filename}`;
-    const handler = new MemmyDingTalkHandler(channel);
-
-    const status = await handler.process({
-      data: {
-        content: { downloadCode: "abc123", fileName: "report.xlsx" },
-        text: { content: "" },
-        senderStaffId: "user1",
-        senderNick: "Alice",
-        conversationType: "1",
-      },
-    });
-    const msg = await bus.consumeInbound();
-
-    expect(status).toEqual(["OK", "OK"]);
-    expect(msg.content).toContain("[File]");
-    expect(msg.content).toContain("/tmp/memmy-dingtalk/user1/report.xlsx");
-  });
-
-  it("sends group and direct payloads to the correct DingTalk APIs", async () => {
-    const http = new FakeHttp([
-      new FakeResponse(200, { errcode: 0 }),
-      new FakeResponse(200, { errcode: 0 }),
-    ]);
-    const channel = makeChannel(http);
-
-    expect(
-      await channel.sendBatchMessage("token", "group:conv123", "sampleMarkdown", { text: "hello" }),
-    ).toBe(true);
-    expect(await channel.sendBatchMessage("token", "user1", "sampleMarkdown", { text: "hi" })).toBe(
-      true,
-    );
-
-    expect(http.calls[0].url).toBe("https://api.dingtalk.com/v1.0/robot/groupMessages/send");
-    expect(http.calls[0].json).toMatchObject({
-      openConversationId: "conv123",
-      msgKey: "sampleMarkdown",
-    });
-    expect(JSON.parse(http.calls[0].json.msgParam)).toEqual({ text: "hello" });
-    expect(http.calls[1].url).toBe("https://api.dingtalk.com/v1.0/robot/oToMessages/batchSend");
-    expect(http.calls[1].json.userIds).toEqual(["user1"]);
-  });
-
-  it("gets and caches access tokens", async () => {
-    const http = new FakeHttp([new FakeResponse(200, { accessToken: "token-1", expireIn: 7200 })]);
-    const channel = makeChannel(http);
-
-    expect(await channel.getAccessToken()).toBe("token-1");
-    expect(await channel.getAccessToken()).toBe("token-1");
-
-    expect(http.calls).toHaveLength(1);
-    expect(http.calls[0].json).toEqual({ appKey: "app", appSecret: "secret" });
-  });
-
-  it("zips HTML upload payloads before media upload", () => {
-    const channel = makeChannel();
-    const [data, filename, contentType] = channel.normalizeUploadPayload(
-      "report.html",
-      Buffer.from("<html>Hello</html>"),
-      "text/html",
-    );
-
-    expect(filename).toBe("report.zip");
-    expect(contentType).toBe("application/zip");
-    expect(data.subarray(0, 4).toString("hex")).toBe("504b0304");
-    expect(data.includes(Buffer.from("report.html"))).toBe(true);
-    expect(data.includes(Buffer.from("<html>Hello</html>"))).toBe(true);
-  });
-
-  it("reads local media and sends HTML as a zipped sampleFile", async () => {
-    const root = tmpRoot();
-    const htmlPath = path.join(root, "report.html");
-    fs.writeFileSync(htmlPath, "<html>Hello</html>");
-    const channel = makeChannel();
-    const captured: any = {};
-    channel.uploadMedia = async (token, data, mediaType, filename, contentType) => {
-      captured.token = token;
-      captured.data = data;
-      captured.mediaType = mediaType;
-      captured.filename = filename;
-      captured.contentType = contentType;
-      return "media-123";
-    };
-    channel.sendBatchMessage = async (token, chatId, msgKey, msgParam) => {
-      captured.sent = { token, chatId, msgKey, msgParam };
-      return true;
-    };
-
-    expect(await channel.sendMediaRef("token", "user1", htmlPath)).toBe(true);
-
-    expect(captured.mediaType).toBe("file");
-    expect(captured.filename).toBe("report.zip");
-    expect(captured.contentType).toBe("application/zip");
-    expect(captured.sent).toEqual({
-      token: "token",
-      chatId: "user1",
-      msgKey: "sampleFile",
-      msgParam: { mediaId: "media-123", fileName: "report.zip", fileType: "zip" },
-    });
-  });
-
-  it("blocks private remote media targets before fetching", async () => {
-    const http = new FakeHttp([
-      new FakeResponse(
-        200,
-        {},
-        { content: Buffer.from("secret"), url: "http://127.0.0.1/admin.txt" },
-      ),
-    ]);
-    const channel = makeChannel(http);
-
-    expect(await channel.readMediaBytes("http://127.0.0.1/admin.txt")).toEqual([null, null, null]);
-    expect(http.calls).toEqual([]);
-  });
-
-  it("refuses redirects by default", async () => {
-    const deniedHttp = new FakeHttp([
-      new FakeResponse(
-        302,
-        {},
-        {
-          headers: { location: "https://example.com/final.txt" },
-          url: "https://example.com/redirect.txt",
-        },
-      ),
-    ]);
-    const denied = makeChannel(deniedHttp);
-    expect(await denied.readMediaBytes("https://example.com/redirect.txt")).toEqual([
-      null,
-      null,
-      null,
-    ]);
-    expect(deniedHttp.calls[0].followRedirects).toBe(false);
-  });
-
-  it("follows safe same-host redirects when enabled", async () => {
-    const allowedHttp = new FakeHttp([
-      new FakeResponse(
-        302,
-        {},
-        {
-          headers: { location: "https://example.com/final.txt" },
-          url: "https://example.com/redirect.txt",
-        },
-      ),
-      new FakeResponse(
-        200,
-        {},
-        {
-          content: Buffer.from("media"),
-          headers: { "content-type": "text/plain" },
-          url: "https://example.com/final.txt",
-        },
-      ),
-    ]);
-    const allowed = allowTestRemoteMedia(
-      new DingtalkChannel(
-        new DingtalkConfig({
-          clientId: "app",
-          clientSecret: "secret",
-          allowFrom: ["*"],
-          allowRemoteMediaRedirects: true,
-        }),
-        new MessageBus(),
-      ),
-    );
-    allowed.http = allowedHttp;
-    const [data, filename, contentType] = await allowed.readMediaBytes(
-      "https://example.com/redirect.txt",
-    );
-    expect(data?.toString()).toBe("media");
-    expect(filename).toBe("redirect.txt");
-    expect(contentType).toBe("text/plain");
-    expect(allowedHttp.calls.map((call) => call.url)).toEqual([
-      "https://example.com/redirect.txt",
-      "https://example.com/final.txt",
-    ]);
-  });
-
-  it("blocks cross-host redirects unless allowlisted", async () => {
-    const http = new FakeHttp([
-      new FakeResponse(
-        302,
-        {},
-        {
-          headers: { location: "https://example.org/final.txt" },
-          url: "https://example.com/redirect.txt",
-        },
-      ),
-      new FakeResponse(
-        200,
-        {},
-        {
-          content: Buffer.from("cross-host media"),
-          headers: { "content-type": "text/plain" },
-          url: "https://example.org/final.txt",
-        },
-      ),
-    ]);
-    const channel = allowTestRemoteMedia(
-      new DingtalkChannel(
-        new DingtalkConfig({
-          clientId: "app",
-          clientSecret: "secret",
-          allowFrom: ["*"],
-          allowRemoteMediaRedirects: true,
-        }),
-        new MessageBus(),
-      ),
-    );
-    channel.http = http;
-
-    expect(await channel.readMediaBytes("https://example.com/redirect.txt")).toEqual([
-      null,
-      null,
-      null,
-    ]);
-    expect(http.calls.map((call) => call.url)).toEqual(["https://example.com/redirect.txt"]);
-  });
-
-  it("allows allowlisted cross-host redirects", async () => {
-    const http = new FakeHttp([
-      new FakeResponse(
-        302,
-        {},
-        {
-          headers: { location: "https://example.org/final.txt" },
-          url: "https://example.com/redirect.txt",
-        },
-      ),
-      new FakeResponse(
-        200,
-        {},
-        {
-          content: Buffer.from("cross-host media"),
-          headers: { "content-type": "text/plain" },
-          url: "https://example.org/final.txt",
-        },
-      ),
-    ]);
-    const channel = allowTestRemoteMedia(
-      new DingtalkChannel(
-        new DingtalkConfig({
-          clientId: "app",
-          clientSecret: "secret",
-          allowFrom: ["*"],
-          allowRemoteMediaRedirects: true,
-          remoteMediaRedirectAllowedHosts: ["example.org"],
-        }),
-        new MessageBus(),
-      ),
-    );
-    channel.http = http;
-
-    const [data, filename, contentType] = await channel.readMediaBytes(
-      "https://example.com/redirect.txt",
-    );
-
-    expect(data?.toString()).toBe("cross-host media");
-    expect(filename).toBe("redirect.txt");
-    expect(contentType).toBe("text/plain");
-    expect(http.calls.map((call) => call.url)).toEqual([
-      "https://example.com/redirect.txt",
-      "https://example.org/final.txt",
-    ]);
-  });
-
-  it("blocks private redirects even when redirects are enabled", async () => {
-    const http = new FakeHttp([
-      new FakeResponse(
-        302,
-        {},
-        {
-          headers: { location: "http://127.0.0.1/metadata" },
-          url: "https://example.com/redirect.txt",
-        },
-      ),
-      new FakeResponse(
-        200,
-        {},
-        {
-          content: Buffer.from("internal secret"),
-          headers: { "content-type": "text/plain" },
-          url: "http://127.0.0.1/metadata",
-        },
-      ),
-    ]);
-    const channel = allowTestRemoteMedia(
-      new DingtalkChannel(
-        new DingtalkConfig({
-          clientId: "app",
-          clientSecret: "secret",
-          allowFrom: ["*"],
-          allowRemoteMediaRedirects: true,
-        }),
-        new MessageBus(),
-      ),
-    );
-    channel.http = http;
-
-    expect(await channel.readMediaBytes("https://example.com/redirect.txt")).toEqual([
-      null,
-      null,
-      null,
-    ]);
-    expect(http.calls.map((call) => call.url)).toEqual(["https://example.com/redirect.txt"]);
-  });
-
-  it("does not reject fetched remote media when the final URL cannot be resolved", async () => {
-    const malformedHttp = new FakeHttp([
-      new FakeResponse(
-        200,
-        {},
-        {
-          content: Buffer.from("malformed media"),
-          headers: { "content-type": "text/plain" },
-          url: "not a url",
-        },
-      ),
-    ]);
-    const malformed = allowInitialRemoteMedia(
-      new DingtalkChannel(
-        new DingtalkConfig({ clientId: "app", clientSecret: "secret", allowFrom: ["*"] }),
-        new MessageBus(),
-      ),
-    );
-    malformed.http = malformedHttp;
-
-    const [malformedData] = await malformed.readMediaBytes("https://example.com/file.txt");
-
-    expect(malformedData?.toString()).toBe("malformed media");
-
-    vi.spyOn(dns, "lookup").mockRejectedValue(new Error("cannot resolve"));
-    const http = new FakeHttp([
-      new FakeResponse(
-        200,
-        {},
-        {
-          content: Buffer.from("media"),
-          headers: { "content-type": "text/plain" },
-          url: "http://final.invalid/file.txt",
-        },
-      ),
-    ]);
-    const channel = allowInitialRemoteMedia(
-      new DingtalkChannel(
-        new DingtalkConfig({ clientId: "app", clientSecret: "secret", allowFrom: ["*"] }),
-        new MessageBus(),
-      ),
-    );
-    channel.http = http;
-
-    const [data, filename, contentType] = await channel.readMediaBytes(
-      "https://example.com/file.txt",
-    );
-
-    expect(data?.toString()).toBe("media");
-    expect(filename).toBe("file.txt");
-    expect(contentType).toBe("text/plain");
-  });
-
-  it("blocks fetched remote media when the final URL is internal", async () => {
-    const literalHttp = new FakeHttp([
-      new FakeResponse(
-        200,
-        {},
-        {
-          content: Buffer.from("secret"),
-          headers: { "content-type": "text/plain" },
-          url: "http://127.0.0.1/metadata",
-        },
-      ),
-    ]);
-    const literal = allowInitialRemoteMedia(
-      new DingtalkChannel(
-        new DingtalkConfig({ clientId: "app", clientSecret: "secret", allowFrom: ["*"] }),
-        new MessageBus(),
-      ),
-    );
-    literal.http = literalHttp;
-    expect(await literal.readMediaBytes("https://example.com/safe.txt")).toEqual([
-      null,
-      null,
-      null,
-    ]);
-
-    fakeResolve("metadata.local", ["169.254.169.254"]);
-    const resolvedHttp = new FakeHttp([
-      new FakeResponse(
-        200,
-        {},
-        {
-          content: Buffer.from("secret"),
-          headers: { "content-type": "text/plain" },
-          url: "http://metadata.local/latest",
-        },
-      ),
-    ]);
-    const resolved = allowInitialRemoteMedia(
-      new DingtalkChannel(
-        new DingtalkConfig({ clientId: "app", clientSecret: "secret", allowFrom: ["*"] }),
-        new MessageBus(),
-      ),
-    );
-    resolved.http = resolvedHttp;
-    expect(await resolved.readMediaBytes("https://example.com/safe.txt")).toEqual([
-      null,
-      null,
-      null,
-    ]);
-  });
-
-  it("rejects oversized remote media responses", async () => {
-    const http = new FakeHttp([
-      new FakeResponse(
-        200,
-        {},
-        {
-          content: Buffer.alloc(20 * 1024 * 1024 + 1),
-          headers: { "content-type": "text/plain" },
-          url: "https://example.com/large.txt",
-        },
-      ),
-    ]);
-    const channel = makeChannel(http);
-
-    expect(await channel.readMediaBytes("https://example.com/large.txt")).toEqual([
-      null,
-      null,
-      null,
-    ]);
-  });
-
-  it("downloads DingTalk files into the channel media directory", async () => {
-    const root = tmpRoot();
-    const http = new FakeHttp([
-      new FakeResponse(200, { downloadUrl: "https://example.com/file.xlsx" }),
-      new FakeResponse(200, {}, { content: Buffer.from("fake file") }),
-    ]);
-    const channel = makeChannel(http);
-    channel.getAccessToken = async () => "token";
-
-    const saved = await channel.downloadDingtalkFile("code123", "../../../test.xlsx", "user1");
-
-    expect(saved).toBe(path.join(root, "media", "dingtalk", "user1", "test.xlsx"));
-    expect(fs.readFileSync(saved!, "utf8")).toBe("fake file");
-    expect(http.calls[0].url).toContain("messageFiles/download");
-    expect(http.calls[0].json.downloadCode).toBe("code123");
-    expect(http.calls[1]).toMatchObject({ method: "GET", url: "https://example.com/file.xlsx" });
-  });
-
-  it("send obtains a token, sends text, and emits visible media failure fallback", async () => {
-    const channel = makeChannel();
-    const calls: any[] = [];
-    channel.getAccessToken = async () => "token";
-    channel.sendMarkdownText = async (token, chatId, content) => {
-      calls.push({ kind: "text", token, chatId, content });
-      return true;
-    };
-    channel.sendMediaRef = async () => false;
-
+  it("uses the session webhook for text replies without requesting an access token", async () => {
+    const { channel, fetcher } = await fixture();
     await channel.send(
       new OutboundMessage({
         channel: "dingtalk",
-        chatId: "user1",
-        content: " hello ",
-        media: ["/tmp/missing.pdf"],
+        chatId: "alice",
+        content: "reply",
+        metadata: { sessionWebhook: "https://oapi.dingtalk.com/robot/send" },
       }),
     );
-
-    expect(calls).toEqual([
-      { kind: "text", token: "token", chatId: "user1", content: "hello" },
-      {
-        kind: "text",
-        token: "token",
-        chatId: "user1",
-        content: "[Attachment send failed: missing.pdf]",
-      },
-    ]);
+    expect(fetcher).toHaveBeenCalledTimes(1);
+    expect(JSON.parse(String(fetcher.mock.calls[0]?.[1]?.body))).toEqual({
+      msgtype: "text",
+      text: { content: "reply" },
+    });
   });
-
-  it("propagates transport errors from batch sends", async () => {
-    const channel = allowTestRemoteMedia(
-      new DingtalkChannel(
-        new DingtalkConfig({ clientId: "app", clientSecret: "secret", allowFrom: ["*"] }),
-        new MessageBus(),
+  it.each([undefined, "https://oapi.dingtalk.com/robot/send"])("skips empty text without attachments (webhook: %s)", async sessionWebhook => {
+    const { channel, fetcher } = await fixture();
+    for (const content of ["", " \n "]) {
+      await channel.send(new OutboundMessage({ channel: "dingtalk", chatId: "alice", content, metadata: { sessionWebhook } }));
+    }
+    expect(fetcher).not.toHaveBeenCalled();
+  });
+  it("still sends an image-only reply when the text is empty", async () => {
+    const { channel, fetcher } = await fixture();
+    const root = await fs.mkdtemp(path.join(os.tmpdir(), "ding-image-only-"));
+    roots.push(root);
+    const file = path.join(root, "image.png");
+    await fs.writeFile(file, Buffer.from("89504e470d0a1a0a", "hex"));
+    fetcher.mockImplementation(async url => Response.json(
+      String(url).includes("accessToken") ? { accessToken: "token" }
+        : String(url).includes("media/upload") ? { errcode: 0, media_id: "image-id" } : { errcode: 0 },
+    ));
+    await channel.send(new OutboundMessage({
+      channel: "dingtalk", chatId: "alice", content: "", media: [file],
+      metadata: { sessionWebhook: "https://oapi.dingtalk.com/robot/send" },
+    }));
+    expect(fetcher).toHaveBeenCalledTimes(3);
+    const body = JSON.parse(String(fetcher.mock.calls[2]?.[1]?.body));
+    expect(body.msgKey).toBe("sampleImageMsg");
+    expect(JSON.parse(body.msgParam)).toEqual({ photoURL: "image-id" });
+  });
+  it.each(["alice", "group:team"])("uses the DingTalk markdown API payload for %s", async (chatId) => {
+    const { channel, fetcher } = await fixture();
+    await channel.send(new OutboundMessage({ channel: "dingtalk", chatId, content: "**reply**" }));
+    const [url, init] = fetcher.mock.calls[1]!;
+    const body = JSON.parse(String(init?.body));
+    expect(String(url)).toContain(
+      chatId.startsWith("group:") ? "groupMessages/send" : "oToMessages/batchSend",
+    );
+    expect(body).toMatchObject({
+      robotCode: "app",
+      msgKey: "sampleMarkdown",
+      ...(chatId.startsWith("group:") ? { openConversationId: "team" } : { userIds: ["alice"] }),
+    });
+    expect(JSON.parse(body.msgParam)).toEqual({ title: "Memmy Reply", text: "**reply**" });
+  });
+  it("stops the SDK and does not falsely report a failed startup as connected", async () => {
+    const { channel, client } = await fixture();
+    await channel.stop();
+    expect(channel.isRunning).toBe(false);
+    expect(client.disconnect).toHaveBeenCalledOnce();
+    await expect(
+      channel.send(new OutboundMessage({ channel: "dingtalk", chatId: "alice", content: "late" })),
+    ).rejects.toThrow("not connected");
+    const empty = new DingtalkChannel();
+    await expect(empty.start()).rejects.toThrow("credentials");
+    expect(empty.isRunning).toBe(false);
+  });
+  it("does not accept late inbound callbacks after stop", async () => {
+    const { channel, client, inbound } = await fixture();
+    await channel.stop();
+    await client.callback(packet({ senderId: "alice", text: { content: "late" } }));
+    expect(inbound).not.toHaveBeenCalled();
+  });
+  it("propagates provider rejection and keeps the permission hint", async () => {
+    const { channel, fetcher } = await fixture();
+    fetcher.mockImplementation(async (url) =>
+      Response.json(
+        String(url).includes("accessToken")
+          ? { accessToken: "token" }
+          : { errcode: 403, errmsg: "permission denied" },
       ),
     );
-    const http = new NetworkErrorHttp();
-    channel.http = http;
-
     await expect(
-      channel.sendBatchMessage("token", "user123", "sampleMarkdown", { text: "hello" }),
-    ).rejects.toThrow("Connection refused");
-    expect(http.calls).toHaveLength(1);
-    expect(http.calls[0].method).toBe("POST");
+      channel.send(new OutboundMessage({ channel: "dingtalk", chatId: "alice", content: "reply" })),
+    ).rejects.toThrow("permission denied");
+    expect(dingtalkPermissionHint(new Error("permission denied"))).toContain("版本管理与发布");
   });
-
-  it("returns false on DingTalk API-level batch send errors", async () => {
-    const channel = makeChannel(new FakeHttp([new FakeResponse(400, { errcode: 400 })]));
-    expect(
-      await channel.sendBatchMessage("token", "user123", "sampleMarkdown", { text: "hello" }),
-    ).toBe(false);
-
-    channel.http = new FakeHttp([new FakeResponse(200, { errcode: 100 })]);
-    expect(
-      await channel.sendBatchMessage("token", "user123", "sampleMarkdown", { text: "hello" }),
-    ).toBe(false);
-
-    channel.http = new FakeHttp([new FakeResponse(200, { errcode: 0 })]);
-    expect(
-      await channel.sendBatchMessage("token", "user123", "sampleMarkdown", { text: "hello" }),
-    ).toBe(true);
-  });
-
-  it("records a permission hint on lastError when a send is forbidden, and clears it on success", async () => {
-    const channel = makeChannel(
-      new FakeHttp([
-        new FakeResponse(200, { errcode: 88, errmsg: "no permission to send message" }),
-      ]),
-    );
-
-    expect(
-      await channel.sendBatchMessage("token", "user123", "sampleMarkdown", { text: "hi" }),
-    ).toBe(false);
-    expect(channel.lastError).toContain("钉钉机器人权限不足");
-
-    channel.http = new FakeHttp([new FakeResponse(200, { errcode: 0 })]);
-    expect(
-      await channel.sendBatchMessage("token", "user123", "sampleMarkdown", { text: "hi" }),
-    ).toBe(true);
-    expect(channel.lastError).toBeNull();
-  });
-
-  it("does not set lastError for non-permission send failures", async () => {
-    const channel = makeChannel(
-      new FakeHttp([new FakeResponse(200, { errcode: 100, errmsg: "system busy" })]),
-    );
-
-    expect(
-      await channel.sendBatchMessage("token", "user123", "sampleMarkdown", { text: "hi" }),
-    ).toBe(false);
-    expect(channel.lastError).toBeNull();
-  });
-
-  it("short-circuits media send on initial transport errors", async () => {
-    const channel = allowTestRemoteMedia(
-      new DingtalkChannel(
-        new DingtalkConfig({ clientId: "app", clientSecret: "secret", allowFrom: ["*"] }),
-        new MessageBus(),
+  it("uploads HTML as a ZIP and sends the returned file ID", async () => {
+    const root = await fs.mkdtemp(path.join(os.tmpdir(), "ding-media-"));
+    roots.push(root);
+    const file = path.join(root, "report.html");
+    await fs.writeFile(file, "<h1>report</h1>");
+    const fetcher = vi.fn(async (url: any, _init?: RequestInit) =>
+      Response.json(
+        String(url).includes("media/upload") ? { errcode: 0, media_id: "file-id" } : { errcode: 0 },
       ),
     );
-    const http = new NetworkErrorHttp();
-    channel.http = http;
-
-    await expect(
-      channel.sendMediaRef("token", "user123", "https://example.com/photo.jpg"),
-    ).rejects.toThrow("Connection refused");
-    expect(http.calls).toHaveLength(1);
-    expect(http.calls[0].method).toBe("POST");
-  });
-
-  it("short-circuits media send on download transport errors", async () => {
-    const calls: any[] = [];
-    const channel = allowTestRemoteMedia(
-      new DingtalkChannel(
-        new DingtalkConfig({ clientId: "app", clientSecret: "secret", allowFrom: ["*"] }),
-        new MessageBus(),
-      ),
+    await sendDingTalkMessage(
+      { provider: "dingtalk", chatId: "alice", text: "", media: [{ url: file }] },
+      "app",
+      async () => "token",
+      fetcher,
     );
-    channel.http = {
-      async post(url: string) {
-        calls.push({ method: "POST", url });
-        return new FakeResponse(200, { errcode: 100 });
-      },
-      async get(url: string) {
-        calls.push({ method: "GET", url });
-        throw new Error("Connection refused");
-      },
-    };
-
-    await expect(
-      channel.sendMediaRef("token", "user123", "https://example.com/photo.jpg"),
-    ).rejects.toThrow("Connection refused");
-    expect(calls.map((call) => call.method)).toEqual(["POST", "GET"]);
+    const upload = fetcher.mock.calls[0]?.[1]?.body as FormData;
+    const blob = upload.get("media") as File;
+    expect(blob.name).toBe("report.zip");
+    expect(
+      Buffer.from(await blob.arrayBuffer())
+        .subarray(0, 2)
+        .toString(),
+    ).toBe("PK");
+    const body = JSON.parse(String(fetcher.mock.calls[1]?.[1]?.body));
+    expect(body.msgKey).toBe("sampleFile");
+    expect(JSON.parse(body.msgParam)).toEqual({
+      mediaId: "file-id",
+      fileName: "report.zip",
+      fileType: "zip",
+    });
   });
-
-  it("short-circuits media send on upload transport errors", async () => {
-    const calls: any[] = [];
-    const imageBytes = Buffer.concat([Buffer.from([0xff, 0xd8, 0xff, 0xe0]), Buffer.alloc(100)]);
-    const channel = allowTestRemoteMedia(
-      new DingtalkChannel(
-        new DingtalkConfig({ clientId: "app", clientSecret: "secret", allowFrom: ["*"] }),
-        new MessageBus(),
-      ),
+  it("rejects private media URLs, URL credentials, symlinks and oversized downloads", async () => {
+    const fetcher = vi.fn(
+      async () =>
+        new Response("data", { headers: { "content-length": String(101 * 1024 * 1024) } }),
     );
-    channel.http = {
-      async post(url: string) {
-        calls.push({ method: "POST", url });
-        if (url.includes("media/upload")) throw new Error("Connection refused");
-        return new FakeResponse(200, { errcode: 100 });
-      },
-      async get(url: string) {
-        calls.push({ method: "GET", url });
-        return new FakeResponse(
-          200,
-          {},
-          { content: imageBytes, headers: { "content-type": "image/jpeg" }, url },
-        );
-      },
-    };
-
+    vi.mocked(lookup).mockResolvedValue([{ address: "127.0.0.1", family: 4 }] as any);
+    await expect(readMessageMedia({ url: "https://example.com/file" }, fetcher)).rejects.toThrow(
+      "private",
+    );
     await expect(
-      channel.sendMediaRef("token", "user123", "https://example.com/photo.jpg"),
-    ).rejects.toThrow("Connection refused");
-    expect(calls.map((call) => call.method)).toEqual(["POST", "GET", "POST"]);
+      readMessageMedia({ url: "https://user:secret@example.com/file" }, fetcher),
+    ).rejects.toThrow("Invalid");
+    expect(fetcher).not.toHaveBeenCalled();
+    vi.mocked(lookup).mockResolvedValue([{ address: "8.8.8.8", family: 4 }] as any);
+    await expect(readMessageMedia({ url: "https://example.com/file" }, fetcher)).rejects.toThrow(
+      "100 MB",
+    );
+    const root = await fs.mkdtemp(path.join(os.tmpdir(), "ding-symlink-"));
+    roots.push(root);
+    await fs.writeFile(path.join(root, "private"), "secret");
+    await fs.symlink(path.join(root, "private"), path.join(root, "link"));
+    await expect(readMessageMedia({ url: path.join(root, "link") }, fetcher)).rejects.toThrow();
   });
 });

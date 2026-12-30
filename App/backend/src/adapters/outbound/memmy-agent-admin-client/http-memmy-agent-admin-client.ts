@@ -1,10 +1,13 @@
+import { ConnectChannelResponseSchema } from "@memmy/local-api-contracts";
 /** Http memmy agent admin client module. */
 import {
+  OfficeIntegrationStateSchema, type OfficeIntegrationStartOptions,
   ChannelConnectionsResponseSchema,
   ChannelDefinitionsResponseSchema,
   ChannelStatusSchema
 } from "@memmy/local-api-contracts";
 import { z } from "zod";
+import { randomUUID } from "node:crypto";
 import type { AssistRunSnapshot, AssistRunStartInput, AssistTranscriptItem, MemmyAgentAdminClient } from "./index.js";
 
 export const DEFAULT_MEMMY_AGENT_ADMIN_BASE_URL = "http://127.0.0.1:18980";
@@ -151,12 +154,77 @@ class HttpMemmyAgentAdminClient implements MemmyAgentAdminClient {
     return this.request(`/api/channels/weixin/login/${encodeURIComponent(pollToken)}`, WeixinLoginResponseSchema);
   }
 
+  async wecomLogin(action: "start" | "poll" | "cancel" | "disconnect", pollToken?: string, input?: import("@memmy/local-api-contracts").ConnectChannelInput) {
+    return this.request(`/api/channels/wecom/login/${action}`, ConnectChannelResponseSchema,
+      { method: "POST", headers: { "content-type": "application/json" }, body: JSON.stringify({ pollToken, input }) });
+  }
+
+  async dingtalkLogin(action: "start" | "poll" | "cancel", pollToken?: string) {
+    return this.request(`/api/channels/dingtalk/login/${action}`, WeixinLoginResponseSchema.extend({
+      expiresAt: z.string().optional(), credentials: z.object({ clientId: z.string().min(1), clientSecret: z.string().min(1) }).optional()
+    }), { method: "POST", headers: { "content-type": "application/json" }, body: JSON.stringify({ pollToken }) });
+  }
+
+  async dingtalkOffice(action: "state" | "start" | "cancel" | "disable", options?: OfficeIntegrationStartOptions) {
+    return this.request(`/api/channels/dingtalk/office/${action}`, OfficeIntegrationStateSchema,
+      { method: "POST", headers: { "content-type": "application/json" }, body: JSON.stringify(options ?? {}) });
+  }
+
+  async wecomOffice(action: "state" | "start" | "cancel" | "disable", options?: OfficeIntegrationStartOptions) {
+    return this.request(`/api/channels/wecom/office/${action}`, OfficeIntegrationStateSchema,
+      { method: "POST", headers: { "content-type": "application/json" }, body: JSON.stringify(options ?? {}) });
+  }
+
   async startFeishuLogin() {
     return this.request("/api/channels/feishu/login/start", FeishuLoginResponseSchema, { method: "POST" });
   }
 
   async pollFeishuLogin(pollToken: string) {
     return this.request(`/api/channels/feishu/login/${encodeURIComponent(pollToken)}`, FeishuLoginResponseSchema);
+  }
+
+  async tryAcquirePluginUpdateLease(signal?: AbortSignal): Promise<(() => Promise<void>) | null> {
+    const token = randomUUID();
+    let released = false;
+    let retry: ReturnType<typeof setTimeout> | undefined;
+    const release = async () => {
+      if (released) return;
+      // Release must still run after shutdown/cancellation of the acquisition.
+      for (let attempt = 0; ; attempt++) {
+        try {
+          await this.request("/api/runtime/plugin-update-lease", z.object({ released: z.literal(true) }), {
+            method: "POST", body: JSON.stringify({ action: "release", token }), signal: AbortSignal.timeout(10_000)
+          });
+          released = true;
+          clearTimeout(retry);
+          return;
+        } catch (error) {
+          if (attempt >= 2) {
+            // Keep recovering a lost release after reporting the update failure.
+            retry ??= setTimeout(() => { retry = undefined; void release().catch(() => undefined); }, 1_000);
+            retry.unref();
+            throw error;
+          }
+        }
+      }
+    };
+    try {
+      const timeout = AbortSignal.timeout(10_000);
+      const result = await this.request("/api/runtime/plugin-update-lease", z.object({ acquired: z.boolean() }), {
+        method: "POST", body: JSON.stringify({ action: "acquire", token, ownerPid: process.pid }),
+        signal: signal ? AbortSignal.any([signal, timeout]) : timeout
+      });
+      if (!result.acquired) return null;
+      if (signal?.aborted) { await release(); signal.throwIfAborted(); }
+      return release;
+    } catch (error) {
+      await release();
+      throw error;
+    }
+  }
+
+  async invokePluginHostService(pluginId: string, service: string, input: unknown, context?: { dataRoot: string }): Promise<unknown> {
+    return this.request("/api/plugin-host/services", z.unknown(), { method: "POST", body: JSON.stringify({ pluginId, service, input, ...context }) });
   }
 
   async reloadMcpConfig() {

@@ -431,6 +431,14 @@ is_managed_user_cli_target() {
 
   [[ -f "$path" ]] || return 1
   contents="$(<"$path")"
+  # Match the desktop-generated launcher, not just its marker comment.
+  if [[ "$contents" == $'#!/usr/bin/env bash\nset -euo pipefail\n# Memmy CLI launcher\n'* ]] \
+    && [[ "$contents" == *$'\nsearch_app() {\n  local app="$1"\n  shift\n'* ]] \
+    && [[ "$contents" == *$'\n  local launcher="$app/Contents/Resources/cli/'"$name"$'"\n'* ]] \
+    && [[ "$contents" == *$'\n  if [ -x "$launcher" ]; then\n    exec "$launcher" "$@"\n  fi\n}\nsearch_app '* ]] \
+    && [[ "$contents" == *$'\nexit 127' ]]; then
+    return 0
+  fi
   contents="$(printf '%s' "$contents" | tr '\\' '/')"
   if [[ "$contents" == '#!/usr/bin/env bash'* ]] && [[ "$contents" == *'exec node "'*"$expected_suffix"'" "$@"'* ]]; then
     return 0
@@ -529,12 +537,12 @@ build_and_install_memory_cli() {
       --config "$MEMMY_CONFIG_PATH" \
       --endpoint "$MEMMY_MEMORY_ENDPOINT" \
       --skip-agent-skills \
-      --token "$MEMMY_MEMORY_TOKEN_VALUE" >/dev/null
+      --token "$MEMMY_MEMORY_TOKEN_VALUE"
   else
     node "$MEMORY_CLI_ENTRY" init \
       --config "$MEMMY_CONFIG_PATH" \
       --endpoint "$MEMMY_MEMORY_ENDPOINT" \
-      --skip-agent-skills >/dev/null
+      --skip-agent-skills
   fi
 
   install_user_cli_link "memmy-memory" "$MEMORY_CLI_ENTRY"
@@ -716,7 +724,7 @@ run_main() {
   if [[ "$(uname -s)" == "Darwin" ]]; then
     local computer_use_app="$ROOT_DIR/App/native-computer-use/dist/Memmy Computer Use.app"
     bash "$ROOT_DIR/scripts/internal/mac/build-memmy-computer-use.sh" "$computer_use_app" "$(uname -m)" -
-    MEMMY_DEV_COMPUTER_USE_BINARY="$(node "$ROOT_DIR/scripts/internal/mac/install-dev-computer-use.mjs" "$computer_use_app")"
+    MEMMY_DEV_COMPUTER_USE_BINARY="$(node "$ROOT_DIR/scripts/internal/mac/install-dev-computer-use.mjs" --stop-dev-agents "$computer_use_app")"
     export MEMMY_DEV_COMPUTER_USE_BINARY
   fi
   cd "$MEMMY_AGENT_DIR"
@@ -835,7 +843,7 @@ NODE
   log "starting agent API, frontend, and desktop backend; Electron manages Memory and supervises gateway"
   cd "$ROOT_DIR"
   mkdir -p "$LOG_DIR"
-  export MEMMY_STABLE_ELECTRON_DEMO="${MEMMY_STABLE_ELECTRON_DEMO:-1}"
+  export MEMMY_STABLE_ELECTRON_DEMO="${MEMMY_STABLE_ELECTRON_DEMO:-0}"
   if [[ "$MEMMY_STABLE_ELECTRON_DEMO" == "1" ]]; then
     log "frontend source watching disabled for a stable Electron demo; set MEMMY_STABLE_ELECTRON_DEMO=0 to enable it"
   fi

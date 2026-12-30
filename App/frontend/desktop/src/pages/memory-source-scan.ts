@@ -1,8 +1,7 @@
 import type {
   AgentSourceScanJobResponse,
   AgentSourceScanStatusResponse,
-  AgentSourceScanInput,
-  AgentSourceView
+  AgentSourceScanInput
 } from "@memmy/local-api-contracts";
 import {
   buildMemorySourceScanFailedEvent,
@@ -18,7 +17,6 @@ const DEFAULT_SCAN_FALLBACK_DELAY_MS = 12_000;
 export interface ScanAgentSourceClient {
   startScan(input?: AgentSourceScanInput): Promise<AgentSourceScanJobResponse>;
   getScanStatus?(): Promise<AgentSourceScanStatusResponse>;
-  listSources(): Promise<AgentSourceView[]>;
 }
 
 export interface ScanAppClients {
@@ -82,7 +80,7 @@ export async function startAgentSourceScan(input: StartAgentSourceScanInput): Pr
     else input.dispatch(appActions.agentSourceScanProgressReceived(started));
 
     input.scheduleFallback(() => {
-      void reloadSources(input.clients, input.dispatch, input.formatError);
+      input.dispatch(appActions.agentSourcesRefreshRequested());
     }, delayMs);
   } catch (error) {
     trackMemoryUiEvent(buildMemorySourceScanFailedEvent({
@@ -125,19 +123,6 @@ async function resolveStartedScanProgress(
     return status.version || status.completion ? status : status.progress ?? queuedProgress;
   } catch {
     return queuedProgress;
-  }
-}
-
-async function reloadSources(
-  clients: ScanAppClients,
-  dispatch: (action: AppAction) => void,
-  formatError?: (error: unknown) => string
-): Promise<void> {
-  try {
-    const sources = await clients.agentSources.listSources();
-    dispatch(appActions.agentSourcesRefreshed(sources));
-  } catch (error) {
-    dispatch(appActions.agentSourcesFailed(formatScanError(error, formatError)));
   }
 }
 

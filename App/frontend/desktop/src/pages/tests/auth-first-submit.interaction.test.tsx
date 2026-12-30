@@ -91,6 +91,24 @@ describe.each([
     vi.useRealTimers();
   });
 
+  if (Page === WelcomePage) {
+    it.each(["phone", "email"] as const)("keeps exactly one separator for the %s channel", async (channel) => {
+      mocks.channel = channel;
+      await renderPage(Page);
+      const dividers = container.querySelectorAll(".social-login-divider");
+      expect(dividers).toHaveLength(1);
+      expect(dividers[0].textContent).toBe("或");
+      expect(container.querySelector(".welcome-byok-button")).not.toBeNull();
+      if (channel === "phone") {
+        expect(dividers[0].nextElementSibling?.classList.contains("welcome-byok-button")).toBe(true);
+        expect(container.querySelector(".social-login-actions")).toBeNull();
+      } else {
+        expect(dividers[0].closest(".social-login-actions")).not.toBeNull();
+        expect(container.querySelectorAll(".social-login-button")).toHaveLength(2);
+      }
+    });
+  }
+
   it("submits manually entered values on the first click while resend is counting down", async () => {
     await renderPage(Page);
     await enterValue(field("identifier"), "13800138000");

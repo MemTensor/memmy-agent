@@ -27,7 +27,7 @@ let starting=legacy && mode==='starting';
 const record=(event)=>fs.appendFileSync(path.join(root,'events'),event+'\\n');
 const server=http.createServer((req,res)=>{
  res.setHeader('content-type','application/json');
- if(req.url==='/api/v1/health') {res.end(JSON.stringify({ok:true,protocolVersion:1,status:starting?'upgrading':'ready'}));return;}
+ if(req.url==='/api/v1/health') {res.end(JSON.stringify({ok:true,storage:{ready:!starting},protocolVersion:1,status:starting?'upgrading':'ready'}));return;}
  if(req.url==='/api/v1/auth/check') {
   if(starting) {res.writeHead(503);res.end('{}');return;}
   const status=legacy?(mode==='mismatch'?401:404):(req.headers.authorization==='Bearer '+token?200:401);

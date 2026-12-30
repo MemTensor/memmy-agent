@@ -2,6 +2,7 @@ import { mkdir } from "node:fs/promises";
 import { rmSync } from "node:fs";
 import { dirname } from "node:path";
 import Database from "better-sqlite3";
+import { cachedStatement } from "../storage/cached-statement.js";
 import { hasStagedSourceTurn, sourceTurnFromMessages } from "@memmy/agent-source-core";
 import type { ConversationCheckpoint, ConversationMessage, MessageCursor, PreparedConversation, PreparedTurn, ScanSourceState, ScanStore, ScanStoredResult } from "@memmy/agent-source-core";
 
@@ -19,8 +20,11 @@ export function readScanRequestedMode(db: InstanceType<typeof Database>): "initi
 
 export interface MemoryScanJobMeta { jobId: string; sourceId: string; mode: string; phase: string; createdAt: string; updatedAt: string; error?: string; attemptId?: string; attemptStartedAt?: string; completion?: string; }
 export interface MemoryAgentSourceScanStore extends ScanStore { readonly path: string;
+  savePreparedBatch(turns: readonly PreparedTurn[], conversations: readonly PreparedConversation[]): void;
   requestedMode(): "initial_subset" | "incremental" | "full" | null | undefined;
   saveRequestedMode(mode: "initial_subset" | "incremental" | "full" | null): void;
+  beginSessionFile(): void;
+  finishSessionFile(keep: boolean): void;
   beginAttempt(attemptId: string, startedAt?: string): void;
   resolveItem(sourceId: string, conversationId: string, itemKey: string): void;
   /** Skills are re-read in full by every scan, so their earlier errors are cleared first. */
@@ -77,6 +81,7 @@ export async function openMemoryAgentSourceScanStore(path: string, job: MemorySc
   db.exec("UPDATE schema_meta SET version=4 WHERE version<4");
   db.exec("CREATE INDEX IF NOT EXISTS scan_active_item ON scan_results(source_id,conversation_id,item_key,active)");
   let attemptId = (db.prepare("SELECT attempt_id FROM scan_meta").get() as { attempt_id: string }).attempt_id;
+  let sessionFileOrdinal: number | undefined;
   let ordinal = Number((db.prepare("SELECT COALESCE(MAX(ordinal),-1) AS value FROM staged_messages WHERE job_id=?").get(job.jobId) as { value: number }).value) + 1;
   const insert = db.prepare("INSERT OR IGNORE INTO staged_messages(job_id,source_id,conversation_id,message_id,role,content,created_at,workspace_path,git_root,raw_meta_json,ordinal) VALUES(?,?,?,?,?,?,?,?,?,?,?)");
   const refreshStaged = db.prepare(`UPDATE staged_messages
@@ -98,17 +103,25 @@ export async function openMemoryAgentSourceScanStore(path: string, job: MemorySc
   );
   const store: MemoryAgentSourceScanStore = {
     path,
+    savePreparedBatch: db.transaction((turns, conversations) => {
+      for (const turn of turns) store.saveTurnMeta(turn);
+      for (const conversation of conversations) store.saveConversationMeta(conversation);
+    }),
     requestedMode() { return readScanRequestedMode(db); },
     saveRequestedMode(mode) { db.prepare("INSERT OR REPLACE INTO scan_options(key,value) VALUES('requested_mode',?)").run(mode ?? "auto"); },
     beginAttempt(id, startedAt) {
+      // Invalidate old modes before detection can be interrupted on an automatic retry.
+      if (store.getMeta()?.phase === "failed" && store.requestedMode() === null) {
+        db.prepare("UPDATE scan_source_state SET mode='auto'").run();
+      }
       attemptId = id;
       db.prepare("UPDATE scan_meta SET attempt_id=?, attempt_started_at=?, phase='stage', updated_at=?, completion=NULL, error=NULL").run(id, startedAt ?? new Date().toISOString(), new Date().toISOString());
     },
     resolveItem(sourceId, conversationId, itemKey) {
-      db.prepare("UPDATE scan_results SET active=0 WHERE source_id=? AND conversation_id=? AND item_key=? AND error IS NOT NULL AND active=1").run(sourceId, conversationId, itemKey);
+      cachedStatement(db, "UPDATE scan_results SET active=0 WHERE source_id=? AND conversation_id=? AND item_key=? AND error IS NOT NULL AND active=1").run(sourceId, conversationId, itemKey);
     },
     resolveSkillErrors(sourceId) {
-      db.prepare(`UPDATE scan_results SET active=0 WHERE source_id=? AND error IS NOT NULL AND active=1 AND ${SKILL_RESULT}`).run(sourceId);
+      cachedStatement(db, `UPDATE scan_results SET active=0 WHERE source_id=? AND error IS NOT NULL AND active=1 AND ${SKILL_RESULT}`).run(sourceId);
     },
     conversationErrorCount(sourceId) {
       return (db.prepare(`SELECT COUNT(*) AS count FROM scan_results WHERE source_id=? AND error IS NOT NULL AND active=1 AND NOT ${SKILL_RESULT}`).get(sourceId) as { count: number }).count;
@@ -139,7 +152,28 @@ export async function openMemoryAgentSourceScanStore(path: string, job: MemorySc
       try { return tx(); }
       catch (error) { messageCounts = undefined; throw error; }
     },
-    messages(sourceId, cursor, limit=500) { limit=Math.min(500,Math.max(1,limit)); const params: unknown[]=[job.jobId,sourceId]; let where="job_id=? AND source_id=?"; if(cursor){where += " AND ((conversation_id > ?) OR (conversation_id = ? AND (created_at > ? OR (created_at = ? AND (message_id > ? OR (message_id = ? AND ordinal > ?))))))"; params.push(cursor.conversationId,cursor.conversationId,cursor.createdAt,cursor.createdAt,cursor.messageId,cursor.messageId,cursor.ordinal);} const rows = db.prepare(`SELECT source_id AS sourceId,conversation_id AS conversationId,message_id AS messageId,role,content,created_at AS createdAt,workspace_path AS workspacePath,git_root AS gitRoot,raw_meta_json AS rawMetaJson,ordinal FROM staged_messages WHERE ${where} ORDER BY conversation_id,created_at,message_id,ordinal LIMIT ?`).iterate(...params,limit) as Iterable<Record<string,unknown>>; return (function*(){let bytes=0; let count=0; for(const row of rows){const message=rowToMessage(row); yield message; count+=1; bytes+=Buffer.byteLength(JSON.stringify(message)); if(count>=500||bytes>=MAX_PAGE_BYTES) break;}})(); },
+    beginSessionFile() {
+      if (sessionFileOrdinal !== undefined) throw new Error("A session file is already being staged");
+      db.exec("SAVEPOINT scan_session_file");
+      sessionFileOrdinal = ordinal;
+    },
+    finishSessionFile(keep) {
+      if (sessionFileOrdinal === undefined) throw new Error("No session file is being staged");
+      if (keep) {
+        db.exec("RELEASE scan_session_file");
+      } else {
+        try {
+          if (db.inTransaction) db.exec("ROLLBACK TO scan_session_file; RELEASE scan_session_file");
+        } finally {
+          ordinal = sessionFileOrdinal;
+          messageCounts = undefined;
+          sessionFileOrdinal = undefined;
+        }
+        return;
+      }
+      sessionFileOrdinal = undefined;
+    },
+    messages(sourceId, cursor, limit=500) { limit=Math.min(500,Math.max(1,limit)); const params: unknown[]=[job.jobId,sourceId]; let where="job_id=? AND source_id=?"; if(cursor){where += " AND (conversation_id, created_at, message_id, ordinal) > (?, ?, ?, ?)"; params.push(cursor.conversationId,cursor.createdAt,cursor.messageId,cursor.ordinal);} const rows = db.prepare(`SELECT source_id AS sourceId,conversation_id AS conversationId,message_id AS messageId,role,content,created_at AS createdAt,workspace_path AS workspacePath,git_root AS gitRoot,raw_meta_json AS rawMetaJson,ordinal FROM staged_messages WHERE ${where} ORDER BY conversation_id,created_at,message_id,ordinal LIMIT ?`).iterate(...params,limit) as Iterable<Record<string,unknown>>; return (function*(){let bytes=0; let count=0; for(const row of rows){const message=rowToMessage(row); yield message; count+=1; bytes+=Buffer.byteLength(JSON.stringify(message)); if(count>=500||bytes>=MAX_PAGE_BYTES) break;}})(); },
     saveScanCursor(s,c){db.prepare("INSERT INTO scan_cursors(source_id,conversation_id,created_at,message_id,ordinal) VALUES(?,?,?,?,?) ON CONFLICT(source_id) DO UPDATE SET conversation_id=excluded.conversation_id,created_at=excluded.created_at,message_id=excluded.message_id,ordinal=excluded.ordinal").run(s,c.conversationId,c.createdAt,c.messageId,c.ordinal);},
     getScanCursor(s){return (db.prepare("SELECT conversation_id AS conversationId,created_at AS createdAt,message_id AS messageId,ordinal FROM scan_cursors WHERE source_id=?").get(s) as MessageCursor|undefined)??null;},
     saveSourceState(s){db.prepare("INSERT INTO scan_source_state(source_id,mode,phase,message_count,result_count,error_count,scan_started_at,watermarked_since,updated_at,error) VALUES(?,?,?,?,?,?,?,?,?,?) ON CONFLICT(source_id) DO UPDATE SET mode=excluded.mode,phase=excluded.phase,message_count=excluded.message_count,result_count=excluded.result_count,error_count=excluded.error_count,scan_started_at=excluded.scan_started_at,watermarked_since=excluded.watermarked_since,updated_at=excluded.updated_at,error=excluded.error").run(s.sourceId,s.mode,s.phase,s.messageCount,s.resultCount,s.errorCount,s.scanStartedAt??null,s.watermarkedSince??null,s.updatedAt,s.error??null);},
@@ -149,7 +183,7 @@ export async function openMemoryAgentSourceScanStore(path: string, job: MemorySc
       const stagedCounts = counts();
       return sourceId ? stagedCounts.get(sourceId) ?? 0 : [...stagedCounts.values()].reduce((total, count) => total + count, 0);
     },
-    saveCheckpoint(c){db.prepare("INSERT INTO checkpoints(source_id,conversation_id,last_message_id,last_created_at,content_hash,updated_at) VALUES(?,?,?,?,?,?) ON CONFLICT(source_id,conversation_id) DO UPDATE SET last_message_id=excluded.last_message_id,last_created_at=excluded.last_created_at,content_hash=excluded.content_hash,updated_at=excluded.updated_at").run(c.sourceId,c.conversationId,c.lastMessageId,c.lastCreatedAt,c.contentHash,c.updatedAt);},
+    saveCheckpoint(c){cachedStatement(db, "INSERT INTO checkpoints(source_id,conversation_id,last_message_id,last_created_at,content_hash,updated_at) VALUES(?,?,?,?,?,?) ON CONFLICT(source_id,conversation_id) DO UPDATE SET last_message_id=excluded.last_message_id,last_created_at=excluded.last_created_at,content_hash=excluded.content_hash,updated_at=excluded.updated_at").run(c.sourceId,c.conversationId,c.lastMessageId,c.lastCreatedAt,c.contentHash,c.updatedAt);},
     getCheckpoint(s,c){return (db.prepare("SELECT source_id AS sourceId,conversation_id AS conversationId,last_message_id AS lastMessageId,last_created_at AS lastCreatedAt,content_hash AS contentHash,updated_at AS updatedAt FROM checkpoints WHERE source_id=? AND conversation_id=?").get(s,c) as ConversationCheckpoint|undefined)??null;},
     checkpointPage(sourceId, afterConversationId) {
       const after = afterConversationId === undefined ? "" : " AND conversation_id > ?";
@@ -159,10 +193,10 @@ export async function openMemoryAgentSourceScanStore(path: string, job: MemorySc
         WHERE source_id=?${after} ORDER BY conversation_id LIMIT 100`)
         .all(...(afterConversationId === undefined ? [sourceId] : [sourceId, afterConversationId])) as ConversationCheckpoint[];
     },
-    saveConversationMeta(m){db.prepare("INSERT INTO conversation_meta(source_id,conversation_id,last_message_id,last_created_at,content_hash,selected) VALUES(?,?,?,?,?,?) ON CONFLICT(source_id,conversation_id) DO UPDATE SET last_message_id=excluded.last_message_id,last_created_at=excluded.last_created_at,content_hash=excluded.content_hash,selected=excluded.selected").run(m.sourceId,m.conversationId,m.lastMessageId,m.lastCreatedAt,m.contentHash,m.selected?1:0);},
-    getConversationMeta(s,c){const row=db.prepare("SELECT source_id AS sourceId,conversation_id AS conversationId,last_message_id AS lastMessageId,last_created_at AS lastCreatedAt,content_hash AS contentHash,selected FROM conversation_meta WHERE source_id=? AND conversation_id=?").get(s,c) as (Omit<PreparedConversation,"selected">&{selected:number})|undefined; return row?{...row,selected:row.selected===1}:null;}, selectAllConversations(s){db.prepare("UPDATE conversation_meta SET selected=1 WHERE source_id=?").run(s);},
-    saveTurnMeta(m){db.prepare("INSERT INTO turn_meta(source_id,conversation_id,turn_id,first_message_id,first_created_at,last_message_id,last_created_at,selected) VALUES(?,?,?,?,?,?,?,?) ON CONFLICT(source_id,conversation_id,turn_id) DO UPDATE SET first_message_id=excluded.first_message_id,first_created_at=excluded.first_created_at,last_message_id=excluded.last_message_id,last_created_at=excluded.last_created_at,selected=excluded.selected").run(m.sourceId,m.conversationId,m.turnId,m.firstMessageId,m.firstCreatedAt,m.lastMessageId,m.lastCreatedAt,m.selected?1:0);},
-    getTurnMeta(s,c,t){const row=db.prepare("SELECT source_id AS sourceId,conversation_id AS conversationId,turn_id AS turnId,first_message_id AS firstMessageId,first_created_at AS firstCreatedAt,last_message_id AS lastMessageId,last_created_at AS lastCreatedAt,selected FROM turn_meta WHERE source_id=? AND conversation_id=? AND turn_id=?").get(s,c,t) as (Omit<PreparedTurn,"selected">&{selected:number})|undefined; return row?{...row,selected:row.selected===1}:null;},
+    saveConversationMeta(m){cachedStatement(db, "INSERT INTO conversation_meta(source_id,conversation_id,last_message_id,last_created_at,content_hash,selected) VALUES(?,?,?,?,?,?) ON CONFLICT(source_id,conversation_id) DO UPDATE SET last_message_id=excluded.last_message_id,last_created_at=excluded.last_created_at,content_hash=excluded.content_hash,selected=excluded.selected").run(m.sourceId,m.conversationId,m.lastMessageId,m.lastCreatedAt,m.contentHash,m.selected?1:0);},
+    getConversationMeta(s,c){const row=cachedStatement(db, "SELECT source_id AS sourceId,conversation_id AS conversationId,last_message_id AS lastMessageId,last_created_at AS lastCreatedAt,content_hash AS contentHash,selected FROM conversation_meta WHERE source_id=? AND conversation_id=?").get(s,c) as (Omit<PreparedConversation,"selected">&{selected:number})|undefined; return row?{...row,selected:row.selected===1}:null;}, selectAllConversations(s){db.prepare("UPDATE conversation_meta SET selected=1 WHERE source_id=?").run(s);},
+    saveTurnMeta(m){cachedStatement(db, "INSERT INTO turn_meta(source_id,conversation_id,turn_id,first_message_id,first_created_at,last_message_id,last_created_at,selected) VALUES(?,?,?,?,?,?,?,?) ON CONFLICT(source_id,conversation_id,turn_id) DO UPDATE SET first_message_id=excluded.first_message_id,first_created_at=excluded.first_created_at,last_message_id=excluded.last_message_id,last_created_at=excluded.last_created_at,selected=excluded.selected").run(m.sourceId,m.conversationId,m.turnId,m.firstMessageId,m.firstCreatedAt,m.lastMessageId,m.lastCreatedAt,m.selected?1:0);},
+    getTurnMeta(s,c,t){const row=cachedStatement(db, "SELECT source_id AS sourceId,conversation_id AS conversationId,turn_id AS turnId,first_message_id AS firstMessageId,first_created_at AS firstCreatedAt,last_message_id AS lastMessageId,last_created_at AS lastCreatedAt,selected FROM turn_meta WHERE source_id=? AND conversation_id=? AND turn_id=?").get(s,c,t) as (Omit<PreparedTurn,"selected">&{selected:number})|undefined; return row?{...row,selected:row.selected===1}:null;},
     selectInitialTurns(sourceIds,globalLimit,absentSourceLimit){
       if(sourceIds.length===0)return;
       const placeholders=sourceIds.map(()=>"?").join(",");
@@ -178,7 +212,7 @@ export async function openMemoryAgentSourceScanStore(path: string, job: MemorySc
       const error = r.error === undefined ? null : r.error || "Agent source import failed";
       db.transaction(() => {
         if (error === null) store.resolveItem(r.sourceId, r.conversationId, itemKey);
-        else db.prepare("UPDATE scan_results SET active=0 WHERE source_id=? AND conversation_id=? AND item_key=? AND error IS NOT NULL").run(r.sourceId,r.conversationId,itemKey);
+        else cachedStatement(db, "UPDATE scan_results SET active=0 WHERE source_id=? AND conversation_id=? AND item_key=? AND error IS NOT NULL").run(r.sourceId,r.conversationId,itemKey);
         db.prepare(`INSERT INTO scan_results(source_id,conversation_id,memory_id,error,item_key,attempt_id)
           SELECT ?,?,?,?,?,? WHERE NOT EXISTS (SELECT 1 FROM scan_results WHERE active=1 AND source_id=? AND conversation_id=? AND memory_id IS ? AND error IS ? AND item_key=?)`)
           .run(r.sourceId,r.conversationId,r.memoryId??null,error,itemKey,attemptId,r.sourceId,r.conversationId,r.memoryId??null,error,itemKey);
@@ -217,7 +251,7 @@ export async function openMemoryAgentSourceScanStore(path: string, job: MemorySc
     },
     setWaitForProcessing() { db.prepare("INSERT OR REPLACE INTO scan_options VALUES ('waitForProcessing', 'true')").run(); },
     waitForProcessing() { return Boolean(db.prepare("SELECT 1 FROM scan_options WHERE key='waitForProcessing' AND value='true'").get()); },
-    saveImportMemory(sourceId, memoryId) { db.prepare("INSERT OR IGNORE INTO scan_import_memories VALUES (?,?)").run(sourceId, memoryId); },
+    saveImportMemory(sourceId, memoryId) { cachedStatement(db, "INSERT OR IGNORE INTO scan_import_memories VALUES (?,?)").run(sourceId, memoryId); },
     *importMemoryPages(sourceId) {
       let cursor = "";
       for (;;) {

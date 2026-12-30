@@ -133,7 +133,8 @@ describe("agent paths", () => {
       platform: "win32",
       homeDirectory: "C:\\Users\\alice",
       environment: {
-        APPDATA: "C:\\Users\\alice\\AppData\\Roaming"
+        APPDATA: "C:\\Users\\alice\\AppData\\Roaming",
+        LOCALAPPDATA: "C:\\Users\\alice\\AppData\\Local"
       }
     } as const;
 
@@ -154,7 +155,8 @@ describe("agent paths", () => {
       codex: "C:\\Users\\alice\\.codex\\sessions",
       opencode: "C:\\Users\\alice\\.local\\share\\opencode\\opencode.db",
       openclaw: "C:\\Users\\alice\\.openclaw",
-      hermes: "C:\\Users\\alice\\.hermes",
+      // The official Hermes Windows installer uses %LOCALAPPDATA%\\hermes, not ~/.hermes.
+      hermes: "C:\\Users\\alice\\AppData\\Local\\hermes",
       deepseekHarness: "C:\\Users\\alice\\.dsh\\sessions",
       pi: "C:\\Users\\alice\\.pi\\agent\\sessions",
       qwenwork: "C:\\Users\\alice\\.qwenworkcn\\projects",
@@ -176,5 +178,58 @@ describe("agent paths", () => {
       homeDirectory: "C:\\Users\\alice",
       environment: {}
     }).userDirectory).toBe("C:\\Users\\alice\\AppData\\Roaming\\Cursor\\User");
+  });
+});
+
+describe("Hermes 主目录的前向兼容", () => {
+  const legacy = "C:\\Users\\alice\\.hermes";
+  const current = "C:\\Users\\alice\\AppData\\Local\\hermes";
+  const options = (taken: readonly string[]) => ({
+    platform: "win32" as const,
+    homeDirectory: "C:\\Users\\alice",
+    environment: { LOCALAPPDATA: "C:\\Users\\alice\\AppData\\Local" } as NodeJS.ProcessEnv,
+    exists: (path: string) => taken.includes(path)
+  });
+
+  it("uses the official Windows location on a fresh machine", () => {
+    // When neither exists it points at the new location: the failure reason names exactly the directory the official
+    // installer uses.
+    expect(resolveHermesHomeDirectory(options([]))).toBe(current);
+    expect(resolveHermesHomeDirectory(options([current]))).toBe(current);
+  });
+
+  it("keeps the legacy ~/.hermes when that is where the components already are", () => {
+    // Before the upgrade Memmy installed the skill and hook into ~/.hermes: while the new location is absent the old
+    // one has to be kept, otherwise those users' components go missing and get reinstalled as if absent.
+    expect(resolveHermesHomeDirectory(options([legacy]))).toBe(legacy);
+  });
+
+  it("prefers the official location once it exists on both", () => {
+    // The user installed the official Hermes later: the real data is in the new location, so it is used instead (the
+    // components in the old directory stay there, harmlessly).
+    expect(resolveHermesHomeDirectory(options([legacy, current]))).toBe(current);
+  });
+
+  it("still lets HERMES_HOME decide", () => {
+    expect(resolveHermesHomeDirectory({
+      platform: "win32",
+      homeDirectory: "C:\\Users\\alice",
+      environment: {
+        LOCALAPPDATA: "C:\\Users\\alice\\AppData\\Local",
+        HERMES_HOME: "D:\\hermes"
+      } as NodeJS.ProcessEnv,
+      exists: () => true
+    })).toBe("D:\\hermes");
+  });
+
+  it("leaves macOS and Linux on ~/.hermes", () => {
+    for (const platform of ["darwin", "linux"] as const) {
+      expect(resolveHermesHomeDirectory({
+        platform,
+        homeDirectory: "/Users/alice",
+        environment: {} as NodeJS.ProcessEnv,
+        exists: () => false
+      })).toBe(normalize("/Users/alice/.hermes"));
+    }
   });
 });

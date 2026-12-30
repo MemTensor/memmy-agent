@@ -40,6 +40,8 @@ describe("OpenCode Go memory requests", () => {
       const seen = mockProvider();
       const { service } = fixture.createTestService({ llm: createLlmClient(config({ extraHeaders })),
         config: { ...LEGACY_TEST_CONFIG, algorithm: { ...LEGACY_TEST_CONFIG.algorithm, enableQueryRewrite: true } } });
+      // Empty scopes skip all model calls, including rewrite.
+      service.addMemory({ layer: "Skill", title: "release", content: "Validate the release.", deferProcessing: true });
       for (let i = 0; i < 2; i++) await service.search({ query: "Validate the release.", layers: ["Skill"] });
       expect(seen.length).toBeGreaterThanOrEqual(2);
       expect(seen[0]!.get("x-opencode-session")).toBeTruthy();

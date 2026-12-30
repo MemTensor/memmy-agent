@@ -1,7 +1,7 @@
-import crypto from "node:crypto";
 import fs from "node:fs";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
+import { readChannelSection } from "../../config/schema.js";
 import { MessageBus, OutboundMessage } from "../../core/runtime-messages/index.js";
 import type {
   RemoveQueuedWebuiMessageResult,
@@ -9,10 +9,13 @@ import type {
   WebuiQueueSnapshotDescriptor,
 } from "../../core/agent-runtime/loop.js";
 import { consumeRestartNoticeFromEnv, formatRestartCompletedMessage } from "../../utils/restart.js";
-import { BaseChannel } from "./base.js";
+import { BaseChannel } from "./runtime/base-channel.js";
+import { OutboundDispatcher } from "./runtime/outbound-dispatcher.js";
+import { ImSessionRouter } from "./runtime/session-router.js";
+import type { Session } from "../../core/session/manager.js";
+import { isGuiImChannel } from "./runtime/channel-names.js";
 import { discoverChannelNames, discoverEnabled, normalizeChannelName } from "./registry.js";
 
-const SEND_RETRY_DELAYS = [1, 2, 4];
 function defaultConfig(): any {
   return {
     channels: {
@@ -22,13 +25,6 @@ function defaultConfig(): any {
       sendMaxRetries: 3,
     },
   };
-}
-
-function sleep(seconds: number): Promise<void> {
-  return new Promise((resolve) => {
-    const timer = setTimeout(resolve, seconds * 1000);
-    timer.unref?.();
-  });
 }
 
 function defaultWebuiDist(): string | null {
@@ -47,11 +43,16 @@ function defaultWebuiDist(): string | null {
 }
 
 export class ChannelManager {
+  readonly outbound = new OutboundDispatcher(this);
+  private imSessionRouter?: ImSessionRouter;
+  private readonly createImSession?: (key: string) => Promise<Session>;
+  private readonly imAccountId: () => string;
   config: any;
   bus: MessageBus;
   channels: Record<string, BaseChannel> = {};
   dispatchTask: Promise<void> | null = null;
-  originReplyFingerprints = new Map<string, string>();
+  get originReplyFingerprints() { return this.outbound.originReplyFingerprints; }
+  set originReplyFingerprints(value: Map<string, string>) { this.outbound.originReplyFingerprints = value; }
   sessionManager: any = null;
   webuiRuntimeModelName: (() => string | null) | null = null;
   webuiRuntimeToolNames: (() => string[]) | null = null;
@@ -77,6 +78,8 @@ export class ChannelManager {
     bus?: MessageBus,
     options: {
       sessionManager?: any;
+      createImSession?: (key: string) => Promise<Session>;
+      imAccountId?: () => string;
       webuiRuntimeModelName?: (() => string | null) | null;
       webuiRuntimeToolNames?: (() => string[]) | null;
       webuiRuntimeReady?: (() => boolean) | null;
@@ -105,6 +108,8 @@ export class ChannelManager {
       this.bus = bus ?? new MessageBus();
     }
     this.sessionManager = options.sessionManager ?? null;
+    this.createImSession = options.createImSession;
+    this.imAccountId = options.imAccountId ?? (() => String(this.config.app?.userId || ""));
     this.webuiRuntimeModelName = options.webuiRuntimeModelName ?? null;
     this.webuiRuntimeToolNames = options.webuiRuntimeToolNames ?? null;
     this.webuiRuntimeReady = options.webuiRuntimeReady ?? null;
@@ -126,7 +131,33 @@ export class ChannelManager {
   }
 
   register(channel: BaseChannel): void {
+    this.bindImSessionRouter(channel);
     this.channels[channel.name] = channel;
+  }
+
+  private bindImSessionRouter(channel: BaseChannel): void {
+    if (!this.sessionManager || !isGuiImChannel(channel.name)) return;
+    const router = this.imSessionRouter ??= new ImSessionRouter(this.sessionManager, undefined, this.createImSession, this.imAccountId);
+    channel.routeInbound = async (message, direct) => {
+      try {
+        return await router.route(message, async confirmation => {
+          try { await channel.send(confirmation); }
+          catch (error) { channel.lastError = error instanceof Error ? error.message : String(error); }
+        }, direct);
+      } catch (error) {
+        channel.lastError = error instanceof Error ? error.message : String(error);
+        throw error;
+      }
+    };
+  }
+
+  async pushScheduleResult(provider: string, content: string): Promise<"delivered" | "channel_unavailable"> {
+    const channel = this.getChannel(provider === "wechat" ? "weixin" : provider);
+    if (!channel?.isRunning) return "channel_unavailable";
+    const chatId = this.imSessionRouter?.scheduleRecipient(provider);
+    if (!chatId) throw new Error("No unique private chat found. Send the bot a direct message first.");
+    await channel.send(new OutboundMessage({ channel: channel.name, chatId, content }));
+    return "delivered";
   }
 
   getChannel(name: string): BaseChannel | null {
@@ -139,9 +170,8 @@ export class ChannelManager {
     return { supportsStreaming: channel.config?.streaming === true };
   }
 
-  channelSection(name: string): any {
-    const channels = this.config?.channels ?? {};
-    return channels[name] ?? channels.modelExtra?.[name] ?? null;
+  channelSection(name: string): Record<string, any> | null {
+    return readChannelSection(this.config?.channels, name);
   }
 
   resolveTranscriptionKey(provider: string): string {
@@ -236,6 +266,7 @@ export class ChannelManager {
       "showReasoning",
       channels.showReasoning ?? true,
     );
+    this.bindImSessionRouter(channel);
     return channel;
   }
 
@@ -283,8 +314,8 @@ export class ChannelManager {
       normalized in channels.modelExtra
     ) {
       channels.modelExtra[normalized] = section;
-      return;
     }
+    // ChannelsConfig also exposes extension channels as direct properties.
     channels[normalized] = section;
   }
 
@@ -318,6 +349,7 @@ export class ChannelManager {
 
     this.channels[normalized] = channel;
     await channel.start();
+    this.ensureOutboundDispatchStarted();
     return { enabled: true, running: channel.isRunning };
   }
 
@@ -400,20 +432,6 @@ export class ChannelManager {
     this.dispatchTask = null;
   }
 
-  async dispatch(message: OutboundMessage): Promise<void> {
-    const channel = this.channels[message.channel];
-    if (channel) await this.sendWithRetry(channel, message);
-  }
-
-  shouldSendProgress(
-    channelName: string,
-    { toolHint = false }: { toolHint?: boolean } = {},
-  ): boolean {
-    const channel = this.channels[channelName];
-    if (!channel) return false;
-    return toolHint ? channel.sendToolHints : channel.sendProgress;
-  }
-
   resolveBoolOverride(section: any, key: string, fallback: boolean): boolean {
     let value: any;
     if (section && typeof section === "object") {
@@ -422,124 +440,35 @@ export class ChannelManager {
     return typeof value === "boolean" ? value : fallback;
   }
 
-  static fingerprintContent(content: string): string {
-    const normalized = content.split(/\s+/).filter(Boolean).join(" ");
-    return normalized ? crypto.createHash("sha1").update(normalized).digest("hex") : "";
+  dispatch(message: OutboundMessage): Promise<void> {
+    return this.outbound.dispatch(message);
   }
+
+  shouldSendProgress(channel: string, options: { toolHint?: boolean } = {}): boolean {
+    return this.outbound.shouldSendProgress(channel, options);
+  }
+
+  static fingerprintContent = OutboundDispatcher.fingerprintContent;
+  static sendOnce = OutboundDispatcher.sendOnce;
 
   fingerprintContent(content: string): string {
-    return ChannelManager.fingerprintContent(content);
+    return this.outbound.fingerprintContent(content);
   }
 
-  shouldSuppressOutbound(msg: OutboundMessage): boolean {
-    if (msg.metadata?.agentProgress) return false;
-    const fingerprint = this.fingerprintContent(msg.content);
-    if (!fingerprint) return false;
-    const origin = msg.metadata?.originMessageId;
-    if (typeof origin === "string" && origin) {
-      const key = `${msg.channel}\0${msg.chatId}\0${origin}`;
-      if (this.originReplyFingerprints.get(key) === fingerprint) return true;
-      this.originReplyFingerprints.set(key, fingerprint);
-    }
-    const messageId = msg.metadata?.message_id;
-    if (typeof messageId === "string" && messageId) {
-      const key = `${msg.channel}\0${msg.chatId}\0${messageId}`;
-      this.originReplyFingerprints.set(key, fingerprint);
-    }
-    return false;
+  shouldSuppressOutbound(message: OutboundMessage): boolean {
+    return this.outbound.shouldSuppressOutbound(message);
   }
 
-  coalesceStreamDeltas(firstMsg: OutboundMessage): [OutboundMessage, OutboundMessage[]] {
-    const targetKey = `${firstMsg.channel}\0${firstMsg.chatId}`;
-    let combined = firstMsg.content;
-    const finalMetadata = { ...(firstMsg.metadata ?? {}) };
-    const pending: OutboundMessage[] = [];
-    while (true) {
-      const next = this.bus.outbound.getNowait();
-      if (!next) break;
-      const sameTarget = `${next.channel}\0${next.chatId}` === targetKey;
-      const isDelta = Boolean(next.metadata?.streamDelta);
-      const isEnd = Boolean(next.metadata?.streamEnd);
-      if (sameTarget && isDelta && !finalMetadata.streamEnd) {
-        combined += next.content;
-        if (isEnd) {
-          finalMetadata.streamEnd = true;
-          break;
-        }
-      } else {
-        pending.push(next);
-        break;
-      }
-    }
-    return [
-      new OutboundMessage({
-        channel: firstMsg.channel,
-        chatId: firstMsg.chatId,
-        content: combined,
-        metadata: finalMetadata,
-      }),
-      pending,
-    ];
+  coalesceStreamDeltas(message: OutboundMessage): [OutboundMessage, OutboundMessage[]] {
+    return this.outbound.coalesceStreamDeltas(message);
   }
 
-  static async sendOnce(channel: BaseChannel, msg: OutboundMessage): Promise<void> {
-    if (msg.metadata?.reasoningEnd) await channel.sendReasoningEnd(msg.chatId, msg.metadata);
-    else if (msg.metadata?.reasoningDelta)
-      await channel.sendReasoningDelta(msg.chatId, msg.content, msg.metadata);
-    else if (msg.metadata?.reasoning) await channel.sendReasoning(msg);
-    else if (msg.metadata?.streamDelta || msg.metadata?.streamEnd)
-      await channel.sendDelta(msg.chatId, msg.content, msg.metadata);
-    else if (!msg.metadata?.streamed) await channel.send(msg);
+  sendWithRetry(channel: BaseChannel, message: OutboundMessage): Promise<void> {
+    return this.outbound.sendWithRetry(channel, message);
   }
 
-  async sendWithRetry(channel: BaseChannel, msg: OutboundMessage): Promise<void> {
-    const maxAttempts = Math.max(Number(this.config?.channels?.sendMaxRetries ?? 3), 1);
-    for (let attempt = 0; attempt < maxAttempts; attempt += 1) {
-      try {
-        await ChannelManager.sendOnce(channel, msg);
-        return;
-      } catch (err) {
-        if (err instanceof Error && (err.name === "AbortError" || err.name === "CancelledError"))
-          throw err;
-        if (attempt === maxAttempts - 1) return;
-        await sleep(SEND_RETRY_DELAYS[Math.min(attempt, SEND_RETRY_DELAYS.length - 1)]);
-      }
-    }
-  }
-
-  async dispatchOutbound(): Promise<void> {
-    const pending: OutboundMessage[] = [];
-    while (true) {
-      let msg = pending.length ? pending.shift()! : await this.bus.consumeOutbound();
-      if (msg.metadata?.reasoningDelta || msg.metadata?.reasoningEnd || msg.metadata?.reasoning) {
-        const channel = this.channels[msg.channel];
-        if (channel?.showReasoning) await this.sendWithRetry(channel, msg);
-        continue;
-      }
-      if (msg.metadata?.agentProgress) {
-        if (msg.metadata?.toolHint && !this.shouldSendProgress(msg.channel, { toolHint: true }))
-          continue;
-        if (!msg.metadata?.toolHint && !this.shouldSendProgress(msg.channel)) continue;
-      }
-      if (msg.metadata?.retryWait && msg.channel !== "websocket") continue;
-      if (
-        msg.metadata?.runtimeModelUpdated &&
-        msg.channel === "websocket" &&
-        !this.channels.websocket
-      )
-        continue;
-      if (msg.metadata?.streamDelta && !msg.metadata?.streamEnd) {
-        const [merged, extraPending] = this.coalesceStreamDeltas(msg);
-        msg = merged;
-        pending.push(...extraPending);
-      }
-      const channel = this.channels[msg.channel];
-      if (!channel) continue;
-      if (!msg.metadata?.streamDelta && !msg.metadata?.streamEnd && !msg.metadata?.streamed) {
-        if (this.shouldSuppressOutbound(msg)) continue;
-      }
-      await this.sendWithRetry(channel, msg);
-    }
+  dispatchOutbound(): Promise<void> {
+    return this.outbound.dispatchOutbound();
   }
 
   notifyRestartDoneIfNeeded(): void {

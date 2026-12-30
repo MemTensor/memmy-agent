@@ -30,22 +30,30 @@ export async function historyNativeCommand(source: string): Promise<{
 export async function ensureNativeHistoryHelper(source: string, cacheDirectory: string): Promise<string> {
   const name = path.basename(source, ".swift");
   const directory = path.dirname(physicalRuntimeAsset(source));
-  const binary = path.join(directory, "native", process.arch, name);
-  try {
-    fs.accessSync(binary, fs.constants.X_OK);
-    return binary;
-  } catch (error) {
-    // Never hide a broken installation by compiling on the customer's machine.
-    if (/[/\\]app\.asar(?:\.unpacked)?[/\\]/.test(source)) {
-      throw new Error(`Computer History packaged helper is missing or not executable: ${binary}. Reinstall Memmy.`, { cause: error });
+  const packaged = /[/\\]app\.asar(?:\.unpacked)?[/\\]/.test(source);
+  // An old standalone recorder may predate the browser privacy checks.
+  // Always use the source-keyed cache for non-packaged recording.
+  if (packaged || name !== "human-recorder") {
+    const binary = path.join(directory, "native", process.arch, name);
+    try {
+      fs.accessSync(binary, fs.constants.X_OK);
+      return binary;
+    } catch (error) {
+      if (packaged) {
+        throw new Error(`Computer History packaged helper is missing or not executable: ${binary}. Reinstall Memmy.`, { cause: error });
+      }
     }
   }
 
-  const contents = fs.readFileSync(source);
   const entrypoint = name === "human-recorder" ? path.join(directory, "main.swift") : null;
-  const hash = crypto.createHash("sha256").update(process.arch).update(contents)
-    .update(entrypoint && fs.existsSync(entrypoint) ? fs.readFileSync(entrypoint) : "")
-    .digest("hex").slice(0, 12);
+  // dist is self-contained. Running directly from src uses the native app's Swift file.
+  const implementation = entrypoint && source.endsWith(path.join("src", "tools", "computer-history", "mac", "human-recorder.swift"))
+    ? path.resolve(directory, "../../../../../native-computer-use/apps/OpenComputerUse/Sources/MemmyComputerHistoryKit/HistoryRecorder.swift")
+    : source;
+  const sources = entrypoint ? [implementation, entrypoint] : [implementation];
+  const digest = crypto.createHash("sha256").update(process.arch);
+  for (const file of sources) digest.update(fs.readFileSync(file));
+  const hash = digest.digest("hex").slice(0, 12);
   const cache = path.join(os.homedir(), ".memmy", "tools", cacheDirectory);
   const cachedBinary = path.join(cache, `${name}-${hash}`);
   try {
@@ -58,7 +66,6 @@ export async function ensureNativeHistoryHelper(source: string, cacheDirectory: 
   const temporary = fs.mkdtempSync(path.join(cache, ".build-"));
   try {
     const output = path.join(temporary, name);
-    const sources = entrypoint ? [source, entrypoint] : [source];
     await execFileAsync("swiftc", ["-O", "-o", output, ...sources], { timeout: 120_000 });
     fs.renameSync(output, cachedBinary);
     return cachedBinary;

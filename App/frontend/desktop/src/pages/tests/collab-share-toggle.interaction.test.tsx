@@ -11,7 +11,7 @@ import type { CollabClient } from "../../api/collab-client.js";
 import {
   draftShareIntent,
   handOffDraftShare,
-  isSharePending,
+  pendingDraftShare,
   resetShareIntents,
   takeDraftShareIntent
 } from "../../app/collab-share-intent.js";
@@ -145,7 +145,7 @@ describe("CollabShareToggle", () => {
     });
     const handed = handOffDraftShare({ collab, onlineProjectId: "cloud-1", draftScopeKey: "draft-9", chatId: "chat-9" });
     expect(collab.setTaskSharing).toHaveBeenCalledWith("cloud-1", "chat-9", true);
-    // 本机记录还没写好：读到的是未共享，开关仍按草稿交过来的选择显示。
+    // Keep the draft choice visible while the initial save is in flight.
     const button = await render({
       collab,
       projectId: "cloud-1",
@@ -155,9 +155,14 @@ describe("CollabShareToggle", () => {
     });
     expect(button.getAttribute("aria-checked")).toBe("true");
     expect(button.getAttribute("aria-label")).toBe("已共享给成员");
-    await act(async () => finish({ shared: true, synced: false, started: 0 }));
-    await handed;
-    expect(isSharePending("chat-9")).toBe(false);
+    expect(button.disabled).toBe(true);
+    await act(async () => {
+      finish({ shared: true, synced: false, started: 0 });
+      await handed;
+    });
+    expect(pendingDraftShare("chat-9")).toBeUndefined();
+    expect(button.getAttribute("aria-checked")).toBe("true");
+    expect(button.disabled).toBe(false);
   });
 
   it("keeps the switch off and reports the failure when saving does not work", async () => {
@@ -177,6 +182,6 @@ describe("CollabShareToggle", () => {
     await flush();
     expect(onError).toHaveBeenCalled();
     expect(container.querySelector("button")!.getAttribute("aria-checked")).toBe("false");
-    expect(isSharePending("chat-1")).toBe(false);
+    expect(pendingDraftShare("chat-1")).toBeUndefined();
   });
 });

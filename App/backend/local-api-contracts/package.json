@@ -18,7 +18,8 @@
     "typecheck": "tsc -p tsconfig.json --noEmit"
   },
   "dependencies": {
-    "zod": "^4.4.3",
-    "@memmy/agent-source-core": "file:../../../Memory/AgentSourceCore"
+    "@memmy/agent-source-core": "file:../../../Memory/AgentSourceCore",
+    "cron-parser": "5.5.0",
+    "zod": "^4.4.3"
   }
 }

@@ -1,3 +1,4 @@
+type DesktopMemoryStartupState = import("@memmy/desktop-interface").DesktopMemoryStartupState;
 const { contextBridge, ipcRenderer, webUtils }: typeof import("electron") = require("electron");
 type IpcRendererEvent = import("electron").IpcRendererEvent;
 type DesktopAppInfo = import("@memmy/desktop-interface").DesktopAppInfo;
@@ -8,6 +9,8 @@ type DesktopUpdateInstallResult = import("@memmy/desktop-interface").DesktopUpda
 type DesktopMenuBarIconResult = import("@memmy/desktop-interface").DesktopMenuBarIconResult;
 type DesktopImageActionRequest = import("@memmy/desktop-interface").DesktopImageActionRequest;
 type DesktopImageSaveResult = import("@memmy/desktop-interface").DesktopImageSaveResult;
+type DesktopCreditsExportResult = import("@memmy/desktop-interface").DesktopCreditsExportResult;
+type CreditsUsageExportQuery = import("@memmy/local-api-contracts").CreditsUsageExportQuery;
 type DesktopSystemFileIconResult = import("@memmy/desktop-interface").DesktopSystemFileIconResult;
 type DesktopSystemFolderIconKind = import("@memmy/desktop-interface").DesktopSystemFolderIconKind;
 type DesktopMemoryServiceRestartResult = import("@memmy/desktop-interface").DesktopMemoryServiceRestartResult;
@@ -91,13 +94,19 @@ interface MemmyPreloadApi {
   getSystemFolderIcon(kind: DesktopSystemFolderIconKind): Promise<DesktopSystemFileIconResult>;
   showItemInFolder(filePath: string): Promise<void>;
   saveFile(request: DesktopImageActionRequest): Promise<DesktopImageSaveResult>;
+  saveCreditsExport(id: string, query: CreditsUsageExportQuery): Promise<DesktopCreditsExportResult>;
+  cancelCreditsExport(id: string): void;
   exportMemoryDatabase(): Promise<unknown>;
   installCliTools(): Promise<unknown>;
+  watchMemoryStartup(visible: boolean): Promise<DesktopMemoryStartupState | null>;
+  onMemoryStartup(listener: (state: DesktopMemoryStartupState) => void): () => void;
   restartMemoryService(): Promise<DesktopMemoryServiceRestartResult>;
   openLogsDirectory(): Promise<void>;
   exportDiagnosticsReport(): Promise<DiagnosticsReportExportResult>;
   getLogLevel(): Promise<"error" | "warn" | "info" | "debug">;
   setLogLevel(level: "error" | "warn" | "info" | "debug"): Promise<void>;
+  getLockScreenRemote(): Promise<boolean>;
+  setLockScreenRemote(enabled: boolean): Promise<boolean>;
   getLaunchAtLogin(): Promise<boolean>;
   setLaunchAtLogin(enabled: boolean): Promise<boolean>;
   getMicrophoneAccessStatus(): Promise<MicrophoneAccessStatus>;
@@ -122,6 +131,10 @@ interface MemmyPreloadApi {
   selectEmbeddedBrowserTab(tabId: number | null): void;
   setMenuBarIcon(enabled: boolean): Promise<DesktopMenuBarIconResult>;
   setComputerHistoryTrayIndicator(state: { enabled: boolean; recording: boolean }): void;
+  updateTeachingRecordingControls(state: { id: string; startedAt: string; state: 'starting' | 'recording' | 'finalizing'; conversationId: string; pluginId?: string; capabilityId?: string; labels: { stop: string; discard: string; drag: string; error?: string; confirmTitle?: string; confirmMessage?: string; confirmDiscard?: string; confirmCancel?: string } } | null): Promise<void>;
+  onTeachingRecordingControlAction(callback: (action: { id: string; action: 'stop' | 'cancel' }) => void): () => void;
+  onTeachingRecordingControlsVisibility(callback: (visible: boolean) => void): () => void;
+  onTeachingRecordingFinished(callback: (finished: { id: string; conversationId: string; state: 'finalizing' | 'ready' | 'failed'; endReason: string | null; eventCount: number | null; source: 'control' | 'limit' | 'interruption' | 'conversation' }) => boolean): () => void;
   onMainWindowActionRequest(callback: (request: MainWindowActionRequest) => void): () => void;
   getMainWindowFullScreen(): Promise<{ isFullScreen: boolean }>;
   onMainWindowFullScreenChanged(callback: (state: { isFullScreen: boolean }) => void): () => void;
@@ -377,6 +390,14 @@ const memmyPreloadApi: MemmyPreloadApi = {
     return ipcRenderer.invoke("memmy:save-file", request);
   },
 
+  async saveCreditsExport(id: string, query: CreditsUsageExportQuery): Promise<DesktopCreditsExportResult> {
+    return ipcRenderer.invoke("memmy:save-credits-export", id, query);
+  },
+
+  cancelCreditsExport(id: string): void {
+    ipcRenderer.send("memmy:cancel-credits-export", id);
+  },
+
   async notifyTaskDone(payload: { title: string; body: string; silent: boolean; deliveryId?: string }): Promise<void> {
     return ipcRenderer.invoke("memmy:notify-task-done", payload);
   },
@@ -393,6 +414,14 @@ const memmyPreloadApi: MemmyPreloadApi = {
     return ipcRenderer.invoke("memmy:install-cli-tools");
   },
 
+  watchMemoryStartup(visible) {
+    return ipcRenderer.invoke("memmy:watch-memory-startup", visible);
+  },
+  onMemoryStartup(listener) {
+    const handler = (_event: IpcRendererEvent, state: DesktopMemoryStartupState) => listener(state);
+    ipcRenderer.on("memmy:memory-startup", handler);
+    return () => { ipcRenderer.off("memmy:memory-startup", handler); };
+  },
   async restartMemoryService(): Promise<DesktopMemoryServiceRestartResult> {
     return ipcRenderer.invoke("memmy:restart-memory-service");
   },
@@ -411,6 +440,14 @@ const memmyPreloadApi: MemmyPreloadApi = {
 
   async setLogLevel(level: "error" | "warn" | "info" | "debug"): Promise<void> {
     return ipcRenderer.invoke("memmy:set-log-level", level);
+  },
+
+  async getLockScreenRemote(): Promise<boolean> {
+    return ipcRenderer.invoke("memmy:lock-screen-remote:get");
+  },
+
+  async setLockScreenRemote(enabled: boolean): Promise<boolean> {
+    return ipcRenderer.invoke("memmy:lock-screen-remote:set", enabled);
   },
 
   async getLaunchAtLogin(): Promise<boolean> {
@@ -519,6 +556,30 @@ const memmyPreloadApi: MemmyPreloadApi = {
 
   setComputerHistoryTrayIndicator(state: { enabled: boolean; recording: boolean }): void {
     ipcRenderer.send("memmy:set-computer-history-tray-indicator", state);
+  },
+
+  updateTeachingRecordingControls(state: { id: string; startedAt: string; state: 'starting' | 'recording' | 'finalizing'; conversationId: string; pluginId?: string; capabilityId?: string; labels: { stop: string; discard: string; drag: string; error?: string; confirmTitle?: string; confirmMessage?: string; confirmDiscard?: string; confirmCancel?: string } } | null): Promise<void> {
+    return ipcRenderer.invoke('memmy:teaching-recording-controls:update', state);
+  },
+
+  onTeachingRecordingControlAction(callback: (action: { id: string; action: 'stop' | 'cancel' }) => void): () => void {
+    const listener = (_event: IpcRendererEvent, action: { id: string; action: 'stop' | 'cancel' }) => callback(action);
+    ipcRenderer.on('memmy:teaching-recording-controls:action', listener);
+    return () => ipcRenderer.removeListener('memmy:teaching-recording-controls:action', listener);
+  },
+
+  onTeachingRecordingControlsVisibility(callback: (visible: boolean) => void): () => void {
+    const listener = (_event: IpcRendererEvent, visible: boolean) => callback(visible === true);
+    ipcRenderer.on('memmy:teaching-recording-controls:visible', listener);
+    return () => ipcRenderer.removeListener('memmy:teaching-recording-controls:visible', listener);
+  },
+
+  onTeachingRecordingFinished(callback: (finished: { id: string; conversationId: string; state: 'finalizing' | 'ready' | 'failed'; endReason: string | null; eventCount: number | null; source: 'control' | 'limit' | 'interruption' | 'conversation' }) => boolean): () => void {
+    const listener = (_event: IpcRendererEvent, finished: { id: string; conversationId: string; state: 'finalizing' | 'ready' | 'failed'; endReason: string | null; eventCount: number | null; source: 'control' | 'limit' | 'interruption' | 'conversation' }) => {
+      if (callback(finished)) ipcRenderer.send('memmy:teaching-recording-controls:finished-ack', finished.id);
+    };
+    ipcRenderer.on('memmy:teaching-recording-controls:finished', listener);
+    return () => ipcRenderer.removeListener('memmy:teaching-recording-controls:finished', listener);
   },
 
   onMainWindowActionRequest(callback: (request: MainWindowActionRequest) => void): () => void {

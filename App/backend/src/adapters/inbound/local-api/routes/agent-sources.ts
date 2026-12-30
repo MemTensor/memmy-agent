@@ -42,10 +42,11 @@ export function registerAgentSourceRoutes(app: FastifyInstance, options: Registe
   const scans = createAgentSourceScanBridge(options.scanClient, options.progressBus);
   app.addHook("onClose", () => scans.dispose());
 
-  app.get("/api/agent-sources", { preHandler: options.authenticateRuntimeToken }, async (_request, reply) => {
-    const response = AgentSourceViewSchema.array().parse(await options.agentSources.list());
-    return reply.send(response);
-  });
+  app.get("/api/agent-sources", { preHandler: options.authenticateRuntimeToken }, withErrorEnvelope(async (request, reply) => {
+    const requireMemory = (request.query as { requireMemory?: string }).requireMemory === "1";
+    const sources = await options.agentSources.list({ requireMemory, signal: request.signal });
+    return reply.send(AgentSourceViewSchema.array().parse(sources));
+  }));
 
   app.get(
     "/api/agent-sources/memory-plugin-conflicts",
@@ -65,8 +66,8 @@ export function registerAgentSourceRoutes(app: FastifyInstance, options: Registe
     })
   );
 
-  app.get("/api/agent-sources/scan/status", { preHandler: options.authenticateRuntimeToken }, withErrorEnvelope(async (_request, reply) => {
-    return reply.send(AgentSourceScanStatusResponseSchema.parse(await scans.status()));
+  app.get("/api/agent-sources/scan/status", { preHandler: options.authenticateRuntimeToken }, withErrorEnvelope(async (request, reply) => {
+    return reply.send(AgentSourceScanStatusResponseSchema.parse(await scans.status(request.signal)));
   }));
 
   app.get("/api/agent-sources/scan/jobs/:jobId/results", { preHandler: options.authenticateRuntimeToken }, withErrorEnvelope(async (request, reply) => {

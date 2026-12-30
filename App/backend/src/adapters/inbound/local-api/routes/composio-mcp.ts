@@ -1,11 +1,10 @@
 /** Composio mcp module. */
 import { Server } from "@modelcontextprotocol/sdk/server/index.js";
-import { StreamableHTTPServerTransport } from "@modelcontextprotocol/sdk/server/streamableHttp.js";
+import { registerStatelessMcpRoutes } from "./stateless-mcp.js";
 import { CallToolRequestSchema, ListToolsRequestSchema } from "@modelcontextprotocol/sdk/types.js";
-import type { FastifyInstance, FastifyReply, FastifyRequest } from "fastify";
+import type { FastifyInstance } from "fastify";
 import type { IntegrationService } from "../../../../services/integration-service.js";
 
-const MCP_TOKEN_HEADER = "x-memmy-mcp-token";
 const MCP_ROUTE_PATH = "/mcp/composio";
 
 /** Type definition for composio mcp integrations. */
@@ -134,49 +133,5 @@ async function dispatchComposioTool(
  * @param options Route dependencies.
  */
 export function registerComposioMcpRoutes(app: FastifyInstance, options: RegisterComposioMcpRoutesOptions): void {
-  const notificationStreams = new Set<StreamableHTTPServerTransport>();
-  let closing = false;
-  app.addHook("preClose", async () => {
-    closing = true;
-    // GET holds an idle notification stream. Tool POSTs may still be writing
-    // external data, so leave those requests to finish normally.
-    await Promise.all([...notificationStreams].map(transport => transport.close()));
-  });
-  const handler = async (request: FastifyRequest, reply: FastifyReply): Promise<void> => {
-    const token = singleHeader(request.headers[MCP_TOKEN_HEADER]);
-    if (!token || token !== options.mcpToken) {
-      await reply.code(401).send({ error: "unauthorized" });
-      return;
-    }
-
-    // Stateless mode: each request gets its own server+transport, cleaned up when the connection closes.
-    const server = buildComposioMcpServer(options.integrations);
-    const transport = new StreamableHTTPServerTransport({ sessionIdGenerator: undefined });
-
-    reply.hijack();
-    reply.raw.on("close", () => {
-      notificationStreams.delete(transport);
-      void transport.close();
-      void server.close();
-    });
-
-    await server.connect(transport);
-    if (request.method === "GET") {
-      if (closing) {
-        await transport.close();
-        reply.raw.end();
-        return;
-      }
-      notificationStreams.add(transport);
-    }
-    await transport.handleRequest(request.raw, reply.raw, request.body);
-  };
-
-  app.post(MCP_ROUTE_PATH, handler);
-  app.get(MCP_ROUTE_PATH, handler);
-  app.delete(MCP_ROUTE_PATH, handler);
-}
-
-function singleHeader(header: string | string[] | undefined): string | undefined {
-  return Array.isArray(header) ? header[0] : header;
+  registerStatelessMcpRoutes(app, MCP_ROUTE_PATH, options.mcpToken, () => buildComposioMcpServer(options.integrations));
 }

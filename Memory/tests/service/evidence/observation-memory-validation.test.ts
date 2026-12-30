@@ -3,6 +3,7 @@ import { get_encoding } from "tiktoken";
 import { DEFAULT_MEMMY_CONFIG, type LlmClient } from "../../../src/index.js";
 import type { LlmCompletionOptions, LlmMessage } from "../../../src/model/types.js";
 import { Repositories } from "../../../src/storage/repositories.js";
+import { prepareObservationExtractionInput } from "../../../src/service/evidence/observation-memory-pipeline.js";
 import { observationMemoryState } from "../../../src/service/observation-memory-state.js";
 import { createMemoryServiceFixture, runWorkerRounds } from "../../fixtures/memory-service-fixture.js";
 
@@ -203,5 +204,83 @@ describe("observation validation correction", () => {
       expect(saved.memoryValue).toBe("New source content replaces the previous approval context.");
       expect(saved.info.title).toBe(evidence.title);
     }
+  });
+});
+
+describe("observation evidence references", () => {
+  const firstRef = (content: string) => content.match(/^\[evidence_ref:([^\]\n]+)\]$/mu)![1]!;
+
+  it.each([12, 36])("keeps labeled facts from %i ten-minute records within the six-hour input budget", (count) => {
+    const fact = "## 工作上下文\n- 采购单需要复核。";
+    const content = ["# 采购复核", fact, "## 已明确的决定\n- 优先核对单价。", "## 约束\n- 金额不得超预算。",
+      "## 待办与下一步\n- 核查发票信息。", "## 阻碍与未决问题\n- 付款待审批。"].join("\n\n");
+    const sources = Array.from({ length: count + 1 }, (_, i) => ({
+      id: `observation_${i}_0123456789abcdef`, title: i ? "采购复核" : "六小时汇总", summary: "",
+      content: i ? content : "本窗口由十分钟明细汇总而来。", revision: evidence.revision, contentHash: `hash-${i}`
+    }));
+    const prepared = prepareObservationExtractionInput({ language: "zh-CN", observedAt: evidence.startedAt, aggregate: true, sources });
+    const encoder = get_encoding("cl100k_base");
+    try {
+      expect(prepared.messages.reduce((n, m) => n + encoder.encode(m.content, [], []).length, 0)).toBeLessThanOrEqual(5_000);
+    } finally { encoder.free(); }
+    const input = JSON.parse(prepared.messages[1]!.content) as Input;
+    expect(input.sources.map(s => s.id)).toEqual(sources.map(s => s.id));
+    for (const [index, source] of input.sources.entries()) {
+      const retained = prepared.sources[index]!;
+      const refs = [...retained.evidenceRefs!];
+      expect(source.content).toBe(refs.map(([ref, text]) => `[evidence_ref:${ref}]\n${text}`).join("\n\n"));
+      if (!index) continue;
+      const quotes = refs.map(([, text]) => text);
+      expect(quotes).toContain(fact);
+      for (const quote of quotes) expect(content).toContain(quote);
+      expect(retained.evidenceFragments).toEqual(count === 36 ? quotes : [content]);
+    }
+  });
+
+  it("binds exact Markdown and source ID alongside a legacy quotation", async () => {
+    const original = "- **Observed quantity**: 200 units.";
+    const item = { category: "context", text: "The request was for 200 units." };
+    const { llm, calls } = model((input) => ({ ...grounded(input), items: [
+      { ...item, evidence_ref: firstRef(input.sources[0]!.content) }, grounded(input).items[0]
+    ] }));
+    const { service, db } = createTestService({ llm });
+    const row = service.syncExternalEvidence({ ...evidence, content: `${original}\n\n${evidence.content}` });
+    await runWorkerRounds(service, 2);
+    const saved = new Repositories(db.db).memories.get(row.id)!;
+    expect(calls).toHaveLength(1);
+    expect(observationMemoryState(saved)?.items).toEqual([
+      { ...item, evidence_quote: original, source_memory_id: row.id },
+      ...grounded({ sources: [{ id: row.id, content: evidence.content }] }).items
+    ]);
+  });
+
+  it.each(["unknown", "outdated"])("rejects an %s reference even with a valid legacy quote", async (kind) => {
+    let ref = "made-up";
+    const { llm, calls } = model((input) => ({ ...grounded(input),
+      items: [{ ...grounded(input).items[0], evidence_ref: ref }] }));
+    const { service, db } = createTestService({ llm });
+    const row = service.syncExternalEvidence(evidence);
+    const repos = new Repositories(db.db);
+    if (kind === "outdated") {
+      const memory = repos.memories.get(row.id)!;
+      const previous = prepareObservationExtractionInput({ language: "en-US", observedAt: evidence.startedAt,
+        aggregate: false, sources: [{ ...evidence, id: row.id, contentHash: memory.contentHash!,
+          generation: observationMemoryState(memory)!.generation }] });
+      ref = firstRef(previous.sources[0]!.modelContent!);
+      service.syncExternalEvidence({ ...evidence, revision: "2026-10-13T10:12:00.000Z" });
+    }
+    await service.runWorkerOnce(1);
+    expect(calls).toHaveLength(2);
+    expect(service.memoryProcessingStatus([row.id]).items[0]?.errorMessage).toContain("evidence_ref");
+    expect(observationMemoryState(repos.memories.get(row.id)!)?.status).toBe("pending");
+  });
+
+  it("rejects a valid reference paired with a conflicting source ID", async () => {
+    const { llm } = model((input) => ({ ...grounded(input), items: [{ ...grounded(input).items[0],
+      evidence_ref: firstRef(input.sources[0]!.content), source_memory_id: "a-different-source" }] }));
+    const { service } = createTestService({ llm });
+    const row = service.syncExternalEvidence(evidence);
+    await service.runWorkerOnce(1);
+    expect(service.memoryProcessingStatus([row.id]).items[0]?.errorMessage).toContain("source_id");
   });
 });

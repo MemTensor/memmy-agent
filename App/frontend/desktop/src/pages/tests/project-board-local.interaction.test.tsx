@@ -14,9 +14,9 @@ import { CollabPage } from "../collab-page.js";
 
 const mocks = vi.hoisted(() => ({
   listProjects: vi.fn(),
-  // 已关联的其他 Agent：这些用例不涉及，空列表即可。
+  // Other linked Agents: these cases do not involve them, an empty list is enough.
   listAddedAgents: vi.fn().mockResolvedValue([]),
-  // 项目配置会读关联的知识库；这一层不关心内容，给空列表即可。
+  // Project settings reads the linked knowledge bases; this layer does not care about content, empty list.
   knowledge: vi.fn(),
   listSessions: vi.fn(),
   getSyncProgress: vi.fn(),
@@ -153,7 +153,8 @@ describe("project board", () => {
   }
 
   it("keeps the local board usable and silent when the cloud list fails", async () => {
-    // 本地项目与云端无关：云端异常时照常渲染，也不该提示用户云端出问题了。
+    // A local project does not depend on the cloud: it renders anyway when the cloud fails, and it must not
+    // tell the person the cloud is broken.
     mocks.listProjects.mockRejectedValue(new Error("云端返回错误码 50000"));
     await renderBoard();
 
@@ -164,7 +165,8 @@ describe("project board", () => {
   });
 
   it("tells the person when a shared project cannot reach the cloud", async () => {
-    // 已共享的项目依赖云端，刷新失败时提示共享内容读不到，并提供重试。
+    // A shared project depends on the cloud: a failed refresh says the shared content cannot be read
+    // and offers a retry.
     mocks.listProjects.mockResolvedValueOnce([CLOUD_PROJECT]);
     await renderBoard();
     mocks.listProjects.mockRejectedValueOnce(new Error("云端返回错误码 50000"));
@@ -178,7 +180,8 @@ describe("project board", () => {
   });
 
   it("shows a transient notice at the top of the board and clears it", async () => {
-    // 新建项目时勾了共享但云端失败：落到看板后提示一次，几秒后自动消失。
+    // Sharing was checked but the cloud failed on create: the board reports it once after landing, and the
+    // notice fades a few seconds later.
     vi.useFakeTimers();
     try {
       showCollabNotice("协作项目服务暂时不可用，已先创建为本地项目；稍后可在项目配置中重试。");
@@ -218,13 +221,14 @@ describe("project board", () => {
   it("asks which of the project's own sessions to sync after sharing starts", async () => {
     await renderBoard();
 
-    // Sharing lives in the project settings (右侧是项目配置), so the sessions tab carries no reminder button.
+    // Sharing lives in the project settings (the right panel is project settings), so the sessions tab has no reminder.
     await act(async () => iconButton("项目设置").click());
     // The settings row uses a switch, not a checkbox.
     await act(async () => document.querySelector<HTMLElement>(".modal-body [role='switch']")!.click());
     await flush();
 
-    // 带上本机项目：服务端据此判断这个项目已经共享过，不再新建一个同名项目。
+    // Carry the local project along: the server uses it to see that this project was already shared and does
+    // not create a second one with the same name.
     expect(mocks.createProject).toHaveBeenCalledWith(PROJECT.name, PROJECT.rootPath, { localProjectId: PROJECT.id });
     expect(mocks.bindLocalProject).toHaveBeenCalledWith(CLOUD_PROJECT.id, PROJECT.id);
     // The project already has sessions, so the person picks which of them members may read.
@@ -241,6 +245,28 @@ describe("project board", () => {
     await act(async () => button("确定").click());
     await flush();
 
+    expect(mocks.saveProjectTasks).toHaveBeenCalledWith(CLOUD_PROJECT.id, ["conv-1"]);
+  });
+
+  it("lists only the sessions the sidebar still shows when picking what to sync", async () => {
+    // Archived tasks are already folded in the sidebar, so the picker lists the same set.
+    mocks.listProjectTasks.mockResolvedValue([
+      { conversationId: "conv-1", title: TASK.title, lastQuestion: TASK.preview, updatedAt: TASK.updatedAt, turnCount: 3, included: true, synced: true, archived: false },
+      { conversationId: "conv-2", title: "已归档的那条任务", lastQuestion: "侧栏里看不到", updatedAt: "2026-10-22T03:00:00.000Z", turnCount: 1, included: true, synced: true, archived: true }
+    ]);
+
+    await renderBoard();
+    await act(async () => iconButton("项目设置").click());
+    await act(async () => document.querySelector<HTMLElement>(".modal-body [role='switch']")!.click());
+    await flush();
+
+    expect(document.body.textContent).toContain("选择要同步的任务");
+    expect(document.body.textContent).toContain(TASK.title);
+    expect(document.body.textContent).not.toContain("已归档的那条任务");
+
+    // Archived tasks are not in the checked set: saving leaves their sharing untouched (the backend keeps it as is).
+    await act(async () => button("确定").click());
+    await flush();
     expect(mocks.saveProjectTasks).toHaveBeenCalledWith(CLOUD_PROJECT.id, ["conv-1"]);
   });
 });

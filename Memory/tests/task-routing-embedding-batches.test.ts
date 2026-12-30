@@ -75,7 +75,7 @@ describe("routed embedding request batches", () => {
     });
     const router = new MemoryModelTaskRouter(() => task, controller);
     const permit = controller.tryAcquire({ resourceClass: "summary", embedding: true,
-      providers: providerDescriptor(task.embedding.config, controller.limits).providers, scopeKeys: [] })!;
+      providers: providerDescriptor(task.embedding.config, controller.limits, "embedding").providers, scopeKeys: [] })!;
     try {
       expect(await permit.run(() => router.runWith(task, () => router.embedder().embed(["0", "1", "2", "3", "4", "5", "6"], "query"))))
         .toEqual([[0], [1], [2], [3], [4], [5], [6]]);
@@ -109,7 +109,7 @@ describe("routed embedding request batches", () => {
     } finally { await Promise.all([router.stop(), controller.close()]); }
   });
 
-  it("shares the single request limit across simultaneous business calls and their slices", async () => {
+  it("shares the two ordinary request slots across simultaneous business calls and their slices", async () => {
     let active = 0, peak = 0;
     const sizes: number[] = [];
     const task = context(async texts => {
@@ -123,7 +123,7 @@ describe("routed embedding request batches", () => {
       const input = Array.from({ length: 33 }, (_, i) => String(i));
       const results = await Promise.all([router.embedder().embed(input, "query"), router.embedder().embed(input, "document")]);
       for (const vectors of results) expect(vectors).toEqual(input.map(text => [Number(text)]));
-      expect(sizes).toHaveLength(6); expect(Math.max(...sizes)).toBe(16); expect(peak).toBe(1);
+      expect(sizes).toHaveLength(6); expect(Math.max(...sizes)).toBe(16); expect(peak).toBe(2);
     } finally { await Promise.all([router.stop(), controller.close()]); }
   });
 
@@ -136,7 +136,8 @@ describe("routed embedding request batches", () => {
     });
     task.summary.completeJson = async <T extends Record<string, unknown>>(_messages: unknown, options: { operation: string }) => {
       if (options.operation === "capture.work_memory_extract") return { work_memories: Array.from({ length: 37 }, (_, i) => ({
-        requirement: `Requirement ${i}`, reason: `Reproducibility reason ${i}` })) } as unknown as T;
+        requirement: `Requirement ${i}`, reason: `Reproducibility reason ${i}`,
+        evidence: [{ qa_ref: "qa_1", role: "user", quote: "Use the reproducible build pipeline." }] })) } as unknown as T;
       if (options.operation === "capture.work_memory_merge") return { decisions: Array.from({ length: 37 }, (_, i) => ({
         candidate_ref: `new_${i + 1}`, action: "create", matched_memory_ref: null, work_topic: `Topic ${i}` })) } as unknown as T;
       throw new Error(`Unexpected test LLM operation ${options.operation}`);

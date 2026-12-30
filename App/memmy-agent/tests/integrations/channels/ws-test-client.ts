@@ -150,6 +150,10 @@ export class WsTestClient {
   async recvReady(timeout = 5): Promise<WsMessage> {
     const msg = await this.recv(timeout);
     if (msg.event !== "ready") throw new Error(`Expected 'ready' event, got '${msg.event}'`);
+    const subagents = await this.recv(timeout);
+    if (subagents.event !== "subagent_state" || subagents.chatId !== msg.chatId) {
+      throw new Error(`Expected initial subagent state for '${msg.chatId}', got '${subagents.event}'`);
+    }
     return msg;
   }
 

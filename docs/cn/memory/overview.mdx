@@ -7,7 +7,7 @@ icon: Brain
 import searchScreen from "../../assets/memory-search-full.jpg";
 import filterScreen from "../../assets/memory-filter-full.jpg";
 import detailScreen from "../../assets/memory-detail-full.jpg";
-import deleteScreen from "../../assets/memory-delete-full.jpg";
+import deleteScreen from "../../assets/memory-delete-confirm-annotated.png";
 import dataScreen from "../../assets/memory-data-full.jpg";
 import overviewScreen from "../../assets/memory-overview-full.jpg";
 
@@ -26,7 +26,7 @@ Memmy 会把你本机的 AI 对话整理成多种不同类型的记忆，并在�
 
 <ProductScreenshot src={overviewScreen} alt="Memmy 完整窗口：记忆概览中的数量、每日统计和来源分布" caption="数量按记忆类型分开。下面是最近一年的每日新增，以及各来源占比。" />
 
-「记忆管理 → 分析」里的「近 7 天使用技能…次」统计当前已启用技能被召回和被调用的总次数。同一次召回里，同一个技能只计一次；另一次召回或一次调用会再计。这不是不同技能的个数。只编辑技能不会增加这个次数。
+「记忆管理 → 分析」里的「近 7 天使用技能…次」按当前已启用技能的召回和调用累计。同一次召回里，同一个技能计一次；另一次召回或调用会再次计入。
 
 ## 在任务里找回背景
 
@@ -34,12 +34,12 @@ Memmy 会把你本机的 AI 对话整理成多种不同类型的记忆，并在�
 
 ## 搜索并核对来源
 
-1. 在工作台左侧打开「记忆管理」，再选择「记忆」。
+1. 在左侧打开「记忆管理」，再选择「记忆」。
 2. 在顶部输入关键词，按 Enter 搜索。搜索框右侧的「全部 Agent」可切换来源。
 3. 点击一条结果，查看来源、时间和记忆摘要；有原始回合的记录还会展示「本轮步骤」，可对照当时的提问与回复。
 
 <ProductScreenSteps steps={[
-  { label: "搜索关键词", src: searchScreen, alt: "Memmy 完整窗口：搜索客户后显示两条相关记忆", caption: "输入一个能辨认主题的词，例如“客户”。截图中的访谈与课程记录均为虚构示例。" },
+  { label: "搜索关键词", src: searchScreen, alt: "Memmy 完整窗口：搜索客户后显示两条相关记忆", caption: "输入一个能辨认主题的词，例如“客户”。" },
   { label: "按来源筛选", src: filterScreen, alt: "Memmy 完整窗口：记忆搜索框右侧的全部 Agent 来源菜单", caption: "知道在哪个 AI 里聊过时，可以缩小来源范围。想恢复查看所有来源，切回「全部 Agent」。" },
   { label: "打开记忆详情", src: detailScreen, alt: "Memmy 完整窗口：记忆详情中的来源、时间、摘要和原始提问回复", caption: "先核对来源和时间，再看摘要与本轮步骤，确认这是你要继续的那段工作。" }
 ]} />
@@ -48,9 +48,9 @@ Memmy 会把你本机的 AI 对话整理成多种不同类型的记忆，并在�
 
 ## 删除一条记忆
 
-在记忆列表中打开条目，点击详情底部的「删除」。按钮会变为「确认删除」，再次点击才会移除这条记忆；不想删除时点击「取消」。
+在记忆列表中打开条目，点击详情底部的「删除」。详情底部会显示「确认删除」「取消」和提示；再次点击「确认删除」才会移除这条记忆。不想删除时点击「取消」。
 
-<ProductScreenshot src={deleteScreen} alt="Memmy 完整窗口：用户记忆详情底部的删除按钮" caption="操作针对当前打开的这一条。先核对详情标题与内容，再决定是否确认。" />
+<ProductScreenshot src={deleteScreen} alt="Memmy 完整窗口：记忆详情底部的确认删除按钮已标出" caption="在详情底部确认删除。" />
 
 <details>
 <summary>停止后续同步，或导出和清空本地记忆</summary>

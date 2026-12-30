@@ -82,7 +82,7 @@ export function AuthCodeForm(props: AuthCodeFormProps) {
           type="button"
           disabled={props.sendCodeDisabled}
           onClick={props.onSendCode}
-          className="px-5 py-3 bg-action-sky text-white text-sm font-normal rounded-btn hover:bg-action-sky-hover transition-colors whitespace-nowrap cursor-pointer shadow-sm disabled:opacity-40 disabled:cursor-not-allowed"
+          className="auth-code-form-action px-5 py-3 bg-action-sky text-white text-sm font-normal rounded-btn hover:bg-action-sky-hover transition-colors whitespace-nowrap cursor-pointer shadow-sm disabled:opacity-40 disabled:cursor-not-allowed"
         >
           {props.sendCodeLabel ?? t("login.getCode")}
         </button>
@@ -135,7 +135,7 @@ export function AuthCodeForm(props: AuthCodeFormProps) {
         type="submit"
         disabled={props.disabled || props.pending}
         aria-busy={props.pending || undefined}
-        className="w-full py-3 bg-action-sky text-white font-semibold rounded-btn hover:bg-action-sky-hover transition-all cursor-pointer shadow-md hover:shadow-lg active:scale-[0.98] disabled:opacity-40 disabled:cursor-not-allowed"
+        className="auth-code-form-action w-full py-3 bg-action-sky text-white font-semibold rounded-btn hover:bg-action-sky-hover transition-all cursor-pointer shadow-md hover:shadow-lg active:scale-[0.98] disabled:opacity-40 disabled:cursor-not-allowed"
       >
         {t(props.pending ? "login.processing" : "login.continue")}
       </button>

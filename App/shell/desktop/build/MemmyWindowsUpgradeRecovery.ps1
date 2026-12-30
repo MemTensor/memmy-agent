@@ -116,7 +116,9 @@ function Test-MemmyUpgradeProcessRunning($ProcessId, $StartedAtUtc, [string]$Exp
     if (-not $StartedAtUtc) {
       return $true
     }
-    $expectedStart = [DateTime]::Parse([string]$StartedAtUtc).ToUniversalTime()
+    # ConvertFrom-Json can already return a UTC DateTime. Stringifying it
+    # first would discard its time zone and shift the process identity.
+    $expectedStart = ([DateTime]$StartedAtUtc).ToUniversalTime()
     $actualStart = $process.StartTime.ToUniversalTime()
     return [Math]::Abs(($actualStart - $expectedStart).TotalSeconds) -lt 5
   } catch {
@@ -175,13 +177,32 @@ function Move-MemmyRecoveryDirectory([string]$Source, [string]$Destination) {
   }
 }
 
+function Test-MemmyPreparedHelperRunning([string]$Directory) {
+  # A shortcut renames the same owner record when it requests a reopen.
+  foreach ($name in @('reopen-on-click', 'reopen-requested')) {
+    $ownerPath = Join-Path $Directory $name
+    if (-not [IO.File]::Exists($ownerPath)) { continue }
+    try {
+      $owner = [IO.File]::ReadAllText($ownerPath) | ConvertFrom-Json
+    } catch { continue }
+    if ($owner.started -and (Test-MemmyUpgradeProcessRunning $owner.pid $owner.started)) {
+      return $true
+    }
+  }
+  return $false
+}
+
 function Clear-MemmyRecoveryTransientMarkers {
   $markerPaths = @(
     (Join-Path $dataPath 'Memmy\prepared-required-update.json'),
     (Join-Path $expectedTargetUserDataPath 'prepared-required-update.json')
   )
   foreach ($markerPath in $markerPaths) {
+    # The caller releases its own lock separately. An overlapping live helper
+    # must keep both its lock and its prompt.
+    if (Test-MemmyPreparedHelperRunning "$markerPath.lock") { continue }
     foreach ($path in @("$markerPath.lock", "$markerPath.prompt")) {
+      if ($path -eq $LockPath) { continue }
       Remove-Item -LiteralPath $path -Recurse -Force -ErrorAction SilentlyContinue
     }
   }
@@ -308,6 +329,11 @@ if (-not (Test-Path -LiteralPath $LockPath -PathType Container)) {
 try {
   Invoke-MemmyRuntimeOwnershipGuard $expectedTargetRuntimeHomePath
   if (-not (Test-Path -LiteralPath $statePath -PathType Leaf)) {
+    # A prepared install can legitimately outlive the age limit below.
+    if (Test-MemmyPreparedHelperRunning $LockPath) {
+      Write-MemmyUpgradeRecoveryLog 'prepared update helper is still running; leaving lock in place'
+      exit 2
+    }
     $lockAge = (Get-Date) - (Get-Item -LiteralPath $LockPath).LastWriteTime
     if ($lockAge.TotalMinutes -lt 2) {
       Write-MemmyUpgradeRecoveryLog "active lock has no recovery state; leaving it in place"

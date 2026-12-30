@@ -1,6 +1,9 @@
+import { refreshOfficeInstructions } from "../../integrations/office/runtime.js";
+import { isNewSessionCommand } from "../../integrations/channels/runtime/session-router.js";
 import { computerUseRequestContext } from "./computer-use-request-context.js";
 import { agentTaskActivity } from "./task-activity.js";
 import { OUTPUT_FEEDBACK_KEY, OutputDelivery, clearOutputDelivery, DELIVERY_NOT_CONFIRMED, hasOutputObligations } from "./tools/output-location.js";
+import { billingScope, findSavedBillingTurn, inboundBillingTurn } from "../../providers/billing-turn.js";
 import { requestTiming } from "../../utils/request-timing.js";
 import { initializeDesktopScreenCapture } from '../../tools/computer-use/desktop-screen-capture.js';
 import { closeNativeSurfacesForTurn, registerComputerUseTurnInterrupt } from '../../tools/computer-use/surface-preview.js';
@@ -119,7 +122,8 @@ import { TaskPlanRuntime } from "./task-plan-runtime.js";
 import { createTaskPlanContinuation } from "./task-plan-continuation.js";
 import { createArtifactDeliveryContinuation } from "./artifact-delivery-continuation.js";
 import { FileStateStore } from "./tools/file-state.js";
-import { connectMissingServers, handleRuntimeControl, reloadLock, runtimeLines as mcpRuntimeLines, sessionExtra as mcpSessionExtra } from "./tools/mcp.js";
+import { connectMissingServers, handleRuntimeControl, reloadLock, reloadServers, runtimeLines as mcpRuntimeLines, sessionExtra as mcpSessionExtra } from "./tools/mcp.js";
+import { PersonalToolLoader } from "./personal-tools.js";
 import { BrowserSessionManager, type BrowserScope } from "./tools/browser.js";
 import { ContextBuilder } from "./context.js";
 import { BUILTIN_SKILLS_DIR } from "./skills.js";
@@ -132,6 +136,7 @@ import {
 import { AgentHook, AgentHookContext, CompositeAgentHook } from "./hook.js";
 import { loadExternalAgentHooks } from "./external-hook-loader.js";
 import { SubagentManager } from "./subagent.js";
+import type { SubagentRecord } from "./subagent-store.js";
 import { sessionToolDiscovery } from "./tool-discovery.js";
 import { AutoCompact } from "./autocompact.js";
 import { configuredModelPresets, defaultSelectionSignature, makePresetSnapshotLoader, normalizePresetName } from "./model-presets.js";
@@ -152,7 +157,8 @@ import {
   ProjectStore,
   WebuiProjectError,
 } from "../../entrypoints/frontend-bridge/projects.js";
-import { isGuiImChannel } from "../../entrypoints/frontend-bridge/gui-session-projection.js";
+import { resolveGuiChatId } from "../../entrypoints/frontend-bridge/gui-session-projection.js";
+import { isGuiImChannel } from "../../integrations/channels/runtime/channel-names.js";
 
 export const UNIFIED_SESSION_KEY = "unified:default";
 const WEBUI_CHAT_COMPOSER_QUEUE_SURFACE = "chat_composer";
@@ -222,6 +228,7 @@ type GuiTranscriptMirrorLike = {
     agentUi?: unknown,
     errorCategory?: ProviderErrorCategory | null,
     modelError?: UserFacingModelError | null,
+    mediaPaths?: string[],
   ) => void;
   ended: (
     turn: GuiMirrorTurn,
@@ -831,9 +838,11 @@ export class AgentLoop {
   private activePresetValue: string | null = null;
   defaultSelectionSignature: any[] | null = null;
   mcpServers: Record<string, any>;
+  private readonly personalTools = new PersonalToolLoader(() => this.tools, this);
   mcpStacks: Record<string, any>;
   mcpConnected: boolean;
   mcpConnecting: boolean;
+  pendingMcpReload = false;
   private browserRegistryInitialized = false;
   private runtimeToolsInitialization: Promise<void> | null = null;
   private runtimeToolsClosed = false;
@@ -952,6 +961,8 @@ export class AgentLoop {
       },
     );
     this.subagents = new SubagentManager({
+      stateDir: path.join(this.sessions.root, "subagents"),
+      onStateChange: (parentKey, records) => this.publishSubagentState(parentKey, records),
       provider: this.provider,
       workspace: this.workspace,
       bus: this.bus,
@@ -1135,8 +1146,27 @@ export class AgentLoop {
     );
     const registry = new ToolLoader({ workspace: this.workspace, ctx: toolCtx }).loadRegistry(toolCtx);
     if (includeConnectedMcp) this.copyConnectedMcpTools(registry);
+    this.personalTools.registerInto(registry);
     this.registerHookTools(toolCtx, phase, registry);
     return registry;
+  }
+
+  private publishSubagentState(parentKey: string, records: readonly SubagentRecord[]): void {
+    const parent = this.sessions.get(parentKey);
+    if (!parent) return;
+    const tasks = records.map(({ taskId, parentTurnId, label, state, startedAt, updatedAt, report, consumed, resultTurnId }) => ({
+      taskId, parentTurnId, label, state, startedAt, updatedAt,
+      pendingResult: report !== null && !consumed,
+      resultTurnId: resultTurnId ?? null,
+    }));
+    this.sessions.saveSubagentSnapshot(parent, tasks);
+
+    const chatId = resolveGuiChatId(parent);
+    if (!chatId) return;
+    void this.bus.publishOutbound(new OutboundMessage({
+      channel: "websocket", chatId, content: "",
+      metadata: { subagentStateSync: true, subagentTasks: tasks },
+    })).catch(error => console.warn("Unable to publish subagent state", error));
   }
 
   private createTurnSubagentManager(selection: ResolvedModelSelection): Record<string, any> {
@@ -1148,7 +1178,9 @@ export class AgentLoop {
       get maxConcurrentSubagents() {
         return manager.maxConcurrentSubagents;
       },
+      listTasks: (key: string) => manager.listTasks(key),
       getRunningCount: () => manager.getRunningCount(),
+      getRunningCountBySession: (key: string) => manager.getRunningCountBySession(key),
       spawn: (input: Record<string, any>) => manager.spawn({
         ...input,
         provider: selection.snapshot.provider,
@@ -1260,7 +1292,7 @@ export class AgentLoop {
       reportStage("external-hooks-ready");
       await initializeDesktopScreenCapture();
       reportStage("screen-capture-ready");
-      await this.connectMcp();
+      await Promise.all([this.connectMcp(), this.personalTools.start()]);
       reportStage("mcp-settled");
       await this.browserSessionManager.initialize();
       reportStage("browser-tools-ready");
@@ -1335,6 +1367,7 @@ export class AgentLoop {
   }
 
   async closeMcp(): Promise<void> {
+    await this.personalTools.close();
     const stacks = this.mcpStacks;
     if (!stacks || typeof stacks !== "object") return;
     for (const stack of Object.values(stacks) as any[]) {
@@ -1384,6 +1417,7 @@ export class AgentLoop {
       senderId: message.senderId,
       content: message.content,
       media,
+      subagentBillingTurn: message.subagentBillingTurn,
       metadata: turnId
         ? { ...metadata, ...turnMetadata(turnId) }
         : metadata,
@@ -1856,6 +1890,24 @@ export class AgentLoop {
       this.queueMutationLocks.set(key, lock);
     }
     return lock;
+  }
+
+  private async tryAdmitSubagentResult(sessionKey: string, message: InboundMessage): Promise<boolean> {
+    if (message.channel !== "system" || message.senderId !== "subagent"
+      || message.metadata?.injectedEvent !== "subagentResult") return false;
+    const record = this.subagents.store.get(message.metadata.subagentTaskId);
+    if (!record || record.parentSessionKey !== sessionKey) return false;
+    if (record.consumed) return true;
+    return this.queueMutationLockFor(sessionKey).runExclusive(async () => {
+      const slots = this.turnSlots.get(sessionKey) ?? [];
+      const activeSlot = slots.find(slot => slot.state === "running" && slot.acceptingSteer);
+      const pending = activeSlot?.pendingSteer
+        ?? (slots.length === 0 ? this.pendingQueues.get(sessionKey) : null);
+      if (!pending) return false;
+      // A parent may be waiting for this report, so it cannot queue behind that turn.
+      pending.put(message);
+      return true;
+    });
   }
 
   private async tryAdmitDirectSteer(
@@ -2819,6 +2871,8 @@ export class AgentLoop {
   }
 
   private pendingUserMessage(msg: InboundMessage): Record<string, any> | null {
+    const taskId = msg.metadata?.subagentTaskId;
+    if (msg.senderId === "subagent" && taskId && this.subagents.store.get(taskId)?.consumed) return null;
     const content = msg.content;
     const media = msg.media ?? [];
     const hasText = typeof content === "string" && content.trim().length > 0;
@@ -3031,7 +3085,9 @@ export class AgentLoop {
     ) {
       this.clearQueueSteerTransferMetadata(session, msg.metadata.client_request_id);
     }
+    const turn = billingScope.getStore()?.turn;
     const metadataExtra = {
+      ...(turn && turn.query === msg.content ? { billing_query_id: turn.id } : {}),
       ...(mediaPaths.length ? { media: [...mediaPaths] } : {}),
       ...mcpSessionExtra(msg.metadata),
       ...(typeof msg.metadata?.client_request_id === "string"
@@ -3642,7 +3698,22 @@ export class AgentLoop {
   }
 
   setRuntimeCheckpoint(session: Session, payload: Record<string, any>): void {
-    session.metadata[AgentLoop.RUNTIME_CHECKPOINT_KEY] = payload;
+    const previous = session.metadata[AgentLoop.RUNTIME_CHECKPOINT_KEY];
+    const completedMessages = new Session({
+      key: session.key,
+      messages: Array.isArray(previous?.completedMessages) ? [...previous.completedMessages] : [],
+    });
+    // A checkpoint replaces the current iteration, but must retain earlier completed
+    // iterations until saveTurn commits the whole run. Use the normal persistence
+    // projection so accumulated screenshots remain file references on disk.
+    if (previous && previous.iteration !== payload.iteration
+      && (previous.phase === "toolsCompleted" || previous.phase === "finalResponse")) {
+      this.saveTurn(completedMessages, [
+        ...(previous.assistantMessage ? [previous.assistantMessage] : []),
+        ...(previous.completedToolResults ?? []),
+      ], 0);
+    }
+    session.metadata[AgentLoop.RUNTIME_CHECKPOINT_KEY] = { ...payload, completedMessages: completedMessages.messages };
     this.sessions.save(session);
   }
 
@@ -3678,7 +3749,9 @@ export class AgentLoop {
   restoreRuntimeCheckpoint(session: Session): boolean {
     const checkpoint = session.metadata[AgentLoop.RUNTIME_CHECKPOINT_KEY];
     if (!checkpoint || typeof checkpoint !== "object" || Array.isArray(checkpoint)) return false;
-    const restoredMessages: Record<string, any>[] = [];
+    const restoredMessages: Record<string, any>[] = Array.isArray(checkpoint.completedMessages)
+      ? checkpoint.completedMessages.map((message: Record<string, any>) => ({ ...message }))
+      : [];
     const assistant = checkpoint.assistantMessage;
     if (assistant && typeof assistant === "object" && !Array.isArray(assistant)) {
       restoredMessages.push({
@@ -3748,6 +3821,7 @@ export class AgentLoop {
     slot: TurnSlot | null = null,
   ): Promise<OutboundMessage | null | "continue"> {
     const raw = msg.content.trim();
+    if (session.metadata.imRoute?.channel === msg.channel && msg.media.length && isNewSessionCommand(raw)) return null;
     const result = await this.commands.dispatch(new CommandContext({
       msg,
       session,
@@ -3768,6 +3842,7 @@ export class AgentLoop {
       );
       session.addMessage("user", msg.content, {
         commandMessage: true,
+        billing_query_id: billingScope.getStore()?.turn?.id,
         ...(typeof msg.metadata?.client_request_id === "string"
           ? {
               client_request_id: msg.metadata.client_request_id,
@@ -3857,8 +3932,16 @@ export class AgentLoop {
       ?? this.contextWindowTokens;
     const activeTools = tools ?? this.tools;
     const deliveryMessageTool = activeTools.get("message");
+    const sentToCurrentIm = () => isGuiImChannel(channel ?? "")
+      && deliveryMessageTool instanceof MessageTool && deliveryMessageTool.sentInTurn;
+    let suppressedDeliveryStream = false;
     let heldDeliveryStream = "";
     const deliveryAwareStream = onStream ? async (delta: string) => {
+      if (sentToCurrentIm()) {
+        suppressedDeliveryStream = true;
+        heldDeliveryStream = "";
+        return;
+      }
       if (deliveryMessageTool instanceof MessageTool && deliveryMessageTool.hasPendingPluginFiles()) {
         heldDeliveryStream += delta;
       } else {
@@ -3870,6 +3953,11 @@ export class AgentLoop {
       }
     } : null;
     const deliveryAwareStreamEnd = onStream || onStreamEnd ? async (options: { resuming?: boolean } = {}) => {
+      if (sentToCurrentIm()) {
+        suppressedDeliveryStream = true;
+        heldDeliveryStream = "";
+        return;
+      }
       if (heldDeliveryStream) {
         if (!options.resuming) await onStream?.(heldDeliveryStream);
         heldDeliveryStream = "";
@@ -3907,6 +3995,16 @@ export class AgentLoop {
     const taskPlanContinuation = createTaskPlanContinuation(() => activeSessionKey
       ? this.taskPlanRuntime.get(activeSessionKey) : null);
     const requestIndex = initialMessages.length - 1;
+    const stagedReports = new Set<string>();
+    const pendingReports = (limit: number) => {
+      if (!activeSessionKey) return [];
+      return this.subagents.pendingResults(activeSessionKey).filter(record => !stagedReports.has(record.taskId)).slice(0, limit)
+        .map(record => {
+          stagedReports.add(record.taskId);
+          return { role: "user", content: record.report!, internal_context: "runtime_notification" };
+        });
+    };
+    initialMessages = [...initialMessages, ...pendingReports(3)];
     const originalRequestContent = structuredClone(initialMessages[requestIndex]?.content);
     const turnMemory: { snapshot: MemmyMemoryReplaySnapshot | null } = { snapshot: null };
     const deliveryKey = session?.key ?? null;
@@ -3960,14 +4058,30 @@ export class AgentLoop {
         abortSignal,
         hook,
         concurrentTools: true,
-        injectionCallback: ({ limit = 3 } = {}) => this.drainPendingQueue(pendingQueue, limit, session?.key ?? sessionKey, msg => {
-          if (!msg.internal && msg.channel !== "system") outputLocation.addUserText(msg.content);
-          const request = computerUseRequestContext(msg, turnId);
-          // A real user steer replaces the blocked/approved message scope.
-          // Automatic subagent notices never confer a new user authorization.
-          if (request.metadata.computerUseInteractive === true) loopHook.updateRequestContext(
-            msg.channel, msg.chatId, request.messageId, request.metadata, activeSessionKey);
-        }),
+        onModelRequestSucceeded: messages => {
+          if (activeSessionKey) {
+            try { this.subagents.acknowledgeResults(activeSessionKey, messages, turnId); }
+            catch (error) { console.warn("Subagent consumption receipt was not saved; retaining reports", error); }
+          }
+        },
+        injectionCallback: async ({ limit = 3 } = {}) => {
+          const injected = await this.drainPendingQueue(pendingQueue, limit, session?.key ?? sessionKey, msg => {
+            if (!msg.internal && msg.channel !== "system") outputLocation.addUserText(msg.content);
+            const scope = billingScope.getStore();
+            const next = inboundBillingTurn(msg, activeSessionKey ?? msg.sessionKey);
+            if (scope && next) scope.turn = next;
+            const request = computerUseRequestContext(msg, turnId);
+            // A real user steer replaces the blocked/approved message scope.
+            // Automatic subagent notices never confer a new user authorization.
+            if (!msg.internal && msg.channel !== "system" && msg.senderId !== "subagent" && msg.role === "user") {
+              loopHook.updateRequestContext(msg.channel, msg.chatId, request.messageId, request.metadata, activeSessionKey);
+            }
+          });
+          for (const record of activeSessionKey ? this.subagents.pendingResults(activeSessionKey) : []) {
+            if (injected.some(message => typeof message.content === "string" && message.content.includes(record.report!))) stagedReports.add(record.taskId);
+          }
+          return [...injected, ...pendingReports(Math.max(0, limit - injected.length))];
+        },
         internalTurnContext,
         actualModelContext: modelSelection ? persistedModelSelection(modelSelection) : null,
         memoryContextCallback: (ownerTurnId, content) => {
@@ -4015,7 +4129,7 @@ export class AgentLoop {
       result.messages ?? [],
       result.stopReason ?? "",
       Boolean(result.hadInjections),
-      Boolean(result.finalContentStreamed),
+      Boolean(result.finalContentStreamed) && !suppressedDeliveryStream,
       firstString(result.response?.actualProvider, activeProvider?.spec?.name),
       firstString(result.response?.actualModel, activeModel),
       result.response?.errorCategory ?? null,
@@ -4063,7 +4177,7 @@ export class AgentLoop {
       : null;
     const messageTool = (tools ?? this.tools).get("message");
     if (messageTool instanceof MessageTool && messageTool.sentInTurn && !finalContent?.startsWith(DELIVERY_NOT_CONFIRMED)) {
-      if (stopReason !== "maxIterations" && (!hadInjections || stopReason === "emptyFinalResponse")) return null;
+      if (!["maxIterations", "error", "toolError"].includes(stopReason) && (!hadInjections || stopReason === "emptyFinalResponse")) return null;
     }
     return new OutboundMessage({
       channel: msg.channel,
@@ -4072,6 +4186,9 @@ export class AgentLoop {
       metadata: {
         ...(msg.metadata ?? {}),
         ...(finalContentStreamed && !["error", "toolError"].includes(stopReason) ? { streamed: true } : {}),
+        // How the turn ended. A turn can end normally after an error, so a reader that judges whether the work was
+        // actually done (member assist) needs the stop reason, not just the presence of a final message.
+        ...(stopReason ? { stopReason } : {}),
         ...(turnLatencyMs != null ? { latencyMs: Math.trunc(turnLatencyMs) } : {}),
         ...(modelErrorCategory ? { modelErrorCategory } : {}),
         ...(modelErrorCategory && errorDetail ? { modelErrorDetail: errorDetail } : {}),
@@ -4564,6 +4681,10 @@ export class AgentLoop {
 
   async stateSave(ctx: TurnContext): Promise<string> {
     if (!ctx.finalContent?.trim()) ctx.finalContent = EMPTY_FINAL_RESPONSE_MESSAGE;
+    const messageTool = ctx.tools?.get("message");
+    const deliveredMedia = ctx.mirrorTurn && messageTool instanceof MessageTool
+      ? [...new Set(messageTool.turnDeliveredMediaPaths())] : [];
+    const savedMessageStart = ctx.session!.messages.length;
     ctx.saveSkip = 1 + ctx.history.length + (ctx.userPersistedEarly ? 1 : 0);
     ctx.turnLatencyMs = Math.max(0, Math.trunc((Date.now() / 1000 - ctx.turnWallStartedAt) * 1000));
     const dagMessageStart = Math.max(0, ctx.session!.messages.length - (ctx.userPersistedEarly ? 1 : 0));
@@ -4580,6 +4701,14 @@ export class AgentLoop {
           })
         : null,
     });
+    if (deliveredMedia.length) {
+      const finalMessage = ctx.session!.messages.at(-1);
+      if (ctx.session!.messages.length > savedMessageStart && finalMessage?.role === "assistant" && !finalMessage.tool_calls?.length) {
+        finalMessage.media = [...new Set([...(finalMessage.media ?? []), ...deliveredMedia])];
+      } else {
+        ctx.session!.addMessage("assistant", ctx.finalContent, { media: deliveredMedia });
+      }
+    }
     this.clearPendingUserTurn(ctx.session!);
     this.clearRuntimeCheckpoint(ctx.session!);
     ctx.session!.enforceFileCap((messages) =>
@@ -4624,6 +4753,7 @@ export class AgentLoop {
               failedModel: ctx.failedModel,
             })
           : null,
+        deliveredMedia,
       );
     }
     if (
@@ -4690,6 +4820,7 @@ export class AgentLoop {
       sessionBindingOverride?: WebuiSessionBinding | null;
     } = {},
   ): Promise<OutboundMessage | null> {
+    await refreshOfficeInstructions().catch(() => undefined);
     turnId ??= firstString(msg.metadata?.turn_id, msg.metadata?.turnId) ?? cryptoRandomId();
     const rawChatId = String(msg.chatId ?? "");
     const separator = rawChatId.indexOf(":");
@@ -4783,6 +4914,7 @@ export class AgentLoop {
     );
 
     const isSubagent = msg.senderId === "subagent";
+    const owner = isSubagent ? billingScope.getStore()?.turn : undefined;
     const subagentFollowupPersisted = isSubagent && this.persistSubagentFollowup(session, msg);
     if (subagentFollowupPersisted) this.sessions.save(session);
     const toolRequest = computerUseRequestContext(msg);
@@ -4915,6 +5047,10 @@ export class AgentLoop {
           })
         : null,
     });
+    if (owner) {
+      const reply = session.messages.slice(dagMessageStart).find(message => message.role === "assistant");
+      if (reply) reply.billing_query_id = owner.id;
+    }
     this.clearRuntimeCheckpoint(session);
     session.enforceFileCap((messages) =>
       this.context.memory.rawArchive(messages, { sessionKey: key }),
@@ -4955,7 +5091,10 @@ export class AgentLoop {
     sessionKey?: string,
     options: Parameters<AgentLoop["processMessageTurn"]>[2] = {},
   ): Promise<OutboundMessage | null> {
-    return agentTaskActivity.run(() => this.processMessageTurn(message, sessionKey, options));
+    return agentTaskActivity.run(async () => {
+      await refreshOfficeInstructions().catch(() => undefined);
+      return this.processMessageTurn(message, sessionKey, options);
+    }, options.abortSignal);
   }
 
   private async processMessageTurn(
@@ -4987,14 +5126,20 @@ export class AgentLoop {
   ): Promise<OutboundMessage | null> {
     if (!this.modelSelectionResolver) this.refreshProviderSnapshot();
     if (message.channel === "system") {
-      return this.processSystemMessage(message, sessionKey, {
+      let owner;
+      if (message.senderId === "subagent" && message.metadata?.injectedEvent === "subagentResult") {
+        if (this.subagents.store.get(message.metadata.subagentTaskId)?.consumed) return null;
+        owner = message.subagentBillingTurn ?? findSavedBillingTurn(
+          this.sessions.get(sessionKey ?? this.effectiveSessionKey(message))?.messages, message.metadata.subagentBillingTurnId);
+      }
+      return billingScope.run({ turn: owner }, () => this.processSystemMessage(message, sessionKey, {
         onProgress,
         onStream,
         onStreamEnd,
         pendingQueue,
         abortSignal,
         sessionBindingOverride,
-      });
+      }));
     }
     const key = sessionKey ?? this.sessionKey(message);
     const resolvedTurnId = turnId ?? firstString(message.metadata?.turn_id, message.metadata?.turnId) ?? undefined;
@@ -5013,6 +5158,11 @@ export class AgentLoop {
     ctx.messageSendCallback = messageSendCallback ?? null;
     ctx.trustedSessionBinding = sessionBindingOverride ?? null;
 
+    return billingScope.run({ turn: inboundBillingTurn(message, key, ctx.turnId) }, () => this.processUserTurn(ctx));
+  }
+
+  private async processUserTurn(ctx: TurnContext): Promise<OutboundMessage | null> {
+    const { msg: message, sessionKey: key } = ctx;
     await this.stateRestore(ctx);
     if (message.channel !== "websocket") {
       ctx.mirrorTurn = this.guiTranscriptMirror?.turn(
@@ -5028,10 +5178,10 @@ export class AgentLoop {
       }
     }
     try {
-      this.autoCompact.checkExpired(
+      billingScope.exit(() => this.autoCompact.checkExpired(
         (promise) => this.scheduleBackground(promise),
         this.busySessionKeysForAutoCompact(),
-      );
+      ));
       await this.stateCompact(ctx);
       const commandState = await this.stateCommand(ctx);
       if (commandState === "shortcut") {
@@ -5169,6 +5319,7 @@ export class AgentLoop {
       await this.goalRuntime.drainSessionDeletion(sessionKey);
       void this.memmyMemoryIntegration.closeSession?.(sessionKey, "deleted").catch(() => undefined);
       const result = await this.withSessionTurnBarrier(sessionKey, operation);
+      this.subagents.store.deleteByParent(sessionKey);
       this.scheduledGoalSessions.delete(sessionKey);
       this.lastUsageBySession.delete(sessionKey);
       return result;
@@ -5503,6 +5654,24 @@ export class AgentLoop {
     } catch (error) {
       if (
         error instanceof SessionWorkspaceError
+        && error.code === "model_selection_unavailable"
+        && isGuiImChannel(effectiveMsg.channel)
+      ) {
+        const language = effectiveMsg.metadata?.[WEBUI_LANGUAGE_METADATA_KEY]
+          ?? this.sessions.get(sessionKey)?.metadata?.[WEBUI_LANGUAGE_METADATA_KEY];
+        await this.bus.publishOutbound(new OutboundMessage({
+          channel: effectiveMsg.channel,
+          chatId: effectiveMsg.chatId,
+          content: usesChineseWebuiLanguage(language)
+            ? "当前会话绑定的模型已不可用。请在 Memmy 中选择可用模型，或发送 /new 后重试。"
+            : "The model selected for this conversation is unavailable. Choose an available model in Memmy, or send /new and try again.",
+          metadata: effectiveMsg.metadata,
+        }));
+        if (slot) slot.rootDelivery = "rejected";
+        return;
+      }
+      if (
+        error instanceof SessionWorkspaceError
         && effectiveMsg.channel === "websocket"
         && typeof effectiveMsg.metadata?.client_request_id === "string"
       ) {
@@ -5709,9 +5878,17 @@ export class AgentLoop {
     await this.recoverGoalWork();
     this.reportStartupStage("goals-recovered", startedAt);
     if (!this.running || this.runtimeToolsClosed) return;
+    await this.subagents.replayPendingResults(key => Boolean(this.sessions.get(key)));
     this.messageLoopReady = true;
     this.reportStartupStage("message-loop-ready", startedAt);
     while (this.running) {
+      const canReloadMcp = this.activeTasks.size === 0 && this.pendingQueues.size === 0 && this.turnSlots.size === 0;
+      if (canReloadMcp && this.pendingMcpReload) {
+        this.pendingMcpReload = false;
+        const result = await reloadServers(this, this.tools).catch(() => null);
+        if (!result?.ok) console.warn("Deferred MCP reload did not complete successfully");
+        continue;
+      }
       const inbound = this.bus.inbound.getNowait();
       if (!inbound) {
         this.autoCompact.checkExpired(
@@ -5724,7 +5901,6 @@ export class AgentLoop {
       const buffered = this.applyImAttachmentBuffer(this.normalizeSharedInboundMessage(inbound));
       if (!buffered) continue;
       const msg = buffered;
-      const canReloadMcp = this.activeTasks.size === 0 && this.pendingQueues.size === 0 && this.turnSlots.size === 0;
       if (await handleRuntimeControl(this, msg, this.tools, canReloadMcp)) continue;
       const raw = msg.content.trim();
       const effectiveKey = this.effectiveSessionKey(msg);
@@ -5737,6 +5913,7 @@ export class AgentLoop {
         await this.publishWebuiMessageQueued(deferred);
         continue;
       }
+      if (await this.tryAdmitSubagentResult(effectiveKey, msg)) continue;
       if (this.commands.isPriority(raw)) {
         if (
           sharedTurnSource(msg)?.kind === "tui"

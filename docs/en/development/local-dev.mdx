@@ -19,7 +19,7 @@ bash scripts/dev-start.sh    # Install deps → build → start the full stack
 
 ## Requirements
 
-Local development uses Node.js 22 or newer, plus npm. `App/memmy-agent` declares `engines` of `>=22`. The root `package.json` `engines` field still says `>=20`; use 22 for local development.
+Local development requires Node.js 22 or newer and npm.
 
 The Linux CLI installer is stricter. It accepts only Node.js 22.23.4 or newer within 22.x, 24.22.1 or newer within 24.x, or 26.12.1 or newer within 26.x. Other major versions are rejected. That check lives in `scripts/install.sh` and does not change the local development requirement above.
 

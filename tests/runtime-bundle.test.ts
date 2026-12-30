@@ -67,6 +67,7 @@ it("packages the Agent serve entry and its dynamic tools without the standalone 
   await put(`${pkg}/dist/runtime-main.js`, await readFile(new URL("../App/memmy-agent/src/runtime-main.ts", import.meta.url), "utf8"));
   await put(`${pkg}/dist/main.js`, `throw new Error('standalone CLI must not run');`);
   await put(`${pkg}/dist/load-env.js`, "export {};");
+  await put(`${pkg}/dist/tools/plugin-host/record-demonstration.js`, "console.log('teaching writer');");
   await put(`${pkg}/dist/config/loader.js`, "export class ConfigError extends Error {}");
   await put(`${pkg}/dist/version.js`, `export const VERSION = '1.2.1';`);
   await put(`${pkg}/dist/entrypoints/cli/startup-migrations.js`, `export async function prepareStartupMigrations() { globalThis.migrationsReady = true; }`);
@@ -83,6 +84,7 @@ it("packages the Agent serve entry and its dynamic tools without the standalone 
   await rm(source, { recursive: true });
   const output = execFileSync(process.execPath, [path.join(destination, pkg, "dist/main.js"), "serve", "--config", "config.json", "-t", "30"], { encoding: "utf8" });
   expect(JSON.parse(output)).toEqual({ config: "config.json", timeout: "30" });
+  expect(execFileSync(process.execPath, [path.join(destination, pkg, "dist/tools/plugin-host/record-demonstration.js")], { encoding: "utf8" }).trim()).toBe("teaching writer");
   expect(execFileSync(process.execPath, [path.join(destination, pkg, "dist/main.js"), "internal", "browser-prepare"], { encoding: "utf8" }).trim()).toBe("browser-prepare");
   expect(execFileSync(process.execPath, [path.join(destination, pkg, "dist/main.js"), "--version"], { encoding: "utf8" }).trim()).toBe("1.2.1");
   await expect(readFile(path.join(destination, pkg, "node_modules/@playwright/mcp/index.js"), "utf8")).resolves.toContain("@playwright/mcp");

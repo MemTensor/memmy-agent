@@ -42,12 +42,15 @@ export type WebuiSessionTarget =
 export class WebuiProjectError extends Error {
   readonly code: string;
   readonly status: number;
+  /** Extra payload for the frontend, such as which accounts still share this project. */
+  readonly details?: Record<string, unknown>;
 
-  constructor(code: string, status: number, message = code) {
+  constructor(code: string, status: number, message = code, details?: Record<string, unknown>) {
     super(message);
     this.name = "WebuiProjectError";
     this.code = code;
     this.status = status;
+    this.details = details;
   }
 }
 

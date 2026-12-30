@@ -1659,6 +1659,13 @@ try {
       "prepared-required-update.json.attempt"
     )) {
       $markerPath = Join-Path $TargetUserDataPath $markerName
+      # The desktop helper releases its own lock after verifying the installed
+      # version. Keep the user's reopen request until that check completes.
+      if ($markerName -eq 'prepared-required-update.json.lock' -and
+          ([IO.File]::Exists((Join-Path $markerPath 'reopen-on-click')) -or
+           [IO.File]::Exists((Join-Path $markerPath 'reopen-requested')))) {
+        continue
+      }
       if (Test-Path -LiteralPath $markerPath) {
         Remove-Item -LiteralPath $markerPath -Recurse -Force -ErrorAction Stop
       }

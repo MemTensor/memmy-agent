@@ -15,7 +15,7 @@ import type {
   Repositories,
   SessionRecord
 } from "../../storage/repositories.js";
-import { ModelHttpError } from "../../model/http.js";
+import { modelCreditFailure, ModelHttpError, ModelRequestTimeoutError } from "../../model/http.js";
 import type { JobType,MemoryRow,RuntimeNamespace } from "../../types.js";
 import { newId,stableHash } from "../../utils/id.js";
 import { isRecord } from "../../utils/json.js";
@@ -534,6 +534,7 @@ export function enqueueImportSummaryIfMissing(
 ): void {
   const jobType = memoryHasImportPipeline(memory) ? "import_summary" : "trace_summary";
   if (deps.repos.runtime.hasPendingJob(memory.id, jobType, memory.contentHash ?? undefined)) return;
+  if (deps.repos.processing.get(memory.id)?.state === "failed") return;
   deps.repos.transaction(() => {
     const job = enqueueJob(deps, {
       jobType,
@@ -613,6 +614,9 @@ export function processingJobMatchesMemory(job: EvolutionJobRecord, memory: Memo
 }
 
 export function sanitizeProcessingError(error: unknown): string {
+  if (error instanceof ModelRequestTimeoutError) {
+    return `Model request timed out after ${error.timeoutMs}ms while waiting for ${error.phase}`;
+  }
   const detail = error instanceof ModelHttpError
     ? error.detail
     : error instanceof Error ? error.message : String(error);
@@ -627,8 +631,18 @@ export function classifyProcessingError(error: unknown): {
   code: string;
   retryAction: "retry" | "open_settings" | "none";
 } {
+  if (error instanceof ModelRequestTimeoutError) {
+    return { code: "transient_provider_error", retryAction: "retry" };
+  }
   if (error instanceof EmbeddingInputLimitError) {
     return { code: "model_input_too_long", retryAction: "none" };
+  }
+  const creditCode = error instanceof ModelHttpError ? error.errorCode?.toUpperCase() : undefined;
+  const billing = modelCreditFailure(error);
+  if (billing) return { code: billing, retryAction: billing === "CREDIT_CALL_UNCERTAIN" ? "none" : "retry" };
+  if (error instanceof ModelHttpError && (creditCode === "40308" || creditCode === "40309") &&
+      (error.actualModelContext?.source === "account" || /memory_evolution/i.test(error.detail))) {
+    return { code: "PAUSED_CREDIT", retryAction: "retry" };
   }
   const providerCode = error instanceof ModelHttpError ? error.errorCode?.toLowerCase().replace(/[\s_-]/g, "") : undefined;
   const providerType = error instanceof ModelHttpError ? error.errorType?.toLowerCase().replace(/[\s_-]/g, "") : undefined;

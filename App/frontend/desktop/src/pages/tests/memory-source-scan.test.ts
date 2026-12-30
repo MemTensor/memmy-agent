@@ -16,7 +16,7 @@ const source = AgentSourceViewSchema.parse({
 });
 
 describe("startAgentSourceScan", () => {
-  it("schedules fallback list reload for real scans and reports fallback failures", async () => {
+  it("schedules an app-level refresh and avoids local-only fallback reads", async () => {
     const actions: AppAction[] = [];
     let fallback: () => void = () => {
       throw new Error("fallback was not scheduled");
@@ -51,11 +51,12 @@ describe("startAgentSourceScan", () => {
         total: 0,
         message: "queued"
       }),
-      appActions.agentSourcesFailed("SSE fallback failed")
+      appActions.agentSourcesRefreshRequested()
     ]);
+    expect(clients.agentSources.listSources).not.toHaveBeenCalled();
   });
 
-  it("loads sources when the fallback callback runs", async () => {
+  it("invalidates the current list only when the fallback callback runs", async () => {
     const actions: AppAction[] = [];
     let fallback: () => void = () => {
       throw new Error("fallback was not scheduled");
@@ -75,10 +76,9 @@ describe("startAgentSourceScan", () => {
         fallback = callback;
       }
     });
+    expect(actions).not.toContainEqual(appActions.agentSourcesRefreshRequested());
     fallback();
-    await Promise.resolve();
-
-    expect(actions.at(-1)).toEqual(appActions.agentSourcesRefreshed([source]));
+    expect(actions.at(-1)).toEqual(appActions.agentSourcesRefreshRequested());
   });
 
   it("passes the requested source id to the backend scan job", async () => {

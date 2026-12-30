@@ -1,4 +1,7 @@
-import { describe, expect, it } from "vitest";
+import { describe, expect, it, vi } from "vitest";
+import { createLlmClient } from "../src/model/llm.js";
+import { createEmbedder } from "../src/model/embedder.js";
+import { interactiveModelSignal, withInteractiveModelRequest } from "../src/model/request-scope.js";
 import { MemoryModelTaskRouter, type MemoryModelTaskContext } from "../src/model/task-routing.js";
 import { WorkerConcurrencyController, providerDescriptor } from "../src/service/worker/worker-concurrency.js";
 import type { Embedder, LlmClient, LlmCompletionOptions, LlmMessage } from "../src/model/types.js";
@@ -251,4 +254,134 @@ describe("MemoryModelTaskRouter", () => {
     ]);
     expect(resolutions).toBe(2);
   });
+});
+
+describe.each(["cloud LLM", "Embedding", "local HTTP LLM"] as const)("%s retrieval deadline", kind => {
+  const embedding = kind === "Embedding";
+  const local = kind === "local HTTP LLM";
+  function harness() {
+    const concurrency = new WorkerConcurrencyController({}, {});
+    const task = context("retrieval");
+    const config = {
+      endpoint: local ? "http://127.0.0.1:11434/v1" : "https://models.example.test/v1",
+      timeoutMs: 30_000,
+      maxRetries: 3
+    };
+    task.summary = createLlmClient({ ...task.summary.config, ...config });
+    task.embedding = createEmbedder({ ...task.embedding.config, ...config });
+    const router = new MemoryModelTaskRouter(() => task, concurrency);
+    const invoke = (): Promise<string | number[]> => embedding
+      ? router.embedder().embedOne("query", "query")
+      : router.client("summary").complete([{ role: "user", content: "query" }], { operation: "test.retrieval" });
+    const descriptor = providerDescriptor((embedding ? task.embedding : task.summary).config, concurrency.limits, embedding ? "embedding" : "llm");
+    const block = () => {
+      const controller = new AbortController();
+      let finish!: () => void;
+      const gate = new Promise<void>(resolve => { finish = resolve; });
+      const settled = concurrency.runRequest(descriptor, () => gate, embedding, controller.signal);
+      return { release: async () => { finish(); await settled; } };
+    };
+    const success = () => Response.json(embedding
+      ? { data: [{ embedding: [1, 0] }] }
+      : { choices: [{ message: { content: "complete" }, finish_reason: "stop" }] });
+    return { concurrency, invoke, block, success, stop: () => Promise.all([router.stop(), concurrency.close()]) };
+  }
+
+  it.each(["queue", "call", "retry"] as const)("aborts at %s and releases the permit without another send", async phase => {
+    vi.useFakeTimers({ toFake: ["setTimeout", "clearTimeout", "performance"] });
+    const { concurrency, invoke, block, success, stop } = harness();
+    const blockers = phase === "queue" ? Array.from({ length: local ? 1 : 2 }, block) : [];
+    const abort = new AbortController();
+    let fetchSignal: AbortSignal | undefined;
+    const transport = vi.fn<typeof fetch>(async (_url, init) => {
+      fetchSignal = init?.signal ?? undefined;
+      if (phase === "retry") return Response.json({ error: { message: "temporary" } }, { status: 503 });
+      return new Promise<Response>((_, reject) => fetchSignal!.addEventListener("abort", () => reject(fetchSignal!.reason), { once: true }));
+    });
+    vi.stubGlobal("fetch", transport);
+    try {
+      const result = withInteractiveModelRequest(invoke, { signal: abort.signal });
+      const rejection = expect(result).rejects.toBeInstanceOf(DOMException);
+      await vi.advanceTimersByTimeAsync(10);
+      expect(transport).toHaveBeenCalledTimes(phase === "queue" ? 0 : 1);
+      abort.abort();
+      await rejection;
+      if (phase === "call") expect(fetchSignal?.aborted).toBe(true);
+      await Promise.all(blockers.map(blocker => blocker.release()));
+      await vi.advanceTimersByTimeAsync(9_000);
+      expect(transport).toHaveBeenCalledTimes(phase === "queue" ? 0 : 1);
+      expect(concurrency.snapshot()).toMatchObject({ providers: {}, embeddingRequests: 0 });
+      transport.mockImplementation(async () => success());
+      await expect(withInteractiveModelRequest(invoke)).resolves.toEqual(embedding ? [1, 0] : "complete");
+    } finally {
+      await Promise.all(blockers.map(blocker => blocker.release()));
+      await stop();
+      vi.unstubAllGlobals();
+      vi.useRealTimers();
+    }
+  });
+
+  it.each(["queue", "call", "retry"] as const)("enforces one 8s budget through %s", async phase => {
+    vi.useFakeTimers({ toFake: ["setTimeout", "clearTimeout", "performance"] });
+    const { concurrency, invoke, block, stop } = harness();
+    const blockers = Array.from({ length: local ? 1 : 2 }, block);
+    let attemptSignal: AbortSignal | undefined;
+    const transport = vi.fn<typeof fetch>(async (_url, init) => {
+      attemptSignal = init?.signal ?? undefined;
+      if (phase === "retry") {
+        await new Promise(resolve => setTimeout(resolve, 300));
+        return Response.json({ error: { message: "temporary" } }, { status: 503 });
+      }
+      return new Promise<Response>((_, reject) => attemptSignal!.addEventListener("abort", () => reject(attemptSignal!.reason), { once: true }));
+    });
+    const release = () => Promise.all(blockers.map(blocker => blocker.release()));
+    vi.stubGlobal("fetch", transport);
+    try {
+      const result = withInteractiveModelRequest(invoke);
+      const rejection = expect(result).rejects.toMatchObject({ name: "TimeoutError" });
+      await vi.advanceTimersByTimeAsync(7_500);
+      expect(transport).not.toHaveBeenCalled();
+      if (phase !== "queue") await release();
+      await vi.advanceTimersByTimeAsync(499);
+      expect(transport).toHaveBeenCalledTimes(phase === "queue" ? 0 : 1);
+      await vi.advanceTimersByTimeAsync(1);
+      await rejection;
+      if (phase === "call") expect(attemptSignal?.aborted).toBe(true);
+      await release();
+      await vi.advanceTimersByTimeAsync(2_000);
+      expect(transport).toHaveBeenCalledTimes(phase === "queue" ? 0 : 1);
+      expect(concurrency.snapshot()).toMatchObject({ providers: {}, embeddingRequests: 0 });
+    } finally {
+      await release();
+      await stop();
+      vi.unstubAllGlobals();
+      vi.useRealTimers();
+    }
+  });
+});
+
+it("clears the recall signal for an independent worker snapshot", async () => {
+  const task = context("isolated-worker");
+  const controller = new WorkerConcurrencyController({}, {});
+  const router = new MemoryModelTaskRouter(() => task, controller);
+  const abort = new AbortController();
+  const permit = controller.tryAcquire({ resourceClass: "summary", scopeKeys: [],
+    providers: providerDescriptor(task.summary.config, controller.limits).providers })!;
+  let worker: Promise<string> | undefined;
+  task.summary.complete = async () => {
+    expect(interactiveModelSignal()).toBeUndefined();
+    return "background-completed";
+  };
+  try {
+    const recall = withInteractiveModelRequest(async () => {
+      worker = permit.run(() => router.runWith(router.snapshot(),
+        () => router.client("summary").complete([], { operation: "test.worker" })));
+      abort.abort();
+    }, { signal: abort.signal });
+    await expect(recall).rejects.toMatchObject({ name: "AbortError" });
+    await expect(worker).resolves.toBe("background-completed");
+  } finally {
+    permit.release();
+    await Promise.all([router.stop(), controller.close()]);
+  }
 });

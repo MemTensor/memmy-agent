@@ -1,3 +1,4 @@
+import { LegacyHistorySummaryUsage } from "./history-summary-usage.js";
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
@@ -47,8 +48,14 @@ export function createByokTokenUsageClient(options: ByokTokenUsageInstallOptions
   });
 }
 
-export function resolveHistorySummaryUsagePath(options: ByokTokenUsageInstallOptions = {}): string {
-  return path.join(path.dirname(resolveRuntimeConfigPath(options)), "history-summary-usage", "outbox.json");
+/** Retry only receipts already recorded by older CH versions. */
+export function legacyHistoryUsageRecovery(options: ByokTokenUsageInstallOptions = {}): () => void {
+  const file = path.join(path.dirname(resolveRuntimeConfigPath(options)), "history-summary-usage", "outbox.json");
+  const usage = new LegacyHistorySummaryUsage(file, createByokTokenUsageClient(options));
+  let complete = false;
+  return () => {
+    if (!complete) void usage.flush().then(() => { complete = true; }, () => { /* Retry at the next maintenance pass. */ });
+  };
 }
 
 function isTestRuntime(env: Record<string, string | undefined>): boolean {

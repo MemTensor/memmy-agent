@@ -13,7 +13,7 @@ import {
   describeFeishuError,
   feishuPermissionHint,
   FeishuChannel,
-} from "../../../src/integrations/channels/feishu.js";
+} from "../../../src/integrations/channels/providers/feishu/channel.js";
 
 describe("describeFeishuError", () => {
   it("extracts code and msg from a lark SDK error", () => {

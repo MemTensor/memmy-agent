@@ -369,6 +369,7 @@ export class SessionManager {
   private readonly legacyWebuiWorkspaceCwd: string | null;
   private readonly webuiBindingReservations = new Map<string, WebuiSessionBindingReservation>();
   private readonly permanentlyDeletedSessionKeys = new Set<string>();
+  private readonly subagentSnapshots = new Map<string, readonly Record<string, unknown>[]>();
   private readonly webuiDiskSessions = new Map<string, { stat: fs.Stats; session: Session | null }>();
 
   constructor(root: string, options: SessionManagerOptions = {}) {
@@ -616,7 +617,17 @@ export class SessionManager {
     };
   }
 
+  saveSubagentSnapshot(parent: Session, tasks: readonly Record<string, unknown>[]): void {
+    if (this.permanentlyDeletedSessionKeys.has(parent.key)) return;
+    this.subagentSnapshots.set(parent.key, tasks);
+    this.save(parent);
+  }
+
   private encodeJsonl(session: Session): string {
+    // Transcript monitoring can evict the cached Session while a turn still holds
+    // its old instance. Only the child manager owns this field across those saves.
+    const tasks = this.subagentSnapshots.get(session.key);
+    if (tasks) session.metadata.subagentTasks = tasks;
     const lines = [this.metadataLine(session), ...session.messages].map((item) => JSON.stringify(item));
     return `${lines.join("\n")}\n`;
   }
@@ -692,6 +703,7 @@ export class SessionManager {
 
   delete(key: string): boolean {
     this.webuiBindingReservations.delete(key);
+    this.subagentSnapshots.delete(key);
     this.sessions.delete(key);
     const file = this.pathFor(key);
     this.webuiDiskSessions.delete(path.basename(file));

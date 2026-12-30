@@ -45,7 +45,10 @@ function fixture(t) {
   const destination = path.join(destinationRoot, 'Memmy Computer Use.app');
   const registrations = [];
   const messages = [];
-  const install = (overrides = {}) => installDevComputerUse({ sourceApp: source, destinationRoot, running: () => false, register: (app) => registrations.push(app), log: (message) => messages.push(message), ...overrides });
+  const install = (overrides = {}) => installDevComputerUse({
+    sourceApp: source, destinationRoot, snapshot: () => '', signal: () => assert.fail('unexpected signal'),
+    register: (app) => registrations.push(app), log: (message) => messages.push(message), ...overrides,
+  });
   return { root, source, destination, install, registrations, messages };
 }
 
@@ -70,7 +73,7 @@ test('an unchanged rerun preserves the signed binary and its inode', macOnly, (t
   const before = hash(executable);
   const inode = fs.statSync(executable).ino;
   const requirement = signingDetails(destination);
-  assert.equal(install(), executable);
+  assert.equal(install({ stopDevAgents: true, snapshot: () => assert.fail('unchanged helper should be left alone') }), executable);
   assert.equal(hash(executable), before);
   assert.equal(fs.statSync(executable).ino, inode);
   assert.equal(signingDetails(destination), requirement);
@@ -134,15 +137,83 @@ test('an unsigned source change fails without replacing the previous helper', ma
   assert.equal(hash(executable), before);
 });
 
-test('never replaces a running development helper', macOnly, (t) => {
+const agentArgs = '__memmy-computer-use-app-agent /tmp/memmy-computer-use-agent.sock';
+
+test('manual installation still refuses a running development agent', macOnly, (t) => {
   const { source, destination, install } = fixture(t);
-  install();
+  const executable = install();
   fs.writeFileSync(path.join(source, 'Contents/Resources/fixture.txt'), 'new published version');
   sign(source);
-  assert.throws(() => install({ running: () => true }), /running/);
+  assert.throws(() => install({ snapshot: () => `${process.getuid()} 42 ${executable} ${agentArgs}` }), /running/);
   assert.equal(fs.readFileSync(path.join(destination, 'Contents/Resources/fixture.txt'), 'utf8'), 'first version');
   install();
   assert.equal(fs.readFileSync(path.join(destination, 'Contents/Resources/fixture.txt'), 'utf8'), 'new published version');
+});
+
+test('dev-start waits for all old agents at the target path and ignores other copies', macOnly, (t) => {
+  const { source, destination, install } = fixture(t);
+  const executable = install();
+  fs.writeFileSync(path.join(source, 'Contents/Resources/fixture.txt'), 'updated');
+  sign(source);
+  const uid = process.getuid();
+  const unrelated = [
+    `${uid} 11 /Applications/Memmy.app/Contents/MacOS/MemmyComputerUse ${agentArgs}`,
+    `${uid} 12 ${executable}-other ${agentArgs}`,
+    `${uid} 13 node inspect.js ${executable} ${agentArgs}`,
+  ].join('\n');
+  const first = `  ${uid}  41 ${executable} ${agentArgs}`;
+  const second = `${uid} 42 ${executable} ${agentArgs}`;
+  const snapshots = [[first, second, unrelated], [first, unrelated], [unrelated]];
+  const signals = [];
+  install({
+    stopDevAgents: true,
+    snapshot: () => snapshots.shift().join('\n'),
+    signal: (pid, signal) => {
+      signals.push([pid, signal]);
+      if (pid === 42) throw Object.assign(new Error('already exited'), { code: 'ESRCH' });
+    },
+  });
+  assert.deepEqual(signals, [[41, 'SIGTERM'], [42, 'SIGTERM']]);
+  assert.equal(snapshots.length, 0);
+  assert.equal(fs.readFileSync(path.join(destination, 'Contents/Resources/fixture.txt'), 'utf8'), 'updated');
+  verify(destination);
+});
+
+test('dev-start leaves all processes alone if another client or user is using the helper', macOnly, (t) => {
+  const { source, destination, install } = fixture(t);
+  const executable = install();
+  fs.writeFileSync(path.join(source, 'Contents/Resources/fixture.txt'), 'updated');
+  sign(source);
+  const uid = process.getuid();
+  for (const busy of [`${uid} 12 ${executable} mcp`, `${uid} 13 ${executable}`, `${uid + 1} 14 ${executable} ${agentArgs}`]) {
+    assert.throws(() => install({
+      stopDevAgents: true, snapshot: () => `${uid} 11 ${executable} ${agentArgs}\n${busy}`,
+    }), /running/);
+  }
+  assert.equal(fs.readFileSync(path.join(destination, 'Contents/Resources/fixture.txt'), 'utf8'), 'first version');
+  verify(destination);
+});
+
+test('an agent that stays alive blocks replacement and releases the install lock', macOnly, (t) => {
+  const { source, destination, install } = fixture(t);
+  const executable = install();
+  fs.writeFileSync(path.join(source, 'Contents/Resources/fixture.txt'), 'updated');
+  sign(source);
+  let elapsed = 0;
+  t.mock.method(performance, 'now', () => {
+    elapsed += 3100;
+    return elapsed;
+  });
+  const signals = [];
+  assert.throws(() => install({
+    stopDevAgents: true,
+    snapshot: () => `${process.getuid()} 42 ${executable} ${agentArgs}`,
+    signal: (pid, signal) => signals.push([pid, signal]),
+  }), /still running/);
+  assert.deepEqual(signals, [[42, 'SIGTERM']]);
+  assert.equal(fs.readFileSync(path.join(destination, 'Contents/Resources/fixture.txt'), 'utf8'), 'first version');
+  assert.deepEqual(fs.readdirSync(path.dirname(destination)), [path.basename(destination)]);
+  verify(destination);
 });
 
 test('rejects a concurrent installation without removing its lock', macOnly, (t) => {

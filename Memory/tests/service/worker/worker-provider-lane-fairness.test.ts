@@ -50,7 +50,7 @@ async function runSharedProvider(options: {
   function enqueueMaintenance() { enqueue(`maintenance-${maintenanceSequence++}`, "episode_idle_close"); }
   function enqueueBlockedInteractive() { enqueue(`interactive-${maintenanceSequence}`, "trace_summary"); }
   const deps: WorkerRunnerDeps = {
-    repos, concurrency, scheduling: { algorithm: "wrr" }, schedulingShadow: { enabled: false },
+    repos, concurrency, scheduling: { algorithm: "wrr" },
     embedder: createCapturingEmbedder([]), capture: { embedAfterCapture: false }, embeddingRetryWorkerId: "provider-fairness",
     memoryAddEnabled: () => true, memoryBudgetPaused: () => false, memoryBudgetJobConsumes: () => false,
     memoryBudgetModelSources: () => ({ embedding: { mode: "local" } }), memoryBudgetNextWakeAtMs: () => Date.now(),

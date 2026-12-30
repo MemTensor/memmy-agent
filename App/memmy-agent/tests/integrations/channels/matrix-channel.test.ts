@@ -21,7 +21,7 @@ import {
   StreamBuffer,
   buildMatrixTextContent,
   setMatrixAttachmentDecryptor,
-} from "../../../src/integrations/channels/matrix.js";
+} from "../../../src/integrations/channels/providers/matrix/channel.js";
 
 const matrixSdkMock = vi.hoisted(() => {
   const api: any = {

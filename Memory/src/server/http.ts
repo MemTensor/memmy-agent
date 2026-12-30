@@ -1,3 +1,4 @@
+import { INTERACTIVE_RETRIEVAL_TIMEOUT_MS, RETRIEVAL_BUDGET_HEADER, RetrievalDeadlineError, withDirectInference, withInteractiveModelRequest } from "../model/request-scope.js";
 import { isImportedSkillObservation } from "../service/import/memory-import-pipeline.js";
 import type { AgentSkillReconcileRequest } from "../service/import/agent-skill-library.js";
 import {localPanelRequest} from "../service/panel/local-read.js";
@@ -212,6 +213,7 @@ export function createMemoryHttpServer(options: MemoryHttpServerOptions): Server
   });
   async function handleRequest(request: IncomingMessage, response: ServerResponse): Promise<void> {
     const startedAt = Date.now();
+    const startedAtMonotonic = performance.now();
     const controller = new AbortController();
     response.once("close",()=>controller.abort());
     const requestId = requestIdFromHeaders(request) ?? randomUUID();
@@ -299,10 +301,11 @@ export function createMemoryHttpServer(options: MemoryHttpServerOptions): Server
         writeJson(response, scanResult.status ?? 200, scanResult.body);
         return;
       }
-      const result = await routeRequest(
+      const method = request.method;
+      const route = () => routeRequest(
         options.service,
         autoWorker,
-        request.method,
+        method,
         url,
         body,
         principal,
@@ -312,6 +315,15 @@ export function createMemoryHttpServer(options: MemoryHttpServerOptions): Server
         requestId,
         controller.signal
       );
+      const recall = method === "POST" &&
+        (url.pathname === "/api/v1/turns/start" || url.pathname === "/api/v1/memory/search");
+      const budgetHeader = request.headers[RETRIEVAL_BUDGET_HEADER];
+      const callerBudget = typeof budgetHeader === "string" && /^\d{1,10}$/.test(budgetHeader)
+        ? Number(budgetHeader) : INTERACTIVE_RETRIEVAL_TIMEOUT_MS;
+      const result = await (recall ? withInteractiveModelRequest(route, {
+        signal: controller.signal,
+        timeoutMs: Math.min(callerBudget, INTERACTIVE_RETRIEVAL_TIMEOUT_MS) - (performance.now() - startedAtMonotonic)
+      }) : route());
       if (request.method === "POST" && url.pathname === "/api/v1/admin/shutdown") {
         response.once("finish", () => options.onShutdownRequested?.());
       }
@@ -324,6 +336,10 @@ export function createMemoryHttpServer(options: MemoryHttpServerOptions): Server
         durationMs: Date.now() - startedAt
       });
     } catch (error) {
+      if (response.destroyed) return;
+      if (error instanceof RetrievalDeadlineError) {
+        error = new MemoryServiceError("memory_retrieval_deadline_exceeded", error.message);
+      }
       const status = error instanceof MemoryServiceError ? error.status : 500;
       const fields = {
         requestId,
@@ -968,7 +984,7 @@ async function routeRequest(
   if (method === "POST" && path === "/api/v1/models/embedding/infer") {
     requireMemoryRead(principal);
     const request = EmbeddingInferenceInputSchema.parse(body);
-    return service.embedTexts(request.texts, request.role);
+    return withDirectInference(() => service.embedTexts(request.texts, request.role));
   }
 
   const recallEvidence = match(path, /^\/api\/v1\/memory\/recalls\/([^/]+)$/);

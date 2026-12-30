@@ -26,7 +26,7 @@ function harness() {
     restartFailedProcessing: () => 0, reconcileOrphanedPolicies: () => 0,
     previewPolicyEvidenceReconciliation: () => ({ orphanPolicyIds: [], affectedWorldModelIds: [], affectedSkillIds: [], restorablePolicyIds: [] }),
     enqueueJob: unexpected, enqueueEmbeddingRetry: unexpected, appendJobChange: () => {}, appendEmbeddingRetryChange: () => {},
-    schedulingShadow: { enabled: false }, jobHandlers: { processJob: async () => {} },
+    jobHandlers: { processJob: async () => {} },
     embeddingJobs: { prepareEmbeddingJob: unexpected, applyEmbeddingVector: unexpected,
       persistEmbeddingVector: unexpected, enqueueEmbeddingRetryAfterFailure: () => false }
   };

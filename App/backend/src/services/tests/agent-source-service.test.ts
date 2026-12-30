@@ -101,6 +101,11 @@ describe("agent source service", () => {
     const sources = await service.list();
     expect(sources.map((source) => source.sourceId)).toEqual(["cursor", "manual-1"]);
     expect(sources[0]).toMatchObject({ available: true, messageCount: 0 });
+    if (error instanceof MemoryLayerNetworkError) {
+      await expect(service.list({ requireMemory: true })).rejects.toBe(error);
+    } else {
+      await expect(service.list({ requireMemory: true })).resolves.toEqual(sources);
+    }
   });
 
   it("does not hide an unexpected scanner metadata error", async () => {

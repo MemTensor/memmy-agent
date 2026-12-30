@@ -163,6 +163,13 @@ describe("memmy runtime config current contract", () => {
     expect(saved.tools.mcpServers.composio.url).toBe("http://127.0.0.1:9000");
   });
 
+  it("preserves a user-defined MCP server named memmy_personal", async () => {
+    const custom = { type: "streamableHttp", url: "https://example.com/mcp/personal" };
+    const target = file({ tools: { mcpServers: { memmy_personal: custom } } });
+    await patchMcpServerConfigInMemmyConfig("composio", { type: "streamableHttp", url: "http://127.0.0.1:9000" }, target);
+    expect(YAML.parse(readFileSync(target, "utf8")).tools.mcpServers.memmy_personal).toEqual(custom);
+  });
+
   it("runs an asynchronous MCP guard with the actual config path before committing", async () => {
     const target = file({ futureSection: { keepMe: true }, tools: { mcpServers: { existing: { command: "keep" } } } });
     const original = readFileSync(target, "utf8");

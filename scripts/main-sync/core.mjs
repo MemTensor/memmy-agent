@@ -12,16 +12,39 @@ export function positiveInteger(value, name = 'identifier') {
   requireValue(Number.isSafeInteger(number) && number > 0, 'Invalid ' + name);
   return number;
 }
+const versionBranch = /^v(0|[1-9]\d*)\.(0|[1-9]\d*)\.(0|[1-9]\d*)$/;
+
+export function assertVersionTag(tag) {
+  requireValue(typeof tag === 'string' && tag.length <= 100 && versionBranch.test(tag), 'Invalid release tag');
+  return tag;
+}
+
+export function isNewerDevelopmentBranch(branch, releaseTag) {
+  assertVersionTag(releaseTag);
+  if (typeof branch !== 'string' || branch.length > 100 || !versionBranch.test(branch)) return false;
+  const target = branch.slice(1).split('.');
+  const released = releaseTag.slice(1).split('.');
+  for (let i = 0; i < target.length; i++) {
+    if (target[i] !== released[i]) return BigInt(target[i]) > BigInt(released[i]);
+  }
+  return false;
+}
+
 export function normalizeConfig(input) {
   requireValue(input?.schemaVersion === 1 && input.repository === 'MemTensor/memmy-agent', 'Unexpected main-sync configuration');
-  requireValue(Array.isArray(input.targets) && input.targets.length > 0 && input.targets.length <= 10, 'Expected an active target allowlist');
-  for (const target of input.targets) requireValue(typeof target === 'string' && target.length <= 100 && /^v?(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)$/.test(target), 'Invalid maintained target');
-  requireValue(new Set(input.targets).size === input.targets.length, 'Duplicate maintained target');
+  if (input.targetPolicy !== undefined) {
+    requireValue(input.targetPolicy === 'newer-development-branches' && input.targets === undefined, 'Invalid target policy');
+  } else {
+    requireValue(Array.isArray(input.targets) && input.targets.length > 0 && input.targets.length <= 10, 'Expected an active target allowlist');
+    for (const target of input.targets) requireValue(typeof target === 'string' && target.length <= 100 && versionBranch.test(target), 'Invalid maintained target');
+    requireValue(new Set(input.targets).size === input.targets.length, 'Duplicate maintained target');
+  }
   for (const [name, fallback, maximum] of [['maxRounds',6,12],['maxNoProgress',2,4],['maxDurationMinutes',180,360]]) {
     const value=input[name] ?? fallback;
     requireValue(Number.isSafeInteger(value) && value > 0 && value <= maximum, 'Invalid ' + name);
   }
-  return { schemaVersion:1,repository:input.repository,targets:[...input.targets],
+  return { schemaVersion:1,repository:input.repository,
+    ...(input.targets ? { targets: [...input.targets] } : { targetPolicy: input.targetPolicy }),
     maxRounds:input.maxRounds ?? 6,maxNoProgress:input.maxNoProgress ?? 2,maxDurationMinutes:input.maxDurationMinutes ?? 180 };
 }
 export function validateRelease(release, { releaseId, sourceSha, tagSha, expectedAssets, allowPublished = false }) {

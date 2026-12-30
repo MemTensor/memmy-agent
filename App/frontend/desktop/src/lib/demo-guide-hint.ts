@@ -1,18 +1,27 @@
 /**
- * 新手引导第一步的「执行提示」不该出现在任何读得到文字的地方。
+ * The execution note appended in the second step of the guide should not appear anywhere text can be read.
  *
- * 历史会话里如果有旧的执行提示（是给 Agent 的口令行参数），显示时就剥掉它。
+ * The guide used to have the agent call `memmy-project assist ask`, and an execution note for the agent was appended
+ * after that sentence when it was sent. The second step now has the guide send the request directly without composing
+ * the note, but the entries already sent in the past still carry it: the note means nothing to a person — it consists
+ * of command lines, arguments and instructions for the model such as "do not ask back first" — and it looks wrong
+ * in one's own bubble, in a task summary, or in the read-only copy a member sees.
+ *
+ * The session record and the cloud copy keep the original text; it is removed only when displayed, so those older
+ * entries become clean at the same time without waiting for the person to resend them.
  */
 
-/** 提示的开头，按语言分别认：句子后面跟两个换行，然后是这段。 */
+/** The openings of the note, matched per language: the sentence is followed by two newlines and then this part. */
 const HINT_MARKERS = ["（执行提示：", "(Execution note:"];
 
 /**
- * 去掉正文末尾的执行提示，只留人自己写（或引导预填）的那句话。
+ * Removes the execution note at the end of the body, keeping only the sentence the person wrote (or the guide
+ * prefilled).
  *
- * 只在标记之前还有内容时才截断：整条消息就是提示的话返回空串，调用方据此不画气泡。
- * 标记出现在中间时也截到标记为止——提示总是追加在最后，后面再出现别的内容说明这条消息被人手工改过，
- * 那时保留后半段更容易看出他写了什么。
+ * It truncates only when something precedes the marker: if the whole message is the note, an empty string is
+ * returned and the caller draws no bubble. A marker in the middle also truncates at the marker — the note is always
+ * appended last, and anything after it means the message was edited by hand, in which case keeping the second half
+ * makes it easier to see what was written.
  */
 export function withoutDemoGuideHint(text: string): string {
   if (!text) return text;
@@ -25,7 +34,10 @@ export function withoutDemoGuideHint(text: string): string {
   return text.slice(0, cut).trimEnd();
 }
 
-/** 这条消息是不是只有执行提示（剥掉之后什么都不剩）：这种消息不画气泡。 */
+/**
+ * Whether this message is nothing but the execution note (nothing is left after stripping it): such messages draw no
+ * bubble.
+ */
 export function isOnlyDemoGuideHint(text: string): boolean {
   return text.trim().length > 0 && withoutDemoGuideHint(text).trim().length === 0;
 }

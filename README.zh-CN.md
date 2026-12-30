@@ -13,7 +13,7 @@
     <a href="https://memmy.cn/"><img src="https://img.shields.io/badge/Visit-Memmy_官网-006400?labelColor=gray&style=for-the-badge&logo=safari&logoColor=white" alt="Memmy 官网"></a>
     <a href="https://github.com/MemTensor/memmy-agent/releases/latest"><img src="https://img.shields.io/badge/News-安装Memmy-ED8D45?labelColor=gray&style=for-the-badge&logo=applenews&logoColor=white" alt="Memmy 最新版"></a>
     <a href="docs/assets/wechat-code.png"><img src="https://img.shields.io/badge/WeCom-Memmy_社区-07C160?labelColor=gray&style=for-the-badge&logo=wechat&logoColor=white" alt="WeChat"></a>
-    <a href="https://x.com/Memmy_ai"><img src="https://img.shields.io/badge/Follow-Memmy-000000?labelColor=gray&style=for-the-badge&logo=x&logoColor=white" alt="X"></a>
+    <a href="https://x.com/MemTensor"><img src="https://img.shields.io/badge/Follow-Memmy-000000?labelColor=gray&style=for-the-badge&logo=x&logoColor=white" alt="X"></a>
 </p>
 <p align="center">
     <a href="https://www.producthunt.com/products/memmy?embed=true&utm_source=badge-top-post-badge&utm_medium=badge&utm_campaign=badge-memmy-agent" target="_blank" rel="noopener noreferrer"><img alt="Memmy Agent - Let every AI remember the same you. | Product Hunt" width="250" height="54" src="https://api.producthunt.com/widgets/embed-image/v1/top-post-badge.svg?post_id=1203499&theme=light&period=daily&t=1786083567983"></a>
@@ -32,6 +32,12 @@
 [English](README.md) • **简体中文**
 
 </div>
+
+[最新正式版](https://github.com/MemTensor/memmy-agent/releases/latest) · [更新日志](changelog.md)
+
+在 v1.2.801 分支中，配合文献综述插件 **0.5.66**，交互卡片文案跟随桌面端界面语言。
+
+> **SideDive · Mac 实验版**　用语音或文字让 AI 操作 Mac。[看实录和下载体验包](https://memmy.bot/cn/sidedive/?utm_source=github&utm_medium=referral&utm_campaign=sidedive&utm_content=main_zh) · [实验分支](https://github.com/MemTensor/memmy-agent/blob/sidedive-experimental/README.zh-CN.md)
 
 <a id="what"></a>
 
@@ -78,10 +84,8 @@
 点击[官网](https://memmy.cn/)或者 [GitHub Release](https://github.com/MemTensor/memmy-agent/releases) 下载。
 
 > [!TIP]
-> 注册 Memmy 后，即可获得免费 Token，体验完整的 Memory + Agent Runtime。<br>
-> **体验额度：** <br>
-> 注册赠送 Agent 任务体验 Token，当前额度和使用情况以应用内显示为准。<br>
-> 当体验额度用尽后，可切换至 BYOK 模式，使用自己的模型 API。
+> 注册 Memmy 账号，每月获得 1,000 免费积分，体验完整的 Memory + Agent Runtime。<br>
+> 积分用完后，可申请升级套餐或切换至 BYOK 模式，使用自己的模型 API。
 
 #### 2. 使用 memmy CLI /TUI
 ![tui.png](docs/assets/tui.png)

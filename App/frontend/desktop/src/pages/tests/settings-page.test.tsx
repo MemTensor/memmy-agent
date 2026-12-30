@@ -19,6 +19,7 @@ import {
   hasConfiguredByokAgentModel,
   isPendingQuotaRequestError,
   resolveQuotaEligibilityMessage,
+  isQuotaApplicationBlocked,
   resolveSettingsTabFromHash,
   shouldFocusMemoryBudgetFromHash,
   readLogLevel,
@@ -26,6 +27,7 @@ import {
   writeLogLevel
 } from "../settings-page.js";
 import { enUSMessages, formatMessage, zhCNMessages } from "../../i18n/messages.js";
+import { settingsNavItemsForMode, settingsTabForMode } from "../settings-nav.js";
 import {
   availableConnectionProtocols,
   catalogProviderForEditor,
@@ -286,6 +288,15 @@ describe("resolveSettingsTabFromHash", () => {
     expect(resolveSettingsTabFromHash("#about")).toBe("about");
     expect(resolveSettingsTabFromHash("#plugins")).toBeNull();
     expect(resolveSettingsTabFromHash("#unknown")).toBeNull();
+  });
+});
+
+describe("BYOK settings navigation", () => {
+  it("removes the separate Token page while keeping the account credits page", () => {
+    expect(settingsNavItemsForMode("byok").some((item) => item.id === "tokens")).toBe(false);
+    expect(settingsTabForMode("tokens", "byok")).toBe("model");
+    expect(settingsNavItemsForMode("account").some((item) => item.id === "tokens")).toBe(true);
+    expect(settingsTabForMode("tokens", "account")).toBe("tokens");
   });
 });
 
@@ -705,7 +716,15 @@ describe("SettingsPageView", () => {
     expect(source).toContain("dispatch(appActions.tokenUsageUpdated(tokenUsage))");
     expect(source).toContain("requestAccountInvitation(accountClient, accountKey)");
     expect(source).not.toContain("resolveDisplayInviteCode");
-    expect(source).toContain('t("settings.token.invite.title")');
+    const invitationState = createAccountModeState();
+    invitationState.bootstrap = {
+      ...invitationState.bootstrap!,
+      promotions: {
+        ...invitationState.bootstrap!.promotions,
+        invitation: { enabled: true, inviterRewardTokens: 2_000_000, inviteeRewardTokens: 2_000_000 }
+      }
+    };
+    expect(renderSettingsPageView(invitationState)).toContain(zhCNMessages["settings.token.invite.title"]);
     expect(source).toContain("usageStyles.invitationCard");
     expect(styles).toContain(".invitationCard");
     const compactStyles = styles.slice(styles.indexOf("@media (max-width: 640px)"));
@@ -1112,8 +1131,6 @@ describe("赠送活动开关 - Token 页申请更多按钮", () => {
     expect(source).toContain("tokenQuotaClient.getEligibility()");
     expect(source).toContain('t("settings.token.applyMore.pending")');
     expect(source).toContain('t("settings.token.applyMore.pendingDesc")');
-    expect(source).toContain("const quotaApplicationBlocked = quotaEligibility !== null && quotaEligibility.state !== \"available\"");
-    expect(source).toContain("if (quotaApplicationBlocked || !canSubmitFeedback(feedbackText) || feedbackSubmitting)");
     expect(source).toContain('window.addEventListener("focus"');
     expect(source).toContain("Pending requests refresh on window focus instead of fixed-interval polling.");
     expect(source).not.toContain("window.setInterval");
@@ -1156,6 +1173,7 @@ describe("赠送活动开关 - Token 页申请更多按钮", () => {
     expect(isPendingQuotaRequestError(Object.assign(new Error("已有待审批的额度申请，请勿重复提交"), { code: "conflict" }))).toBe(true);
     expect(isPendingQuotaRequestError(new Error("request already pending"))).toBe(true);
     expect(isPendingQuotaRequestError(new Error("network failed"))).toBe(false);
+    expect(isPendingQuotaRequestError(Object.assign(new Error("Business request reused"), { code: "conflict" }))).toBe(false);
   });
 
   it("协作项目授权只在账号模式的偏好里出现", () => {
@@ -1573,3 +1591,13 @@ function createCatalog(includeByok: boolean): ModelConfigView {
     updatedAt: "2026-08-11T00:00:00.000Z"
   };
 }
+
+
+it("shows questionnaire guidance instead of pending for the migrated quota endpoint", () => {
+  const eligibility = { eligible: true, deprecated: true, plansApi: "/api/credits/v1/plans",
+    latestApplicationApi: "/api/credits/v1/plan-applications/latest", compatibilityEndAt: null } as const;
+  expect(isQuotaApplicationBlocked(eligibility)).toBe(false);
+  expect(isQuotaApplicationBlocked({ ...eligibility, eligible: false })).toBe(true);
+  expect(resolveQuotaEligibilityMessage(eligibility, "zh-CN")).toEqual({ key: "settings.token.applyMore.upgradeQuestionnaire" });
+  expect(resolveQuotaEligibilityMessage({ ...eligibility, eligible: false }, "zh-CN")).toEqual({ key: "settings.token.applyMore.upgradeNotNeeded" });
+});

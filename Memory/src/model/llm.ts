@@ -9,7 +9,8 @@ import {
 import { createMemoryLogger, memoryErrorFields } from "../logging/logger.js";
 import { isRecord } from "../utils/json.js";
 import { resolveMemoryAgentRegion } from "./agent-region.js";
-import { bearer, ModelHttpError, postJsonWithRetry, trimTrailingSlash } from "./http.js";
+import { interactiveModelSignal } from "./request-scope.js";
+import { bearer, isCreditModelError, ModelHttpError, postJsonWithRetry, trimTrailingSlash } from "./http.js";
 import {
   HttpByokTokenUsageRecorder,
   extractModelTokenUsage,
@@ -181,6 +182,7 @@ class HttpLlmClient implements LlmClient {
       const requestMessages = this.options.modelRole === "memory_summary"
         ? constrainSummaryMessages(messages, callOptions.maxTokens!, fields, options.inputTokenBudget)
         : messages;
+      options.onInputPrepared?.(requestMessages);
       const result = await this.completeOnce(requestMessages, callOptions);
       this.lastOkAt = new Date().toISOString();
       this.lastError = undefined;
@@ -207,7 +209,8 @@ class HttpLlmClient implements LlmClient {
     options: LlmCompletionOptions
   ): Promise<T> {
     let lastError: unknown;
-    let malformedRetriesRemaining = Math.max(0, this.config.malformedRetries);
+    const malformedRetries = Math.max(0, this.config.malformedRetries);
+    let malformedRetriesRemaining = interactiveModelSignal() ? Math.min(1, malformedRetries) : malformedRetries;
     let lengthRetryUsed = false;
     let previousWasTruncated = false;
     let previousRetryWasCapped = false;
@@ -398,7 +401,10 @@ class HttpLlmClient implements LlmClient {
       this.config.extraBody
     );
     const agentRegion = resolveMemoryAgentRegion(this.config.sourceProvider);
-    const explicitResponseFormat = this.config.extraBody?.response_format;
+    const extraBody = { ...thinkingPayload.extraBody };
+    const useCompletionTokens = isOpenAiReasoningModel(modelSlug(model)) || extraBody.max_completion_tokens !== undefined;
+    if (useCompletionTokens) delete extraBody.max_tokens;
+    const explicitResponseFormat = extraBody.response_format;
     const automaticResponseFormat = options.jsonMode && !omitJsonMode && explicitResponseFormat === undefined
       ? this.openAiJsonResponseFormat
       : undefined;
@@ -421,19 +427,19 @@ class HttpLlmClient implements LlmClient {
           model: this.config.model,
           messages,
           ...(!omitTemperature ? { temperature: options.temperature ?? this.config.temperature } : {}),
-          max_tokens: options.maxTokens ?? this.config.maxTokens,
+          [useCompletionTokens ? "max_completion_tokens" : "max_tokens"]: options.maxTokens ?? this.config.maxTokens,
           stream: false,
           ...thinkingPayload.fields,
           ...(thinkingBudget !== undefined ? { thinking_budget: thinkingBudget } : {}),
           ...(responseFormat ? { response_format: { type: responseFormat } } : {}),
-          ...thinkingPayload.extraBody
+          ...extraBody
         }
       });
     let response: OpenAiChatResponse;
     try {
       response = await request(automaticResponseFormat);
     } catch (error) {
-      if (automaticResponseFormat !== "json_object" || !requiresTextResponseFormat(error)) {
+      if (isCreditModelError(error) || automaticResponseFormat !== "json_object" || !requiresTextResponseFormat(error)) {
         throw error;
       }
       this.openAiJsonResponseFormat = "text";

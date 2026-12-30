@@ -36,6 +36,19 @@ describe("agent sources local api routes", () => {
     ]);
   });
 
+  it("forwards the startup list requirement and cancellation signal", async () => {
+    const list = vi.fn(async () => []);
+    const { server } = createServer({ agentSources: { ...createFakeAgentSourceService(), list } });
+    app = server;
+    const response = await server.inject({
+      method: "GET", url: "/api/agent-sources?requireMemory=1",
+      headers: { "x-memmy-local-token": "test-token" }
+    });
+    expect(response.statusCode).toBe(200);
+    expect(response.json()).toEqual([]);
+    expect(list).toHaveBeenCalledWith({ requireMemory: true, signal: expect.any(AbortSignal) });
+  });
+
   it("returns detected memory plugin conflicts", async () => {
     const { server } = createServer({
       agentSources: {

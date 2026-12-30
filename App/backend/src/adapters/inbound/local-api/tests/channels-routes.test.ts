@@ -14,6 +14,53 @@ afterEach(async () => {
 });
 
 describe("channels local api routes", () => {
+  it("authenticates office actions, validates options and strips unrecognized response fields", async () => {
+    const dingtalkOffice = vi.fn(async () => ({ provider: "dingtalk", status: "authorizing", cliName: "dws", authorizationUserCode: "ABCD1234", clientSecret: "never-render" }));
+    app = createServer({ channels: { dingtalkOffice } });
+    expect((await app.inject({ method: "POST", url: "/api/v1/channels/dingtalk/office/start", payload: {} })).statusCode).toBe(401);
+    const response = await injectJson("POST", "/api/v1/channels/dingtalk/office/start", { reauthorize: true });
+    expect(response.statusCode).toBe(200);
+    expect(response.json()).toEqual({ provider: "dingtalk", status: "authorizing", cliName: "dws", authorizationUserCode: "ABCD1234" });
+    expect(dingtalkOffice).toHaveBeenCalledExactlyOnceWith("start", { reauthorize: true });
+    expect((await injectJson("POST", "/api/v1/channels/dingtalk/office/start", { executable: "/untrusted" })).statusCode).toBe(400);
+    expect((await injectJson("POST", "/api/v1/channels/dingtalk/office/execute", {})).statusCode).toBe(400);
+    expect(dingtalkOffice).toHaveBeenCalledTimes(1);
+  });
+
+  it("validates and protects WeCom office actions without exposing credentials", async () => {
+    const wecomOffice = vi.fn(async () => ({ provider: "wecom", status: "ready", cliName: "wecom-cli", botSecret: "never-render" }));
+    app = createServer({ channels: { wecomOffice } });
+    expect((await app.inject({ method: "POST", url: "/api/v1/channels/wecom/office/start", payload: {} })).statusCode).toBe(401);
+    for (const action of ["state", "start", "cancel", "disable"]) {
+      const response = await injectJson("POST", `/api/v1/channels/wecom/office/${action}`, {});
+      expect(response.statusCode).toBe(200);
+      expect(response.json()).toEqual({ provider: "wecom", status: "ready", cliName: "wecom-cli" });
+      expect(wecomOffice).toHaveBeenLastCalledWith(action, {});
+    }
+    expect((await injectJson("POST", "/api/v1/channels/wecom/office/start", { executable: "/untrusted" })).statusCode).toBe(400);
+    expect((await injectJson("POST", "/api/v1/channels/wecom/office/execute", {})).statusCode).toBe(400);
+    expect((await injectJson("POST", "/api/v1/channels/feishu/office/start", {})).statusCode).toBe(400);
+    expect(wecomOffice).toHaveBeenCalledTimes(4);
+  });
+
+  it("keeps QR cancellation distinct from disconnect and requires the runtime token", async () => {
+    const cancelPendingConnect = vi.fn(async () => ({ ok: true }));
+    const disconnect = vi.fn(async () => ({ ok: true }));
+    app = createServer({ channels: { cancelPendingConnect, disconnect } });
+    expect((await app.inject({ method: "POST", url: "/api/v1/channels/wecom/cancel" })).statusCode).toBe(401);
+    expect((await injectJson("POST", "/api/v1/channels/wecom/cancel")).json()).toEqual({ ok: true });
+    expect(cancelPendingConnect).toHaveBeenCalledExactlyOnceWith("wecom");
+    expect(disconnect).not.toHaveBeenCalled();
+  });
+
+  it("accepts WeCom credentials without stripping them at the API boundary", async () => {
+    const connect = vi.fn(async () => ({ status: "starting", connectionId: "channel-wecom-local" }));
+    app = createServer({ channels: { connect } });
+    const response = await injectJson("POST", "/api/v1/channels/wecom/connect", { botId: "bot-id", secret: "secret" });
+    expect(response.statusCode).toBe(200);
+    expect(connect).toHaveBeenCalledWith("wecom", { botId: "bot-id", secret: "secret" });
+  });
+
   it("registers definitions, connections, connect, poll, and disconnect behind runtime token", async () => {
     const channels = {
       listDefinitions: vi.fn(async () => ({ channels: [{ id: "wechat", runtimeChannel: "weixin", name: "WeChat", authKind: "qrCode", enabled: true, capabilities: [], fields: [] }] })),

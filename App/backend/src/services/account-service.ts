@@ -3,6 +3,7 @@ import {
   AccountInvitationViewSchema,
   AccountLoginResultViewSchema,
   AccountProfileViewSchema,
+  CreditAccountStateSchema,
   AccountSessionViewSchema,
   TaskTokenGiftNoticeSchema,
   SendCodeResponseSchema,
@@ -231,6 +232,14 @@ export function createAccountService(options: CreateAccountServiceOptions): Acco
       const uuid = options.accountSessionRepository.getCloudUuid();
       if (uuid) {
         await options.cloudClient.updateAccountGuide({ uuid, hasFinishedGuide: true });
+        // Mirror the cloud flag locally; a later login reads hasFinishedGuide from this row and
+        // would otherwise restart onboarding (and re-randomize the nickname) for a returning user.
+        await refreshCloudGuideState({
+          cloudClient: options.cloudClient,
+          accountSessionRepository: options.accountSessionRepository,
+          session: AccountSessionViewSchema.parse(options.accountSessionRepository.get()),
+          cloudUuid: uuid
+        });
       }
 
       return { ok: true };
@@ -392,6 +401,10 @@ async function refreshCloudGuideState(input: {
     if (isUnauthorized(error) && input.onAuthenticationInvalid) {
       await input.onAuthenticationInvalid();
     }
+    // The login response already supplied a profile and the local session is
+    // persisted. A temporary failure to refresh that profile must not turn a
+    // valid login into a failed one or hide an existing authenticated session.
+    if (isTransientCloudProfileError(error)) return input.session;
     throw error;
   }
   const refreshed = AccountSessionViewSchema.parse(
@@ -408,7 +421,15 @@ async function refreshCloudGuideState(input: {
 }
 
 function isUnauthorized(error: unknown): boolean {
-  return Boolean(error && typeof error === "object" && "code" in error && error.code === "unauthorized");
+  return Boolean(error && typeof error === "object" && "code" in error && error.code === "unauthorized")
+    || (error instanceof Error && error.message === "Cloud request failed with HTTP 401");
+}
+
+function isTransientCloudProfileError(error: unknown): boolean {
+  if (isUnauthorized(error) || !(error instanceof Error)) return false;
+  if (error.name === "TimeoutError") return true;
+  if (error instanceof TypeError && error.message === "fetch failed") return true;
+  return /^Cloud request failed with HTTP 5\d\d$/.test(error.message);
 }
 
 /** Handles to code key. */
@@ -461,6 +482,7 @@ function getRemainingResendSeconds(sentAt: string | null, now: Date): number {
  */
 function toSessionProfileInput(profile: CloudAccountProfile): AccountSessionProfileInput {
   return {
+    ...CreditAccountStateSchema.parse(profile),
     userId: profile.userId,
     email: profile.email,
     phoneNumber: profile.phoneNumber,

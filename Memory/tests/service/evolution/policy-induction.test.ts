@@ -1324,9 +1324,9 @@ function createBc08SummaryLlm(): LlmClient {
             title: "保持代码简洁",
             summary: "用户要求代码保持简洁、避免不必要的兜底；本轮已精简并通过测试。",
             evidence: [{
-              quote: "已精简代码并通过测试",
-              role: "assistant",
-              kind: "task_outcome"
+              quote: "以后不要写不必要的兜底代码",
+              role: "user",
+              kind: "user_directive"
             }]
           },
           user: {
@@ -1348,8 +1348,8 @@ function createBc08SummaryLlm(): LlmClient {
           title: "删除不必要兜底",
           summary: "按既有反馈删除不必要兜底，并通过测试验证。",
           evidence: [{
-            quote: "测试验证通过",
-            role: "assistant",
+            quote: "passed",
+            role: "tool",
             kind: "task_outcome"
           }]
         },

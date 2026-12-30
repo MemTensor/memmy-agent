@@ -1,6 +1,6 @@
 /** Tools actions tests. */
 import { afterEach, describe, expect, it, vi } from "vitest";
-import type { ChannelsClient } from "../../api/channels-client.js";
+import type { ChannelsClient } from "../../pages/channels/api/channels-client.js";
 import { ApiRequestError } from "../../api/http.js";
 import type { IntegrationsClient } from "../../api/integrations-client.js";
 import type { ToolsAction } from "../tools-slice.js";
@@ -9,6 +9,25 @@ import { toolsActions } from "../app-actions.js";
 describe("toolsActions", () => {
   afterEach(() => {
     vi.restoreAllMocks();
+  });
+
+  it.each([
+    ["pendingQr", null], ["starting", "pending"], ["restarting", "pending"],
+    ["connected", "connected"], ["expired", "expired"], ["error", "error"], ["disabled", null],
+  ] as const)("maps the WeCom card state for %s", async (status, expected) => {
+    const dispatch = vi.fn<(action: ToolsAction) => void>();
+    await toolsActions.refreshChannelConnections(createChannelsClient([{
+      id: "wecom", provider: "wecom", runtimeChannel: "wecom", status, running: status === "connected", displayName: "WeCom",
+    }]), dispatch);
+    expect(dispatch).toHaveBeenCalledWith({ type: "tools/connectionsUpdated", surface: "channel",
+      connections: expected ? [{ id: "wecom", toolkit: "wecom", status: expected, surface: "channel", lastError: null }] : [],
+    });
+  });
+
+  it("refreshes local channel records independently of cloud integrations", async () => {
+    const dispatch = vi.fn<(action: ToolsAction) => void>();
+    await toolsActions.refreshChannelConnections(createChannelsClient([]), dispatch);
+    expect(dispatch).toHaveBeenCalledWith({ type: "tools/connectionsUpdated", surface: "channel", connections: [] });
   });
 
   it("加载连接遇到 composio_not_configured 时静默忽略集成错误并保留渠道状态", async () => {

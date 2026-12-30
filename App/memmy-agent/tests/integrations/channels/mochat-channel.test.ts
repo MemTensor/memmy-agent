@@ -1,6 +1,6 @@
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { MessageBus } from "../../../src/core/runtime-messages/index.js";
-import { MochatChannel, MochatConfig } from "../../../src/integrations/channels/mochat.js";
+import { MochatChannel, MochatConfig } from "../../../src/integrations/channels/providers/mochat/channel.js";
 
 const socketMocks = vi.hoisted(() => {
   const sockets: any[] = [];

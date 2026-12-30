@@ -13,6 +13,7 @@ import type { MemmyAgentClient, ResolvedAgentArtifact } from "../api/memmy-agent
 import { FileTypeIcon } from "../components/file-type-icon.js";
 import { useTranslation } from "../i18n/use-translation.js";
 import { normalizeBrowserAddress, readBrowserPreferences, requestBrowserOpen } from "./browser-panel.js";
+import { resolveRelativePath } from "./file-preview/relative-path.js";
 import { writeSettingsBrowserExtensionFocus, writeSettingsExcelConnectionFocus } from "./settings-nav.js";
 
 export type AgentArtifactClient = {
@@ -40,6 +41,8 @@ export type InAppFilePreview = {
 export type InAppFilePreviewHandler = (file: InAppFilePreview) => boolean;
 
 interface AgentMessageContentProps {
+  /** Workspace-relative document path. Null denotes a preview without a local base. Chat omits it. */
+  markdownPath?: string | null;
   displayOnlyFiles?: boolean;
   content: string;
   isStreaming?: boolean;
@@ -210,7 +213,9 @@ export const AgentMessageContent = memo(function AgentMessageContent(props: Agen
   const deferred = useDeferredMarkdownRender(source, Boolean(props.deferRender), Boolean(props.isStreaming), props.deferredRevealDelayMs);
   const components = useMemo<Components>(() => ({
     a({ href, children }) {
-      const localPath = localArtifactPathFromHref(href);
+      const relative = documentReference(props.markdownPath, href);
+      if (relative === null) return <span>{children}</span>;
+      const localPath = relative ?? localArtifactPathFromHref(href);
       if (localPath) {
         if (props.readOnlyFileReferences) return <StaticFileName path={localPath} label={children} />;
         if (props.displayOnlyFiles) return <code className="agent-message-content__inline-code">{localPath}</code>;
@@ -256,8 +261,10 @@ export const AgentMessageContent = memo(function AgentMessageContent(props: Agen
       if (isDirectMediaUrl(url)) {
         return <img src={url} alt={alt ?? ""} className="agent-message-content__image" />;
       }
+      const relative = documentReference(props.markdownPath, url);
+      if (relative === null) return <span>{alt}</span>;
       if (props.readOnlyFileReferences) return <StaticFileName path={url} label={alt} />;
-      return <FileReferenceChip path={url} isStreaming={props.isStreaming} artifactClient={props.artifactClient} onPreviewFile={props.onPreviewFile} preferPreview />;
+      return <FileReferenceChip path={relative ?? url} isStreaming={props.isStreaming} artifactClient={props.artifactClient} onPreviewFile={props.onPreviewFile} preferPreview />;
     },
     // Spacing, size, and color for every markdown block live in ONE place —
     // the `.agent-message-content*` rules in styles.css — so the vertical
@@ -280,8 +287,9 @@ export const AgentMessageContent = memo(function AgentMessageContent(props: Agen
           return <FileReferenceChip path={deliveredFile.path} label={code} variant="link" isStreaming={props.isStreaming} artifactClient={props.artifactClient} onPreviewFile={props.onPreviewFile} />;
         }
         const localPath = cleanPathToken(code);
-        if (isLikelyLocalFilePath(localPath)) {
-          return <FileReferenceChip path={localPath} label={localPath} variant="link" verifiedOnly={Boolean(props.artifactClient)} isStreaming={props.isStreaming} artifactClient={props.artifactClient} onPreviewFile={props.onPreviewFile} />;
+        const relative = documentReference(props.markdownPath, localPath);
+        if (relative !== null && isLikelyLocalFilePath(localPath)) {
+          return <FileReferenceChip path={relative ?? localPath} label={localPath} variant="link" verifiedOnly={Boolean(props.artifactClient)} isStreaming={props.isStreaming} artifactClient={props.artifactClient} onPreviewFile={props.onPreviewFile} />;
         }
         return <code className={`agent-message-content__inline-code ${INLINE_CODE_WRAP_CLASS}`}>{code}</code>;
       }
@@ -322,7 +330,7 @@ export const AgentMessageContent = memo(function AgentMessageContent(props: Agen
     td({ children, style }) {
       return <td className={`agent-message-content__td ${LONG_TEXT_WRAP_CLASS}`} style={style}>{withBareLocalFileReferences(children, props)}</td>;
     }
-  }), [props.artifactClient, props.deliveredFiles, props.isStreaming, props.onPreviewFile, props.displayOnlyFiles, props.readOnlyFileReferences]);
+  }), [props.markdownPath, props.artifactClient, props.deliveredFiles, props.isStreaming, props.onPreviewFile, props.displayOnlyFiles, props.readOnlyFileReferences]);
 
   if (!deferred.ready) {
     return <DeferredMarkdownPlaceholder content={source} containerRef={deferred.containerRef} className={props.className} style={props.style} />;
@@ -556,6 +564,7 @@ function hasInlineCodeCloser(content: string, startIndex: number, runLength: num
 
 function areAgentMessageContentPropsEqual(previous: AgentMessageContentProps, next: AgentMessageContentProps): boolean {
   return previous.displayOnlyFiles === next.displayOnlyFiles
+    && previous.markdownPath === next.markdownPath
     && previous.content === next.content
     && previous.isStreaming === next.isStreaming
     && previous.artifactClient === next.artifactClient
@@ -1167,6 +1176,17 @@ function cleanPathToken(value: string): string {
 
 function isDirectMediaUrl(url: string): boolean {
   return url.startsWith("/api/media/") || /^(https?:|data:|blob:)/i.test(url);
+}
+
+// Undefined keeps normal chat/URL handling. Null prevents an unresolvable
+// document link from silently opening a namesake at the workspace root.
+function documentReference(markdownPath: string | null | undefined, href: string | undefined): string | null | undefined {
+  if (markdownPath === undefined || !href || /^(?:[/\\#?]|~[/\\]|[a-z][a-z\d+.-]*:)/i.test(href)) return undefined;
+  if (!markdownPath) return null;
+  const target = decodeUriComponentSafely(href.split(/[?#]/, 1)[0] ?? "");
+  const relative = resolveRelativePath(markdownPath, target);
+  // Keep even single filenames and non-ASCII directories workspace-scoped.
+  return relative ? `./${relative}` : null;
 }
 
 export function localArtifactPathFromHref(href: string | undefined): string | null {

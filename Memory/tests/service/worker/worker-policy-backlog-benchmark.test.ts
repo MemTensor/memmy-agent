@@ -20,7 +20,7 @@ it.skipIf(process.env.MEMMY_QUEUE_POLICY_BENCHMARK !== "1")("benchmarks 1,000 co
     const processed: string[] = [];
     const unexpected = () => { throw new Error("Unexpected model or startup operation"); };
     const deps: WorkerRunnerDeps = {
-      repos, concurrency, scheduling: { algorithm: "wrr", aging: { enabled: false } }, schedulingShadow: { enabled: false },
+      repos, concurrency, scheduling: { algorithm: "wrr", aging: { enabled: false } },
       embedder: createCapturingEmbedder([]), capture: { embedAfterCapture: false }, embeddingRetryWorkerId: "benchmark",
       memoryAddEnabled: () => true, memoryBudgetPaused: () => false, memoryBudgetJobConsumes: () => false,
       memoryBudgetModelSources: () => ({ embedding: { mode: "local" } }), memoryBudgetNextWakeAtMs: () => Date.now(),

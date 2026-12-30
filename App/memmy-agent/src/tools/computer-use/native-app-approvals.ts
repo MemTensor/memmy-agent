@@ -18,6 +18,11 @@ export type NativeAppApproval = NativeAppIdentity & { allowedAt: string };
 const APP_ID = /^[\w.!-]{1,256}$/;
 const MAX_FILE_BYTES = 128 * 1024;
 const MAX_ENTRIES = 200;
+const BLOCKED_MAC_IDS = new Set(['com.apple.Terminal', 'com.googlecode.iterm2', 'com.openai.codex']);
+const BLOCKED_WINDOWS_IDS = new Set(['cmd', 'cmd.exe', 'powershell', 'powershell.exe', 'pwsh', 'pwsh.exe',
+  'wt', 'wt.exe', 'windowsterminal', 'windowsterminal.exe', 'chatgpt', 'chatgpt.exe',
+  'applicationframehost', 'applicationframehost.exe',
+  'microsoft.windowsterminal_8wekyb3d8bbwe!app', 'microsoft.windowsterminalpreview_8wekyb3d8bbwe!app']);
 
 function validIdentity(value: unknown): value is NativeAppIdentity {
   if (!value || typeof value !== 'object' || Array.isArray(value)) return false;
@@ -27,14 +32,20 @@ function validIdentity(value: unknown): value is NativeAppIdentity {
     && typeof app.displayName === 'string' && app.displayName.trim().length > 0 && app.displayName.length <= 256;
 }
 
-type WindowsAppCandidate = { app: ResolvedNativeApp; selectors: string[] };
+export function isBlockedNativeApp(app: NativeAppIdentity): boolean {
+  const id = app.appId.toLowerCase();
+  return app.platform === 'darwin'
+    ? [...BLOCKED_MAC_IDS].some(value => value.toLowerCase() === id)
+    : BLOCKED_WINDOWS_IDS.has(id);
+}
+
 function validWindowsAppName(value: unknown): value is string {
   return typeof value === 'string' && value.trim().length > 0 && value.length <= 256
     && !/[\u0000-\u001f\u007f]/.test(value);
 }
 
 /** Native metadata contains installed app names; window titles are never identity aliases. */
-function windowsAppCandidates(listResult: unknown): WindowsAppCandidate[] | null | undefined {
+function windowsAppCandidates(listResult: unknown): Map<string, ResolvedNativeApp> | null | undefined {
   const metadata = (listResult as { _meta?: { memmyComputerUse?: Record<string, unknown> } })
     ?._meta?.memmyComputerUse;
   if (!metadata || !Object.hasOwn(metadata, 'runningApps')) return undefined;
@@ -42,7 +53,7 @@ function windowsAppCandidates(listResult: unknown): WindowsAppCandidate[] | null
   if (!discovery || typeof discovery !== 'object' || Array.isArray(discovery)) return null;
   const { version, apps } = discovery as Record<string, unknown>;
   if (version !== 1 || !Array.isArray(apps) || apps.length > 1024) return null;
-  const candidates = new Map<string, WindowsAppCandidate>();
+  const candidates = new Map<string, ResolvedNativeApp>();
   const identities = new Map<string, string>();
   for (const raw of apps) {
     if (!raw || typeof raw !== 'object' || Array.isArray(raw)) return null;
@@ -56,16 +67,16 @@ function windowsAppCandidates(listResult: unknown): WindowsAppCandidate[] | null
     const identity = JSON.stringify([app.appId.toLowerCase(), processName.toLowerCase()]);
     if (identities.has(resolved.runtimeSelector) && identities.get(resolved.runtimeSelector) !== identity) return null;
     identities.set(resolved.runtimeSelector, identity);
-    const candidate = { app: resolved, selectors: [app.appId, displayName, processName,
-      `${processName}.exe`, ...aliases].map(value => value.toLocaleLowerCase()) };
-    const previous = candidates.get(resolved.runtimeSelector);
-    if (previous) previous.selectors.push(...candidate.selectors);
-    else candidates.set(resolved.runtimeSelector, candidate);
+    // A shared UWP host does not identify the app whose window it owns. Also
+    // prevent a package ID from hiding a protected terminal process.
+    if (isBlockedNativeApp(resolved)
+      || isBlockedNativeApp({ platform: 'win32', appId: processName, displayName })) continue;
+    if (!candidates.has(resolved.runtimeSelector)) candidates.set(resolved.runtimeSelector, resolved);
   }
-  return [...candidates.values()];
+  return candidates;
 }
 
-/** Resolve a tool's app argument to the native helper's own stable app identifier. */
+/** Resolve a running Windows process by PID, or a macOS app by its unique identity. */
 export function resolveNativeAppIdentity(listResult: unknown, target: string,
   platform: 'darwin' | 'win32'): ResolvedNativeApp | null {
   const blocks = (listResult as { content?: unknown })?.content;
@@ -76,14 +87,8 @@ export function resolveNativeAppIdentity(listResult: unknown, target: string,
     const candidates = windowsAppCandidates(listResult);
     // Presence of the new native protocol is authoritative. A malformed
     // response must not downgrade to human-readable text or window titles.
-    if (candidates !== undefined) {
-      if (!candidates) return null;
-      const matches = candidates.filter(({ app, selectors }) => app.runtimeSelector === wanted
-        || selectors.includes(wanted));
-      return matches.length === 1 ? matches[0].app : null;
-    }
+    if (candidates !== undefined) return candidates?.get(wanted) ?? null;
   }
-  const wantedProcess = platform === 'win32' ? wanted.replace(/\.exe$/, '') : wanted;
   const matches: ResolvedNativeApp[] = [];
   for (const block of blocks) {
     if (!block || typeof block !== 'object' || typeof block.text !== 'string') continue;
@@ -102,9 +107,9 @@ export function resolveNativeAppIdentity(listResult: unknown, target: string,
         app = { platform, displayName: line.slice(0, divider),
           appId: line.slice(divider + 3).replace(/ \[[^\]]*\]$/, '') };
       }
-      if (!validIdentity(app)) continue;
-      if (app.displayName.toLocaleLowerCase() === wanted || app.appId.toLocaleLowerCase() === wantedProcess
-        || app.runtimeSelector === wanted) matches.push(app);
+      if (!validIdentity(app) || isBlockedNativeApp(app)) continue;
+      if (platform === 'win32' ? app.runtimeSelector === wanted
+        : app.displayName.toLocaleLowerCase() === wanted || app.appId.toLocaleLowerCase() === wanted) matches.push(app);
     }
   }
   // Localized name aliases come from installed bundle metadata through the
@@ -158,6 +163,7 @@ export async function resolveInstalledAppIdentity(target: string, platform: 'dar
   const { appId, displayName } = response.app as Record<string, unknown>;
   const app = { platform, appId, displayName };
   if (!validIdentity(app)) throw new InstalledAppIdentityLookupError('invalid-response');
+  if (isBlockedNativeApp(app)) throw new InstalledAppIdentityLookupError('blocked');
   if (response.pid === undefined) return app;
   if (platform !== 'win32' || typeof response.pid !== 'number' || !Number.isSafeInteger(response.pid)
     || response.pid <= 0 || response.pid > 0x7fffffff) throw new InstalledAppIdentityLookupError('invalid-response');
@@ -178,7 +184,7 @@ export class NativeAppApprovalStore {
       if (!Array.isArray(entries) || entries.length > MAX_ENTRIES) return [];
       return entries.filter((entry): entry is NativeAppApproval => validIdentity(entry)
         && 'allowedAt' in entry && typeof entry.allowedAt === 'string'
-        && !Number.isNaN(Date.parse(entry.allowedAt)));
+        && !Number.isNaN(Date.parse(entry.allowedAt)) && !isBlockedNativeApp(entry));
     } catch { return []; }
   }
   isAllowed(app: NativeAppIdentity): boolean {
@@ -186,7 +192,7 @@ export class NativeAppApprovalStore {
       && entry.appId.toLowerCase() === app.appId.toLowerCase());
   }
   allow(app: NativeAppIdentity): NativeAppApproval[] {
-    if (!validIdentity(app)) throw new Error('Invalid native app approval identity');
+    if (!validIdentity(app) || isBlockedNativeApp(app)) throw new Error('Invalid native app approval identity');
     const entries = this.list().filter(entry => !(entry.platform === app.platform
       && entry.appId.toLowerCase() === app.appId.toLowerCase()));
     if (entries.length >= MAX_ENTRIES) throw new Error('Native app approval limit reached');
@@ -255,7 +261,7 @@ export class NativeAppApprovalGate {
     private readonly ask: (app: NativeAppIdentity) => Promise<NativeAppAccessDecision> = requestNativeAppAccess) {}
 
   async authorize(app: NativeAppIdentity, context: RequestContext | null): Promise<void> {
-    if (!validIdentity(app)) throw new NativeAppApprovalDenied();
+    if (!validIdentity(app) || isBlockedNativeApp(app)) throw new NativeAppApprovalDenied();
     const turn = nativeAppTurnKey(context);
     if (!turn) throw new NativeAppApprovalDenied('Computer Use needs a current interactive user request for this app.');
     if (this.store.isAllowed(app)) return;

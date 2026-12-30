@@ -28,6 +28,10 @@ export function openSourceCheckpoints(path: string) {
   const markMessages = db.transaction((messages: readonly ConversationMessage[]) => {
     for (const message of messages) seen.run(message.sourceId, message.conversationId, message.messageId);
   });
+  const previousCheckpoint = db.prepare(`SELECT source_id AS sourceId, conversation_id AS conversationId,
+    last_message_id AS lastMessageId, last_created_at AS lastCreatedAt,
+    content_hash AS contentHash, updated_at AS updatedAt
+    FROM conversations WHERE source_id=? AND conversation_id=?`);
   const checkpoint = db.prepare(`INSERT INTO conversations VALUES (?, ?, ?, ?, ?, ?)
     ON CONFLICT(source_id, conversation_id) DO UPDATE SET
       last_message_id=excluded.last_message_id, last_created_at=excluded.last_created_at,
@@ -52,11 +56,7 @@ export function openSourceCheckpoints(path: string) {
       db.prepare("INSERT OR IGNORE INTO sources VALUES (?)").run(sourceId);
     },
     getCheckpoint(sourceId: string, conversationId: string): ConversationCheckpoint | null {
-      return db.prepare(`SELECT source_id AS sourceId, conversation_id AS conversationId,
-        last_message_id AS lastMessageId, last_created_at AS lastCreatedAt,
-        content_hash AS contentHash, updated_at AS updatedAt
-        FROM conversations WHERE source_id=? AND conversation_id=?`)
-        .get(sourceId, conversationId) as ConversationCheckpoint | undefined ?? null;
+      return previousCheckpoint.get(sourceId, conversationId) as ConversationCheckpoint | undefined ?? null;
     },
     markMessages,
     saveCheckpointBatch,

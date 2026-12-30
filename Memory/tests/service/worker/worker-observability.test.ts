@@ -136,7 +136,7 @@ describe("bounded worker diagnostics", () => {
     ["resource", { resourceLimits: { summary: 1 } }, req(), req()],
     ["scope", {}, req({ scopeKeys: ["secret-scope"] }), req({ scopeKeys: ["secret-scope"] })],
     ["provider", {}, req({ providers: [{ key: "secret-provider", limit: 1 }] }), req({ providers: [{ key: "secret-provider", limit: 1 }] })],
-    ["embedding_request", {}, req({ embedding: true }), req({ embedding: true })]
+    ["embedding_request", { embeddingRequestConcurrency: 1 }, req({ embedding: true }), req({ embedding: true })]
   ] as const)("reports exact %s denial without holding partial permits or private identities", async (reason, options, first, second) => {
     const c = new WorkerConcurrencyController(options, {}), metrics = new WorkerObservability(); c.observe(metrics);
     const permit = c.tryAcquire(first)!; expect(c.tryAcquire(second)).toBeUndefined(); let result = asSnapshot(metrics);
@@ -197,7 +197,7 @@ describe("bounded worker diagnostics", () => {
   it("records per-slice batch sizes, reported tokens and timeout outcomes", async () => {
     const metrics = new WorkerObservability(), c = new WorkerConcurrencyController({}, {}); const { router, context } = routed(metrics, c);
     context.embedding.embed = async texts => texts.map(() => [1]);
-    await router.embedder().embed(Array.from({ length: 37 }, () => "private text"), "query"); const descriptor = providerDescriptor(context.embedding.config, c.limits);
+    await router.embedder().embed(Array.from({ length: 37 }, () => "private text"), "query"); const descriptor = providerDescriptor(context.embedding.config, c.limits, "embedding");
     metrics.record({ type: "tokens", providerKey: descriptor.providers[0]!.key, modelKey: descriptor.providers.at(-1)!.key,
       kind: "embedding", inputTokens: 12, outputTokens: 0, totalTokens: 12 });
     context.embedding.embedOne = async () => { throw new DOMException("private endpoint", "TimeoutError"); };

@@ -1,4 +1,5 @@
 import type { IntegrationAuthKind } from "@memmy/local-api-contracts";
+import { CHANNELS } from "../pages/channels/channel-catalog.js";
 
 export interface IntegrationCatalogItem {
   slug: string;
@@ -7,15 +8,6 @@ export interface IntegrationCatalogItem {
   isChannel: boolean;
   authProvider?: string;
 }
-
-export const CHANNELS: readonly IntegrationCatalogItem[] = Object.freeze([
-  { slug: "telegram", name: "Telegram", authKind: "oauth", isChannel: true },
-  { slug: "discord", name: "Discord", authKind: "oauth", isChannel: true },
-  { slug: "imessage", name: "iMessage", authKind: "none", isChannel: true },
-  { slug: "wechat", name: "WeChat", authKind: "qrCode", isChannel: true },
-  { slug: "feishu", name: "Feishu", authKind: "apiKey", isChannel: true },
-  { slug: "dingtalk", name: "DingTalk", authKind: "apiKey", isChannel: true }
-]);
 
 export const MANAGED_INTEGRATION_TOOLKITS: readonly IntegrationCatalogItem[] = Object.freeze([
   { slug: "airtable", name: "Airtable", authKind: "oauth", isChannel: false },

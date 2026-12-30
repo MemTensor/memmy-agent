@@ -703,6 +703,7 @@ describe("repository sqlite schema contract", () => {
         DROP TABLE l3_world_model_scopes;
         DROP INDEX uq_evolution_jobs_l3_immutable_dedupe;
         DROP INDEX uq_evolution_jobs_scope_seq;
+        DROP INDEX idx_active_scope_predecessors;
         DROP TRIGGER evolution_jobs_policy_dirty;
         ALTER TABLE evolution_jobs DROP COLUMN scope_key;
         ALTER TABLE evolution_jobs DROP COLUMN scope_seq;
@@ -717,6 +718,8 @@ describe("repository sqlite schema contract", () => {
         version: SCHEMA_VERSION,
         lastMigrationId: SCHEMA_MIGRATION_ID
       });
+      expect(migrated.db.prepare("SELECT name FROM sqlite_master WHERE type='index' AND name='idx_active_scope_predecessors'").get())
+        .toEqual({ name: "idx_active_scope_predecessors" });
       expect(migrated.db.prepare(
         `SELECT status, leased_until, last_error FROM evolution_jobs WHERE id = 'legacy-l3-job'`
       ).get()).toEqual({

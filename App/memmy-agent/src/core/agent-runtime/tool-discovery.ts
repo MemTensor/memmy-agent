@@ -1,18 +1,27 @@
 import { estimatePromptTokens } from "../../utils/helpers.js";
+import { ToolSearchIndex } from "./tool-search-index.js";
 
 type Definition = Record<string, any>;
 const SEARCH_NAME = "tool_search";
 const RESIDENT_TOOLS = new Set(["read_file", "exec", "write_stdin", "message"]);
-export const TOOL_DEFINITION_TOKEN_BUDGET = 8_192;
+export const TOOL_DEFINITION_TOKEN_BUDGET = 16_384;
 const MAX_SOURCE_CHARS = 4_096;
 
 export function definitionName(definition: Definition): string {
   return String((definition.function ?? definition).name ?? "");
 }
 
-function tokens(text: string): string[] {
-  const normalized = text.replace(/([a-z])([A-Z])/gu, "$1 $2").normalize("NFKC").toLowerCase();
-  return normalized.match(/[a-z0-9]+|\p{Script=Han}/gu) ?? [];
+function searchDocuments(catalog: Map<string, Definition>): Map<string, string> {
+  const documents = new Map<string, string>();
+  for (const [name, definition] of catalog) {
+    const tool = definition.function ?? definition;
+    // Chinese summaries often carry the action that is missing from an English tool ID.
+    // Give the opening phrase extra weight while keeping the full description searchable.
+    const description = String(tool.description ?? "");
+    const summary = description.slice(0, 64).split(/[。！？：\n]/u, 1)[0].replace(/[^\p{Script=Han}]+/gu, " ");
+    documents.set(name, [name, description, ...Object.keys(tool.parameters?.properties ?? {}), summary, summary].join(" "));
+  }
+  return documents;
 }
 
 function sourceName(name: string): string {
@@ -24,6 +33,8 @@ function sourceName(name: string): string {
 export class ToolDiscovery {
   private active = new Set<string>();
   private catalog = new Map<string, Definition>();
+  private readonly foldedNames = new Map<string, string>();
+  private index?: ToolSearchIndex;
   private budget = TOOL_DEFINITION_TOKEN_BUDGET;
   private searchDefinition: Definition | null = null;
   private checkpoint: string | undefined;
@@ -39,8 +50,20 @@ export class ToolDiscovery {
 
   definitions(all: Definition[], budget = TOOL_DEFINITION_TOKEN_BUDGET): Definition[] {
     this.budget = Math.max(0, Math.min(TOOL_DEFINITION_TOKEN_BUDGET, budget));
-    this.catalog = new Map(all.filter(definition => definitionName(definition) !== SEARCH_NAME)
-      .map(definition => [definitionName(definition), definition]));
+    this.catalog.clear();
+    this.foldedNames.clear();
+    for (const definition of all) {
+      const name = definitionName(definition);
+      if (name === SEARCH_NAME) continue;
+      this.catalog.set(name, definition);
+      const folded = name.toLowerCase();
+      if (!this.foldedNames.has(folded)) this.foldedNames.set(folded, name);
+    }
+    if (this.index && !this.index.matches(searchDocuments(this.catalog))) this.index = undefined;
+    return this.visibleDefinitions();
+  }
+
+  private visibleDefinitions(): Definition[] {
     for (const name of this.active) if (!this.catalog.has(name)) this.active.delete(name);
     if (!this.catalog.size) {
       this.searchDefinition = null;
@@ -75,7 +98,7 @@ export class ToolDiscovery {
         parameters: {
           type: "object",
           properties: {
-            query: { type: "string", description: "Capability keywords or exact tool name; Chinese and English supported." },
+            query: { type: "string", description: "For a plugin suggestion, use its toolSearchQuery when present. A full tool name selects only that tool. Otherwise, search by Chinese or English keywords." },
             limit: { type: "integer", minimum: 1, maximum: 8, description: "Maximum results, default 8." },
           },
           required: ["query"],
@@ -103,6 +126,14 @@ export class ToolDiscovery {
     return selected;
   }
 
+  private matchingNames(query: string): string[] {
+    if (this.catalog.has(query)) return [query];
+    const exact = this.foldedNames.get(query.toLowerCase());
+    if (exact) return [exact];
+    this.index ??= new ToolSearchIndex(searchDocuments(this.catalog));
+    return this.index.search(query);
+  }
+
   search(args: unknown): string {
     if (!args || typeof args !== "object" || Array.isArray(args)) return "Error: tool_search expects an object with query and optional limit.";
     const { query, limit = 8, ...extra } = args as Record<string, unknown>;
@@ -110,44 +141,24 @@ export class ToolDiscovery {
       || typeof limit !== "number" || !Number.isInteger(limit) || limit < 1 || limit > 8 || Object.keys(extra).length) {
       return "Error: tool_search requires a nonempty query (at most 1000 characters) and an integer limit from 1 to 8.";
     }
-    const terms = [...new Set(tokens(query))];
-    const documents = [...this.catalog].map(([name, definition]) => {
-      const tool = definition.function ?? definition;
-      const words = tokens([name, tool.description, ...Object.keys(tool.parameters?.properties ?? {})].join(" "));
-      const frequencies = new Map<string, number>();
-      for (const word of words) frequencies.set(word, (frequencies.get(word) ?? 0) + 1);
-      return { name, tool, frequencies, length: words.length };
-    });
-    const averageLength = documents.reduce((sum, document) => sum + document.length, 0) / (documents.length || 1) || 1;
-    const documentCounts = new Map(terms.map(term => [term, documents.filter(document => document.frequencies.has(term)).length]));
-    const ranked = documents.map(document => {
-      let score = 0;
-      for (const term of terms) {
-        const frequency = document.frequencies.get(term) ?? 0;
-        const count = documentCounts.get(term) ?? 0;
-        const idf = Math.log(1 + (documents.length - count + 0.5) / (count + 0.5));
-        score += idf * frequency * 2.2 / (frequency + 1.2 * (0.25 + 0.75 * document.length / averageLength));
-      }
-      return { ...document, score, exact: document.name.toLowerCase() === query.trim().toLowerCase() };
-    }).filter(document => document.exact || document.score > 0)
-      .sort((a, b) => Number(b.exact) - Number(a.exact) || b.score - a.score || a.name.localeCompare(b.name));
-    const selected = this.definitions([...this.catalog.values()], this.budget);
+    const selected = this.visibleDefinitions();
     const names = new Set(selected.map(definitionName));
     const results: Array<{ name: string; description: string }> = [];
     let omittedForBudget = 0;
-    for (const candidate of ranked) {
+    for (const name of this.matchingNames(query.trim())) {
       if (results.length >= limit) break;
-      const definition = this.catalog.get(candidate.name)!;
-      if (!names.has(candidate.name)) {
+      const definition = this.catalog.get(name)!;
+      if (!names.has(name)) {
         if (estimatePromptTokens([], [...selected, definition]) > this.budget) {
           omittedForBudget += 1;
           continue;
         }
         selected.push(definition);
-        names.add(candidate.name);
-        this.active.add(candidate.name);
+        names.add(name);
+        this.active.add(name);
       }
-      results.push({ name: candidate.name, description: String(candidate.tool.description ?? "").slice(0, 240) });
+      const tool = definition.function ?? definition;
+      results.push({ name, description: String(tool.description ?? "").slice(0, 240) });
     }
     return JSON.stringify({ tools: results, omittedForBudget,
       hint: omittedForBudget ? "Some definitions exceed the active tool budget. Narrow the query; if the budget is full, compact the conversation before trying again." : "Read the activated schemas in the next model request before calling these tools." });

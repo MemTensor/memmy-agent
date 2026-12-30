@@ -11,6 +11,7 @@ import type {
 import type { LlmClient } from "../model/types.js";
 import { MEMORY_SUMMARY_MAX_TOKENS, normalizeMemoryLanguage, type MemoryLanguage } from "../config/index.js";
 import { memoryVector } from "../storage/memory-vector-state.js";
+import { bigramMatch } from "../storage/recall-grams.js";
 import { stableHash } from "../utils/id.js";
 import { matchToolResultIndices } from "../utils/tool-call-pairing.js";
 import { formatZonedTime } from "../utils/time.js";
@@ -1579,6 +1580,8 @@ export type ReadOnlyInjectionProfile =
 
 export interface RetrievalQueryBuildOptions {
   domain?: string;
+  /** Original user text when the semantic query was already built or rewritten. */
+  identifierSource?: string;
 }
 
 export interface HumanScore {
@@ -4392,6 +4395,7 @@ export function priorityFor(value: number, ts: number, decayHalfLifeDays = 30, n
 
 export function retrievePluginMemories(input: {
   query: string;
+  compiledQuery?: CompiledRetrievalQuery;
   queryVector?: number[];
   queryExtract?: RetrievalQueryExtract | null;
   memories: MemoryRow[];
@@ -4412,7 +4416,7 @@ export function retrievePluginMemories(input: {
     ? input.layers.filter((layer) => allowedLayers.has(layer))
     : [...allowedLayers];
   const layers = requestedLayers;
-  const compiledQuery = compileRetrievalQuery(input.query, input.queryExtract, {
+  const compiledQuery = input.compiledQuery ?? compileRetrievalQuery(input.query, input.queryExtract, {
     domain: config.domain
   });
   const queryVec = input.queryVector && input.queryVector.length > 0
@@ -6045,11 +6049,19 @@ export function compileRetrievalQuery(
   extract?: RetrievalQueryExtract | null,
   opts: RetrievalQueryBuildOptions = {}
 ): CompiledRetrievalQuery {
-  return finalizeRetrievalQuery(focusResearchRetrievalQuery(raw, opts.domain).text, extract);
+  const focused = focusResearchRetrievalQuery(raw, opts.domain).text;
+  const identifierSource = opts.identifierSource === undefined ? focused
+    : focusResearchRetrievalQuery(opts.identifierSource, opts.domain).text;
+  return finalizeRetrievalQuery(focused, extract, identifierSource);
 }
 
-function finalizeRetrievalQuery(raw: string, extract?: RetrievalQueryExtract | null): CompiledRetrievalQuery {
-  const normalized = normalizeRetrievalExtract(raw, extract);
+function finalizeRetrievalQuery(
+  raw: string,
+  extract?: RetrievalQueryExtract | null,
+  identifierSource = raw
+): CompiledRetrievalQuery {
+  const identifiers = literalRetrievalIdentifiers(identifierSource);
+  const normalized = normalizeRetrievalExtract(raw, extract, identifiers);
   const importedSkillTerms = extractImportedSkillTerms([raw, ...(extract?.keywords ?? []), normalized.queryText].join(" "));
   const trimmed = normalized.queryText;
   const keywords = normalized.keywords;
@@ -6058,19 +6070,20 @@ function finalizeRetrievalQuery(raw: string, extract?: RetrievalQueryExtract | n
   const ftsMatch = prepareMemoryFtsMatch(keywordText) ?? prepareMemoryFtsMatch(trimmed);
   const ftsTerms = extractMemoryFtsTerms(ftsSource);
   const keywordPatternTerms = extractMemoryPatternTerms(keywordText);
-  const patternTerms = keywordPatternTerms.length > 0
+  const semanticPatternTerms = keywordPatternTerms.length > 0
     ? keywordPatternTerms
     : extractMemoryPatternTerms(trimmed);
+  // Without literal identifiers, keep Memmy's existing semantic pattern terms.
+  const patternTerms = identifiers.length
+    ? mergeRetrievalKeywords([...identifiers, ...semanticPatternTerms])
+    : semanticPatternTerms;
+  const structuralFragments = retrievalStructuralFragments(identifierSource, identifiers);
   if (trimmed.length <= MAX_QUERY_CHARS) {
     return {
       text: trimmed,
       importedSkillTerms,
       tags: extractTagsFromText(trimmed),
-      structuralFragments: extractErrorSignatures({
-        toolCalls: [],
-        rawReflection: null,
-        agentText: trimmed
-      }),
+      structuralFragments,
       ftsMatch,
       ftsTerms,
       patternTerms,
@@ -6084,11 +6097,7 @@ function finalizeRetrievalQuery(raw: string, extract?: RetrievalQueryExtract | n
     text,
     importedSkillTerms,
     tags: extractTagsFromText(trimmed),
-    structuralFragments: extractErrorSignatures({
-      toolCalls: [],
-      rawReflection: null,
-      agentText: trimmed
-    }),
+    structuralFragments,
     ftsMatch,
     ftsTerms,
     patternTerms,
@@ -6099,12 +6108,14 @@ function finalizeRetrievalQuery(raw: string, extract?: RetrievalQueryExtract | n
 
 function normalizeRetrievalExtract(
   raw: string,
-  extract?: RetrievalQueryExtract | null
+  extract: RetrievalQueryExtract | null | undefined,
+  identifiers: string[]
 ): { queryText: string; keywords: string[] } {
   const fallback = fallbackRetrievalExtract(raw);
   if (!extract) return { queryText: fallback.queryVecText, keywords: fallback.keywords };
   const queryVecText = String(extract.queryVecText ?? "").trim();
   const keywords = mergeRetrievalKeywords([
+    ...identifiers,
     ...expandCjkPreferenceKeywords(fallback.queryVecText),
     ...sanitizeRetrievalKeywords(extract.keywords)
   ]);
@@ -6112,6 +6123,75 @@ function normalizeRetrievalExtract(
     queryText: isUsableRetrievalQueryText(queryVecText) ? queryVecText : fallback.queryVecText,
     keywords: keywords.length > 0 ? keywords : fallback.keywords
   };
+}
+
+// searchLikeIds examines the first 16 terms. Literal IDs keep their original
+// order and are never truncated here, even if they already require a scan.
+const STRUCTURAL_TERM_LIMIT = 16;
+const MAX_RETRIEVAL_ERRORS = 4;
+
+// Unlike stored trace signatures, retrieval features must be short, verbatim
+// substrings of the original turn. Never mine model output or rewrite text.
+function extractRetrievalErrorFragments(source: string): string[] {
+  const fragments = new Set<string>();
+  const collect = (pattern: RegExp) => {
+    for (const match of source.matchAll(pattern)) {
+      if (fragments.size >= STRUCTURAL_TERM_LIMIT) break;
+      fragments.add(match[1]!);
+    }
+  };
+  collect(/(?<![\w$])([A-Z][\w$]*(?:Error|Exception))(?![\w$])/g);
+  collect(/\b((?:ERR|ERROR|EAI|SQLITE)_[A-Z0-9_]+|[A-Z][A-Z0-9_]*_(?:NOT_FOUND|REFUSED|FAILED|DENIED|TIMEOUT|ERROR))\b/g);
+  collect(/\b(E(?:CONN[A-Z]+|ADDR[A-Z]+|HOST[A-Z]+|NET[A-Z]+|NOENT|ACCES|PERM|BUSY|EXIST|AGAIN|INVAL|PIPE|NOSPC|TIMEDOUT))\b/g);
+  collect(/(?:\berrno\b|\berror code\b|错误码)\s*[:：=]?\s*([A-Z][A-Z0-9_]{2,})\b/g);
+
+  // File names and calls are common in ordinary requests. Require evidence of
+  // an error or a stack frame before treating them as diagnostic features.
+  const diagnostic = /\b(?:error|exception|fatal|panic|traceback|failed|not found|no such file|permission denied|is not a function)\b|错误|异常|报错|堆栈|^\s*at\s+(?:async\s+)?[\w$.]+\s*\(/im;
+  if (!fragments.size && !diagnostic.test(source)) return [];
+  // Keep the missing executable, not the rest of a potentially long shell log.
+  collect(/(?<![\w.-])([a-z_][\w.-]{2,}):?\s+(?:executable|command|binary)\s+not found\b(?!:)/gi);
+  collect(/\b(?:executable|command|binary)\s+not found:\s*([a-z_][\w.-]{2,})\b/gi);
+  collect(/\bat\s+(?:async\s+)?(?:[\w$]+\.)*([A-Za-z_$][\w$]{2,})(?=\s*\()/g);
+  collect(/(?<![\w$])([A-Za-z_$][\w$]{2,})(?=\(|\s+is not a function\b)/g);
+  collect(/(?<![\w.-])([\w-][\w.-]*\.(?:[cm]?[jt]sx?|py|java|kt|swift|go|rs|[ch](?:pp)?|rb|php|sql|sh|json|ya?ml))\b/gi);
+  return [...fragments];
+}
+
+function retrievalStructuralFragments(source: string, identifiers: string[]): string[] {
+  const fragments = distinct(identifiers);
+  if (fragments.length >= STRUCTURAL_TERM_LIMIT) return fragments;
+  const errors = extractRetrievalErrorFragments(source);
+  if (!errors.length) return fragments;
+
+  // Keep all literal IDs, including those that already require LIKE. Reserve
+  // their postings first and validate optional features with the SQL encoder.
+  const seen = new Set(fragments.map(term => term.trim().toLowerCase()));
+  const indexable = [...seen].filter(term => bigramMatch([term]));
+  const limit = Math.min(STRUCTURAL_TERM_LIMIT, fragments.length + MAX_RETRIEVAL_ERRORS);
+  for (const error of errors) {
+    const term = error.toLowerCase();
+    if (seen.has(term) || !bigramMatch([...indexable, term])) continue;
+    seen.add(term);
+    indexable.push(term);
+    fragments.push(error);
+    if (fragments.length === limit) break;
+  }
+  return fragments;
+}
+
+/** Preserve literal identifiers from the original user input across semantic rewriting. */
+function literalRetrievalIdentifiers(raw: string): string[] {
+  const text = raw.trim();
+  const literals: string[] = [];
+  if (text.length <= 64 && /^[\p{L}\p{N}_.:\-]+$/u.test(text) && /\d/u.test(text)) literals.push(text);
+  for (const match of text.matchAll(/[“"「]([^”"」\n]{1,120})[”"」]/gu)) {
+    if (/\d/u.test(match[1]!)) literals.push(match[1]!);
+  }
+  for (const match of text.matchAll(/[A-Za-z0-9][A-Za-z0-9_.:\-]{2,95}/gu)) {
+    if (/\d/u.test(match[0])) literals.push(match[0]);
+  }
+  return literals;
 }
 
 export function fallbackRetrievalExtract(raw: string): RetrievalQueryExtract {

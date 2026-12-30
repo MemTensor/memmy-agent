@@ -21,10 +21,10 @@ describe("unified L2 worker admission", () => {
       expect(snapshot.activeJobs).toBe(1);
       expect(snapshot.resources).toEqual({ evolution_llm: 1 });
       expect(snapshot.embeddingRequests).toBe(1);
-      for (const model of [config.embedding, config.evolution]) {
-        for (const provider of providerDescriptor(model, controller.limits).providers) {
-          expect(snapshot.providers[provider.key]).toBe(1);
-        }
+      const embedding = providerDescriptor(config.embedding, controller.limits, "embedding");
+      const evolution = providerDescriptor(config.evolution, controller.limits);
+      for (const provider of [...embedding.providers, ...evolution.providers]) {
+        expect(snapshot.providers[provider.key]).toBe(1);
       }
     }
     const embedder: Embedder = {

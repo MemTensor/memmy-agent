@@ -39,9 +39,8 @@ export type WindowsPathExists = (path: string) => boolean;
 /**
  * Resolves the command Windows should run after the user signs in.
  *
- * Installed builds use the PowerShell launcher created by NSIS, including on
- * Windows installations without the optional VBScript host. A direct executable
- * fallback keeps older or partially repaired installations usable.
+ * Installed builds use the windowed JScript launcher created by NSIS.
+ * Older installations can fall back to the packaged executable.
  */
 export const resolveWindowsLoginItemCommand = (
   environment: WindowsLaunchAtLoginEnvironment,
@@ -53,16 +52,16 @@ export const resolveWindowsLoginItemCommand = (
     return { path: environment.executablePath, args: [] };
   }
 
-  const launcherPath = windowsPath.join(localAppDataPath, "Memmy", "launcher", "MemmyLauncher.ps1");
-  const powerShellPath = windowsPath.join(systemRootPath, "System32", "WindowsPowerShell", "v1.0", "powershell.exe");
-  if (!pathExists(launcherPath) || !pathExists(powerShellPath)) {
+  const launcherPath = windowsPath.join(localAppDataPath, "Memmy", "launcher", "MemmyLauncher.js");
+  const scriptHost = windowsPath.join(systemRootPath, "System32", "wscript.exe");
+  if (!pathExists(launcherPath) || !pathExists(scriptHost)) {
     return { path: environment.executablePath, args: [] };
   }
 
   return {
-    path: powerShellPath,
+    path: scriptHost,
     // Electron formats each argv element for the Run value; literal quotes would be escaped again.
-    args: ["-NoProfile", "-ExecutionPolicy", "Bypass", "-WindowStyle", "Hidden", "-File", launcherPath]
+    args: [launcherPath]
   };
 };
 
@@ -80,13 +79,17 @@ export const repairWindowsLaunchAtLogin = (
     return false;
   }
 
-  const legacyPath = windowsPath.join(environment.localAppDataPath!.trim(), "Memmy", "launcher", "MemmyLauncher.vbs");
-  const legacyHost = windowsPath.join(environment.systemRootPath!.trim(), "System32", "wscript.exe");
-  // Do not require the old .vbs to exist: the new installer already removes it.
+  const launcherDirectory = windowsPath.dirname(command.args[0]!);
+  const vbsLauncher = windowsPath.join(launcherDirectory, "MemmyLauncher.vbs");
+  const psLauncher = windowsPath.join(launcherDirectory, "MemmyLauncher.ps1");
+  const powerShell = windowsPath.join(windowsPath.dirname(command.path), "WindowsPowerShell", "v1.0", "powershell.exe");
+  const psFlags = ["-NoProfile", "-ExecutionPolicy", "Bypass", "-WindowStyle", "Hidden", "-File"];
+  // Match the installed Run command even if an upgrade already removed the old script.
   const legacyCommands = [
-    { path: legacyHost, args: [legacyPath] },
-    { path: legacyHost, args: [`"${legacyPath}"`] },
-    { ...command, args: [...command.args.slice(0, -1), `"${command.args.at(-1)}"`] }
+    { path: powerShell, args: [...psFlags, psLauncher] },
+    { path: powerShell, args: [...psFlags, `"${psLauncher}"`] },
+    { path: command.path, args: [vbsLauncher] },
+    { path: command.path, args: [`"${vbsLauncher}"`] }
   ];
   for (const legacyCommand of legacyCommands) {
     const settings = application.getLoginItemSettings(legacyCommand);
@@ -126,7 +129,7 @@ export const getWindowsLaunchAtLogin = (
     && matchesElectronLoginArguments(item.args, command.args)
   ));
   // Aliases can have their own StartupApproved state. Entry ordering must not
-  // hide an enabled command, and PowerShell's aggregate includes unrelated scripts.
+  // hide an enabled command, and the script host's aggregate includes unrelated scripts.
   return matchingItems.some((item) => item.enabled);
 };
 

@@ -1,10 +1,11 @@
+import { useMemoryStartup } from "./memory/use-memory-startup.js";
 import { useEffect, useId, useRef, useState, type KeyboardEvent, type ReactNode } from "react";
 import { Check, ChevronDown, ExternalLink } from "lucide-react";
 import {
   MANAGED_AGENT_DISCOVERY_PENDING_DATA_PATH,
   type AgentSourceScanMode,
   type AgentSourceView,
-  type HealthStatus,
+  type AppBootstrapResponse,
   type ScanPreferences
 } from "@memmy/local-api-contracts";
 import { scanPreferencesWriter } from "../api/scan-preferences-writer.js";
@@ -127,6 +128,7 @@ export function MemorySourcesContent(props: MemorySourcesContentProps = {}) {
   const { state, dispatch } = useAppState();
   const { clients } = useApiClients();
   const { t } = useTranslation();
+  const startup = useMemoryStartup();
   const [manualName, setManualName] = useState("");
   const [manualHistoryPath, setManualHistoryPath] = useState("");
   const [manualValidating, setManualValidating] = useState(false);
@@ -163,10 +165,10 @@ export function MemorySourcesContent(props: MemorySourcesContentProps = {}) {
   const recentlyCompletedSourceIds = new Set(state.agentSources.recentScanCompletions.filter((item) => item.succeeded !== false).map((item) => item.sourceId));
   const scanStopped = scanProgress?.phase === "stopped";
   const scanCancelling = Boolean(state.agentSources.cancellingScanJobId || state.agentSources.scanControl?.control === "cancel");
-  const scanControlBusy = memoryServiceBusy || state.agentSources.memoryServiceRestarting || state.agentSources.memoryDataClearing || state.agentSources.scanStateSyncRequired || Boolean(state.agentSources.scanControl);
+  const scanControlBusy = !state.agentSources.scanStamp || Boolean(state.agentSources.scanUnavailable) || startup.blocked || memoryServiceBusy || state.agentSources.memoryServiceRestarting || state.agentSources.memoryDataClearing || state.agentSources.scanStateSyncRequired || Boolean(state.agentSources.scanControl);
   const showScanProgress = isScanning || scanStopped || scanCancelling;
   const hasDeterminateScanProgress = Boolean(scanProgress && scanProgress.phase !== "scan" && scanProgress.phase !== "stopped" && scanProgress.total > 0);
-  const memoryUnavailable = memoryServiceStatus === "unavailable";
+  const memoryUnavailable = !startup.blocked && memoryServiceStatus === "unavailable";
   const visibleSources = visibleAgentSources(state.agentSources.items);
   const connectedNames = new Set(visibleSources.map((source) => source.displayName.trim().toLocaleLowerCase()));
   const scanPercent = scanProgress && hasDeterminateScanProgress ? formatActiveScanPercent(scanProgress.current, scanProgress.total) : 0;
@@ -200,9 +202,7 @@ export function MemorySourcesContent(props: MemorySourcesContentProps = {}) {
     setMemoryServiceBusy(false);
     setMemoryServiceMessage("");
     setMemoryServiceError("");
-    if (!clients) {
-      return;
-    }
+    if (!clients || startup.blocked) return;
 
     const monitor: MemoryServiceMonitor = {
       clients,
@@ -276,27 +276,15 @@ export function MemorySourcesContent(props: MemorySourcesContentProps = {}) {
       window.clearInterval(timer);
       if (memoryServiceMonitor.current === monitor) memoryServiceMonitor.current = null;
     };
-  }, [clients]);
+  }, [clients, startup.blocked]);
 
   useEffect(() => {
-    if (!clients) {
-      return;
-    }
-
-    let active = true;
+    if (!clients || startup.blocked || state.agentSources.scanStateSyncRequired) return;
+    // The app already owns any pending first read or recovery, even if this page unmounts.
+    if (state.agentSources.sourcesStatus === "pending" || state.agentSources.sourcesStatus === "stale") return;
     dispatch(appActions.agentSourcesLoading());
-    void clients.agentSources
-      .listSources()
-      .then((sources) => {
-        if (active) dispatch(appActions.agentSourcesRefreshed(sources));
-      })
-      .catch((error) => {
-        if (active) dispatch(appActions.agentSourcesFailed(error instanceof Error ? error.message : String(error)));
-      });
-    return () => {
-      active = false;
-    };
-  }, [clients, dispatch]);
+    dispatch(appActions.agentSourcesRefreshRequested());
+  }, [clients, dispatch, startup.blocked, state.agentSources.scanStateSyncGeneration]);
 
   useEffect(() => {
     if (state.agentSources.scanStateSyncRequired || state.agentSources.memoryServiceRestarting || !restartFeedbackPending.current) return;
@@ -384,6 +372,10 @@ export function MemorySourcesContent(props: MemorySourcesContentProps = {}) {
   }, [managedSyncCompletedSourceId]);
 
   function restartMemoryService() {
+    if (startup.blocked) {
+      void window.memmy?.restartMemoryService().catch(error => setMemoryServiceError(formatErrorMessage(error)));
+      return;
+    }
     const monitor = memoryServiceMonitor.current;
     if (!clients || !monitor?.active || monitor.clients !== clients || monitor.restarting || memoryServiceBusy ||
       state.agentSources.memoryServiceRestarting || state.agentSources.memoryDataClearing || state.agentSources.scanStateSyncReason === "clear") {
@@ -410,11 +402,13 @@ export function MemorySourcesContent(props: MemorySourcesContentProps = {}) {
     setMemoryServiceStatus("checking");
     setMemoryServiceMessage("");
     setMemoryServiceError("");
-    void withTimeout(async (signal) => {
+    const operation = async (signal?: AbortSignal) => {
       await restart();
-      if (signal.aborted) return;
-      clearMemoryPanelCache();
-    }, MEMORY_SERVICE_RESTART_TIMEOUT_MS, t("memory.restartServiceFailed", { reason: t("memory.restartServiceStillUnavailable") }))
+      if (!signal?.aborted) clearMemoryPanelCache();
+    };
+    const request = startup.managed ? operation() : withTimeout(operation, MEMORY_SERVICE_RESTART_TIMEOUT_MS,
+      t("memory.restartServiceFailed", { reason: t("memory.restartServiceStillUnavailable") }));
+    void request
       .catch((error) => {
         restartFeedbackPending.current = false;
         if (isCurrent()) {
@@ -466,11 +460,7 @@ export function MemorySourcesContent(props: MemorySourcesContentProps = {}) {
       return;
     }
 
-    dispatch(appActions.agentSourcesLoading());
-    void clients.agentSources
-      .listSources()
-      .then((sources) => dispatch(appActions.agentSourcesLoaded(sources)))
-      .catch((error) => dispatch(appActions.agentSourcesFailed(error instanceof Error ? error.message : String(error))));
+    dispatch(appActions.agentSourcesRefreshRequested());
   }
 
   /**
@@ -620,10 +610,7 @@ export function MemorySourcesContent(props: MemorySourcesContentProps = {}) {
     void clients.agentSources
       .addManualSource({ displayName: manualName })
       .then((source) => {
-        dispatch(appActions.agentSourcesRefreshed([
-          ...state.agentSources.items.filter((candidate) => candidate.sourceId !== source.sourceId),
-          source
-        ]));
+        dispatch(appActions.agentSourceManualAdded(source, state.agentSources.scanStateSyncGeneration));
         setManualName("");
         setManualHistoryPath("");
         closeManualSource();
@@ -792,6 +779,7 @@ export function MemorySourcesContent(props: MemorySourcesContentProps = {}) {
         </h3>
       </div>
 
+      {startup.blocked && <Banner tone={startup.failed ? "danger" : "info"}>{startup.message}</Banner>}
       {memoryUnavailable && <Banner tone="danger">{t("memory.unavailable")}</Banner>}
 
       <div className="bg-background-paper border-content-panel rounded-card p-5 mb-4">
@@ -841,7 +829,7 @@ export function MemorySourcesContent(props: MemorySourcesContentProps = {}) {
                 <ExternalLink size={9} strokeWidth={1.75} aria-hidden="true" />
               </button>
             )}
-            status={memoryServiceStatus}
+            status={startup.blocked ? startup.failed ? "unavailable" : "checking" : memoryServiceStatus}
             okLabel={t("memory.daemonRunning")}
             errLabel={t("memory.daemonUnavailable")}
             checkingLabel={t("common.loading")}
@@ -854,13 +842,13 @@ export function MemorySourcesContent(props: MemorySourcesContentProps = {}) {
             bordered
             feedback={
               <>
-                {memoryServiceMessage && (
+                {!startup.blocked && memoryServiceMessage && (
                   <div className="mt-3 flex items-center gap-2 text-xs text-status-success" role="status" aria-live="polite">
                     <CheckCircle2 size={13} />
                     {memoryServiceMessage}
                   </div>
                 )}
-                {memoryServiceError && (
+                {!startup.blocked && memoryServiceError && (
                   <div className="mt-3 flex items-center gap-2 text-xs text-status-error" role="alert">
                     <AlertCircle size={13} />
                     {memoryServiceError}
@@ -939,11 +927,11 @@ export function MemorySourcesContent(props: MemorySourcesContentProps = {}) {
         </div>
       )}
 
-      {state.agentSources.scanUnavailable && <Banner tone="danger">{
+      {!startup.blocked && state.agentSources.scanUnavailable && <Banner tone="danger">{
         t(state.agentSources.scanUnavailable.code === "memory_scan_upgrade_required"
           ? "memory.scanUpgradeRequired" : "memory.scanServiceUnavailable")
       }</Banner>}
-      {state.agentSources.error && <Banner tone="danger">{state.agentSources.error}</Banner>}
+      {!startup.blocked && state.agentSources.error && <Banner tone="danger">{state.agentSources.error}</Banner>}
 
       <div data-tour-anchor={PRODUCT_TOUR_MEMORY_AGENTS_LIST_ANCHOR}>
       <div className="mb-3 flex flex-wrap items-end justify-between gap-3">
@@ -1481,7 +1469,7 @@ function StatusBadge(props: { status: MemoryServiceStatus; okLabel: string; errL
   );
 }
 
-function memoryServiceStatusFromBootstrap(status: HealthStatus | undefined): MemoryServiceStatus {
+function memoryServiceStatusFromBootstrap(status: AppBootstrapResponse["health"]["memory"] | undefined): MemoryServiceStatus {
   if (status === "unavailable") {
     return "unavailable";
   }

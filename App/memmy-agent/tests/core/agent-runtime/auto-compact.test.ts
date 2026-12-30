@@ -68,6 +68,26 @@ function fakeCompact(
 }
 
 describe("AutoCompact session preparation", () => {
+  it("preserves routed IM history even when legacy idle compaction is enabled", async () => {
+    const root = tmpRoot();
+    try {
+      const sessions = new SessionManager(root);
+      const session = sessions.getOrCreate("telegram:session-id");
+      session.metadata.imRoute = { channel: "telegram", chatId: "chat" };
+      addTurns(session, 12);
+      setUpdatedAt(session, new Date(Date.now() - 2 * 60 * 60 * 1000).toISOString());
+      sessions.save(session);
+      const consolidator = fakeCompact(sessions);
+      const autoCompact = new AutoCompact(sessions, consolidator, 30);
+      const scheduled: Promise<unknown>[] = [];
+      autoCompact.checkExpired(promise => { scheduled.push(promise); });
+      await Promise.all(scheduled);
+      expect(consolidator.state.count).toBe(0);
+      expect(autoCompact.prepareSession(session, session.key)).toEqual([session, null]);
+      expect(session.messages).toHaveLength(24);
+      expect(autoCompact.archiving.size).toBe(0);
+    } finally { fs.rmSync(root, { recursive: true, force: true }); }
+  });
   it("defaults session idle compact TTL to disabled", () => {
     expect(new AgentDefaults().sessionTtlMinutes).toBe(0);
   });

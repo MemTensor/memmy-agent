@@ -44,6 +44,28 @@ function setup(responses: LLMResponse[]) {
 afterEach(() => { vi.unstubAllEnvs(); vi.unstubAllGlobals(); });
 
 describe("runner tool discovery", () => {
+  it("calls a discovered personal tool with business arguments only", async () => {
+    const name = "personal_api_a8237f40";
+    const { registry, spec, requests } = setup([
+      call("tool_search", { query: "库存", limit: 1 }),
+      call(name, { sku: "S42" })
+    ]);
+    const inventory = new class extends Tool {
+      get name() { return name; }
+      get description() { return "按货号查库存"; }
+      get parameters() { return { type: "object", properties: { sku: { type: "string" } }, required: ["sku"] }; }
+      execute = vi.fn(async (_args: Record<string, unknown>) => "42");
+    }();
+    registry.register(inventory);
+    const result = await new AgentRunner().run(spec);
+    expect(result.stopReason).toBe("completed");
+    expect(requests[0].tools.map(definitionName)).toEqual(["tool_search"]);
+    expect(requests[1].tools.map(definitionName)).toEqual(["tool_search", name]);
+    expect(requests[1].tools[1].function.parameters.required).toEqual(["sku"]);
+    expect(inventory.execute).toHaveBeenCalledOnce();
+    expect(inventory.execute.mock.calls[0]?.[0]).toEqual({ sku: "S42" });
+  });
+
   it("searches, exposes a complete schema in the next request, and executes through the existing registry", async () => {
     const { calendar, requests, spec } = setup([
       call("tool_search", { query: "日历会议", limit: 1 }),

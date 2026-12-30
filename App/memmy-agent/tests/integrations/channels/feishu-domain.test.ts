@@ -1,5 +1,5 @@
 import { describe, expect, it } from "vitest";
-import { FeishuChannel, FeishuConfig } from "../../../src/integrations/channels/feishu.js";
+import { FeishuChannel, FeishuConfig } from "../../../src/integrations/channels/providers/feishu/channel.js";
 
 describe("Feishu domain config", () => {
   it("defaults to Feishu", () => {

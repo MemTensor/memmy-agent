@@ -1,8 +1,11 @@
-import { spawnSync } from "node:child_process";
+import { randomUUID } from "node:crypto";
+import { spawn, spawnSync } from "node:child_process";
+import { once } from "node:events";
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
-import { afterEach, beforeEach, describe, expect, it } from "vitest";
+import { beginMacUpdateSession, requestMacUpdateReopen, waitForMacUpdateHelper } from "../src/main/mac-update-session.js";
+import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { createMacDmgUpdateInstallScript, createMacDmgUpdateStageScript } from "../src/main/mac-update-scripts.js";
 
 let root: string;
@@ -32,13 +35,13 @@ function mockTool(name: string, script: string) {
 function instrument(script: string) {
   // Keep each mock's /bin/sh semantics without loading a new temporary executable.
   for (const [binary, replacement] of Object.entries(tools)) script = script.replaceAll(binary, `/bin/sh '${replacement}'`);
-  return script;
+  return script.replace("SECONDS >= 60", "SECONDS >= 2");
 }
 
-function install(options: { expectedVersion?: string; currentVersion?: string } = {}) {
+function install(options: { expectedVersion?: string; currentVersion?: string } = {}, reopen = false) {
   const helper = path.join(root, "install.zsh");
   fs.writeFileSync(helper, instrument(createMacDmgUpdateInstallScript({ architecture: "arm64", teamIdentifier: "MEMMYTEAM1", expectedVersion: "1.2.2-rc.1", currentVersion: "1.2.1", ...options })));
-  return spawnSync("/bin/zsh", [helper, "unused.dmg", destination, log, "99999999", "0", marker, staged, `${staged}.ready`], { encoding: "utf8", timeout: 10_000 });
+  return spawnSync("/bin/zsh", [helper, "unused.dmg", destination, log, "99999999", reopen ? "1" : "0", marker, staged, `${staged}.ready`, randomUUID()], { encoding: "utf8", timeout: 10_000 });
 }
 
 describe.runIf(process.platform === "darwin")("macOS automatic update validation and rollback", () => {
@@ -53,6 +56,8 @@ describe.runIf(process.platform === "darwin")("macOS automatic update validation
     fs.writeFileSync(`${staged}.ready`, "");
     fs.writeFileSync(marker, "pending");
     tools = {
+      "/usr/bin/open": mockTool("open", `echo "$@" >> '${root}/opened'`),
+      "/usr/bin/osascript": mockTool("osascript", `touch '${root}/alert'`),
       "/usr/bin/pgrep": mockTool("pgrep", "exit 1"),
       "/usr/bin/lipo": mockTool("lipo", 'if [ "$1" = "-verify_arch" ]; then exit 2; fi; case " $(cat "$(dirname "$1")/architecture") " in *" $3 "*) exit 0;; *) exit 1;; esac'),
       "/usr/bin/sw_vers": mockTool("sw_vers", "echo 14.0"),
@@ -87,6 +92,109 @@ if [ -f "$app/fail-after-replace" ] && [ "$app" = '${destination}' ]; then exit 
     expect(fs.existsSync(marker)).toBe(false);
     expect(fs.existsSync(`${destination}.update-backup`)).toBe(false);
   }, 15_000);
+
+  function withReadyProtocol(body: string) {
+    fixture(staged, "replacement", { MemmyUpdateReadyProtocol: "1" });
+    fs.writeFileSync(path.join(staged, "Contents", "MacOS", "Memmy"), `#!/bin/sh
+set -eu
+[ "$1" = "--memmy-update-ready-token" ]
+session='${marker}.lock/session-'"$2"
+[ "$(cat "$session/helper-started")" = "$2" ]
+[ "$(cat "$session/target-version")" = "1.2.2-rc.1" ]
+[ -d '${destination}.update-backup' ]
+${body}
+`);
+  }
+
+  it("restores the previous app when legacy open fails (MEMMY-1253)", () => {
+    tools["/usr/bin/open"] = mockTool("open", "echo simulated-open-error >&2; exit 1");
+    expect(install({}, true).status).toBe(1);
+    expect(fs.readFileSync(path.join(destination, "tag"), "utf8")).toBe("original");
+    expect(fs.readFileSync(log, "utf8")).toContain("simulated-open-error");
+    expect(fs.readFileSync(log, "utf8")).not.toContain("background update finished");
+    expect(fs.existsSync(path.join(root, "alert"))).toBe(true);
+    expect(fs.existsSync(`${marker}.lock`)).toBe(false);
+  });
+
+  it("distinguishes legacy open acceptance from a confirmed window", () => {
+    expect(install({}, true).status).toBe(0);
+    expect(fs.readFileSync(log, "utf8")).toContain("legacy open accepted");
+    expect(fs.readFileSync(log, "utf8")).not.toContain("background update finished");
+    expect(fs.readFileSync(log, "utf8")).not.toContain("app-ready confirmed");
+  });
+
+  it("leaves a silent quit closed even when the target supports receipts", () => {
+    withReadyProtocol(`touch '${root}/opened'`);
+    expect(install().status).toBe(0);
+    expect(fs.existsSync(path.join(root, "opened"))).toBe(false);
+    expect(fs.readFileSync(log, "utf8")).toContain("installed without reopen");
+  });
+
+  it("hands off a silent update, accepts a concurrent reopen and receives the renderer receipt", async () => {
+    withReadyProtocol(`echo "$2" > '${root}/launched'\nexec /bin/sleep 3`);
+    const helper = path.join(root, "install.zsh");
+    const token = randomUUID();
+    const lock = `${marker}.lock`;
+    const script = createMacDmgUpdateInstallScript({ architecture: "arm64", teamIdentifier: "MEMMYTEAM1" });
+    fs.writeFileSync(helper, instrument(script));
+    // A disposable process stands in for the old app. No real application is launched.
+    const previous = spawn("/bin/sh", ["-c", "read line"]);
+    const child = spawn("/bin/zsh", [helper, "unused.dmg", destination, log, String(previous.pid),
+      "0", marker, staged, `${staged}.ready`, token], { stdio: "ignore" });
+    const exited = once(child, "exit");
+    try {
+      await waitForMacUpdateHelper(child, lock, token);
+      expect(await requestMacUpdateReopen(lock)).toBe(true);
+    } finally {
+      previous.stdin.end("exit\n");
+    }
+    await vi.waitFor(() => expect(fs.existsSync(path.join(root, "launched"))).toBe(true), { timeout: 3000 });
+    expect(fs.readFileSync(path.join(root, "launched"), "utf8").trim()).toBe(token);
+    const confirm = await beginMacUpdateSession(["--memmy-update-ready-token", token], lock, "1.2.2-rc.1");
+    await confirm!({
+      isDestroyed: () => false, isVisible: () => true, isMinimized: () => false,
+      webContents: { id: 5, isDestroyed: () => false }
+    }, new Set([5]));
+    expect((await exited)[0], fs.readFileSync(log, "utf8")).toBe(0);
+    expect(fs.readFileSync(log, "utf8")).toContain("app-ready confirmed");
+    expect(fs.existsSync(path.join(root, "opened"))).toBe(false);
+    expect(fs.existsSync(lock)).toBe(false);
+  }, 10_000);
+
+  it("defers silent errors without opening an alert or retrying the same package", () => {
+    fs.writeFileSync(path.join(staged, "fail-after-replace"), "");
+    expect(install().status).toBe(1);
+    expect(fs.existsSync(path.join(root, "alert"))).toBe(false);
+    expect(fs.existsSync(path.join(root, "opened"))).toBe(false);
+    expect(fs.existsSync(`${marker}.notify`)).toBe(true);
+    expect(fs.readFileSync(`${marker}.failed`, "utf8").trim()).toBe("unused.dmg");
+  });
+
+  it("keeps the backup until the launched app acknowledges this attempt", () => {
+    withReadyProtocol('echo "$2" > "$session/app-ready"\nexec /bin/sleep 1');
+    const result = install({}, true);
+    expect(result.status, fs.readFileSync(log, "utf8")).toBe(0);
+    expect(fs.readFileSync(log, "utf8")).toContain("app-ready confirmed");
+    expect(fs.existsSync(`${destination}.update-backup`)).toBe(false);
+    expect(fs.existsSync(`${marker}.lock`)).toBe(false);
+    expect(fs.existsSync(marker)).toBe(false);
+  });
+
+  it("rolls back an early exit before the new app starts using data", () => {
+    withReadyProtocol("exit 42");
+    expect(install({}, true).status).toBe(1);
+    expect(fs.readFileSync(log, "utf8")).toContain("exited before app-ready");
+    expect(fs.readFileSync(path.join(destination, "tag"), "utf8")).toBe("original");
+  });
+
+  it("rejects a stale receipt and preserves both bundles after data access", () => {
+    withReadyProtocol('touch "$session/data-started"\necho stale > "$session/app-ready"\nexec /bin/sleep 6');
+    expect(install({}, true).status).toBe(1);
+    expect(fs.readFileSync(log, "utf8")).toContain("app-ready timeout");
+    expect(fs.readFileSync(path.join(destination, "tag"), "utf8")).toBe("replacement");
+    expect(fs.readFileSync(path.join(`${destination}.update-backup`, "tag"), "utf8")).toBe("original");
+    expect(fs.readFileSync(log, "utf8")).not.toContain("background update finished");
+  }, 10_000);
 
   it.each([
     ["advertised version", () => fixture(staged, "replacement", { CFBundleShortVersionString: "1.2.1" })],

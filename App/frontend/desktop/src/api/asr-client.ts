@@ -37,13 +37,17 @@ export function createHttpAsrClient(config: RuntimeConfig): AsrClient {
         schema: AsrSessionHandleSchema, init: { method: "DELETE", signal: AbortSignal.timeout(ASR_SESSION_REQUEST_TIMEOUT_MS) } });
     },
     async transcribe(input, signal) {
-      return requestJson({
+      const result = await requestJson({
         config,
         path: "/api/asr/transcriptions",
         schema: AsrTranscriptionResponseSchema,
         init: { signal },
         body: AsrTranscriptionInputSchema.parse(input)
       });
+      if (result.source === "account" && result.creditSettlement && typeof window !== "undefined") {
+        window.dispatchEvent(new CustomEvent("credits.changed", { detail: result.creditSettlement }));
+      }
+      return result;
     },
     openStream(sessionId) {
       return new WebSocket(toStreamUrl(config, sessionId));
