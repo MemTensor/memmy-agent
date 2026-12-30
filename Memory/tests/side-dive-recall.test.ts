@@ -421,12 +421,15 @@ describe("SideDive realtime references", () => {
     add("青岚项目 北仓分站 归档代号 M171X2。");
     add("白云项目 周报代号 K64。");
     await settleCaptureWork(service);
-    for (const q of [query, "青蓝 周报 代号", "青岚项目 测试小组 周报代号", "青蓝项目 北仓分站 周报代号 H68",
+    for (const q of [query, "青蓝 周报 代号", "青蓝 项目 周报代号", "青蓝 之前定的周报代号",
+      "青蓝 北仓分站 周报代号 H68", "青岚项目 测试小组 周报代号", "青蓝项目 北仓分站 周报代号 H68",
       "青蓝项目 撤销北仓分站 周报代号", "青岚项目 南港分站 北仓分站 周报代号"])
       expect(await ask(q), q).toMatchObject({ references: [], metrics: { ambiguousProject: 1 } });
-    for (const q of ["青蓝项目 北仓分站 周报代号", "青蓝项目 周报代号 B47", "青岚项目 山风的岚 周报代号"])
+    for (const q of ["青蓝项目 北仓分站 周报代号", "北仓分站的青蓝项目 周报代号",
+      "青蓝 北仓分站 周报代号", "青蓝项目 周报代号 B47", "青岚项目 山风的岚 周报代号"])
       expect((await ask(q)).references, q).toEqual([weekly]);
-    expect(await ask("青蓝项目和白云项目 周报代号")).toMatchObject({ references: ["白云项目 周报代号 K64。"], metrics: { ambiguousProject: 1 } });
+    for (const q of ["青蓝项目和白云项目 周报代号", "白云项目和青蓝项目 周报代号"])
+      expect(await ask(q), q).toMatchObject({ references: ["白云项目 周报代号 K64。"], metrics: { ambiguousProject: 1 } });
     for (const src of [undefined, "typed"] as const)
       expect((await service.sideDiveRecall(query, undefined, undefined, src)).references).toEqual(["青蓝项目 南港分站 周报代号 H68。测试小组负责内部交付。"]);
     const resolved = "青蓝项目 北仓分站 周报代号";
@@ -444,7 +447,7 @@ describe("SideDive realtime references", () => {
     vi.spyOn(model, "embedSideDiveQuery").mockResolvedValue(undefined);
     for (const text of ["海风项目 投标编号 M171X1。", "海风项目 归档编号 M171X2。", "海风项目 周报编号 M76。",
       "海风项目 周报待定。投标编号 M9999。", "松林项目 周报编号 M9999。", "海风项目 交接编号另见《紫云记录》。",
-      "紫云记录，交接编号 M74。", "湖畔项目 验收目标是 500ms。"]) {
+      "海风项目 P132 的交付编号存档于 R77645。", "紫云记录，交接编号 M74。", "湖畔项目 验收目标是 500ms。"]) {
       service.addMemory({ content: "## user\n" + text, source: "codex", layer: "L1" });
     }
     await settleCaptureWork(service);
@@ -452,6 +455,7 @@ describe("SideDive realtime references", () => {
       expect((await service.sideDiveRecall(q)).references, q).toEqual([]);
     expect((await service.sideDiveRecall("海风项目 投标编号 M171X1")).references).toEqual(["海风项目 投标编号 M171X1。"]);
     expect((await service.sideDiveRecall("海风项目 周报编号 M9999 归档编号 M171X2")).references).toEqual(["海风项目 归档编号 M171X2。"]);
+    expect((await service.sideDiveRecall("海风项目 P132 交付编号")).references).toEqual(["海风项目 P132 的交付编号存档于 R77645。"]);
     expect((await service.sideDiveRecall("海风项目 交接编号 M74")).references.join()).toContain("M74");
     expect((await service.sideDiveRecall("湖畔项目 验收目标 500ms")).references.join()).toContain("500ms");
   });
