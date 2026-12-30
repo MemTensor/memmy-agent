@@ -17,6 +17,8 @@ import { NativeCommands, oldestCaptureAgeMs } from "./native-commands.js";
 import { NativeContext, type NativeContextStream } from "./native-context.js";
 import type { MemoryWriter } from "./memory.js";
 import { NativePeer } from "./native-peer.js";
+import { applicationName } from "./display-application.js";
+import type { ApplicationResult } from "./memory-evidence.js";
 import { RecallHistory, RealtimeMemory, recallRequest, type RealtimeMemoryPort } from "./realtime-memory.js";
 import { controlCounts, NativeObservation } from "./native-observation.js";
 import { NativeVoiceWork } from "./native-work.js";
@@ -24,6 +26,15 @@ import { inputConflicts, inputScope, type InputKind } from "./input-boundary.js"
 import { VoiceLink, type SpeechBreak } from "./voice-link.js";
 import { shortEndpointMs } from "./voice-buffer.js";
 import { sideDiveDiagnostic, sideDiveErrorFields } from "./diagnostics.js";
+
+function combinedRequest(args: unknown) {
+  if (!args || typeof args !== "object" || Array.isArray(args) || !("name" in args) || "mode" in args ||
+      ("progress" in args && typeof args.progress !== "string")) return;
+  const { name, ...fields } = args;
+  const app = applicationName.safeParse(name);
+  const request = recallRequest(fields);
+  if (app.success && request) return { name: app.data, request };
+}
 
 type Sample = ReturnType<typeof desktopVision>["sample"];
 type Peer = Pick<NativePeer, "offer" | "answer" | "image" | "audio" | "send" | "poll" | "close"> &
@@ -117,6 +128,10 @@ class NativeChannel {
   private openApp = false;
   private readonly recall?: RealtimeMemory;
   private recallEnabled = false;
+  private combinedEnabled = false;
+  private readonly applications = new Map<string, {
+    resolve: (result?: ApplicationResult) => void;
+  }>();
   private lastPoll = 0;
   private observation?: NativeObservation;
   private readonly pendingWrites = new Map<symbol, number>();
@@ -233,6 +248,7 @@ class NativeChannel {
       this.voice.work.suspend(eligible ? this.last : undefined);
     }
     this.life.abort();
+    this.withdrawApplications();
     this.stream?.close();
     this.stream = undefined;
     this.socket?.terminate();
@@ -473,6 +489,10 @@ class NativeChannel {
       try {
         const packet = JSON.parse(message);
         if (packet?.type === "error") {
+          if (this.ready && this.recall && packet.error?.code === "limit_exceeded") {
+            packets.push({ type: "receipt.limit", client_event_id: packet.client_event_id ?? packet.error.event_id ?? packet.error.client_event_id });
+            continue;
+          }
           rejection = nativeFailure(packet.error);
           if (this.stream && packet.error && (rejection.reason === "connection" || rejection.reason === "history"))
             rejection = this.context.rejected(this.stream, packet.error) ?? rejection;
@@ -520,8 +540,9 @@ class NativeChannel {
           }
           this.openApp = Array.isArray(packet.session.tools) && packet.session.tools.includes("open_app");
           this.recallEnabled = !!this.recall && Array.isArray(packet.session.tools) && packet.session.tools.includes("recall_memory");
+          this.combinedEnabled = this.openApp && this.recallEnabled && packet.session.tools.includes("open_app_and_recall_memory");
           this.recall?.trace(this.recallEnabled ? "registered" : "tool_unavailable",
-            { metrics: { resumed: Number(!!this.stream?.offer.history.resume), continuing: Number(this.continuing) } });
+            { metrics: { combined: Number(this.combinedEnabled), resumed: Number(!!this.stream?.offer.history.resume), continuing: Number(this.continuing) } });
           sideDiveDiagnostic("native.capabilities", { openApp: this.openApp, recall: this.recallEnabled });
           this.ready = true;
           break;
@@ -560,6 +581,7 @@ class NativeChannel {
           actions.push(packet);
           break;
         case "computer.input.nack":
+        case "receipt.limit":
         case "input.accepted":
           actions.push(packet);
           break;
@@ -575,6 +597,9 @@ class NativeChannel {
     for (const packet of actions) {
       this.check();
       switch (packet.type) {
+        case "receipt.limit":
+          this.recall?.limitExceeded(packet.client_event_id);
+          break;
         case "computer.input.nack":
           throw new ModelError("connection");
         case "input.accepted":
@@ -587,11 +612,14 @@ class NativeChannel {
           break;
         case "tool.call": {
           if (!this.ready || !this.last) throw new ModelError("format");
-          if (packet.name === "recall_memory" && this.recallEnabled && this.recall) {
+          const combined = packet.name === "open_app_and_recall_memory" && this.combinedEnabled;
+          if ((packet.name === "recall_memory" || combined) && this.recallEnabled && this.recall) {
             const reason = this.commands!.reserveTool(packet.call_id,
-              this.inputAllowed && !this.betweenTurns && !this.pendingText && !this.paused);
+              this.inputAllowed && !this.betweenTurns && !this.pendingText && !this.paused &&
+              (!combined || (this.sameTask && !this.commands!.ended && this.recall.acceptsApplication)));
             if (reason === "duplicate") { this.recall.trace("duplicate", { call: packet.call_id }); break; }
-            const request = recallRequest(packet.arguments);
+            const pair = combined ? combinedRequest(packet.arguments) : undefined;
+            const request = combined ? pair?.request : recallRequest(packet.arguments);
             if (reason || !request) {
               this.recall.trace("rejected", { call: packet.call_id, reason: reason ?? "invalid_arguments",
                 metrics: this.recallState() });
@@ -613,16 +641,19 @@ class NativeChannel {
             }
             // Leave the media pump free to observe corrections and disconnects.
             this.observation?.progress(this.last, "recall");
-            const recall = this.recall, turn = recall.currentTurn;
+            const recall = this.recall, turn = recall.currentTurn, task = recall.currentTask;
+            const application = pair ? this.startApplication(packet.call_id, pair.name, packet.input_video_capture_ntp_ms) : undefined;
             void recall.lookup(request.query, async receipt => {
-              if (!this.connected || !this.connection.current() || this.voice?.current() === false) return false as const;
+              if (!this.connected || !this.connection.current() || this.voice?.current() === false ||
+                  (combined && this.commands?.ended)) return false as const;
               const event_id = randomUUID();
-              recall.trackResult(event_id, packet.call_id, turn);
-              await this.sendResult("recall", {
+              recall.trackResult(event_id, packet.call_id, turn, { task });
+              await this.sendResult(combined ? "combined" : "recall", {
                 type: "tool.result.submit", event_id, call_id: packet.call_id,
-                status: receipt.status === "unavailable" ? "failed" : "succeeded", output: JSON.stringify(receipt),
+                status: receipt.status === "unavailable" && !receipt.application?.foreground ? "failed" : "succeeded",
+                output: JSON.stringify(receipt),
               });
-            }, packet.call_id, request, progressPosition(this.last, request.progressAnchor)).catch(error => this.close(error));
+            }, packet.call_id, request, progressPosition(this.last, request.progressAnchor), application).catch(error => this.close(error));
             break;
           }
           const reason = this.commands!.acceptTool(packet, this.last, this.inputAllowed && this.sameTask, this.openApp);
@@ -662,6 +693,10 @@ class NativeChannel {
           try {
             const finishTask = this.voice && !this.offered ? (id: string) => { finished = id; } : undefined;
             declined = this.commands!.accept(packet, this.last, grid, !this.offered, finishTask);
+            if (this.commands!.ended || this.commands!.first?.command.op === "stop") {
+              this.withdrawApplications();
+              this.recall?.finish();
+            }
           } catch (error) {
             // Sequence or gesture corruption cannot be skipped. Retire
             // all dependent commands and use only newly captured audio.
@@ -761,10 +796,15 @@ class NativeChannel {
       this.commands!.current(this.offered)
     );
   }
+  combinedApplication(command: DisplayCommand) {
+    const entry = this.offered;
+    return !!entry?.combinedScope && entry.command === command;
+  }
   valid(command: DisplayCommand) {
     const entry = this.offered;
     if (!entry || !this.current(command) || this.commands!.tooOld(entry)) return false;
     if (command.op === "stop" || command.op === "hangup") return true;
+    if (entry.combinedScope?.aborted) return false;
     return this.sameTask && (!!entry.independent || !entry.blocked);
   }
   private get sameTask() {
@@ -806,16 +846,49 @@ class NativeChannel {
       })),
     });
   }
+  private withdrawApplications() {
+    for (const pending of this.applications.values()) pending.resolve();
+    this.applications.clear();
+  }
+
+  // A combined call owns exactly one queue entry and one outgoing result.
+  // Settle the application side even on preflight rejection or withdrawal.
+  private startApplication(id: string, name: string, capture: unknown) {
+    const recall = this.recall!, scope = recall.requestScope, turn = recall.currentTurn, task = recall.currentTask;
+    const started = performance.now();
+    const reason = this.commands!.enqueueApplication(id, { name }, capture, this.last!, scope);
+    recall.trace("open_app_requested", { diskOnly: true, call: id, reason: reason ?? "queued", metrics: { combined: 1 } });
+    const promise = new Promise<ApplicationResult | undefined>(resolve => {
+      if (reason) resolve({ reason });
+      else {
+        this.applications.set(id, { resolve });
+        this.notify();
+      }
+    });
+    return promise.then(result => {
+      recall.trace("application_ready", { diskOnly: true, turn, task, call: id,
+        reason: result?.foreground ? "foreground" : result?.reason ?? "withdrawn",
+        metrics: { applicationMs: Math.round(performance.now() - started) } });
+      return result;
+    });
+  }
+
   private async toolResult(call_id: string, sent: boolean, reason = "execution_failed", foregroundDisplayID?: number) {
     const layout = this.last?.layout;
     const tile = sent && foregroundDisplayID != null && layout?.topology != null
       ? layout.displays.find(d => d.displayID === foregroundDisplayID && d.available) : undefined;
     // Give the operator the observed location in its own video pixels.
     // Window titles, app identity and user content stay out of this receipt.
-    const output = sent ? { foreground: true, ...(tile && { foregroundDisplay: {
+    const output: ApplicationResult = sent ? { foreground: true, ...(tile && { foregroundDisplay: {
       imageRect: tile.imageRect, primary: tile.bounds[0] === 0 && tile.bounds[1] === 0,
     } }) } : { reason, ...(reason === "application_not_frontmost" &&
       { foreground: false, launchMayHaveOccurred: true }) };
+    const combined = this.applications.get(call_id);
+    if (combined) {
+      this.applications.delete(call_id);
+      combined.resolve(output);
+      return;
+    }
     await this.sendResult("application", {
       type: "tool.result.submit", event_id: randomUUID(), call_id,
       status: sent ? "succeeded" : "failed",
@@ -934,6 +1007,7 @@ class NativeChannel {
         if (ids.length) await this.results(ids, sent, undefined, canvas);
         canvas = undefined;
         ids = [];
+        if (item.combinedScope && !this.applications.has(item.toolCallID)) continue;
         await this.toolResult(item.toolCallID, sent, item === entries[0] ? reason : "prior_action_failed", foregroundDisplayID);
         count++;
       } else {
@@ -1245,6 +1319,9 @@ export class NativeSession {
     }
     if (!this.active) throw new ModelError("connection");
     yield* this.active.next(request, signal);
+  }
+  combinedApplication(command: DisplayCommand) {
+    return this.active?.combinedApplication(command) === true;
   }
   valid(command: DisplayCommand) {
     return this.active?.valid(command) === true;

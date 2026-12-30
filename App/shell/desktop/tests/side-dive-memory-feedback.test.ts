@@ -2,7 +2,7 @@ import { afterEach, describe, expect, it, vi } from "vitest";
 import type { PanelState } from "../src/main/side-dive/contract.js";
 import type { DisplayMark } from "../src/main/side-dive/finished-marks.js";
 import { MemoryPresentation } from "../src/main/side-dive/memory-presentation.js";
-import { MemoryEvidence, type RecallResult } from "../src/main/side-dive/memory-evidence.js";
+import { firstAction, maxReceiptBytes, MemoryEvidence, type RecallResult } from "../src/main/side-dive/memory-evidence.js";
 import { RecallHistory, RealtimeMemory, recallRequest, type FeedbackEvent } from "../src/main/side-dive/realtime-memory.js";
 
 function paged(data: (query: string) => string[]) {
@@ -422,6 +422,123 @@ describe("scoped evidence and exit policy", () => {
     await m.lookup("重试", async () => false as const);
     await m.lookup("重试", send);
     expect(send.mock.calls[1][0].historicalReference).toMatchObject([{ content: "可再次提供" }]);
+  });
+
+  it("grants the first-step hint to the first deliverable hit, shared by normal and combined lookups", async () => {
+    const recall = paged(q => q === "查空" ? [] : [q, "共同事实"]);
+    const history = new RecallHistory(), trace = vi.fn();
+    const m = new RealtimeMemory({ lifetime: life, recall, trace }, life, history);
+    m.task("task_active", 1, undefined, undefined, "spoken_summary");
+    const rows: RecallResult[] = [];
+    const send = async (r: RecallResult) => { rows.push(r); };
+    await m.lookup("查空", send);
+    let done!: (value: { foreground: true }) => void;
+    const pending = m.lookup("慢启动", send, "combined", { query: "慢启动" }, undefined,
+      new Promise(resolve => { done = resolve; }));
+    await vi.waitFor(() => expect(history.slots.size).toBe(0));
+    await m.lookup("另一个线索", send);
+    m.inputConflict();
+    m.trace("voice_quiet");
+    done({ foreground: true });
+    await pending;
+    expect(rows.map(r => r.nextAction.startsWith(firstAction))).toEqual([false, true, false]);
+    expect(rows[2]).toMatchObject({ application: { foreground: true }, historicalReference: [{ content: "慢启动" }] });
+    await m.lookup("替换", send, "replace", { query: "替换", mode: "replace" });
+    expect(rows[3].nextAction.startsWith(firstAction)).toBe(true);
+    expect(recall.mock.calls[1]).toHaveLength(5);
+    expect(trace).toHaveBeenCalledWith(expect.objectContaining({ stage: "lookup", call: "combined", query: undefined }));
+  });
+
+  it("rolls back only the identified rejected receipt, including first guidance, and ignores late errors", async () => {
+    const m = new RealtimeMemory({ lifetime: life, recall: paged(q => [q]) }, life);
+    const rows: RecallResult[] = [];
+    const submit = (id: string) => async (r: RecallResult) => {
+      rows.push(r);
+      m.trackResult("event-" + id, id, 1);
+    };
+    await m.lookup("一号", submit("a"), "a");
+    await m.lookup("二号", submit("b"), "b");
+    m.limitExceeded(undefined);
+    m.accepted("event-b");
+    m.limitExceeded("event-b");
+    m.limitExceeded("event-a");
+    await m.lookup("一号", submit("c"), "c");
+    await m.lookup("二号", submit("d"), "d");
+    expect(rows.map(r => r.nextAction.startsWith(firstAction))).toEqual([true, false, true, false]);
+    expect(rows[2].newEvidenceCount).toBe(1);
+    expect(rows[3].historicalReference).toBeNull();
+    const evidence = new MemoryEvidence();
+    evidence.connect("old");
+    const old = evidence.select({ query: "线索" }, ["确认"], {}, false);
+    evidence.connect("new");
+    expect(evidence.select({ query: "线索" }, ["确认"], {}, false).result.nextAction.startsWith(firstAction)).toBe(true);
+    old.rollback();
+    expect(evidence.select({ query: "线索二" }, ["新增"], {}, false).result.nextAction.startsWith(firstAction)).toBe(false);
+  });
+
+  it("checks the entire UTF-8 result, returns intact references to the pool and revalidates them on more", async () => {
+    const data = [0, 1, 2, 3].map(i => "项".repeat(495) + "不采用 M171X" + i);
+    const fetch = paged(() => data);
+    const name = "附件".repeat(58) + ".txt";
+    const m = new RealtimeMemory({ lifetime: life, recall: (q, signal, report, page) =>
+      fetch(q, signal, metrics => {
+        for (let i = 1; i <= 4; i++) metrics["hit" + i + "AttachmentName"] = name;
+        report?.(metrics);
+      }, page) }, life);
+    const rows: RecallResult[] = [];
+    const send = async (r: RecallResult) => { rows.push(r); };
+    await m.lookup("方案", send, "combined", { query: "方案" }, undefined, Promise.resolve({ foreground: true }));
+    expect(rows[0].hasMoreRelevantEvidence).toBe(true);
+    expect(rows[0].remainingRelevantCount).toBe(4 - rows[0].newEvidenceCount);
+    await m.lookup("方案", send, "page", { mode: "more", query: "方案" });
+    expect(fetch.mock.calls[1][3]).toHaveLength(rows[0].remainingRelevantCount);
+    expect(rows[1].nextAction.startsWith(firstAction)).toBe(false);
+    expect(rows.flatMap(r => r.historicalReference?.map(v => v.content))).toEqual(data);
+    for (const r of rows) {
+      expect(Buffer.byteLength(JSON.stringify(r))).toBeLessThanOrEqual(maxReceiptBytes);
+      expect(r.historicalReference?.every(v => v.attachmentName === name)).toBe(true);
+    }
+  });
+
+  it("never consumes the hint or loops on an oversized single reference, with a standalone fallback when possible", () => {
+    const meta = { hit1Id: "passage", hit1Start: 0, hit1End: 1024, hit1FieldType: "userText", hit1Fingerprint: "a".repeat(64) };
+    const request = { query: "编号" };
+    const huge = "\u0001".repeat(1024);
+    const e = new MemoryEvidence();
+    const oversized = e.select(request, [huge], { ...meta }, false, { foreground: true });
+    expect(oversized.result).toMatchObject({ status: "unavailable", reason: "receipt_too_large", retryable: false,
+      historicalReference: null, application: { foreground: true } });
+    expect(e.page(request.query)).toEqual([]);
+    const safe = new MemoryEvidence().select(request, ["a"], {}, false).result;
+    const overhead = Buffer.byteLength(JSON.stringify(safe)) - 1 + Buffer.byteLength(',"fieldType":"userText"');
+    const body = huge.slice(0, Math.floor((maxReceiptBytes - overhead) / 6));
+    const fallback = e.select(request, [body], { ...meta }, false, { reason: "application_not_found" });
+    expect(fallback.result).toMatchObject({ historicalReference: null, retryable: true, hasMoreRelevantEvidence: true });
+    expect(e.page(request.query)).toHaveLength(1);
+    const more = e.select({ ...request, mode: "more" }, [body], { ...meta }, false);
+    expect(more.out).toEqual([body]);
+    expect(more.result.nextAction.startsWith(firstAction)).toBe(true);
+  });
+
+  it.each(["withdrawn", "replace", "permission", "failure", "timeout"])("closes a combined call on %s", async test => {
+    const owner = new AbortController();
+    const recall = vi.fn(async () => ["旧证据"]);
+    if (test === "failure") recall.mockRejectedValueOnce(Error("offline"));
+    if (test === "timeout") recall.mockImplementationOnce(() => new Promise(() => {}));
+    const trace = vi.fn();
+    const m = new RealtimeMemory({ lifetime: owner.signal, recall, trace }, life);
+    const send = vi.fn(async (_r: RecallResult) => {});
+    let done!: (value?: { foreground: true }) => void;
+    const pending = m.lookup("交付", send, "one", { query: "交付" }, undefined, new Promise(resolve => { done = resolve; }));
+    await vi.waitFor(() => expect(trace).toHaveBeenCalledWith(expect.objectContaining({ stage: "lookup_ready" })));
+    if (test === "permission") owner.abort();
+    if (test === "replace") m.reset();
+    done(test === "withdrawn" ? undefined : { foreground: true });
+    await pending;
+    expect(m.pendingCount).toBe(0);
+    if (test === "withdrawn") expect(send).not.toHaveBeenCalled();
+    else expect(send.mock.calls[0][0]).toMatchObject({ application: { foreground: true }, historicalReference: null,
+      reason: ({ permission: "invalidated", replace: "correction", failure: "service_error", timeout: "timeout" })[test] });
   });
 
   it("does not compare positions between unrelated fields or field versions", () => {

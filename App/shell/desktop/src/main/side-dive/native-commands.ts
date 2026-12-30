@@ -7,7 +7,7 @@ import { ModelError } from "./model-protocol.js";
 import type { Point } from "./contract.js";
 
 type Entry = { ids: string[]; toolCallID?: string; command: DisplayCommand; created: number; inputRevision?: number;
-  independent?: boolean; blocked?: boolean };
+  independent?: boolean; blocked?: boolean; combinedScope?: AbortSignal };
 const ntpOffset = 2_208_988_800_000;
 const proposalLifetimeMs = 10_000;
 
@@ -293,17 +293,21 @@ export class NativeCommands {
     const reason = this.reserveTool(id, admitted);
     if (reason) return reason;
     if (!openApp || packet.name !== "open_app") return "unsupported_tool";
+    return this.enqueueApplication(id, packet.arguments, packet.input_video_capture_ntp_ms, view);
+  }
+  // The caller has already reserved this ID. Only the application arguments
+  // enter the gesture queue, even for a combined tool call.
+  enqueueApplication(id: string, args: unknown, capture: unknown, view: DesktopObservation, combinedScope?: AbortSignal) {
     if (this.ended || !this.complete) return "unfinished_gesture";
     const now = Date.now();
     if (this.blocked(view)) return "user_input_changed";
     if (!view.current() || !sameVideoDesktop(this.origin, view.layout) ||
-        !timely(packet.input_video_capture_ntp_ms, this.opened, now, Math.max(this.actionFrom, this.inputFrom))) return "stale_observation";
-    const args = packet.arguments;
+        !timely(capture, this.opened, now, Math.max(this.actionFrom, this.inputFrom))) return "stale_observation";
     if (!args || typeof args !== "object" || Array.isArray(args) || Object.keys(args).length !== 1 ||
         !("name" in args)) return "invalid_arguments";
     const result = displayCommand.safeParse({ op: "open_app", name: args.name });
     if (!result.success) return "invalid_arguments";
-    this.pending.push({ ids: [], toolCallID: id, command: result.data, created: now,
+    this.pending.push({ ids: [], toolCallID: id, command: result.data, created: now, combinedScope,
       inputRevision: view.boundary?.inputRevision });
   }
   // A target lookup can outlive the same deadline as a queued proposal.

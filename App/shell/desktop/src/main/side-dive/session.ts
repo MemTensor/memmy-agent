@@ -1926,7 +1926,10 @@ export class SideDiveSession extends PanelSession<SessionOptions, PanelOwner> {
             reason === "drag_destination_changed" || reason === "keyboard_target_changed" ||
             reason === "keyboard_target_unavailable" || reason === "keyboard_display_mismatch" ||
             reason === "shortcut_unavailable" || (command.op === "open_app" &&
-              (reason === "application_not_found" || reason === "application_ambiguous" ||
+              // checkControlRefusal already handled system permission loss.
+              // A denied app action can still return its independent lookup.
+              ((reason === "access_denied" && this.o.nativeSession.combinedApplication?.(command)) ||
+               reason === "application_not_found" || reason === "application_ambiguous" ||
                reason === "application_unavailable" || reason === "application_launch_failed" ||
                reason === "application_identity_changed" || reason === "invalid_application"));
           if (!missed || !await this.o.nativeSession.receipt(command, false, reason)) throw new Halt(this.words.inputNotSent);

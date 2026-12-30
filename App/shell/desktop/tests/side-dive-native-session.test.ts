@@ -420,7 +420,8 @@ it("attaches an explicit confirmation to the following input and withdraws it on
 describe("continuous native speech and desktop observation", () => {
   function directTest(rejections: Record<number, { code: string; message?: string; type?: string }> = {},
                       preferences = defaults, memory?: import("../src/main/side-dive/realtime-memory.js").RealtimeMemoryPort,
-                      writeback?: import("../src/main/side-dive/memory.js").MemoryWriter) {
+                      writeback?: import("../src/main/side-dive/memory.js").MemoryWriter,
+                      capabilities = ["open_app", "recall_memory"]) {
     const offers: NativeBootstrap[] = [];
     function createPeer(n: number) {
       const events: (object | string)[] = [];
@@ -435,7 +436,7 @@ describe("continuous native speech and desktop observation", () => {
             return;
           }
           events.push({ type: "session.created", session: { id: "peer-" + n, history: offer.history,
-            tools: ["open_app", "recall_memory"],
+            tools: capabilities,
             state_revision: offer.state_snapshot.revision } });
         },
         poll: async () => ({ failed: peer.failed,
@@ -478,6 +479,200 @@ describe("continuous native speech and desktop observation", () => {
       session.openVoice(panel, signal, fail, paused => panel.state.listening && allowed(paused), renew));
     return { session, panel, control, failed, renew, peers, offers, execute, open, voice, sample, draw, desktopReply };
   }
+
+  const combined = "open_app_and_recall_memory";
+  const allTools = ["open_app", "recall_memory", combined];
+  const pair = (id: string, args: unknown = { name: "Notes", query: "白云 周报", progress: "核对代号", progressAnchor: "wrong" }) =>
+    ({ ...call(id, args), name: combined });
+  const standalone = (id: string) => ({ ...call(id, { query: "白云 周报" }), name: "recall_memory" });
+
+  async function openCombined(recall: import("../src/main/side-dive/realtime-memory.js").RealtimeMemoryPort["recall"],
+    capabilities = allTools) {
+    const feedback = vi.fn(), trace = vi.fn();
+    const test = directTest({}, defaults, { lifetime: new AbortController().signal, recall, trace, feedback }, undefined, capabilities);
+    test.sample.mockImplementation(async () => {
+      const layout = { ...frame.layout, captureTime: performance.now() };
+      return { ...frame, layout, currentLayout: () => layout };
+    });
+    const mic = (await test.open())!;
+    const peer = test.peers[0];
+    const results = (id: string) => peer.send.mock.calls.flatMap(([p]) =>
+      "call_id" in p && p.call_id === id && "output" in p && "status" in p && "event_id" in p
+        ? [{ output: JSON.parse(String(p.output)), status: p.status, event: p.event_id }] : []);
+    const speak = async () => {
+      mic.push(Buffer.alloc(2560, 8));
+      await vi.waitFor(() => expect(peer.audio).toHaveBeenCalled());
+      peer.events.push({ type: "memory.update", update: { update_id: "task", base_revision: 0,
+        next_task_id: 2, upsert_tasks: [{ id: 1, state: "active", title: "Task", source: "spoken_summary" }] } });
+    };
+    return { ...test, peer, feedback, trace, results, speak, close() {
+      test.control.abort(); test.panel.close(); test.session.close();
+    } };
+  }
+
+  it.each(["app", "recall"])("dispatches both branches and sends one joined receipt when %s completes first", async first => {
+    let finishLookup!: () => void, finishApp!: () => void;
+    const recall = vi.fn(() => new Promise<string[]>(resolve => { finishLookup = () => resolve(["代号 M76"]); }));
+    const { peer, execute, trace, feedback, speak, results, close } = await openCombined(recall);
+    execute.mockImplementationOnce(async (mapped, _view, _signal, _id, _review, authorize) => {
+      expect(mapped.step).toEqual({ op: "open_app", name: "Notes" });
+      expect(authorize()).toBe(true);
+      await new Promise<void>(resolve => { finishApp = resolve; });
+      return { dispatch: "sent", foreground: true, afterMs: 50 };
+    });
+    try {
+      await speak();
+      peer.events.push(pair("p"), pair("p"), standalone("p"));
+      await vi.waitFor(() => { expect(finishLookup).toBeDefined(); expect(finishApp).toBeDefined(); });
+      expect(recall).toHaveBeenCalledWith("白云 周报", expect.any(AbortSignal), expect.any(Function), undefined, "spoken_summary");
+      if (first === "app") finishApp(); else finishLookup();
+      await vi.waitFor(() => expect(trace).toHaveBeenCalledWith(expect.objectContaining({
+        stage: first === "app" ? "application_ready" : "lookup_ready", call: "p" })));
+      expect(results("p")).toEqual([]);
+      if (first === "app") finishLookup();
+      else {
+        await new Promise(resolve => setTimeout(resolve, 540));
+        finishApp();
+      }
+      await vi.waitFor(() => expect(results("p")).toHaveLength(1));
+      expect(results("p")[0]).toMatchObject({ status: "succeeded", output: { status: "found",
+        application: { foreground: true }, historicalReference: [{ content: "代号 M76" }],
+        nextAction: expect.stringMatching(/^For an action request/) } });
+      expect(feedback.mock.calls.filter(([event]) => event.progress)).toEqual([[expect.objectContaining({ progress: "核对代号" })]]);
+      peer.events.push({ type: "input.accepted", client_event_id: results("p")[0].event }, standalone("after"));
+      await vi.waitFor(() => expect(results("after")[0]?.output.historicalReference).toBeNull());
+      expect(trace).toHaveBeenCalledWith(expect.objectContaining({ stage: "result_accepted", task: 1, call: "p" }));
+      expect(execute).toHaveBeenCalledOnce();
+      expect(recall).toHaveBeenCalledOnce();
+    } finally { close(); }
+  });
+
+  it("admits neither branch on bad arguments, an untrusted mode, or a pre-input call", async () => {
+    const recall = vi.fn(async () => []);
+    const { peer, execute, speak, results, close } = await openCombined(recall);
+    try {
+      peer.events.push(pair("early"));
+      await vi.waitFor(() => expect(results("early")[0]?.output.reason).toBe("before_input"));
+      await speak();
+      const bad = [null, [], { name: "Notes" }, { query: "白云" }, { name: "../Notes" }, { progress: 1 }, { query: "白" },
+        { query: "x".repeat(257) }, { mode: "search" }, { mode: "more" }, { inputSource: "typed" }, { extra: "unsafe" }];
+      bad.forEach((extra, i) => peer.events.push(pair(String(i), i < 4 ? extra : { name: "Notes", query: "白云", ...extra })));
+      await vi.waitFor(() => expect(bad.map((_, i) => results(String(i))[0]?.output.reason))
+        .toEqual(bad.map(() => "invalid_arguments")));
+      expect(execute).not.toHaveBeenCalled();
+      expect(recall).not.toHaveBeenCalled();
+    } finally { close(); }
+  });
+
+  it.each([["open_app", "recall_memory"], ["open_app", combined], ["recall_memory", combined]])(
+    "preserves separate tools and disables combination with only %s plus %s", async (a, b) => {
+      const recall = vi.fn(async () => ["独立证据"]);
+      const { peer, execute, speak, results, close } = await openCombined(recall, [a, b]);
+      try {
+        await speak();
+        peer.events.push(pair("p"));
+        await vi.waitFor(() => expect(results("p")[0]?.output.reason).toBe("unsupported_tool"));
+        expect(execute).not.toHaveBeenCalled();
+        expect(recall).not.toHaveBeenCalled();
+        if ([a, b].includes("recall_memory")) {
+          peer.events.push(standalone("r"));
+          await vi.waitFor(() => expect(results("r")[0]?.output.status).toBe("found"));
+        }
+      } finally { close(); }
+    });
+
+  it.each(["application_not_frontmost", "user_input_changed", "access_denied", "lookup_error", "both", "empty"])(
+    "keeps independent results and never replays a combined launch after %s", async problem => {
+      const recall = vi.fn(async () => {
+        if (problem === "both" || problem === "lookup_error") throw Error("offline");
+        return problem === "empty" ? [] : ["周报 M76"];
+      });
+      const { peer, execute, speak, results, close } = await openCombined(recall);
+      const uncertain = problem === "application_not_frontmost";
+      execute.mockImplementationOnce(async (_mapped, _view, _signal, _id, _review, authorize) => {
+        if (problem === "lookup_error" || uncertain) {
+          if (!authorize()) throw Error("not authorized");
+          return uncertain ? { dispatch: "uncertain", reason: problem } : { dispatch: "sent", foreground: true, afterMs: 5 };
+        }
+        return { dispatch: "not_sent", reason: problem === "both" || problem === "empty" ? "application_not_found" : problem };
+      });
+      try {
+        await speak();
+        peer.events.push(pair("p"), pair("p"));
+        await vi.waitFor(() => expect(results("p")).toHaveLength(1));
+        const { output, status } = results("p")[0];
+        expect(status).toBe(problem === "both" ? "failed" : "succeeded");
+        expect(output.status).toBe(["both", "lookup_error"].includes(problem) ? "unavailable" : problem === "empty" ? "empty" : "found");
+        if (uncertain) expect(output.application).toMatchObject({ foreground: false, launchMayHaveOccurred: true });
+        if (problem === "lookup_error") expect(output.application.foreground).toBe(true);
+        expect(execute).toHaveBeenCalledOnce();
+        expect(recall).toHaveBeenCalledOnce();
+      } finally { close(); }
+    });
+
+  it("uses the memory result on a stale frame and leaves the next ordinary app receipt free of references", async () => {
+    const recall = vi.fn(async () => ["代号 M76"]);
+    const { peer, execute, speak, results, close } = await openCombined(recall);
+    execute.mockImplementationOnce(async (_m, _v, _s, _id, _review, authorize) =>
+      ({ dispatch: authorize() ? "sent" : "not_sent", foreground: true, afterMs: 5 }));
+    try {
+      await speak();
+      peer.events.push({ ...pair("badFrame"), input_video_capture_ntp_ms: 1 });
+      await vi.waitFor(() => expect(results("badFrame")[0]?.output).toMatchObject({ status: "found",
+        application: { reason: "stale_observation" } }));
+      expect(execute).not.toHaveBeenCalled();
+      peer.events.push(call("standalone"));
+      await vi.waitFor(() => expect(results("standalone")[0]?.output).toEqual({ foreground: true }));
+      expect(recall).toHaveBeenCalledOnce();
+      expect(execute).toHaveBeenCalledOnce();
+    } finally { close(); }
+  });
+
+  it("revokes an offered application and late evidence when its task ends during preflight", async () => {
+    const recall = vi.fn(async () => ["作废的证据"]);
+    const { peer, execute, speak, results, close, trace } = await openCombined(recall);
+    let allow!: () => boolean, resume!: () => void;
+    execute.mockImplementationOnce(async (_m, _v, _s, _id, _review, authorize) => {
+      allow = authorize;
+      await new Promise<void>(resolve => { resume = resolve; });
+      return { dispatch: "not_sent", reason: "changed" };
+    });
+    try {
+      await speak();
+      peer.events.push(pair("p"));
+      await vi.waitFor(() => expect(allow).toBeDefined());
+      peer.events.push({ type: "memory.update", update: { update_id: "done", base_revision: 1,
+        upsert_tasks: [{ id: 1, state: "done", title: "Task", source: "spoken_summary" }] } });
+      await vi.waitFor(() => expect(trace).toHaveBeenCalledWith(expect.objectContaining({ stage: "task_done" })));
+      expect(allow()).toBe(false);
+      resume();
+      await vi.waitFor(() => expect(results("p")[0]?.output).toMatchObject({ historicalReference: null, reason: "correction" }));
+      peer.events.push(pair("late"));
+      await vi.waitFor(() => expect(results("late")[0]?.status).toBe("failed"));
+      expect(execute).toHaveBeenCalledOnce();
+      expect(recall).toHaveBeenCalledOnce();
+    } finally { resume?.(); close(); }
+  });
+
+  it("does not reconnect, reissue a launch or consume evidence on an explicit input limit rejection", async () => {
+    const recall = vi.fn(async () => ["代号 M76"]);
+    const { peer, execute, speak, results, peers, close, trace } = await openCombined(recall);
+    execute.mockImplementationOnce(async (_m, _v, _s, _id, _review, authorize) =>
+      ({ dispatch: authorize() ? "sent" : "not_sent", foreground: true, afterMs: 5 }));
+    try {
+      await speak();
+      peer.events.push(pair("p"));
+      await vi.waitFor(() => expect(results("p")).toHaveLength(1));
+      peer.events.push({ type: "error", error: { code: "limit_exceeded", event_id: results("p")[0].event } },
+        pair("p"), standalone("new"));
+      await vi.waitFor(() => expect(results("new")[0]?.output).toMatchObject({
+        newEvidenceCount: 1, nextAction: expect.stringMatching(/^For an action request/) }));
+      expect(trace).toHaveBeenCalledWith(expect.objectContaining({ stage: "limit_exceeded", call: "p", task: 1 }));
+      expect(peers).toHaveLength(1);
+      expect(peer.close).not.toHaveBeenCalled();
+      expect(execute).toHaveBeenCalledOnce();
+    } finally { close(); }
+  });
 
   it.each(["type", "move"])("never resumes %s with an uncertain delivery after physical input", async op => {
     const { panel, session, open, peers, execute, control, sample } = directTest({}, defaults,

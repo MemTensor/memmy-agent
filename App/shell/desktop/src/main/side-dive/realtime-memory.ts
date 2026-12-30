@@ -1,5 +1,5 @@
 import { sideDiveDiagnostic } from "./diagnostics.js";
-import { blocked, MemoryEvidence, queryKey, sensitiveCategory, type PageRef, type RecallRequest, type RecallResult } from "./memory-evidence.js";
+import { attachApplication, blocked, type ApplicationResult, MemoryEvidence, queryKey, sensitiveCategory, type PageRef, type RecallRequest, type RecallResult } from "./memory-evidence.js";
 import { randomUUID } from "node:crypto";
 
 export type IndexStatus = { state: string; total: number; indexed: number; skipped: number; warmMs: number; restored?: number; persistent?: boolean;
@@ -109,7 +109,9 @@ export class RealtimeMemory {
   private peer = randomUUID();
   private turn = 0;
   private action = false;
-  private receipts = new Map<string, { call: string; turn: number; task?: number; start: number }>();
+  private endedTurn?: number;
+  private receipts = new Map<string, { call: string; turn: number; task?: number; start: number; rollback?: () => void }>();
+  private submitting = new Map<string, () => void>();
 
   constructor(private port: RealtimeMemoryPort, private life: AbortSignal, private history = new RecallHistory()) {}
 
@@ -146,6 +148,12 @@ export class RealtimeMemory {
     this.switchTo(new MemoryEvidence(), "finished");
   }
 
+  get acceptsApplication() {
+    return this.endedTurn !== this.turn && !this.port.lifetime.aborted;
+  }
+  get requestScope() {
+    return AbortSignal.any([this.checkOwner(), this.input.signal]);
+  }
   get currentTurn() { return this.turn; }
   get currentTask() { return this.taskId; }
   get pendingCount() { return this.inflight.size; }
@@ -175,11 +183,13 @@ export class RealtimeMemory {
     if (stage === "task_active") {
       const trusted = source === "typed" || source === "spoken_summary" ? source : undefined;
       this.active.set(id, { title, source: trusted });
+      this.endedTurn = undefined;
     } else {
       this.history.retire(id, stage);
       this.active.delete(id);
       this.feedback(stage, { task: id });
       if (!wasActive) return;
+      if (!this.active.size) this.endedTurn = this.turn;
     }
     const current = this.active.size === 1 ? this.active.keys().next().value : undefined;
     if (previous !== current || current == null) {
@@ -216,9 +226,22 @@ export class RealtimeMemory {
 
   // ACKs are independent of the next input. Preserve the originating turn,
   // including when a correction reaches us before the ACK. Never retain text.
-  trackResult(event: string, call: string, turn: number) {
+  trackResult(event: string, call: string, turn: number, origin = { task: this.taskId }) {
     if (this.receipts.size >= 64) this.receipts.delete(this.receipts.keys().next().value!);
-    this.receipts.set(event, { call, turn, task: this.taskId, start: performance.now() });
+    this.receipts.set(event, { call, turn, task: origin.task, start: performance.now(), rollback: this.submitting.get(call) });
+  }
+
+  // An explicit inference-input rejection is not a transport failure. Never
+  // replay an application or roll back a different call on an ambiguous error.
+  limitExceeded(event: unknown) {
+    const key = typeof event === "string" ? event : this.receipts.size === 1 ? this.receipts.keys().next().value : undefined;
+    const row = key ? this.receipts.get(key) : undefined;
+    if (row && key) {
+      this.receipts.delete(key);
+      row.rollback?.();
+    }
+    this.trace("limit_exceeded", { diskOnly: true, reason: row ? "rejected" : "unattributed",
+      ...(row && { call: row.call, turn: row.turn, task: row.task, elapsedMs: Math.round(performance.now() - row.start) }) });
   }
 
   accepted(event: unknown) {
@@ -248,7 +271,8 @@ export class RealtimeMemory {
   }
 
   async lookup(query: string, deliver: (result: RecallResult) => Promise<void | false>, call: string = randomUUID(),
-    request: RecallRequest = { query }, placement?: Pick<FeedbackEvent, "anchor" | "display">) {
+    request: RecallRequest = { query }, placement?: Pick<FeedbackEvent, "anchor" | "display">,
+    application?: Promise<ApplicationResult | undefined>) {
     if (this.life.aborted) return;
     const started = performance.now();
     const turn = this.turn;
@@ -260,7 +284,10 @@ export class RealtimeMemory {
       this.trace(stage, { call, turn, scope, task, elapsedMs: Math.round(performance.now() - started), ...detail });
     const reject = async (reason: string) => {
       try {
-        const sent = await deliver(blocked(reason));
+        const app = application && await application;
+        if (this.life.aborted || (application && !app)) return;
+        const receipt = blocked(valid() ? reason : "invalidated");
+        const sent = await deliver(app ? attachApplication(receipt, app) : receipt);
         trace(sent === false ? "not_sent" : "sent", { metrics: { status: "unavailable" } });
       } catch (error) {
         trace("send_failed");
@@ -284,7 +311,7 @@ export class RealtimeMemory {
     const execute = page ? page.length > 0 : !duplicate;
     const before = history.slots.size;
     const stats = () => ({ before, concurrent: history.slots.size, peak: history.peak, rejected: history.rejected, revision });
-    trace("lookup", { query, metrics: { ...stats(), inputSource: inputSource ?? "unknown", hasProgress: Number(!!request.progress), mode: request.mode ?? "search",
+    trace("lookup", { query: application ? undefined : query, metrics: { ...stats(), combined: Number(!!application), inputSource: inputSource ?? "unknown", hasProgress: Number(!!request.progress), mode: request.mode ?? "search",
       segmentationRetry: Number(segmentationRetry) } });
     if (!valid() || signal.aborted) {
       trace("rejected", { reason: "invalidated", metrics: stats() });
@@ -330,23 +357,41 @@ export class RealtimeMemory {
       reason = error instanceof Error && /timeout|timed out/i.test(error.name + error.message) ? "timeout" : "service_error";
     } finally {
       signal.removeEventListener("abort", cancel);
-      release();
+      history.slots.delete(ticket);
     }
-    if (this.life.aborted) { trace("cancelled", { reason: "disconnect" }); return; }
+    // Keep only the same-query reservation through the join. A slow launch
+    // consumes neither a lookup slot nor any of the 500 ms retrieval budget.
+    const local = performance.now() - started;
     if (signal.aborted || !valid()) reason = timeout.aborted ? "timeout" : owner.aborted ? "invalidated" : "correction";
-    if (!reason && performance.now() - started >= 500) reason = "timeout";
+    if (!reason && local >= 500) reason = "timeout";
+    const localMs = Math.round(local);
+    if (application) trace("lookup_ready", { diskOnly: true, reason, metrics: { localMs, executed: Number(execute) } });
+    let app: ApplicationResult | undefined;
+    try {
+      if (application) app = await application;
+    } finally { release(); }
+    if (this.life.aborted || (application && !app)) {
+      trace("cancelled", { reason: this.life.aborted ? "disconnect" : "withdrawn" });
+      return;
+    }
+    if (!valid()) reason = owner.aborted || this.port.lifetime !== owner ? "invalidated" : "correction";
+    if (app) trace("combination_ready", { diskOnly: true, reason, metrics: {
+      localMs, foreground: Number(!!app.foreground), partial: Number(!!reason !== !app.foreground),
+    } });
     Object.assign(metrics, stats(), { admittedAt, executed: Number(execute), mode: request.mode ?? "search" });
     if (segmentationRetry) metrics.segmentationRetry = 1;
     const recheck = !segmentationRetry && !duplicate && evidence.previouslySearched(query) && request.mode !== "more";
-    const { result: receipt, out: references, rollback } = reason ? { result: blocked(reason), out: [], rollback: undefined }
-      : evidence.select(request, result, metrics, duplicate);
+    const { result: receipt, out: references, rollback } = reason
+      ? { result: app ? attachApplication(blocked(reason), app) : blocked(reason), out: [], rollback: undefined }
+      : evidence.select(request, result, metrics, duplicate, app);
     if (recheck || page?.length) metrics.revalidated = 1;
     metrics.status = receipt.status;
-    trace("retrieved", { metrics, reason, references });
+    trace("retrieved", { metrics, reason: reason ?? receipt.reason, references, elapsedMs: localMs });
     sideDiveDiagnostic("memory.realtime", {
-      count: references.length, aborted: signal.aborted, elapsedMs: Math.round(performance.now() - started),
+      count: references.length, aborted: !!reason, elapsedMs: localMs,
     });
     try {
+      if (rollback) this.submitting.set(call, rollback);
       const sent = await deliver(receipt);
       if (sent === false) rollback?.();
       trace(sent === false ? "not_sent" : "sent", { reason, metrics: { status: receipt.status, fresh: receipt.newEvidenceCount, redelivered: metrics.redelivered ?? 0 } });
@@ -357,6 +402,8 @@ export class RealtimeMemory {
       rollback?.();
       trace("send_failed");
       throw error;
+    } finally {
+      this.submitting.delete(call);
     }
   }
 }

@@ -19,7 +19,7 @@ function scrub(text: string): string {
 }
 const textMetrics = new Set(["mode", "status", "fallback", "action", "transportState", "blockedReason", "dateKind",
   "lastBusiness", "inputKind", "inputSource"]);
-const fields = new Set(["before", "concurrent", "peak", "rejected", "revision", "admittedAt", "executed", "mode",
+const fields = new Set(["combined", "firstGuidance", "receiptBytes", "deferred", "partial", "localMs", "applicationMs", "before", "concurrent", "peak", "rejected", "revision", "admittedAt", "executed", "mode",
   "complete", "entries", "apps", "parsed", "changed", "removed", "scanMs", "matchUs", "verifyUs", "lookupMs",
   "targetMs", "accessMs", "dispatchMs", "launchMs", "foregroundMs", "foreground", "launched",
   "inputAcks", "memoryUpdates", "contextRequests", "commandBatches", "toolCalls", "otherPackets", "lastBusiness",
