@@ -5211,14 +5211,20 @@ export class RuntimeRepository {
     return row ? jobFromSql(row) : undefined;
   }
 
-  retrievalEmbeddingOutcome(target: string, user: string, hash: string, generation?: string, modelKey?: string) {
+  retrievalEmbeddingOutcome(target: string, user: string, hash: string, generation?: string,
+    modelKey?: string, requestKey?: string, legacyContentHash?: string | null) {
+    // Older external Skill jobs predate retrievalSourceHash. Only the exact
+    // same content AND external generation can stand in for that fingerprint.
     return cachedStatement(this.db, `SELECT status, blocked_reason, updated_at FROM evolution_jobs
       WHERE target_memory_id=? AND job_type='embedding' AND user_id=?
-        AND json_extract(payload_json,'$.retrievalSourceHash')=?
+        AND (json_extract(payload_json,'$.retrievalSourceHash')=? OR
+             (json_extract(payload_json,'$.retrievalSourceHash') IS NULL AND json_extract(payload_json,'$.contentHash')=?))
         AND json_extract(payload_json,'$.externalSkillGeneration') IS ?
         AND (json_extract(payload_json,'$.retrievalModelKey') IS NULL OR
-             json_extract(payload_json,'$.retrievalModelKey') IS ?)
-      ORDER BY rowid DESC LIMIT 1`).get(target, user, hash, generation ?? null, modelKey ?? null) as
+             json_extract(payload_json,'$.retrievalModelKey') IS ? OR
+             (blocked_reason != 'input_limit' AND json_extract(payload_json,'$.retrievalRequestKey')=?))
+      ORDER BY rowid DESC LIMIT 1`).get(target, user, hash, legacyContentHash || null,
+        generation ?? null, modelKey ?? null, requestKey ?? null) as
       { status: string; blocked_reason: string | null; updated_at: string } | undefined;
   }
 
@@ -5525,11 +5531,12 @@ export class RuntimeRepository {
   // A paid embedding job sends one HTTP batch at a time. A lease recovery
   // preserves this block. A response checkpoint or a classified rejection
   // replaces it in the same write as the outcome.
-  markEmbeddingDispatch(job: EvolutionJobRecord, at: string): void {
+  markEmbeddingDispatch(job: EvolutionJobRecord, at: string, retrieval?: Record<string, unknown>): void {
     const where = this.jobClaimWhere(job, at);
     const result = cachedStatement(this.db, `UPDATE evolution_jobs SET blocked_reason='embedding_dispatch', updated_at=?
+      ${retrieval ? ", payload_json=json_patch(payload_json, ?)" : ""}
       WHERE id=? AND job_type IN ('embedding','user_memory_embedding') AND blocked_reason IS NULL AND ${where.sql}`)
-      .run(at, job.id, ...where.params);
+      .run(at, ...(retrieval ? [toJson(retrieval)] : []), job.id, ...where.params);
     if (!result.changes) throw new Error("CREDIT_CALL_UNCERTAIN");
   }
 

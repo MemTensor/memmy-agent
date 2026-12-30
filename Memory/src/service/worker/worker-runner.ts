@@ -1,5 +1,5 @@
 import type { MemmyConfig } from "../../config/index.js";
-import { retrievalEmbeddingWork, type RetrievalEmbeddingScope } from "../embedding/retrieval-work.js";
+import { retrievalEmbeddingScope, retrievalEmbeddingWork, type RetrievalEmbeddingScope } from "../embedding/retrieval-work.js";
 import { AccountModelPausedError, type AccountModelGate } from "../../model/account-gate.js";
 import { reservationDelay } from "../../model/credit-failure.js";
 import { MODEL_BACKGROUND_RECOVERY_MS, ModelExecutionInterruptedError } from "../../model/execution-continuity.js";
@@ -343,6 +343,7 @@ export class WorkerRunner {
     let enqueuedImportSummaries = 0;
     let enqueuedEmbeddingRepairs = 0;
     let enqueuedRetrievalReindexes = 0;
+    const scope = this.deps.retrievalScope?.();
     yield;
     for (const memoryId of this.deps.repos.processing.startupRepairIds(limit)) {
       yield;
@@ -455,6 +456,8 @@ export class WorkerRunner {
       let job = this.deps.repos.runtime.getPendingJob(memory.id, "embedding", memory.contentHash ?? undefined, String(observationMemoryState(memory)?.generation ?? "") || undefined,
         externalSkillGeneration(memory));
       if (!job) {
+        const work = memory.memoryLayer === "Skill" ? retrievalEmbeddingWork(this.deps.repos.runtime, memory, scope) : undefined;
+        if (memory.memoryLayer === "Skill" && !work) continue;
         job = this.deps.enqueueJob({
           jobType: "embedding",
           userId: memory.userId,
@@ -462,9 +465,9 @@ export class WorkerRunner {
           targetMemoryId: memory.id,
           payload: {
             reason: "startup.processing_repair",
-            ...observationJobPayload(memory), ...externalSkillJobPayload(memory)
+            ...observationJobPayload(memory), ...externalSkillJobPayload(memory), ...work?.payload
           },
-          ...(externalSkillGeneration(memory) ? { dedupeKey: `embedding:external-skill:${memory.id}:${externalSkillGeneration(memory)}` } : {}),
+          dedupeKey: work?.dedupeKey,
           maxAttempts: 6,
           createdAt: at
         });
@@ -520,7 +523,6 @@ export class WorkerRunner {
       });
     }
 
-    const scope = this.deps.retrievalScope?.();
     const enqueueRetrievalReindex = (memory: MemoryRow): void => {
       this.deps.repos.memories.reindexFts(memory);
       if (isL3FieldSnapshotMemory(memory)) return;
@@ -1158,8 +1160,19 @@ export class WorkerRunner {
       if (!current) return this.completeLeasedWorkerJob(item.job);
       item = current;
       this.captureExecutionConfiguration(item.job);
+      // A queued Skill can outlive its original model selection. Recheck the
+      // actual destination, then persist it with the lease-fenced send marker.
+      let retrieval: Record<string, unknown> | undefined;
+      if (checkpointed && item.memory.memoryLayer === "Skill") {
+        const scope = retrievalEmbeddingScope(this.deps.embedder.config);
+        if (scope.modelKey !== item.job.payload.retrievalModelKey) {
+          const work = retrievalEmbeddingWork(this.deps.repos.runtime, item.memory, scope, true);
+          if (!work) return this.completeLeasedWorkerJob(item.job);
+          retrieval = work.payload;
+        }
+      }
       const vector = checkpointed
-        ? await this.runWithJobCheckpoints(item.job, () => this.embedWithCreditCheckpoint(item.text || "(empty)", item.role))
+        ? await this.runWithJobCheckpoints(item.job, () => this.embedWithCreditCheckpoint(item.text || "(empty)", item.role), retrieval)
         : await this.deps.embedder.embedOne(item.text || "(empty)", item.role);
       this.withJobLease(item.job, () => this.deps.embeddingJobs.applyEmbeddingVector(item, vector));
       return this.completeLeasedWorkerJob(item.job);
@@ -1169,13 +1182,13 @@ export class WorkerRunner {
     }
   }
 
-  private runWithJobCheckpoints<T>(job: EvolutionJobRecord, run: () => Promise<T>): Promise<T> {
+  private runWithJobCheckpoints<T>(job: EvolutionJobRecord, run: () => Promise<T>, retrieval?: Record<string, unknown>): Promise<T> {
     return this.withJobLease(job, () => withCreditCheckpoints(
       key => (this.deps.repos.runtime.getJob(job.id)?.payload.modelSteps as Record<string, unknown> | undefined)?.[key],
       (key, value) => this.deps.repos.runtime.saveModelStep(job.id, key, value, this.deps.nowIso(), job),
       run,
       job.jobType === "embedding" || job.jobType === "user_memory_embedding"
-        ? () => this.deps.repos.runtime.markEmbeddingDispatch(job, this.deps.nowIso()) : undefined
+        ? () => this.deps.repos.runtime.markEmbeddingDispatch(job, this.deps.nowIso(), retrieval) : undefined
     ));
   }
 

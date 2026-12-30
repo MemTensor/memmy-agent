@@ -10,9 +10,11 @@ import { externalSkillGeneration } from "../evidence/history-skill-policy.js";
  * creates a new paid operation for an unchanged document. */
 export function retrievalEmbeddingScope(config: EmbeddingConfig) {
   const owner = accountKey(config);
-  const modelKey = stableHash([owner, config.provider, config.model, config.endpoint,
-    config.actualModelContext?.presetId, config.maxInputTokens, config.maxInputBytes]);
-  return { owner, modelKey };
+  const identity = [owner, config.provider, config.model, config.endpoint, config.actualModelContext?.presetId];
+  // Changing a local input budget can make an unsent input eligible. It
+  // cannot settle a previously dispatched request for the very same model.
+  const modelKey = stableHash([...identity, config.maxInputTokens, config.maxInputBytes]);
+  return { owner, modelKey, requestKey: stableHash(identity) };
 }
 
 export type RetrievalEmbeddingScope = ReturnType<typeof retrievalEmbeddingScope>;
@@ -20,11 +22,11 @@ export type RetrievalEmbeddingScope = ReturnType<typeof retrievalEmbeddingScope>
 /** The scan, cold upgrade and worker startup must consult the same history,
  * even if an older build used different dedupe keys for the same work. */
 export function retrievalEmbeddingWork(
-  runtime: Repositories["runtime"], memory: MemoryRow, scope?: RetrievalEmbeddingScope
+  runtime: Repositories["runtime"], memory: MemoryRow, scope?: RetrievalEmbeddingScope, leased = false
 ) {
-  if (runtime.hasPendingJob(memory.id, "embedding")) return;
-  const sourceHash = retrievalDocumentSourceHash(memory);
   const generation = externalSkillGeneration(memory);
+  if (!leased && runtime.getPendingJob(memory.id, "embedding", undefined, undefined, generation)) return;
+  const sourceHash = retrievalDocumentSourceHash(memory);
   const recovery = scope?.owner ? runtime.getKv(scope.owner)?.value as { recoveredAt?: number } | undefined : undefined;
   const recoveredAt = recovery?.recoveredAt ?? 0;
   if (memory.memoryLayer === "Skill") {
@@ -32,7 +34,8 @@ export function retrievalEmbeddingWork(
     if (retry && retry.status !== "succeeded" && retry.sourceText === retrievalDocumentForMemory(memory)
       && !(retry.blockedReason === "credit_risk" && recoveredAt > retry.updatedAt)) return;
   }
-  const previous = runtime.retrievalEmbeddingOutcome(memory.id, memory.userId, sourceHash, generation, scope?.modelKey);
+  const previous = runtime.retrievalEmbeddingOutcome(memory.id, memory.userId, sourceHash, generation,
+    scope?.modelKey, scope?.requestKey, generation ? memory.contentHash : undefined);
   if (previous?.status === "failed") return;
   if (previous?.status === "dead_letter") {
     // A healthy probe only clears a confirmed rejection. It says nothing
@@ -44,7 +47,7 @@ export function retrievalEmbeddingWork(
     payload: {
       retrievalSourceHash: sourceHash,
       ...(generation ? { externalSkillGeneration: generation } : {}),
-      ...(scope ? { retrievalModelKey: scope.modelKey } : {})
+      ...(scope ? { retrievalModelKey: scope.modelKey, retrievalRequestKey: scope.requestKey } : {})
     }
   };
 }

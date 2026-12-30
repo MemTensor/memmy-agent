@@ -8,7 +8,7 @@ import { settleDisplay, matchesSkillJob, currentRule } from "../storage/skill-jo
 import { orderSkillJobs } from "../storage/skill-order.js";
 import { SkillCatalog } from "../storage/skill-catalog.js";
 import { skillPanelResource } from "./read-model/skill-panel.js";
-import { retrievalEmbeddingScope } from "./embedding/retrieval-work.js";
+import { retrievalEmbeddingScope, retrievalEmbeddingWork } from "./embedding/retrieval-work.js";
 import { AccountModelGate } from "../model/account-gate.js";
 import { rawTurnIdFromMemory, traceMetaWithSource } from "./evolution/trace-meta-with-source.js";
 import { prunedTurnJudgeInput } from "./evolution/turn-judge.js";
@@ -250,7 +250,7 @@ import { DependencyRecovery } from "./worker/dependency-recovery.js";
 import { ObservationMemoryPipeline } from "./evidence/observation-memory-pipeline.js";
 import { lookupExternalEvidence, lookupExternalEvidenceSkill, externalEvidenceSourceMatchesMemory, externalEvidenceNamespaceForMemory, namespaceIdFromMemory, namespaceIdFromContext } from "./external-evidence-source.js";
 import { observationMemoryState, isObservationMemoryProcessed, OBSERVATION_SUMMARY_MODEL_UNCONFIGURED } from "./observation-memory-state.js";
-import { editedSkillDisplay, externalSkillJobPayload, HISTORY_SKILL_INITIAL_ETA, historySkillDraftIsUnmodified, historySkillObservationSummary,
+import { editedSkillDisplay, externalSkillGeneration, externalSkillJobPayload, HISTORY_SKILL_INITIAL_ETA, historySkillDraftIsUnmodified, historySkillObservationSummary,
   historySkillProcedure, historySkillSteps, isHistoryEvidenceSkill, isSubstantiveHistoryAction } from "./evidence/history-skill-policy.js";
 import {
   buildSearchQuery,
@@ -2727,11 +2727,15 @@ export class MemoryService {
 
   private scheduleExternalSkillEmbedding(memory: MemoryRow, reason: string, at: string): void {
     this.repos.memories.deleteVector(memory.id, "vec");
-    const payload = externalSkillJobPayload(memory);
-    const job = this.config.algorithm.capture.embedAfterCapture ? this.enqueueJob({ jobType: "embedding",
-      userId: memory.userId, targetMemoryId: memory.id, payload: { source: reason, ...payload },
-      dedupeKey: `embedding:external-skill:${memory.id}:${String(payload.externalSkillGeneration ?? memory.contentHash)}`,
-      maxAttempts: 6, createdAt: at }) : undefined;
+    const work = this.config.algorithm.capture.embedAfterCapture
+      ? retrievalEmbeddingWork(this.repos.runtime, memory, retrievalEmbeddingScope(this.effectiveModelConfig().embedding))
+      : undefined;
+    const job = work ? this.enqueueJob({ jobType: "embedding",
+      userId: memory.userId, targetMemoryId: memory.id,
+      payload: { source: reason, ...externalSkillJobPayload(memory), ...work.payload },
+      dedupeKey: work.dedupeKey, maxAttempts: 6, createdAt: at })
+      : this.repos.runtime.getPendingJob(memory.id, "embedding", memory.contentHash ?? undefined,
+        undefined, externalSkillGeneration(memory));
     this.repos.processing.save({ memoryId: memory.id, state: job ? "embedding_pending" : "ready_text_only",
       stage: job ? "embedding" : null, activeJobId: job?.id ?? null, attemptCount: 0, manualRetryCount: 0,
       retryAction: "retry", errorCode: null, errorMessage: null, failedAt: null, updatedAt: at });

@@ -6,7 +6,7 @@ import { DEFAULT_MEMMY_CONFIG } from "../../../src/index.js";
 import { embeddingTextForMemory } from "../../../src/service/embedding/embedding-pipeline.js";
 import { Repositories } from "../../../src/storage/repositories.js";
 import { createEmbedder } from "../../../src/model/embedder.js";
-import { accountRuntimeConfig, createCapturingEmbedder, createMemoryServiceFixture, runWorkerRounds } from "../../fixtures/memory-service-fixture.js";
+import { accountRuntimeConfig, byokRuntimeConfig, createCapturingEmbedder, createMemoryServiceFixture, runWorkerRounds } from "../../fixtures/memory-service-fixture.js";
 
 const { cleanup, createTestService } = createMemoryServiceFixture();
 
@@ -47,6 +47,33 @@ function inFts(db: Db, memoryId: string): boolean {
 }
 
 describe("agent skill reconcile", () => {
+  it.each(["model", "owner", "byok"])("binds a queued Skill to the actual account dispatch after switching %s", async mode => {
+    let config = mode === "byok" ? byokRuntimeConfig() : accountRuntimeConfig();
+    const actual = accountRuntimeConfig();
+    actual.embedding.cache = false;
+    if (mode === "model") actual.embedding.model = "another-model";
+    if (mode === "owner") actual.embedding.actualModelContext = { ...actual.embedding.actualModelContext!, ownerAccountId: "second" };
+    const { service, db } = createTestService({ config, configLoader: () => ({ config }), embedder: createEmbedder(actual.embedding) });
+    const scan = () => service.reconcileAgentSkills({ namespace, sourceAgentId: "codex", complete: true,
+      skills: [skill("switch", "Review the diff.")] }).skills[0]!.memoryId!;
+    const id = scan();
+    const runtime = new Repositories(db.db).runtime;
+    const queued = runtime.getPendingJob(id, "embedding")!;
+    const send = vi.fn(async (_url: string | URL) => Response.json({}, { status: 503 }));
+    vi.stubGlobal("fetch", send);
+    config = actual;
+    for (let i = 0; i < 3; i++) {
+      await service.runWorkerOnce(10, { targetMemoryIds: [id] });
+      config.embedding.maxInputBytes = 11_000;
+      scan();
+      service.reconcileWorkerStartup();
+    }
+    expect(runtime.getJob(queued.id)?.payload.retrievalModelKey).not.toBe(queued.payload.retrievalModelKey);
+    expect(runtime.getJob(queued.id)?.blockedReason).toBe("credit_uncertain");
+    expect(send.mock.calls.filter(([url]) => String(url).endsWith("/embeddings"))).toHaveLength(1);
+    expect(embeddingJobs(db, id)).toBe(1);
+  });
+
   it.each(["risk", "uncertain", "oversize", "reserved"] as const)(
     "shares terminal %s work across repeated scans and startup without permanently blocking fresh inputs", async kind => {
       vi.useFakeTimers({ toFake: ["Date"] });
