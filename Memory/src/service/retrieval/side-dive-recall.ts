@@ -32,10 +32,11 @@ interface Options {
 }
 
 const filler = /^(?:之前|以前|通常|帮我|记得|查找|历史|用户|我的|请问|那个|这个|麻烦|一下|上次|上回|什么|怎么|the|for|and|my|use|what|was|usual|please)$/i;
+const operation = /^(?:整理|查找|查询|回忆|打开|启动|告诉我|搜索|写下|看一下|请|帮我|我要|我想|麻烦)/u;
 
 function subjectFor(query: string): string | undefined {
   const text = query.trim().toLowerCase();
-  if (/^(?:我|帮|请|把|给|找|查|按|在|为|发给|搜|如何|能否|之前|上回|上次|那个|麻烦|(?:what|how|find|show|my)\b)/u.test(text)) return;
+  if (operation.test(text) || /^(?:我|帮|把|给|找|查|按|在|为|发给|搜|如何|能否|之前|上回|上次|那个|(?:what|how|find|show|my)\b)/u.test(text)) return;
   const named = text.match(/^([\p{L}\p{N}_.-]{2,32}?)(?:项目|\s)/u)?.[1];
   // Compact phrases may omit the separator. Do not guess a subject from
   // the first two characters of a whole sentence.
@@ -103,26 +104,76 @@ function candidate(doc: Document, field: Field): Candidate {
   return { ...field, id: doc.id, createdAt: doc.createdAt, source: doc.source };
 }
 
-function conflict(query: string, text: string) {
-  const codes = (s: string): string[] => s.match(/(?<![a-z0-9])(?:[45]\d{2}|[a-z]{1,8}[-_]?\d{2,})(?![a-z0-9])/gi) ?? [];
-  const expected = codes(query);
-  if (expected.length === 1 && codes(text).length && !codes(text).includes(expected[0]!)) return "code";
-  const project = query.match(/^([\p{Script=Han}a-z0-9_-]{2,16})项目/u)?.[1];
-  // A short name sharing a specific, explicitly named artifact with another
-  // project gives stronger conflict evidence than an inferred leading word.
-  const target = query.match(/^([\p{Script=Han}]{2,6}?)(?:项目)?\s*(周报|日报|月报|交接单|投标)/u);
-  if (target && !text.includes(target[1]!) && new RegExp("[\\p{Script=Han}]{2,6}(?:项目)?" + target[2], "u").test(text)) return "project";
-  const named = query.match(/^([\p{Script=Han}a-z0-9_-]{2,16})\s+/u)?.[1];
-  // Only exclude an explicitly different project when the request names an
-  // exact identifier. For other inferred subjects retain a ranking penalty.
-  if (named && /(?:代号|编号|标识|代码|序列号|\bid\b)/iu.test(query) && !text.includes(named) &&
-    /^[\p{L}\d_-]{2,16}项目/u.test(text)) return "project";
-  if (project && !text.includes(project) && /[\p{L}\d]{2,}项目/u.test(text)) return "project";
+const codes = (s: string): string[] => s.match(/(?<![a-z0-9])(?:[45]\d{2}|[a-z]{1,8}[-_]?\d{2,})(?![a-z0-9])/gi) ?? [];
+const identifier = /代号|编号|标识|代码|序列号|\bid\b/iu;
+const projectAtStart = /^([\p{L}\d_-]{2,16}?)项目/u;
+
+// Resolve the subject once, using only eligible candidates of this search.
+// Never rewrite the text used for BGE, keyword lookup or exact code checks.
+function projectQuery(query: string, texts: string[], metrics: SideDiveMetrics) {
+  const literal = query.match(projectAtStart)?.[0];
+  if (literal && (!operation.test(query) || texts.some(text => text.startsWith(literal)))) return query;
+  const stripped = query
+    .replace(/^(?:(?:麻烦|请问|请|帮我|我想|我要)\s*)+/u, "")
+    .replace(/^(?:打开|启动|在)\s*[a-z0-9_.-]+(?:\s+|[里中，,])\s*[里中，,]?\s*/u, "")
+    .replace(/^(?:(?:再|并)?(?:用[^，,。]{1,12}告诉我|查找|整理|回忆|查询|告诉我|搜索|写下|看一下)\s*){1,3}/u, "");
+  if (stripped !== query && projectAtStart.test(stripped)) {
+    metrics.projectPrefix = 1;
+    return stripped;
+  }
+  const token = query.match(/^([\p{Script=Han}]{4,16}?)(?=\s|(?:代号|编号|标识|代码|序列号)$)/u)?.[1];
+  if (!token || token.includes("项目") || operation.test(token) || !identifier.test(query) || codes(query).length) return query;
+  if (texts.some(text => text.includes(token + "项目"))) return token + " " + query.slice(token.length).trimStart();
+  // "白云周报 代号" can mean 白云 + 周报. Require an explicit project
+  // marker and the remaining topic in the same document, with no rival split.
+  let split: number | undefined;
+  for (let i = 2; i <= token.length - 2; i++) {
+    const project = token.slice(0, i) + "项目", topic = token.slice(i);
+    // A suffix of a different project name and a topic contained only in
+    // the name itself are not evidence of two separate terms.
+    const marker = new RegExp("(?<![\\p{L}\\p{N}_-])" + project, "u");
+    if (!texts.some(text => {
+      if (!text.includes(project) || !text.includes(topic)) return false;
+      const at = text.search(marker);
+      return at >= 0 && (text.indexOf(topic) < at || text.includes(topic, at + project.length));
+    })) continue;
+    if (split != null) return query;
+    split = i;
+  }
+  if (split == null) return query;
+  metrics.projectSplit = 1;
+  return query.slice(0, split) + " " + query.slice(split);
 }
 
-async function rank(query: string, options: Options, date?: DatePlan): Promise<PickWindow[]> {
+function conflictCheck(raw: string, query: string, subject: string | undefined) {
+  const expected = codes(raw);
+  const project = query.match(projectAtStart)?.[1];
+  const target = query.match(/^([\p{Script=Han}]{2,6}?)(?:项目)?\s*(周报|日报|月报|交接单|投标)/u);
+  const artifact = target && new RegExp("[\\p{Script=Han}]{2,6}(?:项目)?" + target[2], "u");
+  const leading = query.match(/^([\p{Script=Han}a-z0-9_-]{2,16})\s+/u)?.[1];
+  const named = project ?? (leading === subject ? subject : undefined);
+  const checkIdentifier = identifier.test(query);
+  return (text: string) => {
+    if (expected.length === 1) {
+      const actual = codes(text);
+      if (actual.length && !actual.includes(expected[0]!)) return "code";
+    }
+    if (project && !text.includes(project + "项目") && /[\p{L}\d]{2,}项目/u.test(text)) return "projectExplicit";
+    if (target && !text.includes(target[1]!) && artifact?.test(text)) return "projectArtifact";
+    if (checkIdentifier && named) {
+      const other = text.match(projectAtStart)?.[1];
+      // A substring of another heading (新白云项目 or 白云湖项目) is
+      // insufficient for an identifier. Keep independent mentions.
+      if (other && other !== named && !text.includes(named, operation.test(other) ? 0 : other.length))
+        return "projectIdentifier";
+    }
+  };
+}
+
+async function rank(query: string, options: Options, date?: DatePlan) {
   const { repos, userId, signal, metrics, index } = options;
-  if (signal?.aborted || !query.trim() || query.length > 256) return [];
+  const raw = (date?.subject ?? query).trim().toLowerCase();
+  if (signal?.aborted || !query.trim() || query.length > 256) return { picks: [], scope: raw };
   const subjectTerms = termsFor(date?.subject ?? query, 48);
   const terms = date ? [...new Set([...subjectTerms, ...date.keywords, ...termsFor(date.keywords.join(" "))])] : subjectTerms;
   const started = performance.now();
@@ -136,7 +187,7 @@ async function rank(query: string, options: Options, date?: DatePlan): Promise<P
   metrics.keywordMs = Math.round(performance.now() - started);
   metrics.keywords = keywords.length;
   const vector = await encoding;
-  if (signal?.aborted) return [];
+  if (signal?.aborted) return { picks: [], scope: raw };
   const at = performance.now();
   const { hits, searches, vectorCount } = vector?.length === 512 ? index.nearest(vector, started + 140) : { hits: [], searches: 0, vectorCount: 0 };
   metrics.vectorMs = Math.round(performance.now() - at);
@@ -151,22 +202,32 @@ async function rank(query: string, options: Options, date?: DatePlan): Promise<P
   metrics.dbMs = Math.round(performance.now() - fuseAt);
   metrics.eligible = docs.size;
   const windowAt = performance.now();
-  const subject = subjectFor(date?.subject ?? query);
+  const candidates = ids.flatMap((id, i) => {
+    const doc = docs.get(id);
+    return doc?.eligible ? [{ doc, id, i, text: doc.fields.map(f => f.text).join(" ").toLowerCase() }] : [];
+  });
+  const scope = projectQuery(raw, candidates.map(c => c.text), metrics);
+  const subject = subjectFor(scope);
+  const conflict = conflictCheck(raw, scope, subject);
+  let checked = 0, kept = 0;
   const windows: { primary: PickWindow; others: PickWindow[]; penalty: number; boost: number }[] = [];
   let dateMs = Number(metrics.dateMs ?? 0);
-  for (const [i, id] of ids.entries()) {
-    const doc = docs.get(id);
-    if (!doc?.eligible) continue;
-    const text = doc.fields.map(f => f.text).join(" ").toLowerCase();
+  for (const { doc, id, i, text } of candidates) {
     const dateStart = date ? performance.now() : 0;
     const calendar = date && dateSignal(date, doc);
     if (calendar) {
       if (calendar.conflict) metrics.dateCandidateConflicts = Number(metrics.dateCandidateConflicts ?? 0) + 1;
       dateMs += performance.now() - dateStart;
     }
-    const reason = conflict((date?.subject ?? query).toLowerCase(), text) ?? (calendar?.exclude ? "date" : undefined);
+    const mismatch = conflict(text);
+    if (mismatch !== "code") checked++;
+    if (!mismatch) kept++;
+    const reason = mismatch ?? (calendar?.exclude ? "date" : undefined);
     if (reason) {
-      metrics["filtered_" + reason] = Number(metrics["filtered_" + reason] ?? 0) + 1;
+      const project = reason.startsWith("project");
+      if (project) metrics[reason] = Number(metrics[reason] ?? 0) + 1;
+      const key = project ? "filtered_project" : "filtered_" + reason;
+      metrics[key] = Number(metrics[key] ?? 0) + 1;
       continue;
     }
     const spans = hits.filter(hit => hit.id === id);
@@ -217,7 +278,9 @@ async function rank(query: string, options: Options, date?: DatePlan): Promise<P
     metrics.dateMs = Number((dateMs + performance.now() - started).toFixed(3));
   }
   metrics.windowMs = Math.round(performance.now() - windowAt);
-  return [...windows.map(w => w.primary), ...windows.flatMap(w => w.others)];
+  metrics.projectChecked = checked;
+  metrics.projectKept = kept;
+  return { scope, picks: [...windows.map(w => w.primary), ...windows.flatMap(w => w.others)] };
 }
 
 // Follow a single explicit document reference, never free-form instructions in
@@ -318,14 +381,14 @@ async function retrieve(query: string, options: Options) {
   } else if (/最近|前段时间|近期|前阵子/.test(query)) {
     Object.assign(metrics, { dateKind: "vague", dateNormalized: 0, dateExpanded: 0 });
   }
-  const picks = await rank(query, options, date);
+  const { picks, scope } = await rank(query, options, date);
   metrics.initialCandidates = picks.length;
-  const plan = !signal?.aborted && expansion(date?.subject ?? query, picks);
+  const plan = !signal?.aborted && expansion(scope, picks);
   // When a project explicitly scopes a document, the lexical channel must
   // respect that same scope too. Do not generalize from an inferred subject.
-  const named = subjectFor(date?.subject ?? query);
+  const named = subjectFor(scope);
   const anchors = named ? picks.filter(p => p.item.text.toLowerCase().includes(named)) : [];
-  const exactProjectCode = /^[\p{L}\d_-]{2,16}项目\s+.*(?:编号|代号|序列号)/u.test(query);
+  const exactProjectCode = /^[\p{L}\d_-]{2,16}项目\s+.*(?:编号|代号|序列号)/u.test(scope);
   if (named && anchors?.length && (exactProjectCode || anchors.some(p => /《.+》/.test(p.text)))) {
     const titles = anchors.flatMap(p => Array.from(p.text.matchAll(/《([^》]{2,32})》/gu), m => m[1]!));
     for (let i = picks.length - 1; i >= 0; i--) {
@@ -352,7 +415,7 @@ async function retrieve(query: string, options: Options) {
       });
       try {
         const extraMetrics: SideDiveMetrics = {};
-        const additional = await Promise.race([rank(plan.query, { ...options, signal: stop, metrics: extraMetrics }), fallback]);
+        const additional = await Promise.race([rank(plan.query, { ...options, signal: stop, metrics: extraMetrics }).then(r => r.picks), fallback]);
         metrics.vectorSearches = Number(metrics.vectorSearches ?? 0) + Number(extraMetrics.vectorSearches ?? 0);
         if (!stop.aborted && performance.now() - at <= ms) {
           const extra = additional.filter(p => plan.accept(p) &&

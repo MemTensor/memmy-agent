@@ -126,6 +126,7 @@ describe("SideDive memory diagnostics", () => {
       lifetime: signal, trace: event => trace.record(event),
       async recall(_q, _s, report) {
         report?.({ model: "Xenova/bge-small-zh-v1.5", hit1FieldType: "agentText", hit1DenseRank: 2,
+          projectChecked: 4, projectKept: 1, projectIdentifier: 3, projectSplit: 1, projectName: "private project",
           dateKind: "weekday", dateMs: 0.3, hit1DateSource: "attachment", hit1RankBefore: 7, hit1RankAfter: 1, local: 3, dim: 512, queryMs: 4, error: "forbidden", fallback: "invalid response with content",
           hit1Id: "trace_example", hit1Source: "codex", hit1AttachmentName: "private.txt", hit1CreatedAt: new Date(2026, 11, 24, 12).toISOString(),
           hit1Start: 350, hit1End: 367, hit1Length: 512 });
@@ -149,11 +150,13 @@ describe("SideDive memory diagnostics", () => {
     const path = join(root, "side-dive-memory.jsonl");
     if (process.platform !== "win32") expect(statSync(path).mode & 0o777).toBe(0o600);
     const data = readFileSync(path, "utf8");
-    expect(data).not.toMatch(/supersecret|sensitive-id|forbidden|invalid response|private reference|private.txt/);
+    expect(data).not.toMatch(/supersecret|sensitive-id|forbidden|invalid response|private reference|private.txt|private project/);
     const rows = data.trim().split("\n").map(line => JSON.parse(line));
     expect(rows.map(row => row.stage)).toEqual(["lookup", "progress_received", "retrieved", "sent", "lookup", "invalidated"]);
     expect(rows[1]).toMatchObject({ stage: "progress_received", reason: "credential" });
     expect(rows[0].query).toBe("兰亭 周报");
+    expect(rows[0].metrics.segmentationRetry).toBe(0);
+    expect(rows[2].metrics).toMatchObject({ projectChecked: 4, projectKept: 1, projectIdentifier: 3, projectSplit: 1 });
     expect(rows[2]).toMatchObject({ provider: "local", model: "Xenova/bge-small-zh-v1.5", metrics: { local: 3, dim: 512, queryMs: 4, dateKind: "weekday", dateMs: 0.3 }, count: 1 });
     expect(rows[2].hits).toEqual([{ id: "trace_example", source: "codex", createdAt: "2026-12-24",
       fieldType: "agentText", denseRank: 2, dateSource: "attachment", rankBefore: 7, rankAfter: 1, start: 350, end: 367, length: 512 }]);

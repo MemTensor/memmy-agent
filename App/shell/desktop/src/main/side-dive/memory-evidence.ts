@@ -25,14 +25,18 @@ export type RecallResult = {
 
 const normalized = (s: string) => s.normalize("NFKC").toLowerCase().replace(/[\s，。；、！？,;!?]+/gu, "");
 const hash = (value: string) => createHash("sha256").update(value).digest("hex");
+const joinHan = (s: string) => s.replace(/(?<=\p{Script=Han}) (?=\p{Script=Han})/gu, "");
 export function queryKey(query: string) {
   // Retain numbers, negation, entity spelling and direction. Only discard
   // punctuation and requests to run the same search again.
-  return query.normalize("NFKC").toLowerCase()
+  return joinHan(query.normalize("NFKC").toLowerCase()
     .replace(/^(?:麻烦|请|帮我|再查一下|查一下|找一下|搜索一下|please\s+)+/iu, "")
-    .replace(/[\s，。；、！？,;!?]+/gu, " ").trim()
-    .replace(/(?<=\p{Script=Han}) (?=\p{Script=Han})/gu, "");
+    .replace(/[\s，。；、！？,;!?]+/gu, " ").trim());
 }
+
+// A retry may move Han word boundaries only. Keep punctuation and request
+// prefixes here so that other changes folded by queryKey cannot open a retry.
+const segmentation = (query: string) => query.normalize("NFKC").toLowerCase().trim().replace(/\s+/gu, " ");
 
 export type PageRef = { id: string; fieldType: string; fingerprint: string; start: number; end: number };
 type Token = { digest: string; fieldType?: string; fingerprint?: string; id?: string; start?: number; end?: number };
@@ -98,7 +102,7 @@ function topics(pool: Hit[]) {
   return labels.filter(label => pool.some(p => p.text.includes(label))).slice(0, 3);
 }
 
-type Direction = { pool: Hit[]; until: number; misses: number; pageOnly?: boolean };
+type Direction = { pool: Hit[]; until: number; misses: number; pageOnly?: boolean; filteredMiss?: string };
 
 // A page is a shortlist, never proof of current access. Only the local
 // service may rehydrate it. A new peer can also ask for the first page again.
@@ -121,6 +125,12 @@ export class MemoryEvidence {
   repeated(query: string) {
     const entry = this.directions.get(queryKey(query));
     return !!entry && !entry.pageOnly;
+  }
+  canResegment(query: string) {
+    const entry = this.directions.get(queryKey(query));
+    if (!entry?.filteredMiss || entry.pageOnly) return false;
+    const next = segmentation(query);
+    return next !== entry.filteredMiss && joinHan(next) === joinHan(entry.filteredMiss);
   }
   previouslySearched(query: string) { return this.searched.has(hash(queryKey(query))); }
 
@@ -149,7 +159,11 @@ export class MemoryEvidence {
     for (const entry of this.directions.values()) if (now >= entry.until) entry.pool = [];
     const direction: Direction = (duplicate || more) && prior
       ? { ...prior, pool: [...prior.pool] }
-      : { pool: [], until: now + 30_000, misses: 0 };
+      : { pool: [], until: now + 30_000, misses: prior?.filteredMiss ? prior.misses : 0 };
+    // One correction per empty project-filtered direction. A successful
+    // dispatch replaces the direction, even if the correction also misses.
+    if (!more && !duplicate && (!prior || prior.pageOnly) && !references.length && Number(metrics.filtered_project) > 0)
+      direction.filteredMiss = segmentation(request.query);
     if (!duplicate) {
       const pool: Hit[] = [];
       for (const hit of windows(references, metrics)) {
@@ -227,7 +241,7 @@ export class MemoryEvidence {
         if (i >= 0) entries.splice(i, 1);
       }
       if (this.directions.get(query) === direction || reserved.length) {
-        if (more && prior) this.directions.set(query, prior);
+        if (prior && (more || prior.filteredMiss)) this.directions.set(query, prior);
         else this.directions.delete(query);
       }
     };

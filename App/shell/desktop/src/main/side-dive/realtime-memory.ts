@@ -274,12 +274,14 @@ export class RealtimeMemory {
     const evidence = scope === "ambiguous" ? new MemoryEvidence() : this.evidence;
     const valid = () => !this.life.aborted && !owner.aborted && this.port.lifetime === owner && this.inflight === inflight;
     const key = queryKey(query);
-    const duplicate = request.mode !== "more" && evidence.repeated(query);
+    const segmentationRetry = request.mode === "refine" && evidence.canResegment(query);
+    const duplicate = request.mode !== "more" && !segmentationRetry && evidence.repeated(query);
     const page = request.mode === "more" ? evidence.page(query) : undefined;
     const execute = page ? page.length > 0 : !duplicate;
     const before = history.slots.size;
     const stats = () => ({ before, concurrent: history.slots.size, peak: history.peak, rejected: history.rejected, revision });
-    trace("lookup", { query, metrics: { ...stats(), hasProgress: Number(!!request.progress), mode: request.mode ?? "search" } });
+    trace("lookup", { query, metrics: { ...stats(), hasProgress: Number(!!request.progress), mode: request.mode ?? "search",
+      segmentationRetry: Number(segmentationRetry) } });
     if (!valid() || signal.aborted) {
       trace("rejected", { reason: "invalidated", metrics: stats() });
       return reject("invalidated");
@@ -330,7 +332,8 @@ export class RealtimeMemory {
     if (signal.aborted || !valid()) reason = timeout.aborted ? "timeout" : owner.aborted ? "invalidated" : "correction";
     if (!reason && performance.now() - started >= 500) reason = "timeout";
     Object.assign(metrics, stats(), { admittedAt, executed: Number(execute), mode: request.mode ?? "search" });
-    const recheck = !duplicate && evidence.previouslySearched(query) && request.mode !== "more";
+    if (segmentationRetry) metrics.segmentationRetry = 1;
+    const recheck = !segmentationRetry && !duplicate && evidence.previouslySearched(query) && request.mode !== "more";
     const { result: receipt, out: references, rollback } = reason ? { result: blocked(reason), out: [], rollback: undefined }
       : evidence.select(request, result, metrics, duplicate);
     if (recheck || page?.length) metrics.revalidated = 1;

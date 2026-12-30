@@ -269,6 +269,74 @@ describe("scoped evidence and exit policy", () => {
     expect(rows[4]?.historicalReference).toMatchObject([{ content: "新的结论" }]);
     expect(JSON.stringify(rows)).not.toContain("score");
   });
+  it("runs a differently segmented refine after a project-filtered miss and keeps its verified page", async () => {
+    const original = "白云周报 代号", corrected = "白云 周报 代号";
+    const recall = paged(() => ["标题", "要求", "记录", "决定", "补充"]);
+    recall.mockImplementationOnce(async (_q, _s, report) => { report?.({ filtered_project: 20 }); return []; });
+    const trace = vi.fn();
+    const memory = new RealtimeMemory({ lifetime: life, recall, trace }, life);
+    memory.task("task_active", 7);
+    const collect = vi.fn(async (_r: RecallResult) => {});
+    const ask = (query: string, mode: "search" | "refine" | "more") =>
+      memory.lookup(query, collect, String(collect.mock.calls.length), { query, mode });
+    await ask(original, "search");
+    expect(collect.mock.calls[0][0].status).toBe("empty");
+    await ask(original, "refine");
+    await ask("白云周报   代号", "refine");
+    await ask("白云周报，代号", "refine");
+    await ask(corrected, "search");
+    expect(recall).toHaveBeenCalledOnce();
+    await ask(corrected, "refine");
+    expect(collect.mock.calls.at(-1)?.[0]).toMatchObject({ newEvidenceCount: 4, remainingRelevantCount: 1 });
+    expect(trace).toHaveBeenCalledWith(expect.objectContaining({ stage: "retrieved", task: 7,
+      metrics: expect.objectContaining({ executed: 1, segmentationRetry: 1 }) }));
+    await ask(original, "refine");
+    await ask(corrected, "refine");
+    await ask("白云周报代号", "refine");
+    expect(recall).toHaveBeenCalledTimes(2);
+    await ask(corrected, "more");
+    expect(collect.mock.calls.at(-1)?.[0].historicalReference).toEqual([{ content: "补充", fieldType: "summary" }]);
+    expect(recall).toHaveBeenCalledTimes(3);
+    expect(recall.mock.calls[2][3]).toHaveLength(1);
+  });
+
+  it.each(["unfiltered", "hit", "miss"])("bounds segmentation corrections after a %s result", async kind => {
+    const recall = vi.fn(async (_q: string, _s: AbortSignal, report?: (metrics: Record<string, number | string>) => void) => {
+      report?.({ filtered_project: kind === "unfiltered" ? 0 : 3 });
+      return kind === "hit" ? ["正确结果"] : [];
+    });
+    const memory = new RealtimeMemory({ lifetime: life, recall }, life);
+    const send = vi.fn(async (_r: RecallResult) => {});
+    for (const query of ["海风包装 代号", "海风 包装 代号", "海风包装 代号", "海风 包装 代号", "海风 包装代号"])
+      await memory.lookup(query, send, undefined, { query, mode: "refine" });
+    expect(recall).toHaveBeenCalledTimes(kind === "miss" ? 2 : 1);
+    if (kind === "miss") expect(send.mock.calls[1][0]).toMatchObject({ status: "exhausted", retryable: false });
+    expect(send.mock.calls.at(-1)?.[0]).toMatchObject({ status: "exhausted", retryable: false });
+  });
+
+  it("keeps a correction exclusive in flight and restores it if the transport rejects the result", async () => {
+    const original = "海风包装 代号", corrected = "海风 包装 代号";
+    const recall = paged(() => ["代号 ZP45"]);
+    let finish!: (rows: string[]) => void;
+    recall.mockImplementationOnce(async (_q, _s, report) => { report?.({ filtered_project: 2 }); return []; })
+      .mockImplementationOnce(() => new Promise(resolve => { finish = resolve; }));
+    const send = vi.fn(async (_r: RecallResult) => {});
+    const memory = new RealtimeMemory({ lifetime: life, recall }, life);
+    const request = { query: corrected, mode: "refine" } as const;
+    await memory.lookup(original, send);
+    const pending = memory.lookup(corrected, async () => false as const, undefined, request);
+    await memory.lookup(corrected, send, undefined, request);
+    expect(recall).toHaveBeenCalledTimes(2);
+    expect(send.mock.calls.at(-1)?.[0].status).toBe("unavailable");
+    finish(["代号 ZP45"]);
+    await pending;
+    await memory.lookup(corrected, send, undefined, request);
+    expect(recall).toHaveBeenCalledTimes(3);
+    expect(send.mock.calls.at(-1)?.[0]).toMatchObject({ newEvidenceCount: 1, status: "found" });
+    await memory.lookup(original, send, undefined, { query: original, mode: "refine" });
+    expect(recall).toHaveBeenCalledTimes(3);
+  });
+
   it("does not let late pages consume the wrong candidates or merge distinct English terms", () => {
     const state = new MemoryEvidence();
     const texts = ["1", "2", "3", "4", "5"];
