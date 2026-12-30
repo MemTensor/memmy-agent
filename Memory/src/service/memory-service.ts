@@ -2210,7 +2210,8 @@ export class MemoryService {
     return this.localSideDiveIndex().prepare(active);
   }
 
-  async sideDiveRecall(query: string, signal?: AbortSignal, recheck?: Recheck[]): Promise<{ references: string[]; metrics?: SideDiveMetrics }> {
+  async sideDiveRecall(query: string, signal?: AbortSignal, recheck?: Recheck[],
+    inputSource?: "typed" | "spoken_summary"): Promise<{ references: string[]; metrics?: SideDiveMetrics }> {
     if (!this.memorySearchEnabled() || signal?.aborted) return { references: [] };
     const config = this.config;
     const start = performance.now();
@@ -2218,7 +2219,7 @@ export class MemoryService {
     const index = this.localSideDiveIndex();
     return this.withForegroundRetrieval(async () => {
       const references = await recallSideDive(query, {
-        index, metrics, recheck,
+        index, metrics, recheck, inputSource,
         repos: this.repos,
         userId: DEVICE_MEMORY_OWNER,
         includeUserMemory: config.algorithm.enableUserMemoryRecall === true,

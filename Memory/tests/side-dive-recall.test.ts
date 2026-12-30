@@ -405,6 +405,70 @@ describe("SideDive realtime references", () => {
     expect((await service.sideDiveRecall("青山 今天 昨天 对比")).metrics?.relativeDate).toBeUndefined();
   });
 
+  it("holds voice homophones before filtering and rechecks the same project on later pages", async () => {
+    const { service } = fixture.createTestService({ llm: createBatchReflectionLlm([]) });
+    vi.spyOn(model, "embedSideDiveQuery").mockResolvedValue(undefined);
+    const add = (text: string) => service.addMemory({ content: "## user\n" + text, source: "codex", layer: "L1" });
+    const weekly = "青岚项目：北仓分站。周报代号定为 B47。测试小组负责内部交付。";
+    const a = add(weekly);
+    const ask = (query: string) => service.sideDiveRecall(query, undefined, undefined, "spoken_summary");
+    await settleCaptureWork(service);
+    const query = "青蓝项目 周报代号";
+    expect(await ask(query)).toMatchObject({ references: [], metrics: { ambiguousProject: 1 } });
+    expect((await ask("青岚项目 周报代号")).references).toEqual([weekly]);
+    const b = add("青蓝项目 南港分站 周报代号 H68。测试小组负责内部交付。");
+    add("青岚项目 北仓分站 投标代号 M171X1。");
+    add("青岚项目 北仓分站 归档代号 M171X2。");
+    add("白云项目 周报代号 K64。");
+    await settleCaptureWork(service);
+    for (const q of [query, "青蓝 周报 代号", "青岚项目 测试小组 周报代号", "青蓝项目 北仓分站 周报代号 H68",
+      "青蓝项目 撤销北仓分站 周报代号", "青岚项目 南港分站 北仓分站 周报代号"])
+      expect(await ask(q), q).toMatchObject({ references: [], metrics: { ambiguousProject: 1 } });
+    for (const q of ["青蓝项目 北仓分站 周报代号", "青蓝项目 周报代号 B47", "青岚项目 山风的岚 周报代号"])
+      expect((await ask(q)).references, q).toEqual([weekly]);
+    expect(await ask("青蓝项目和白云项目 周报代号")).toMatchObject({ references: ["白云项目 周报代号 K64。"], metrics: { ambiguousProject: 1 } });
+    for (const src of [undefined, "typed"] as const)
+      expect((await service.sideDiveRecall(query, undefined, undefined, src)).references).toEqual(["青蓝项目 南港分站 周报代号 H68。测试小组负责内部交付。"]);
+    const resolved = "青蓝项目 北仓分站 周报代号";
+    const { metrics } = await ask(resolved);
+    const page = [{ id: a.id, fieldType: "userText", fingerprint: String(metrics!.hit1Fingerprint), start: 0, end: weekly.length }];
+    expect((await service.sideDiveRecall(query, undefined, page, "spoken_summary")).references).toEqual([]);
+    expect((await service.sideDiveRecall(resolved, undefined, page, "spoken_summary")).references).toEqual([weekly]);
+    service.deleteMemory(a.id);
+    expect((await service.sideDiveRecall(resolved, undefined, page, "spoken_summary")).references).toEqual([]);
+    service.deleteMemory(b.id);
+  });
+
+  it("checks full interleaved identifiers with the same subject and topic, including a linked record", async () => {
+    const { service } = fixture.createTestService({ llm: createBatchReflectionLlm([]) });
+    vi.spyOn(model, "embedSideDiveQuery").mockResolvedValue(undefined);
+    for (const text of ["海风项目 投标编号 M171X1。", "海风项目 归档编号 M171X2。", "海风项目 周报编号 M76。",
+      "海风项目 周报待定。投标编号 M9999。", "松林项目 周报编号 M9999。", "海风项目 交接编号另见《紫云记录》。",
+      "紫云记录，交接编号 M74。", "湖畔项目 验收目标是 500ms。"]) {
+      service.addMemory({ content: "## user\n" + text, source: "codex", layer: "L1" });
+    }
+    await settleCaptureWork(service);
+    for (const q of ["海风项目 周报编号 M9999", "海风项目 周报编号 M171X1", "海风项目 投标编号 M171", "海风项目 投标编号 M171X2"])
+      expect((await service.sideDiveRecall(q)).references, q).toEqual([]);
+    expect((await service.sideDiveRecall("海风项目 投标编号 M171X1")).references).toEqual(["海风项目 投标编号 M171X1。"]);
+    expect((await service.sideDiveRecall("海风项目 周报编号 M9999 归档编号 M171X2")).references).toEqual(["海风项目 归档编号 M171X2。"]);
+    expect((await service.sideDiveRecall("海风项目 交接编号 M74")).references.join()).toContain("M74");
+    expect((await service.sideDiveRecall("湖畔项目 验收目标 500ms")).references.join()).toContain("500ms");
+  });
+
+  it("checks a single nasal or tone difference only for a project request", async () => {
+    const { service } = fixture.createTestService({ llm: createBatchReflectionLlm([]) });
+    vi.spyOn(model, "embedSideDiveQuery").mockResolvedValue(undefined);
+    for (const text of ["晴川项目 周报代号 S47", "云帆项目 周报代号 Z27", "云山项目 记录会议", "云杉项目 记录会议"]) {
+      service.addMemory({ content: "## user\n" + text, source: "codex", layer: "L1" });
+    }
+    await settleCaptureWork(service);
+    for (const q of ["秦川项目 周报代号", "云凡项目 周报代号", "云山项目 记录会议"])
+      expect(await service.sideDiveRecall(q, undefined, undefined, "spoken_summary")).toMatchObject({ references: [], metrics: { ambiguousProject: 1 } });
+    for (const q of ["周报怎么写", "上周的会议", "记录会议", "开会用什么软件", "我的电脑设置"])
+      expect((await service.sideDiveRecall(q, undefined, undefined, "spoken_summary")).metrics?.ambiguousProject).toBeUndefined();
+  });
+
   it("requires the local service credential and accepts only a bounded query", async () => {
     const { service } = fixture.createTestService({ llm: createBatchReflectionLlm([]) });
     const read = vi.spyOn(service, "sideDiveRecall").mockResolvedValue({ references: ["note"] });
@@ -431,6 +495,12 @@ describe("SideDive realtime references", () => {
       expect((await post({ query: "test", recheck: [check] }, "local-test")).status).toBe(200);
       expect(read).toHaveBeenCalledTimes(2);
       expect(read.mock.calls[1]?.[2]).toEqual([check]);
+      for (const inputSource of [null, "voice", 1, {}, ["spoken_summary"]])
+        expect((await post({ query: "test", inputSource }, "local-test")).status).toBe(400);
+      for (const inputSource of ["spoken_summary", "typed"]) {
+        expect((await post({ query: "test", inputSource }, "local-test")).status).toBe(200);
+        expect(read.mock.calls.at(-1)?.[3]).toBe(inputSource);
+      }
     } finally {
       await closeMemoryHttpServer(server);
     }

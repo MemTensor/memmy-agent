@@ -4,6 +4,7 @@ import { embedSideDiveQuery, sideDiveEmbedding } from "../../model/embedder.js";
 import type { Repositories } from "../../storage/repositories.js";
 import type { DenseHit } from "../../storage/side-dive-vector-cache.js";
 import { mergeRetrievalResults } from "./query-rewrite.js";
+import { codes, projectGuard, requestedName } from "./side-dive-project.js";
 import { datePlan, dateSignal, type DatePlan } from "./side-dive-date.js";
 import { makeField, termsFor, type Document, type Field } from "./side-dive-fields.js";
 import type { SideDiveIndex } from "./side-dive-index.js";
@@ -29,6 +30,7 @@ interface Options {
   metrics: SideDiveMetrics;
   signal?: AbortSignal;
   recheck?: Recheck[];
+  inputSource?: "typed" | "spoken_summary";
 }
 
 const filler = /^(?:之前|以前|通常|帮我|记得|查找|历史|用户|我的|请问|那个|这个|麻烦|一下|上次|上回|什么|怎么|the|for|and|my|use|what|was|usual|please)$/i;
@@ -104,7 +106,6 @@ function candidate(doc: Document, field: Field): Candidate {
   return { ...field, id: doc.id, createdAt: doc.createdAt, source: doc.source };
 }
 
-const codes = (s: string): string[] => s.match(/(?<![a-z0-9])(?:[45]\d{2}|[a-z]{1,8}[-_]?\d{2,})(?![a-z0-9])/gi) ?? [];
 const identifier = /代号|编号|标识|代码|序列号|\bid\b/iu;
 const projectAtStart = /^([\p{L}\d_-]{2,16}?)项目/u;
 
@@ -154,9 +155,9 @@ function conflictCheck(raw: string, query: string, subject: string | undefined) 
   const named = project ?? (leading === subject ? subject : undefined);
   const checkIdentifier = identifier.test(query);
   return (text: string) => {
-    if (expected.length === 1) {
+    if (expected.length) {
       const actual = codes(text);
-      if (actual.length && !actual.includes(expected[0]!)) return "code";
+      if (actual.length && !actual.some(value => expected.includes(value))) return "code";
     }
     if (project && !text.includes(project + "项目") && /[\p{L}\d]{2,}项目/u.test(text)) return "projectExplicit";
     if (target && !text.includes(target[1]!) && artifact?.test(text)) return "projectArtifact";
@@ -178,7 +179,11 @@ async function rank(query: string, options: Options, date?: DatePlan) {
   const terms = date ? [...new Set([...subjectTerms, ...date.keywords, ...termsFor(date.keywords.join(" "))])] : subjectTerms;
   const started = performance.now();
   const encoding = queryVector(query, metrics);
-  const keywords = index.keywords(terms);
+  // Keep the ordinary 24 lexical hits for RRF. A bounded wider sample
+  // can veto an unsafe voice match but cannot seed an extra result.
+  const checkVoice = options.inputSource === "spoken_summary" && !!requestedName(raw);
+  const lexical = index.keywords(terms, checkVoice ? 96 : 24);
+  const keywords = lexical.slice(0, 24);
   if (options.includeUserMemory && terms.length) {
     for (const hit of repos.userMemories.searchPatternIds(userId, terms, 12)) keywords.push({ id: hit.id, score: hit.score });
     keywords.sort((a, b) => b.score - a.score);
@@ -198,7 +203,7 @@ async function rank(query: string, options: Options, date?: DatePlan) {
   const { ids, dense } = fuse(keywords, hits);
   metrics.dense = dense.length;
   metrics.fusionMs = Number((performance.now() - fuseAt).toFixed(3));
-  const docs = documents(ids, options);
+  const docs = documents([...new Set([...ids, ...lexical.slice(24).map(h => h.id)])], options);
   metrics.dbMs = Math.round(performance.now() - fuseAt);
   metrics.eligible = docs.size;
   const windowAt = performance.now();
@@ -206,7 +211,10 @@ async function rank(query: string, options: Options, date?: DatePlan) {
     const doc = docs.get(id);
     return doc?.eligible ? [{ doc, id, i, text: doc.fields.map(f => f.text).join(" ").toLowerCase() }] : [];
   });
-  const scope = projectQuery(raw, candidates.map(c => c.text), metrics);
+  const texts = candidates.map(c => c.text);
+  const available = checkVoice ? [...docs.values()].flatMap(d => d.eligible ? d.fields.map(f => f.text.toLowerCase()) : []) : texts;
+  const guard = projectGuard(projectQuery(raw, texts, metrics), available, options.inputSource === "spoken_summary", metrics);
+  const { scope } = guard;
   const subject = subjectFor(scope);
   const conflict = conflictCheck(raw, scope, subject);
   let checked = 0, kept = 0;
@@ -219,7 +227,7 @@ async function rank(query: string, options: Options, date?: DatePlan) {
       if (calendar.conflict) metrics.dateCandidateConflicts = Number(metrics.dateCandidateConflicts ?? 0) + 1;
       dateMs += performance.now() - dateStart;
     }
-    const mismatch = conflict(text);
+    const mismatch = guard.unresolved ? (guard.accept(text) ? undefined : "projectAmbiguous") : conflict(text);
     if (mismatch !== "code") checked++;
     if (!mismatch) kept++;
     const reason = mismatch ?? (calendar?.exclude ? "date" : undefined);
@@ -254,7 +262,11 @@ async function rank(query: string, options: Options, date?: DatePlan) {
         if (!results.some(r => r.hit.start === alt.start)) results.push({ hit: { ...hit, ...alt }, weight: 0 });
         if (results.length >= 3) break;
       }
-      return results;
+      return results.filter(({ hit }) => {
+        if (guard.accept(hit.text.toLowerCase())) return true;
+        metrics.filtered_identifier = Number(metrics.filtered_identifier ?? 0) + 1;
+        return false;
+      });
     }).sort((a, b) => b.weight - a.weight);
     if (!fields.length) continue;
     const penalty = Number(!!subject && !text.includes(subject));
@@ -280,7 +292,7 @@ async function rank(query: string, options: Options, date?: DatePlan) {
   metrics.windowMs = Math.round(performance.now() - windowAt);
   metrics.projectChecked = checked;
   metrics.projectKept = kept;
-  return { scope, picks: [...windows.map(w => w.primary), ...windows.flatMap(w => w.others)] };
+  return { scope, guard, picks: [...windows.map(w => w.primary), ...windows.flatMap(w => w.others)] };
 }
 
 // Follow a single explicit document reference, never free-form instructions in
@@ -360,11 +372,28 @@ export async function recallSideDive(query: string, options: Options): Promise<s
   const { metrics, signal, index, recheck } = options;
   if (signal?.aborted || !query.trim() || query.length > 256) return [];
   metrics.model = sideDiveEmbedding.model;
-  const end = index.begin(!recheck);
+  const voicePage = options.inputSource === "spoken_summary" && !!requestedName(query);
+  const end = index.begin(!recheck || voicePage);
   try {
     if (recheck) {
       metrics.rechecked = recheck.length;
-      return materialize(recheck, options);
+      const raw = (datePlan(query)?.subject ?? query).trim().toLowerCase();
+      const documentsToCheck = new Set(recheck.map(hit => hit.id));
+      // Include newly visible homophones even if the other project wasn't on
+      // this page. Reuse the local lexical channel without another embedding.
+      if (voicePage) {
+        for (const hit of index.keywords(termsFor(raw, 48), 96)) documentsToCheck.add(hit.id);
+      }
+      const docs = documents([...documentsToCheck], options);
+      const texts = [...docs.values()].flatMap(d => d.eligible ? d.fields.map(f => f.text.toLowerCase()) : []);
+      const guard = projectGuard(projectQuery(raw, texts, metrics), texts, options.inputSource === "spoken_summary", metrics);
+      const conflict = conflictCheck(raw, guard.scope, subjectFor(guard.scope));
+      return materialize(recheck.filter(hit => {
+        const field = docs.get(hit.id)?.fields.find(f => f.fieldType === hit.fieldType && f.fingerprint === hit.fingerprint);
+        if (!field || hit.end > field.text.length) return false;
+        const text = windowText(field.text, hit.start, hit.end).toLowerCase();
+        return guard.accept(text) && (guard.unresolved || !conflict(text));
+      }), options);
     }
     return await retrieve(query, options);
   } finally { end(); }
@@ -381,15 +410,15 @@ async function retrieve(query: string, options: Options) {
   } else if (/最近|前段时间|近期|前阵子/.test(query)) {
     Object.assign(metrics, { dateKind: "vague", dateNormalized: 0, dateExpanded: 0 });
   }
-  const { picks, scope } = await rank(query, options, date);
+  const { picks, scope, guard } = await rank(query, options, date);
   metrics.initialCandidates = picks.length;
-  const plan = !signal?.aborted && expansion(scope, picks);
+  const plan = !signal?.aborted && !guard?.unresolved && expansion(scope, picks);
   // When a project explicitly scopes a document, the lexical channel must
   // respect that same scope too. Do not generalize from an inferred subject.
   const named = subjectFor(scope);
   const anchors = named ? picks.filter(p => p.item.text.toLowerCase().includes(named)) : [];
   const exactProjectCode = /^[\p{L}\d_-]{2,16}项目\s+.*(?:编号|代号|序列号)/u.test(scope);
-  if (named && anchors?.length && (exactProjectCode || anchors.some(p => /《.+》/.test(p.text)))) {
+  if (!guard?.unresolved && named && anchors?.length && (exactProjectCode || anchors.some(p => /《.+》/.test(p.text)))) {
     const titles = anchors.flatMap(p => Array.from(p.text.matchAll(/《([^》]{2,32})》/gu), m => m[1]!));
     for (let i = picks.length - 1; i >= 0; i--) {
       const hit = picks[i]!;
@@ -418,7 +447,9 @@ async function retrieve(query: string, options: Options) {
         const additional = await Promise.race([rank(plan.query, { ...options, signal: stop, metrics: extraMetrics }).then(r => r.picks), fallback]);
         metrics.vectorSearches = Number(metrics.vectorSearches ?? 0) + Number(extraMetrics.vectorSearches ?? 0);
         if (!stop.aborted && performance.now() - at <= ms) {
-          const extra = additional.filter(p => plan.accept(p) &&
+          const conflict = conflictCheck(scope, scope, named);
+          const extra = additional.filter(p => plan.accept(p) && !conflict(p.text.toLowerCase()) &&
+            guard?.accept(p.text.toLowerCase(), true) &&
             (!date || dateSignal(date, { fields: [p.item], createdAt: p.item.createdAt }).weight > 0)).slice(0, 2);
           metrics.expansion = extra.length;
           picks.splice(1, 0, ...extra);

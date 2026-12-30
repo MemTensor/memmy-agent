@@ -102,7 +102,7 @@ function topics(pool: Hit[]) {
   return labels.filter(label => pool.some(p => p.text.includes(label))).slice(0, 3);
 }
 
-type Direction = { pool: Hit[]; until: number; misses: number; pageOnly?: boolean; filteredMiss?: string };
+type Direction = { pool: Hit[]; until: number; misses: number; pageOnly?: boolean; filteredMiss?: string; ambiguous?: boolean };
 
 // A page is a shortlist, never proof of current access. Only the local
 // service may rehydrate it. A new peer can also ask for the first page again.
@@ -160,9 +160,10 @@ export class MemoryEvidence {
     const direction: Direction = (duplicate || more) && prior
       ? { ...prior, pool: [...prior.pool] }
       : { pool: [], until: now + 30_000, misses: prior?.filteredMiss ? prior.misses : 0 };
+    if (metrics.ambiguousProject === 1) direction.ambiguous = true;
     // One correction per empty project-filtered direction. A successful
     // dispatch replaces the direction, even if the correction also misses.
-    if (!more && !duplicate && (!prior || prior.pageOnly) && !references.length && Number(metrics.filtered_project) > 0)
+    if (!direction.ambiguous && !more && !duplicate && (!prior || prior.pageOnly) && !references.length && Number(metrics.filtered_project) > 0)
       direction.filteredMiss = segmentation(request.query);
     if (!duplicate) {
       const pool: Hit[] = [];
@@ -229,6 +230,15 @@ export class MemoryEvidence {
         (out.length ? " You may share findings or uncertainties in progress during a needed lookup. Never call only to give progress." : "") +
         (left ? " Use more only for a specific missing fact from this result set." : ""),
     };
+    if (direction.ambiguous) {
+      result.reason = "ambiguous_project";
+      const clarify = "Project unclear. Do not use unconfirmed codes or repeat this query. Refine with an independent clue from the current request or authorized screen, or ask for the branch or spelling. Do not list other projects or codes.";
+      if (!out.length) {
+        result.status = "empty";
+        result.retryable = false;
+        result.nextAction = clarify;
+      } else result.nextAction += " " + clarify;
+    }
     Object.assign(metrics, { remaining: left, noGain: direction.misses, redelivered, fresh, reused: Number(more || duplicate), page: Number(more),
       candidates: references.length });
     metrics.returnedUnits = out.reduce((n, text) => n + text.length, 0);

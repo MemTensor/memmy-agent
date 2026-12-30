@@ -544,7 +544,7 @@ class NativeChannel {
               for (const task of changes.tasks) {
                 const stage = task.state === "done" ? "task_done" : task.hidden ? "task_hidden" :
                   task.state === "active" ? "task_active" : task.state === "queued" ? "task_queued" : "task_inactive";
-                this.recall.task(stage, Number(task.id), typeof task.title === "string" ? task.title : undefined, task.submission_id);
+                this.recall.task(stage, Number(task.id), typeof task.title === "string" ? task.title : undefined, task.submission_id, task.source);
                 this.recall.trace(stage, {
                   diskOnly: true, reason: task.source === "spoken_summary" ? "spoken_summary" :
                     task.source === "typed" ? "typed" : "other",

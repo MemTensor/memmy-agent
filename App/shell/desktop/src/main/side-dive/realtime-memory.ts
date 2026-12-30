@@ -25,10 +25,11 @@ export type FeedbackEvent = Pick<RecallEvent, "peer" | "turn" | "stage" | "reaso
   progress?: string; task?: number; count?: number; title?: string;
   anchor?: [number, number]; display?: number;
 };
+type InputSource = "typed" | "spoken_summary";
 export interface RealtimeMemoryPort {
   feedback?(event: FeedbackEvent): void;
   readonly lifetime: AbortSignal;
-  recall(query: string, signal: AbortSignal, report?: (metrics: Record<string, string | number>) => void, recheck?: PageRef[]): Promise<string[]>;
+  recall(query: string, signal: AbortSignal, report?: (metrics: Record<string, string | number>) => void, recheck?: PageRef[], inputSource?: InputSource): Promise<string[]>;
   prepare?(signal: AbortSignal): Promise<IndexStatus>;
   trace?(event: RecallEvent): void;
 }
@@ -102,7 +103,7 @@ export class RealtimeMemory {
   private revision = 0;
   private owner?: AbortSignal;
   private taskId?: number;
-  private active = new Map<number, string | undefined>();
+  private active = new Map<number, { title?: string; source?: InputSource }>();
   private submission?: string;
   private historyId?: string;
   private peer = randomUUID();
@@ -128,7 +129,7 @@ export class RealtimeMemory {
         continue;
       }
       const id = Number(task.id);
-      this.task("task_active", id, typeof task.title === "string" ? task.title : undefined);
+      this.task("task_active", id, typeof task.title === "string" ? task.title : undefined, task.submission_id, task.source);
       this.trace("task_active", { diskOnly: true, reason: "resume", metrics: { taskId: id } });
     }
   }
@@ -166,13 +167,15 @@ export class RealtimeMemory {
     catch { /* Presentation must never hold up retrieval or dispatch. */ }
   }
 
-  task(stage: string, id: number, title?: string, submission?: unknown) {
+  task(stage: string, id: number, title?: string, submission?: unknown, source?: unknown) {
     if (this.life.aborted) return;
     this.checkOwner();
     const previous = this.taskId;
     const wasActive = this.active.has(id);
-    if (stage === "task_active") this.active.set(id, title);
-    else {
+    if (stage === "task_active") {
+      const trusted = source === "typed" || source === "spoken_summary" ? source : undefined;
+      this.active.set(id, { title, source: trusted });
+    } else {
       this.history.retire(id, stage);
       this.active.delete(id);
       this.feedback(stage, { task: id });
@@ -187,7 +190,7 @@ export class RealtimeMemory {
       if (next !== this.evidence) this.switchTo(next, current == null ? "unbound" : "task_change");
       if (this.active.size > 1) this.feedback("ambiguous");
     }
-    if (current != null) this.feedback("task_active", { title: this.active.get(current), reason: "assigned" });
+    if (current != null) this.feedback("task_active", { title: this.active.get(current)?.title, reason: "assigned" });
   }
 
   private checkOwner() {
@@ -251,6 +254,7 @@ export class RealtimeMemory {
     const turn = this.turn;
     const owner = this.checkOwner();
     const task = this.taskId;
+    const inputSource = task == null ? undefined : this.active.get(task)?.source;
     const scope = task != null ? "task" : this.active.size > 1 ? "ambiguous" : "temporary";
     const trace = (stage: string, detail: Partial<RecallEvent> = {}) =>
       this.trace(stage, { call, turn, scope, task, elapsedMs: Math.round(performance.now() - started), ...detail });
@@ -280,7 +284,7 @@ export class RealtimeMemory {
     const execute = page ? page.length > 0 : !duplicate;
     const before = history.slots.size;
     const stats = () => ({ before, concurrent: history.slots.size, peak: history.peak, rejected: history.rejected, revision });
-    trace("lookup", { query, metrics: { ...stats(), hasProgress: Number(!!request.progress), mode: request.mode ?? "search",
+    trace("lookup", { query, metrics: { ...stats(), inputSource: inputSource ?? "unknown", hasProgress: Number(!!request.progress), mode: request.mode ?? "search",
       segmentationRetry: Number(segmentationRetry) } });
     if (!valid() || signal.aborted) {
       trace("rejected", { reason: "invalidated", metrics: stats() });
@@ -320,7 +324,7 @@ export class RealtimeMemory {
     let reason: string | undefined;
     try {
       if (execute) {
-        result = await Promise.race([this.port.recall(query, signal, value => { metrics = { ...value }; }, page), stopped]);
+        result = await Promise.race([this.port.recall(query, signal, value => { metrics = { ...value }; }, page, inputSource), stopped]);
       }
     } catch (error) {
       reason = error instanceof Error && /timeout|timed out/i.test(error.name + error.message) ? "timeout" : "service_error";
