@@ -42,10 +42,12 @@ export function setMetadata(repos: Repositories, key: string, value: string) {
 }
 
 function saveScope({ db }: Repositories, p: FieldScope) {
+  // OpenCode reports just one session's directories, never the full project.
+  const roots = p.agent === "opencode" && p.kind === "project" ? "field_scope.roots" : "excluded.roots";
   db.prepare(
     `INSERT INTO field_scope(id,owner,machine,kind,name,roots,native,agent,historical,revoked)
-    VALUES (?,?,?,?,?,?,?,?,?,?) ON CONFLICT(id) DO UPDATE SET name=excluded.name,roots=excluded.roots,
-    historical=excluded.historical,revoked=excluded.revoked WHERE name<>excluded.name OR roots<>excluded.roots
+    VALUES (?,?,?,?,?,?,?,?,?,?) ON CONFLICT(id) DO UPDATE SET name=excluded.name,roots=${roots},
+    historical=excluded.historical,revoked=excluded.revoked WHERE name<>excluded.name OR roots<>${roots}
     OR historical<>excluded.historical OR revoked<>excluded.revoked`
   ).run(
     p.id,
@@ -86,6 +88,35 @@ function saveSource(repos: Repositories, session: string, o: FieldOrigin, observ
       o.workspace ?? null,
       observed ?? null
     );
+}
+
+// Rebuild from current memberships, including cached sources. This repairs
+// earlier last-writer-wins rows and removes directories from the old workspace.
+function* reconcileOpenCodeRoots({ db }: Repositories, machine: string, enabled: () => boolean) {
+  const scopes = db.prepare(`SELECT id,roots FROM field_scope
+    WHERE machine=? AND agent='opencode' AND kind='project' AND id>? ORDER BY id LIMIT 32`);
+  const roots = db.prepare(`SELECT d.value FROM field_source s JOIN json_each(s.roots) d
+    WHERE s.scope=? AND s.agent='opencode' AND s.basis='direct'
+    GROUP BY d.value ORDER BY min(d.key), d.value`).pluck();
+  const update = db.prepare("UPDATE field_scope SET roots=? WHERE id=? AND roots=?");
+  let cursor = "";
+  while (enabled()) {
+    yield "read" as const;
+    const rows = scopes.all(machine, cursor) as { id: string; roots: string }[];
+    const changes: Array<{ id: string; roots: string; combined: string }> = [];
+    for (const row of rows) {
+      if (!enabled()) return;
+      const combined = JSON.stringify(roots.all(row.id));
+      if (combined !== row.roots) changes.push({ ...row, combined });
+      cursor = row.id;
+    }
+    yield;
+    if (!enabled()) return;
+    if (changes.length) db.transaction(() => {
+      for (const row of changes) update.run(row.combined, row.id, row.roots);
+    }).immediate();
+    if (rows.length < 32) return;
+  }
 }
 
 export function indexFieldItem(repos: Repositories, id: string) {
@@ -240,6 +271,7 @@ export function* rebuildFieldIndex(
     }
     if (!enabled()) return;
     setMetadata(repos, "items", "0");
+    yield* reconcileOpenCodeRoots(repos, env.machineId, enabled);
     yield* reconcileFieldLocations(repos, env.machineId, enabled);
     if (!enabled()) return;
     setMetadata(repos, "ready", "1");

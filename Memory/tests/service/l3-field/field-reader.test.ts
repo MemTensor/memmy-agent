@@ -273,6 +273,48 @@ describe("project ownership and pinned field view", () => {
     x.scan();
     expect(await x.catalog()).toEqual([]);
   });
+  it.each(["side", "other"])("merges OpenCode roots regardless of which session is last (%s)", async (extraSession) => {
+    const extra = join(x.homeDir, "checkout2"), workspace = join(x.homeDir, "separate");
+    const store = join(x.homeDir, "xdg");
+    for (const dir of [extra, workspace, join(store, "opencode")]) mkdirSync(dir, { recursive: true });
+    vi.stubEnv("XDG_DATA_HOME", store);
+    const meta = new Database(join(store, "opencode/opencode.db"));
+    try {
+      meta.exec(`
+        CREATE TABLE session(id TEXT PRIMARY KEY,project_id TEXT,workspace_id TEXT,directory TEXT);
+        CREATE TABLE project(id TEXT PRIMARY KEY,name TEXT,worktree TEXT);
+        CREATE TABLE workspace(id TEXT PRIMARY KEY,project_id TEXT,name TEXT,directory TEXT);
+      `);
+      meta.prepare("INSERT INTO project VALUES('p','Docs',?)").run(x.root);
+      meta.prepare("INSERT INTO workspace VALUES('w','p','Release',?)").run(workspace);
+      for (const session of ["side", "other"])
+        meta.prepare("INSERT INTO session VALUES (?,'p',NULL,?)").run(session, session === extraSession ? extra : x.root);
+      x.repos.db.exec("UPDATE sessions SET source='opencode'");
+      const { unitKey } = x.repos.l3Field.ensureProjectUnit({
+        userId: x.unit.userId, machineId: machine,
+        project: { identity: "dir:" + extra, checkoutRoot: extra, displayName: "checkout2", source: "folder" }
+      });
+      x.repos.l3Field.setProfile(unitKey, { text: "Second checkout profile", fingerprint: "second" });
+      x.item(["side"]);
+      x.item(["other"]);
+      x.scan();
+      const scope = (await x.catalog())[0]!.id;
+      const rows = async () => (await x.panel.run({ op: "open", scope })).directories!;
+      expect((await rows()).map((r) => r.path)).toEqual([x.root, extra]);
+      // Upgrade a previously truncated scope even when all source revisions are cached.
+      x.repos.db.prepare("UPDATE field_scope SET roots=? WHERE id=?").run(JSON.stringify([x.root]), scope);
+      x.scan();
+      expect((await rows())[1]).toMatchObject({ path: extra, hasProfile: true, unit: unitKey });
+      meta.prepare("UPDATE session SET workspace_id='w' WHERE id=?").run(extraSession);
+      x.scan();
+      x.scan();
+      expect((await rows()).map((r) => r.path)).toEqual([x.root]);
+      const moved = (await x.catalog()).find((v) => v.name === "Release")!;
+      expect(moved.roots).toEqual([workspace, extra]);
+    } finally {
+      meta.close();
+    }
+  });
   it.each(["both", "offline-first", "feature-first"])("pins profile jobs to a checked-out directory (%s)", async (mode) => {
     const main = join(x.homeDir, "main"), feature = join(x.homeDir, "feature");
     for (const path of [main, feature]) {
