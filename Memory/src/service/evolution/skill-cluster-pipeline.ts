@@ -1,5 +1,5 @@
 import { contentInstruction, displayInstruction, validPresentation, type Presentation } from "../../algorithm/skill-presentation.js";
-import { isCreditModelError } from "../../model/http.js";
+import { shouldStopModelFallback } from "../../model/http.js";
 import { initialSkillEtaContributions } from "./skill-eta-contributions.js";
 import { revisionInputHash, episodeRewardInputVersion } from "./episode-revision.js";
 import {
@@ -400,7 +400,7 @@ export class SkillClusterPipeline {
         nowIso()
       );
     } catch (error) {
-      if (isCreditModelError(error) || error instanceof RejectedDirectSkillDraftError || error instanceof StaleDirectSkillInputError) throw error;
+      if (shouldStopModelFallback(error) || error instanceof RejectedDirectSkillDraftError || error instanceof StaleDirectSkillInputError) throw error;
       rejectReason = error instanceof Error ? error.message : String(error);
       logEvolutionDecision(job, "skill_batch_evolve", "llm-failed", {
         clusterId: cluster.id,
@@ -843,7 +843,7 @@ export class SkillClusterPipeline {
         const content = typeof result.meta_skill_content === "string" ? result.meta_skill_content.trim() : "";
         if (content) nextMd = content;
       } catch (error) {
-        if (isCreditModelError(error)) throw error;
+        if (shouldStopModelFallback(error)) throw error;
         logEvolutionDecision(job, "skill_batch_evolve", "meta_update_failed", {
           clusterId: cluster.id,
           error: error instanceof Error ? error.message : String(error)

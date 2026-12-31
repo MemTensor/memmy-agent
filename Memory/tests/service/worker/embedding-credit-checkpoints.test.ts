@@ -9,10 +9,14 @@ import { accountRuntimeConfig, createMemoryServiceFixture } from "../../fixtures
 const fixture = createMemoryServiceFixture();
 afterEach(() => { vi.useRealTimers(); vi.unstubAllGlobals(); fixture.cleanup(); });
 
-function setup(db?: MemoryDb, cache = false) {
+function setup(db?: MemoryDb, cache = false, batch = false) {
   const config = accountRuntimeConfig();
   config.embedding = { ...config.embedding, cache, maxRetries: 0 };
   const embedder = createEmbedder(config.embedding);
+  if (batch) {
+    // Multiple individually valid inputs can still exceed the HTTP batch cap.
+    embedder.embedOne = async text => (await embedder.embed(Array(200).fill(text)))[0]!;
+  }
   const current = db
     ? { db, service: fixture.createTestMemoryService({ db, config, embedder, mode: "dev" }) }
     : fixture.createTestService({ config, embedder });
@@ -126,13 +130,31 @@ describe("durable paid embedding steps", () => {
     expect(restarted.runtime.getJob("cached-b")!.status).toBe("succeeded");
   });
 
-  it("resumes only the unfinished HTTP batch after a credit pause and restart", async () => {
+  it("does not split or replay an oversized account document after restart", async () => {
     const first = setup();
-    // Exceeds the real planner's 290,000-token HTTP batch limit.
-    job(first.runtime, "chunked", "word ".repeat(300_000));
+    const fetch = vi.fn();
+    vi.stubGlobal("fetch", fetch);
+    job(first.runtime, "oversized", "word ".repeat(300_000));
+    await first.runner.runLeasedEmbeddingJobs(first.runtime.leaseQueuedJobs(10));
+    expect(first.runtime.getJob("oversized")).toMatchObject({ status: "dead_letter", blockedReason: "input_limit" });
+    const path = first.db.path;
+    first.db.close();
+    const restarted = setup(new MemoryDb({ path }));
+    restarted.service.reconcileWorkerStartup();
+    await restarted.service.runWorkerOnce(10);
+    expect(fetch).not.toHaveBeenCalled();
+  });
+
+  it("resumes only the unfinished HTTP batch after a credit pause and restart", async () => {
+    vi.useFakeTimers({ toFake: ["Date"] });
+    const first = setup(undefined, false, true);
+    job(first.runtime, "chunked", "word ".repeat(1_500));
     let funded = false;
     const bodies: string[] = [];
     const fetch = vi.fn(async (_url: unknown, options?: RequestInit) => {
+      if (String(_url).endsWith("/credits/v1/summary")) {
+        return Response.json({ code: 0, data: { account: { spendable: funded ? "10.00" : "0.00" } } });
+      }
       const body = String(options?.body);
       bodies.push(body);
       return bodies.length === 2 && !funded
@@ -147,10 +169,12 @@ describe("durable paid embedding steps", () => {
 
     const path = first.db.path;
     first.db.close();
-    const restarted = setup(new MemoryDb({ path }));
+    const restarted = setup(new MemoryDb({ path }), false, true);
+    await restarted.service.runWorkerOnce(10);
+    expect(bodies).toHaveLength(2);
     funded = true;
-    restarted.runtime.resumeCreditJob("chunked");
-    await restarted.runner.runLeasedEmbeddingJobs(restarted.runtime.leaseQueuedJobs(10));
+    vi.setSystemTime(Date.now() + 31_000);
+    await restarted.service.runWorkerOnce(10);
     expect(bodies).toHaveLength(3);
     expect(bodies[2]).toBe(bodies[1]);
     expect(restarted.runtime.getJob("chunked")!.status).toBe("succeeded");

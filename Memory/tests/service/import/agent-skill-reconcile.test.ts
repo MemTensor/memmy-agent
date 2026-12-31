@@ -1,15 +1,16 @@
 import { createHash } from "node:crypto";
-import { afterEach, describe, expect, it } from "vitest";
+import { afterEach, describe, expect, it, vi } from "vitest";
 import type { AgentSkillReconcileSkill } from "../../../src/service/import/agent-skill-library.js";
 import { withLegacyImportedSkillWriter } from "../../fixtures/legacy-imported-skill-writer.js";
 import { DEFAULT_MEMMY_CONFIG } from "../../../src/index.js";
 import { embeddingTextForMemory } from "../../../src/service/embedding/embedding-pipeline.js";
 import { Repositories } from "../../../src/storage/repositories.js";
-import { createCapturingEmbedder, createMemoryServiceFixture, runWorkerRounds } from "../../fixtures/memory-service-fixture.js";
+import { createEmbedder } from "../../../src/model/embedder.js";
+import { accountRuntimeConfig, byokRuntimeConfig, createCapturingEmbedder, createMemoryServiceFixture, runWorkerRounds } from "../../fixtures/memory-service-fixture.js";
 
 const { cleanup, createTestService } = createMemoryServiceFixture();
 
-afterEach(cleanup);
+afterEach(async () => { vi.useRealTimers(); vi.unstubAllGlobals(); await cleanup(); });
 
 const namespace = { source: "claude_code", profileId: "default", userId: "skill-reconcile-user" };
 
@@ -46,6 +47,118 @@ function inFts(db: Db, memoryId: string): boolean {
 }
 
 describe("agent skill reconcile", () => {
+  it("reads effective settings once per scan of queued skills, including after an account change", () => {
+    const config = accountRuntimeConfig();
+    const configLoader = vi.fn(() => ({ config }));
+    const { service } = createTestService({ config, configLoader });
+    const skills = Array.from({ length: 35 }, (_, index) => skill("batch-" + index, "Review " + index));
+    for (const ownerAccountId of ["first", "second"]) {
+      config.embedding.actualModelContext = { ...config.embedding.actualModelContext!, ownerAccountId };
+      configLoader.mockClear();
+      const result = service.reconcileAgentSkills({ namespace, sourceAgentId: "codex", complete: true, skills });
+      expect(result.skills).toHaveLength(skills.length);
+      expect(configLoader).toHaveBeenCalledTimes(1);
+    }
+  });
+
+  it.each(["model", "owner", "byok"])("binds a queued Skill to the actual account dispatch after switching %s", async mode => {
+    let config = mode === "byok" ? byokRuntimeConfig() : accountRuntimeConfig();
+    const actual = accountRuntimeConfig();
+    actual.embedding.cache = false;
+    if (mode === "model") actual.embedding.model = "another-model";
+    if (mode === "owner") actual.embedding.actualModelContext = { ...actual.embedding.actualModelContext!, ownerAccountId: "second" };
+    const { service, db } = createTestService({ config, configLoader: () => ({ config }), embedder: createEmbedder(actual.embedding) });
+    const scan = () => service.reconcileAgentSkills({ namespace, sourceAgentId: "codex", complete: true,
+      skills: [skill("switch", "Review the diff.")] }).skills[0]!.memoryId!;
+    const id = scan();
+    const runtime = new Repositories(db.db).runtime;
+    const queued = runtime.getPendingJob(id, "embedding")!;
+    const send = vi.fn(async (_url: string | URL) => Response.json({}, { status: 503 }));
+    vi.stubGlobal("fetch", send);
+    config = actual;
+    for (let i = 0; i < 3; i++) {
+      await service.runWorkerOnce(10, { targetMemoryIds: [id] });
+      config.embedding.maxInputBytes = 11_000;
+      scan();
+      service.reconcileWorkerStartup();
+    }
+    expect(runtime.getJob(queued.id)?.payload.retrievalModelKey).not.toBe(queued.payload.retrievalModelKey);
+    expect(runtime.getJob(queued.id)?.blockedReason).toBe("credit_uncertain");
+    expect(send.mock.calls.filter(([url]) => String(url).endsWith("/embeddings"))).toHaveLength(1);
+    expect(embeddingJobs(db, id)).toBe(1);
+  });
+
+  it.each(["risk", "uncertain", "oversize", "reserved"] as const)(
+    "shares terminal %s work across repeated scans and startup without permanently blocking fresh inputs", async kind => {
+      vi.useFakeTimers({ toFake: ["Date"] });
+      const config = accountRuntimeConfig();
+      config.embedding = { ...config.embedding, cache: false, maxInputBytes: kind === "oversize" ? 2 : undefined };
+      const { db, service } = createTestService({ config, embedder: createEmbedder(config.embedding) });
+      const runtime = new Repositories(db.db).runtime;
+      let recovered = false;
+      const vectors = vi.fn();
+      vi.stubGlobal("fetch", vi.fn(async (url: string | URL) => {
+        if (String(url).endsWith("/embeddings")) {
+          vectors();
+          if (recovered) return Response.json({ data: [{ embedding: [1, 0] }] });
+          if (kind === "reserved") return Response.json({ code: "CREDIT_BALANCE_RESERVED", message: "busy" }, { status: 409 });
+          if (kind === "risk") return Response.json({ code: "CREDIT_METER_UNAVAILABLE",
+            message: "待结算风险额度已达上限，请稍后重试" }, { status: 503 });
+          return Response.json({}, { status: 503 });
+        }
+        return Response.json({ choices: [{ message: { content: "ok" } }] });
+      }));
+      const scan = (content = "Review the diff.") => service.reconcileAgentSkills({
+        namespace, sourceAgentId: "codex", complete: true, skills: [skill("review", content)]
+      }).skills[0]!.memoryId!;
+      const id = scan();
+      const drain = () => service.runWorkerOnce(10, { targetMemoryIds: [id] });
+      await drain();
+      for (let i = 0; i < 4; i++) {
+        vi.setSystemTime(Date.now() + 120_000);
+        expect(scan()).toBe(id);
+        if (i % 2 === 0) service.reconcileWorkerStartup();
+        await drain();
+      }
+      const expected = kind === "oversize" ? 0 : kind === "reserved" ? 3 : 1;
+      expect(vectors).toHaveBeenCalledTimes(expected);
+      expect(embeddingJobs(db, id)).toBe(1);
+      expect(runtime.latestJobForTarget(id, "embedding")?.status).toBe("dead_letter");
+      recovered = true;
+      vi.setSystemTime(Date.now() + 600_000);
+      await service["llm"].complete([{ role: "user", content: "independent work" }], { operation: "probe" });
+      scan();
+      service.reconcileWorkerStartup();
+      await drain();
+      scan();
+      expect(embeddingJobs(db, id)).toBe(kind === "risk" ? 2 : 1);
+      expect(vectors).toHaveBeenCalledTimes(kind === "risk" ? 2 : expected);
+      if (kind === "risk") expect(runtime.latestJobForTarget(id, "embedding")?.status).toBe("succeeded");
+      const next = scan("Changed document.");
+      expect(runtime.getPendingJob(next, "embedding")).toBeDefined();
+    }
+  );
+
+  it("does not release a legacy uncertain result or confuse rotation with a different model", () => {
+    const config = accountRuntimeConfig();
+    const { service, db } = createTestService({ config });
+    const scan = () => service.reconcileAgentSkills({ namespace, sourceAgentId: "codex", complete: true,
+      skills: [skill("rotate", "Keep previous outcome.")] }).skills[0]!.memoryId!;
+    const id = scan();
+    db.db.prepare("UPDATE evolution_jobs SET status='dead_letter',blocked_reason='credit_uncertain' WHERE target_memory_id=?").run(id);
+    service["config"].embedding.apiKey = "rotated";
+    scan();
+    expect(embeddingJobs(db, id)).toBe(1);
+    service["config"].embedding.model = "other-model";
+    scan();
+    expect(embeddingJobs(db, id)).toBe(2);
+    db.db.prepare(`UPDATE evolution_jobs SET status='dead_letter',blocked_reason='credit_uncertain',
+      payload_json=json_remove(payload_json,'$.retrievalModelKey') WHERE target_memory_id=?`).run(id);
+    scan();
+    service.reconcileWorkerStartup();
+    expect(embeddingJobs(db, id)).toBe(2);
+  });
+
   it("writes a skill once and leaves an unchanged skill alone on the next scan", () => {
     const { db, service } = createTestService();
     const first = service.reconcileAgentSkills({ namespace, sourceAgentId: "codex", complete: true, skills: [skill("review", "Review the diff.")] });
@@ -311,6 +424,8 @@ describe("agent skill reconcile", () => {
       complete: true,
       skills: [skill("rebuild", "Rebuild body."), skill("hidden", "Hidden.", { disableModelInvocation: true })]
     });
+    // Exercise a fresh rebuild. While the scan is pending, maintenance now follows its job.
+    await runWorkerRounds(service, 2, 50);
     const trace = service.addMemory({ namespace, layer: "L1", title: "note", content: "A plain L1 note body." });
 
     await service.rebuildEmbeddings();
@@ -511,9 +626,11 @@ describe("agent skill reconcile", () => {
     expect(currentText).toContain("Fresh body.");
   });
 
-  it("rebuilds L2, L3 and generated skills exactly as before", async () => {
-    const { db, service } = createTestService();
+  it("rebuilds L2, L3 and generated skills with the same text across both queues", async () => {
+    const seen: string[] = [];
+    const { db, service } = createTestService({ embedder: createCapturingEmbedder(seen) });
     service.reconcileAgentSkills({ namespace, sourceAgentId: "codex", complete: true, skills: [skill("imported", "Imported body.")] });
+    await runWorkerRounds(service, 2, 50);
     const l2 = service.addMemory({ namespace, layer: "L2", title: "policy", content: "Prefer focused tests." });
     const l3 = service.addMemory({ namespace, layer: "L3", title: "world", content: "The repo uses vitest." });
     const repos = new Repositories(db.db);
@@ -545,13 +662,17 @@ describe("agent skill reconcile", () => {
       updatedAt: at
     } as Parameters<typeof repos.memories.insert>[0]);
 
-    await service.rebuildEmbeddings();
-
-    const text = (id: string) => (db.db.prepare(`SELECT source_text FROM embedding_retry_queue WHERE target_id = ?`).get(id) as { source_text: string } | undefined)?.source_text;
-    const value = (id: string) => (db.db.prepare(`SELECT memory_value FROM memories WHERE id = ?`).get(id) as { memory_value: string }).memory_value;
-    // Other records keep the embedding text the rebuild has always used for them.
-    for (const id of [l2.id, l3.id, generated.id]) expect(text(id)).toBe(embeddingTextForMemory(repos.memories.get(id)!));
-    expect(text(rows(db, "imported")[0]!.id)).not.toBe(value(rows(db, "imported")[0]!.id));
+    seen.length = 0;
+    const run = await service.rebuildEmbeddings();
+    await runWorkerRounds(service, 2, 50);
+    expect(await service.embeddingMaintenanceProgress(run.runId)).toMatchObject({ updated: 4, failed: 0 });
+    // Existing main jobs and maintenance retries must render each input exactly once.
+    for (const id of [l2.id, l3.id, generated.id, rows(db, "imported")[0]!.id]) {
+      const current = repos.memories.get(id)!;
+      const text = embeddingTextForMemory(current);
+      expect(seen.filter(input => input === text)).toHaveLength(1);
+      if (current.memoryLayer === "Skill") expect(text).not.toBe(current.memoryValue);
+    }
     void DEFAULT_MEMMY_CONFIG;
   });
 });

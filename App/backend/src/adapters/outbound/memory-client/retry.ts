@@ -13,6 +13,7 @@ export interface RetryOptions {
   signal?: AbortSignal;
   /** Should retry. */
   shouldRetry: (error: unknown) => boolean;
+  minimumDelayMs?: (error: unknown) => number;
 }
 
 /** Handles retry with backoff. */
@@ -26,7 +27,7 @@ export async function retryWithBackoff<T>(operation: () => Promise<T>, opts: Ret
         throw error;
       }
 
-      await delay(calculateDelayMs(attempt, opts), opts.signal);
+      await delay(Math.max(calculateDelayMs(attempt, opts), opts.minimumDelayMs?.(error) ?? 0), opts.signal);
     }
   }
 }

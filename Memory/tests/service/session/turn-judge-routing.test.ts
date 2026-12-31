@@ -463,6 +463,25 @@ describe("turn.judge.v2 routing (switch on)", () => {
     expect(confirmation.blocked_reason).toBe("dependency_failed");
   });
 
+  it("does not convert an exhausted reservation into a new historical selection", async () => {
+    vi.useFakeTimers({ toFake: ["Date"] });
+    const { llm } = createTurnJudgeLlm();
+    const { service, db } = createTestService({ llm, config: turnJudgeConfig() });
+    const session = openSession(service, "reservation");
+    await service.completeTurn("a", { sessionId: session.sessionId, query: "预约", answer: "收到" });
+    const [first] = jobsOf(db, "episode_assignment");
+    const runtime = service["repos"].runtime;
+    for (const seconds of [0, 30, 120]) {
+      vi.setSystemTime(Date.now() + seconds * 1000);
+      const job = runtime.leaseQueuedJobs(10).find(job => job.id === first!.id)!;
+      service["workerRunner"].failLeasedWorkerJob(job, new Error("积分暂被其他调用占用"));
+      service.reconcileWorkerStartup();
+    }
+    service.reconcileWorkerStartup();
+    expect(runtime.requeueFailedEpisodeAssignments()).toEqual([]);
+    expect(jobsOf(db, "episode_assignment")).toMatchObject([{ status: "dead_letter", blocked_reason: "credit_reserved_exhausted" }]);
+  });
+
   it.each([
     ["pending", "积分不足"], ["failed", "积分不足"],
     ["pending", "积分暂被其他调用占用"], ["failed", "积分暂被其他调用占用"]

@@ -130,6 +130,7 @@ export function createHttpMemoryClient(
       return remaining;
     }
 
+    const maxRetries = requestOptions.maxRetries ?? config.maxRetries;
     const json = await retryWithBackoff(
       async () => {
         const hasBody = requestOptions.body !== undefined;
@@ -170,6 +171,11 @@ export function createHttpMemoryClient(
         const rawBody = await response.json().catch(() => undefined);
         const parsed = ApiErrorBodySchema.safeParse(rawBody);
         if (parsed.success) {
+          const { code, message, requestId } = parsed.data.error;
+          if (retrieval && response.status === 503 && (code === "memory_starting" || code === "memory_upgrading")
+            && rawBody.error.retryable !== false) {
+            throw new MemoryStartupError(code, message, requestId, response.headers.get("retry-after"));
+          }
           throw new MemoryLayerError(
             parsed.data.error.code,
             response.status,
@@ -186,12 +192,14 @@ export function createHttpMemoryClient(
         );
       },
       {
-        maxRetries: requestOptions.maxRetries ?? config.maxRetries,
+        maxRetries: retrieval ? Math.min(1, maxRetries) : maxRetries,
+        minimumDelayMs: error => error instanceof MemoryStartupError ? error.retryAfterMs : 0,
         signal,
         baseDelayMs: 100,
         factor: 3,
         jitter: 0.2,
-        shouldRetry: error => !signal?.aborted && !requestOptions.context?.signal?.aborted && shouldRetryMemoryLayerError(error)
+        shouldRetry: error => !signal?.aborted && !requestOptions.context?.signal?.aborted &&
+          (retrieval ? rejectedBeforeRetrieval(error, remainingBudget()!) : shouldRetryMemoryLayerError(error))
       }
     ).catch(error => {
       if (options.onReadInterrupted && (pathKey === "health" || pathKey === "agentSources" || pathKey === "agentSourceStatus")) {
@@ -452,6 +460,25 @@ export function createHttpMemoryClient(
       });
     }
   };
+}
+
+class MemoryStartupError extends MemoryLayerError {
+  readonly retryAfterMs: number;
+
+  constructor(code: string, message: string, requestId: string | undefined, retryAfter: string | null) {
+    super(code, 503, message, undefined, requestId);
+    const value = retryAfter?.trim();
+    const wait = !value ? 0 : /^\d+$/.test(value) ? Number(value) * 1000 : Date.parse(value) - Date.now();
+    this.retryAfterMs = Number.isNaN(wait) ? 0 : Math.max(0, wait);
+  }
+}
+
+// A timeout, a lost response or an ordinary 5xx can follow a paid model call.
+function rejectedBeforeRetrieval(error: unknown, remainingMs: number): boolean {
+  if (error instanceof MemoryStartupError) return error.retryAfterMs < remainingMs;
+  if (!(error instanceof MemoryLayerNetworkError)) return false;
+  const cause = error.cause as { code?: string; cause?: { code?: string } } | undefined;
+  return (cause?.code ?? cause?.cause?.code) === "ECONNREFUSED";
 }
 
 function combineAbortSignals(primary: AbortSignal, secondary: AbortSignal | undefined): AbortSignal {

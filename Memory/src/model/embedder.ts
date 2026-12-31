@@ -10,7 +10,7 @@ import { interactiveModelSignal } from "./request-scope.js";
 import { bearer, postJsonWithRetry, trimTrailingSlash } from "./http.js";
 import {
   aggregateOpenAiEmbeddingVectors,
-  planOpenAiEmbeddingInputs
+  EmbeddingInputLimitError, embeddingInputPolicy, planEmbeddingInputs
 } from "./openai-embedding-inputs.js";
 import {
   HttpByokTokenUsageRecorder,
@@ -166,8 +166,9 @@ class HttpEmbedder implements Embedder {
       return vectors;
     } catch (error) {
       this.lastError = error instanceof Error ? error.message : String(error);
-      logger.error("request.failed", {
+      logger.error(error instanceof EmbeddingInputLimitError ? "request.input_limit" : "request.failed", {
         ...fields,
+        ...(error instanceof EmbeddingInputLimitError ? { estimatedInput: error.estimatedInput, limit: error.limit } : {}),
         durationMs: Date.now() - startedAt,
         ...memoryErrorFields(error)
       });
@@ -239,9 +240,7 @@ class HttpEmbedder implements Embedder {
     if (!this.config.apiKey && !this.config.endpoint) {
       throw new Error(`${provider} embedding provider requires apiKey or endpoint`);
     }
-    const plan = provider === "openai_compatible"
-      ? planOpenAiEmbeddingInputs(texts, this.config.model, this.config.maxInputTokens, this.config.maxInputBytes)
-      : null;
+    const plan = planEmbeddingInputs(texts, embeddingInputPolicy(this.config));
     if (!plan) return this.requestOpenAiShape(texts, provider, url, role);
 
     const chunkVectors: number[][] = [];
@@ -262,8 +261,21 @@ class HttpEmbedder implements Embedder {
     url: string,
     role: "query" | "document"
   ): Promise<number[][]> {
+    // Checkpoints hash JSON in insertion order. Keep input before the provider
+    // options as in released clients, without letting options override the plan.
+    const extraBody = { ...this.config.extraBody };
+    delete extraBody.input;
     const response = await postJsonWithRetry<OpenAiEmbeddingResponse>({
       actualModelContext: this.config.actualModelContext,
+      validateAccountResponse(result) {
+        const rows = result?.data;
+        const dimension = rows?.[0]?.embedding?.length;
+        if (!Array.isArray(rows) || rows.length !== inputs.length || !dimension ||
+            rows.some(row => !Array.isArray(row?.embedding) || row.embedding.length !== dimension ||
+              !row.embedding.every(Number.isFinite))) {
+          throw new Error("Invalid account embedding response");
+        }
+      },
       provider: this.config.sourceProvider ?? provider,
       operation: `embedding.${role}`,
       model: this.config.model,
@@ -278,7 +290,7 @@ class HttpEmbedder implements Embedder {
       body: {
         model: this.config.model,
         input: inputs,
-        ...(this.config.extraBody ?? {})
+        ...extraBody
       }
     });
     const vectors = validateVectors(provider, response.data?.map((row) => row.embedding), inputs.length);

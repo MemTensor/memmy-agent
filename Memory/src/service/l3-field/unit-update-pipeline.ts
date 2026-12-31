@@ -11,7 +11,6 @@ import { evolutionJobLogFields, logEvolutionDecision } from "../evolution/evolut
 import { L3WorldModelTerminalEvidenceError } from "../evolution/l3-world-model-pipeline.js";
 import { storedGeneratedTitle } from "../read-model/display-fields.js";
 import { completeStrictJson } from "../l3-world-model/strict-json-completion.js";
-import { classifyProcessingError } from "../worker/job-handlers.js";
 import { buildEvidenceFragments } from "./evidence-fragments.js";
 import { resolveProject } from "./project-resolver.js";
 import { resolverContextFor, sessionWorkingDirectory, type L3FieldEnvironment } from "./session-units.js";
@@ -44,8 +43,6 @@ interface PendingMachineItem {
 
 const l3FieldLogger = createMemoryLogger("l3-field");
 const MAX_INPUT_CHARS = 65_536;
-/** After the model rejects an input as too long for its context, the group is asked once more with this much. */
-const FALLBACK_INPUT_CHARS = 16_384;
 /** The output is a short list of ops; a smaller budget leaves room for the input in the context window. */
 const MAX_OUTPUT_TOKENS = 16_384;
 const MAX_USER_PROJECTS = 50;
@@ -206,7 +203,7 @@ export class L3UnitUpdatePipeline {
       : [];
     const projectItems = group.project ? repos.l3Field.activeItems(group.project.unitKey) : [];
     const activeItems = new Map([...machineItems, ...projectItems].map((item) => [item.id, item]));
-    let input = this.buildInput(job, group, machineItems, projectItems, addedToMachine, removedLater, MAX_INPUT_CHARS);
+    const input = this.buildInput(job, group, machineItems, projectItems, addedToMachine, removedLater, MAX_INPUT_CHARS);
     const addedIds = new Set(addedToMachine.map((item) => item.id));
     const language = activeItems.size === 0
       ? steeredPromptLanguage(this.deps.language, group.fragments.filter((f) => !f.toolName).map((f) => f.output))
@@ -222,16 +219,7 @@ export class L3UnitUpdatePipeline {
       maxTokens: MAX_OUTPUT_TOKENS
     });
 
-    let first;
-    try {
-      first = await ask(input);
-    } catch (error) {
-      // Resending the same input would fail the same way; shrink it once instead.
-      if (classifyProcessingError(error).code !== "model_input_too_long") throw error;
-      logEvolutionDecision(job, "l3_unit_update", "input_too_long_shrunk", { maxChars: FALLBACK_INPUT_CHARS });
-      input = this.buildInput(job, group, machineItems, projectItems, addedToMachine, removedLater, FALLBACK_INPUT_CHARS);
-      first = await ask(input);
-    }
+    const first = await ask(input);
     const checked = validateL3UnitOps(first.ops, group, activeItems, addedIds);
     if (checked.problems.length === 0) return checked.ops;
     // Semantic problems get one regeneration with the reasons; a second failure fails the batch.

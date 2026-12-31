@@ -3,7 +3,7 @@ import { join } from "node:path";
 import { pathToFileURL } from "node:url";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { createMemoryHttpServer, DEFAULT_MEMMY_CONFIG, MemoryDb } from "../../../src/index.js";
-import { ModelHttpError } from "../../../src/model/http.js";
+import { ModelHttpError, ModelInputLimitError } from "../../../src/model/http.js";
 import type { LlmClient } from "../../../src/model/types.js";
 import { l3FailureHandling } from "../../../src/service/worker/job-handlers.js";
 import { Repositories, type EvolutionJobRecord } from "../../../src/storage/repositories.js";
@@ -158,14 +158,18 @@ describe("L3 retries through the job queue", () => {
     expect(repos.l3Field.getBatch(first!.batch_id)!.status).toBe("applied");
   });
 
-  it("never replays an uncertain L3 call on startup or a bulk retry", async () => {
-    const complete = vi.fn<LlmClient["complete"]>(async () => { throw new Error("CREDIT_CALL_UNCERTAIN"); });
+  it.each([
+    [new Error("CREDIT_CALL_UNCERTAIN"), "credit_uncertain"],
+    [new ModelInputLimitError("oversized"), "input_limit"],
+    [new ModelHttpError("in progress", "host", 409, "CREDIT_CALL_IN_PROGRESS", "active"), "credit_uncertain"]
+  ] as const)("never replays %s on startup or a bulk retry", async (error, block) => {
+    const complete = vi.fn<LlmClient["complete"]>(async () => { throw error; });
     const { service, repos, freeze, unitJobs } = setup(complete);
     await freeze("uncertain");
     await service.runWorkerOnce(50);
     const { id, batch_id } = unitJobs()[0]!;
     const before = repos.runtime.getJob(id);
-    expect(before).toMatchObject({ status: "dead_letter", blockedReason: "credit_uncertain" });
+    expect(before).toMatchObject({ status: "dead_letter", blockedReason: block });
     complete.mockClear();
     for (let restart = 0; restart < 2; restart++) {
       service.reconcileWorkerStartup();

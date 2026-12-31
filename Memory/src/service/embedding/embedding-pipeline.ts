@@ -1,4 +1,6 @@
 import type { MemoryRow } from "../../types.js";
+import { kindFromMemory } from "../../storage/repositories.js";
+import { canonicalWorkMemoryText } from "../work-memory/work-memory-pipeline.js";
 import { attachMemoryVector } from "../../storage/memory-vector-state.js";
 import type {
   EmbeddingRetryRecord,
@@ -100,6 +102,20 @@ export function traceSummaryEmbeddingText(memory: MemoryRow): string | undefined
     `Summary: ${summary}`,
     ...(originalExchange ? [`Original exchange:\n${originalExchange}`] : [])
   ].join("\n\n");
+}
+
+/** The main worker and maintenance must agree on the exact input. A trace
+ * without a real summary cannot yet be handed to its main embedding job. */
+export function primaryEmbeddingText(memory: MemoryRow): string | undefined {
+  if (isObservationMemory(memory)) return isObservationMemoryProcessed(memory) ? embeddingTextForMemory(memory) : undefined;
+  if (memory.memoryLayer !== "L1") return embeddingTextForMemory(memory);
+  if (kindFromMemory(memory) !== "work_memory") return traceSummaryEmbeddingText(memory);
+  const internal = memory.properties.internal_info;
+  return canonicalWorkMemoryText(
+    typeof internal.work_topic === "string" ? internal.work_topic : "Work requirements",
+    typeof internal.requirement === "string" ? internal.requirement : "",
+    typeof internal.reason === "string" ? internal.reason : ""
+  );
 }
 
 /** Re-embed an existing action channel from its action content, not its summary. */

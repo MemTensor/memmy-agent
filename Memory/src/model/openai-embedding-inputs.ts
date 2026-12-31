@@ -1,3 +1,5 @@
+import type { EmbeddingConfig } from "../config/index.js";
+import { ModelInputLimitError } from "./http.js";
 import { get_encoding } from "tiktoken";
 
 const OPENAI_EMBEDDING_INPUT_TOKEN_BUDGET = 7_500;
@@ -6,7 +8,7 @@ const OPAQUE_EMBEDDING_INPUT_TOKEN_BUDGET = 4_000;
 // token estimate; this is a conservative default, not a provider context limit.
 const OPAQUE_EMBEDDING_INPUT_BYTE_BUDGET = 12_000;
 
-export class EmbeddingInputLimitError extends Error {
+export class EmbeddingInputLimitError extends ModelInputLimitError {
   override readonly name = "EmbeddingInputLimitError";
 }
 const OPENAI_EMBEDDING_BATCH_TOKEN_BUDGET = 290_000;
@@ -26,11 +28,25 @@ export interface OpenAiEmbeddingPlan {
 let openAiEncoder: ReturnType<typeof get_encoding> | undefined;
 let opaqueModelEncoder: ReturnType<typeof get_encoding> | undefined;
 
+// Dispatch and recovery must agree on whether the provider can split an input.
+// Only pass these non-secret fields to the startup maintenance thread.
+export function embeddingInputPolicy(config: EmbeddingConfig) {
+  const { provider, model, maxInputTokens, maxInputBytes } = config;
+  return { provider, model, maxInputTokens, maxInputBytes,
+    rejectOversizedInput: config.actualModelContext?.source === "account" || config.sourceProvider === "memmy_account" };
+}
+
+export function planEmbeddingInputs(texts: string[], policy: ReturnType<typeof embeddingInputPolicy>) {
+  if (policy.provider !== "openai_compatible") return null;
+  return planOpenAiEmbeddingInputs(texts, policy.model, policy.maxInputTokens, policy.maxInputBytes, policy.rejectOversizedInput);
+}
+
 export function planOpenAiEmbeddingInputs(
   texts: string[],
   model?: string,
   configuredMaxInputTokens?: number,
-  configuredMaxInputBytes?: number
+  configuredMaxInputBytes?: number,
+  rejectOversizedInput = false
 ): OpenAiEmbeddingPlan | null {
   const knownOpenAiModel = isKnownOpenAiEmbeddingModel(model);
   const inputTokenBudget = resolveInputTokenBudget(model, configuredMaxInputTokens);
@@ -44,10 +60,24 @@ export function planOpenAiEmbeddingInputs(
   const encoder = knownOpenAiModel
     ? (openAiEncoder ??= get_encoding("cl100k_base"))
     : (opaqueModelEncoder ??= get_encoding("o200k_base"));
+  // Account requests cannot turn a single rejected document into a chain
+  // of paid requests. Standalone deployments retain their chunk planner.
+  if (rejectOversizedInput) {
+    for (const text of texts) {
+      const bytes = Buffer.byteLength(text);
+      if (bytes > inputByteBudget) {
+        throw new EmbeddingInputLimitError("Embedding input exceeds the byte budget", bytes, inputByteBudget);
+      }
+    }
+  }
   const inputs = texts.flatMap((text, originalIndex) =>
     (useTokenIds ? [text] : splitUtf8Input(text, inputByteBudget))
       .map((part) => ({ originalIndex, tokens: Array.from(encoder.encode(part, [], [])) }))
   );
+  if (rejectOversizedInput) {
+    const excess = inputs.find(item => item.tokens.length > inputTokenBudget);
+    if (excess) throw new EmbeddingInputLimitError("Embedding input exceeds the token budget", excess.tokens.length, inputTokenBudget);
+  }
   const totalTokens = inputs.reduce((sum, item) => sum + item.tokens.length, 0);
   if (inputs.length === texts.length && totalTokens <= OPENAI_EMBEDDING_BATCH_TOKEN_BUDGET &&
     inputs.every((item) => item.tokens.length > 0 && item.tokens.length <= inputTokenBudget)) return null;
