@@ -14,6 +14,7 @@ import { Agent, IconButton, Pages } from "./field-controls.js";
 
 export type ReadFields = (input: FieldPanelInput, signal?: AbortSignal) => Promise<FieldPanelOutput>;
 export type SourceLink = { type: "memory" | "task"; ref: FieldRef; source: FieldEvidence };
+export const fieldPageSize = 10;
 export const itemRef = ({ id, kind, version, copy }: FieldRef) => ({ id, kind, version, copy });
 const icons = {
   list: (
@@ -92,7 +93,8 @@ export function FieldReader(props: {
   const active = props.refs.find((r) => r.id === props.id),
     card = props.cards.find((r) => r.id === props.id);
   const group = props.refs.filter((r) => r.kind === active?.kind);
-  const page = Math.max(0, Math.floor(group.findIndex((r) => r.id === props.id) / 10));
+  const page = Math.max(0, Math.floor(group.findIndex((r) => r.id === props.id) / fieldPageSize));
+  const start = page * fieldPageSize;
   const title = t("memory.field.original");
   const grip = t("memory.field.resize");
   const resize = (value: number) => {
@@ -101,6 +103,13 @@ export function FieldReader(props: {
   };
   const flashed = useRef(0);
   const listScroll = useRef(0);
+  const pageFocus = useRef<{ id: string; from: Element | null } | null>(null);
+  const changePage = (next: number) => {
+    const first = group[next * fieldPageSize];
+    if (!first) return;
+    pageFocus.current = { id: first.id, from: document.activeElement };
+    props.select(first.id);
+  };
   useLayoutEffect(() => {
     if (!folded && list.current) list.current.scrollTop = listScroll.current;
   }, [folded]);
@@ -112,6 +121,16 @@ export function FieldReader(props: {
     listScroll.current = 0;
     if (list.current) list.current.scrollTop = 0;
   }, [page, active?.kind]);
+  // Page rows are disabled until their cards arrive. Respect focus moved during the request.
+  useLayoutEffect(() => {
+    const pending = pageFocus.current;
+    if (!pending) return;
+    if (!folded && pending.id === props.id && !card) return;
+    pageFocus.current = null;
+    if (folded || pending.id !== props.id || list.current?.closest("[hidden], [inert]")) return;
+    if (document.activeElement !== document.body && document.activeElement !== pending.from) return;
+    list.current?.querySelector<HTMLButtonElement>('button[aria-pressed="true"]')?.focus({ preventScroll: true });
+  }, [props.id, card, folded]);
   useEffect(() => {
     if (!props.flash || !card || flashed.current === props.flash) return;
     flashed.current = props.flash;
@@ -187,8 +206,9 @@ export function FieldReader(props: {
         <div className="wm-tabs" lang={language}>
           {tabs}
         </div>
+        <Pages total={group.length} size={fieldPageSize} page={page} select={changePage} />
         <div className="wm-list" ref={list}>
-          {group.slice(page * 10, page * 10 + 10).map((r) => {
+          {group.slice(start, start + fieldPageSize).map((r) => {
             const entry = props.cards.find((c) => c.id === r.id);
             const label = entry ? fieldTitle(entry, english) : "";
             return (
@@ -209,7 +229,6 @@ export function FieldReader(props: {
             );
           })}
         </div>
-        <Pages total={group.length} size={10} page={page} select={(p) => props.select(group[p * 10]!.id)} />
         <Tooltip content={grip}>
           <div
             className="wm-grip"

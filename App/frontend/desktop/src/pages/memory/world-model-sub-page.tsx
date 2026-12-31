@@ -1,5 +1,5 @@
 import { useCallback, useContext, useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
-import { ArrowLeft, X, ChevronDown, CircleHelp, Clock3, Folder, Globe2, Monitor, Search } from "lucide-react";
+import { ArrowLeft, X, ChevronDown, CircleHelp, Clock3, Folder, Monitor, Search } from "lucide-react";
 import type {
   FieldCard,
   FieldDirectory,
@@ -11,6 +11,7 @@ import type { MemoryRuntimeClient } from "../../api/memory-runtime-client.js";
 import { useTranslation } from "../../i18n/use-translation.js";
 import type { MemoryReferenceOpenRequest, OpenMemoryReference } from "./memory-reference-tags.js";
 import { PanelVisibilityContext, usePanelVisible } from "./panel-visibility.js";
+import { Globe2 } from "./memory-prototype-icons.js";
 import {
   Agent,
   Arrow,
@@ -26,6 +27,7 @@ import { ProfileDrawer } from "./field-profile.js";
 import { DeleteInsight, SourceDrawer } from "./field-drawers.js";
 import {
   FieldReader,
+  fieldPageSize,
   useReaderLayout,
   itemRef,
   nextAfterRemoval,
@@ -52,12 +54,6 @@ type Location = { scope: string; item?: string; serial: number };
 type Book = { view: FieldView; refs: FieldRef[]; directories: FieldDirectory[] };
 const preferred = (refs: FieldRef[]) => refs.find((r) => r.kind === "project_constraint") ?? refs[0];
 const matches = (a: FieldRef, b: FieldRef) => a.id === b.id && a.version === b.version;
-function pageOf(refs: FieldRef[], id: string) {
-  const kind = refs.find((v) => v.id === id)?.kind;
-  const group = refs.filter((r) => r.kind === kind);
-  const start = 10 * Math.max(0, Math.floor(group.findIndex((r) => r.id === id) / 10));
-  return group.slice(start, start + 10);
-}
 function LoadError({ again }: { again: () => void }) {
   const { t } = useTranslation();
   return (
@@ -257,7 +253,7 @@ function FieldPanel({ client, openRequest, readerId = "local" }: WorldModelSubPa
     <section ref={panel} className="memory-panel wm">
       <header className="wm-row wm-top">
         <h3>
-          <Globe2 size={17} />
+          <Globe2 size={18} />
           {t("memory.worldModel.title")}
         </h3>
         <div>
@@ -426,9 +422,12 @@ function ProjectBook({
   }, [read, scope, refresh, where.item]);
   const refs = book?.refs;
   const selected = refs?.find((r) => r.id === id);
-  const number =
-    selected && refs ? Math.floor(refs.filter((r) => r.kind === selected.kind).indexOf(selected) / 10) : 0;
-  const page = useMemo(() => (refs ? pageOf(refs, id) : []), [refs, number, selected?.kind]);
+  const group = useMemo(() => refs?.filter((r) => r.kind === selected?.kind) ?? [], [refs, selected?.kind]);
+  const number = selected ? Math.floor(group.indexOf(selected) / fieldPageSize) : 0;
+  const page = useMemo(
+    () => group.slice(number * fieldPageSize, (number + 1) * fieldPageSize),
+    [group, number]
+  );
   const apply = useCallback(
     (fresh: FieldPanelOutput) => {
       if (!fresh.current || !fresh.refs) return notify.current();
@@ -623,7 +622,7 @@ function ProjectBook({
                     count: view.count,
                     conversations: view.conversations,
                     insights: view.count === 1 ? "insight" : "insights",
-                    chats: view.conversations === 1 ? "conversation" : "conversations"
+                    chats: view.conversations === 1 ? "chat" : "chats"
                   }
                 )}
               </span>

@@ -103,7 +103,7 @@ export function Pages({
     <footer className="wm-pages">
       <span>{t("memory.field.total", { total })}</span>
       <Arrow label={t("memory.field.previousPage")} disabled={!page} onClick={() => select(page - 1)} />
-      <span>
+      <span aria-live="polite" aria-atomic="true">
         {page + 1} / {pages}
       </span>
       <Arrow

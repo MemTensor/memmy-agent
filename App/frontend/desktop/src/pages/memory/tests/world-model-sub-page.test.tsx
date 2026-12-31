@@ -48,7 +48,7 @@ function setup() {
   const folders: FieldDirectory[] = [
     { path: "/work/main", accessible: false, hasProfile: true, unit: "unit" }
   ];
-  const override = vi.fn<(input: FieldPanelInput) => FieldPanelOutput | undefined>();
+  const override = vi.fn<(input: FieldPanelInput) => FieldPanelOutput | Promise<FieldPanelOutput> | undefined>();
   const panelFields = async (input: FieldPanelInput): Promise<FieldPanelOutput> => {
     calls.push(input);
     const response = override(input);
@@ -350,6 +350,48 @@ describe("project reader", () => {
     await x.click("搜索项目");
     expect(x.container.querySelector(".wm-picker .wm-pages")?.textContent).toContain("2 / 2");
   });
+  it("keeps the pager above long lists and focuses the first entry in both directions", async () => {
+    await x.render();
+    await x.esc();
+    expect(x.container.querySelector('.wm-top h3 [data-icon="globe-2"]')).not.toBeNull();
+    const list = x.container.querySelector<HTMLElement>(".wm-index > .wm-tabs + .wm-pages + .wm-list")!;
+    expect(list.querySelectorAll("button")).toHaveLength(10);
+    expect(x.get("上一页")?.disabled).toBe(true);
+    list.scrollTop = 80;
+    await x.click("下一页");
+    expect(list.scrollTop).toBe(0);
+    expect(list.querySelectorAll("button")).toHaveLength(1);
+    expect(x.get("下一页")?.disabled).toBe(true);
+    expect(document.activeElement).toBe(x.get("正文 card10"));
+    expect(x.container.querySelector('.wm-pages [aria-live="polite"]')?.textContent).toBe("2 / 2");
+    await x.click("上一页");
+    expect(document.activeElement).toBe(x.get("标题 card0"));
+    await x.click("环境与发现");
+    expect(x.container.querySelector(".wm-index .wm-pages")).toBeNull();
+    expect(document.activeElement).toBe(x.get("环境与发现"));
+    expect(x.calls.filter((c) => c.op === "page").map((c) => c.refs.length)).toEqual([10, 1, 10, 1]);
+  });
+  it("leaves focus with the reader if they move on while a page loads", async () => {
+    await x.render();
+    await x.esc();
+    let finish!: (response: FieldPanelOutput) => void;
+    x.override.mockImplementationOnce(() => new Promise<FieldPanelOutput>((resolve) => (finish = resolve)));
+    await x.click("下一页");
+    const back = x.get("上一页")!;
+    await act(async () => back.focus());
+    await act(async () => finish({ cards: [{ ...x.refs[10]!, raw: "Later", evidence: [] }] }));
+    expect(x.get("Later")?.disabled).toBe(false);
+    expect(document.activeElement).toBe(back);
+  });
+  it("keeps exactly ten items on one page and counts multiple chats in English", async () => {
+    x.change(x.refs.slice(0, 10));
+    x.catalog.projects![0] = { ...project, conversations: 2 };
+    await x.render("en-US");
+    await x.esc();
+    expect(x.container.querySelector(".wm-meta")?.textContent).toContain("10 insights from 2 chats");
+    expect(x.container.querySelectorAll(".wm-list button")).toHaveLength(10);
+    expect(x.container.querySelector(".wm-index .wm-pages")).toBeNull();
+  });
   it("pins ten items, keeps raw facts independent of summaries and switches languages without a new view", async () => {
     await x.render();
     await x.click("看看还记住了什么");
@@ -365,6 +407,8 @@ describe("project reader", () => {
     await x.click("展开认知列表");
     await x.render("en-US");
     expect(x.container.querySelector(".wm-focus h2")?.textContent).toBe("Title card4");
+    expect(x.container.querySelector(".wm-meta")?.textContent).toContain("12 insights from 1 chat");
+    expect(x.container.querySelector(".wm-index .wm-pages")?.textContent).toContain("11 items");
     await x.click("Conversation summaries");
     expect(x.container.querySelector(".wm-reader time")?.textContent).toMatch(/^[A-Z][a-z]{2} \d{1,2} \d{2}:\d{2}$/);
     expect(x.calls.filter((r) => r.op === "open")).toHaveLength(1);

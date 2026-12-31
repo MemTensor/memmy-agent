@@ -101,6 +101,7 @@
 }
 .wm-top h3 {
   font-size: 16px;
+  gap: 8px;
 }
 .wm-top > div {
   gap: 14px;
@@ -323,14 +324,12 @@
 }
 .wm-folder-info {
   display: flex;
+  align-items: center;
   gap: 10px;
   min-width: 0;
   color: color-mix(in srgb, var(--wm-ink) 62%, transparent);
   font-size: 13px;
   line-height: 20px;
-}
-.wm-folder-info > svg {
-  margin-top: 2px;
 }
 .wm-folder-info strong {
   font-weight: 500;
@@ -513,6 +512,16 @@
 }
 .wm-pages span:first-child {
   margin-right: auto;
+}
+.wm-index > .wm-pages {
+  min-height: 36px;
+  padding: 4px 12px 4px 18px;
+  border-top: 0;
+  border-bottom: 1px solid var(--wm-faint);
+}
+.wm-index > .wm-pages + .wm-list button {
+  min-height: 38px;
+  padding-block: 8px;
 }
 .wm-grip {
   position: absolute;

@@ -7242,7 +7242,7 @@ export const enUSMessages: Record<keyof typeof zhCNMessages, string> = {
   "memory.field.upgradeTitle": "Your projects, together in one place",
   "memory.field.upgradeBody": "I’ve organized your agreements and environment notes by project. Open any project to read them or revisit the chats behind them.",
   "memory.field.explore": "Explore my projects",
-  "memory.field.total": "{total} total",
+  "memory.field.total": "{total} items",
   "memory.field.stats": "{count} {insights} from {conversations} {chats}",
   "memory.field.upgradeStats": "{count} {insights} across {projects} {projectLabel}",
   "memory.worldModel.description": "The assistant's models of your working context: common tools, file layout, and recurring constraints.",
