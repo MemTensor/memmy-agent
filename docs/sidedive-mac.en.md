@@ -70,10 +70,10 @@ Opening a configured SideDive page or panel can start a preference lookup. Spoke
 
 ## Verify the download
 
-The email sign-in build comes from [`ab90ac34d`](https://github.com/MemTensor/memmy-agent/tree/ab90ac34da442e577845cb81843667f6af359321). In Terminal, open your download directory and run `shasum -a 256 Memmy-SideDive-2.0.0-Experimental.dmg`. If the result differs from the SHA-256 below, do not install the file.
+In Terminal, open your download directory and run `shasum -a 256 Memmy-SideDive-2.0.0-Experimental.dmg`. If the result differs from the SHA-256 below, do not install the file.
 
 ```text
-fbcca81f8d9722a649de8a5c77ac0b4659dbcd6ce811866b4ee4118143436eee
+d33470d3def4a5563325a979e7c87daea2b987f40844d1b7d1a530b61b519f34
 ```
 
 ## Updates
