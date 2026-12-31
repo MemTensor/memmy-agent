@@ -1,4 +1,3 @@
-import { retrievalDocumentSourceHash } from "../../algorithm/plugin-algorithms.js";
 import { sameEmbeddingIdentity, type EmbeddingIdentity } from "../../model/embedding-identity.js";
 import {
   kindFromMemory,
@@ -10,13 +9,14 @@ import type { EmbeddingMaintenanceEntry } from "../../storage/sqlite-vec-store.j
 import type { MemoryRow } from "../../types.js";
 import { stableHash } from "../../utils/id.js";
 import {
+  embeddingRetryVectorFieldForMemory,
   embeddingTextForMemory,
+  primaryEmbeddingText,
   traceActionEmbeddingText,
   traceSummaryEmbeddingText
 } from "./embedding-pipeline.js";
 import { externalSkillGeneration } from "../evidence/history-skill-policy.js";
-import { retrievalJobSourceCurrent } from "./retrieval-work.js";
-import { canonicalWorkMemoryText } from "../work-memory/work-memory-pipeline.js";
+import { retrievalJobSourceCurrent, vectorSourceHash, vectorVersion } from "./retrieval-work.js";
 
 export type EmbeddingMaintenanceHealth =
   | "ready"
@@ -225,7 +225,7 @@ function readTargetProgress(
       const job = mainJobs.get(target.jobId);
       if (target.kind === "memory") {
         const memory = memories.get(target.id);
-        sourceCurrent = Boolean(job && memory?.memoryLayer === "Skill" && target.vectorField === "vec" &&
+        sourceCurrent = Boolean(job && memory && target.vectorField === embeddingRetryVectorFieldForMemory(memory) &&
           retrievalJobSourceCurrent(job, memory));
       } else {
         const memory = userMemories.get(target.id);
@@ -317,7 +317,7 @@ function maintenanceWorkState(
   }
 ) {
   const outdatedVectors = new Set<string>();
-  const skillHashes = new Map<string, string>();
+  const sourceHashes = new Map<string, string>();
   const checkTask = (task: EmbeddingMaintenanceTask): boolean => {
     const id = task.targetId;
     const retainQueueRow = task.status !== "failed";
@@ -325,7 +325,7 @@ function maintenanceWorkState(
     let sourceTexts: string[];
     let vectorField = task.vectorField;
     let entry: EmbeddingMaintenanceEntry | undefined;
-    let skill: MemoryRow | undefined;
+    let primary: MemoryRow | undefined;
     if (task.userMemory) {
       const memory = sources.userMemory(id);
       if (!memory || memory.status !== "active" || memory.deletedAt) return retainQueueRow;
@@ -339,14 +339,14 @@ function maintenanceWorkState(
       contentHash = memory.contentHash ?? stableHash(memory.memoryValue);
       vectorField ??= memory.memoryLayer === "L1" ? "vec_summary" : "vec";
       entry = byKey.get(targetKey({ id, kind: "memory", vectorField }));
-      if (memory.memoryLayer === "Skill" && vectorField === "vec") skill = memory;
+      if (vectorField === embeddingRetryVectorFieldForMemory(memory)) primary = memory;
       sourceTexts = maintenanceSourceTexts(memory, vectorField);
       if (!sourceTextIsCurrent(memory, vectorField, task.sourceText)) return retainQueueRow;
     }
     if (task.contentHash && task.contentHash !== contentHash) return retainQueueRow;
     if (!entry || dimension === 0 || entry.dimension !== dimension || !sameEmbeddingIdentity(entry, identity)) return true;
     // Several historical failures may refer to one large imported Skill.
-    if (skill && !skillHashes.has(id)) skillHashes.set(id, retrievalDocumentSourceHash(skill));
+    if (primary && !sourceHashes.has(id)) sourceHashes.set(id, vectorSourceHash(primary));
     const completed = repos.runtime.hasSuccessfulEmbeddingWork({
       targetId: id,
       userMemory: task.userMemory,
@@ -354,10 +354,11 @@ function maintenanceWorkState(
       contentHash,
       sourceTexts,
       since: task.updatedAt,
-      skill: skill && {
-        userId: skill.userId,
-        sourceHash: skillHashes.get(id)!,
-        generation: externalSkillGeneration(skill),
+      primary: primary && {
+        userId: primary.userId,
+        sourceHash: sourceHashes.get(id)!,
+        generation: externalSkillGeneration(primary),
+        version: vectorVersion(primary),
         dimension
       }
     });
@@ -391,30 +392,13 @@ function maintenanceSourceTexts(memory: MemoryRow, vectorField?: EmbeddingRetryV
     ? [traceActionEmbeddingText(memory)]
     : [memory.memoryValue, embeddingTextForMemory(memory), traceSummaryEmbeddingText(memory)])
     .filter((text): text is string => text !== undefined);
-  if (kindFromMemory(memory) === "work_memory") {
-    const internal = memory.properties.internal_info;
-    values.push(canonicalWorkMemoryText(
-      typeof internal.work_topic === "string" ? internal.work_topic : "Work requirements",
-      typeof internal.requirement === "string" ? internal.requirement : "",
-      typeof internal.reason === "string" ? internal.reason : ""
-    ));
-  }
+  if (kindFromMemory(memory) === "work_memory") values.push(maintenanceText(memory, vectorField));
   return values;
 }
 
 export function maintenanceText(memory: MemoryRow, vectorField?: EmbeddingRetryVectorField): string {
   if (vectorField === "vec_action") return traceActionEmbeddingText(memory);
-  if (memory.memoryLayer === "L1" && kindFromMemory(memory) === "work_memory") {
-    const internal = memory.properties.internal_info;
-    return canonicalWorkMemoryText(
-      typeof internal.work_topic === "string" ? internal.work_topic : "Work requirements",
-      typeof internal.requirement === "string" ? internal.requirement : "",
-      typeof internal.reason === "string" ? internal.reason : ""
-    );
-  }
-  return memory.memoryLayer === "L1"
-    ? traceSummaryEmbeddingText(memory) ?? embeddingTextForMemory(memory)
-    : embeddingTextForMemory(memory);
+  return primaryEmbeddingText(memory) ?? embeddingTextForMemory(memory);
 }
 
 export function targetKey(

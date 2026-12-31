@@ -5,7 +5,7 @@ import { reservationDelay } from "../../model/credit-failure.js";
 import { accountFailureReason, ModelHttpError, ModelInputLimitError } from "../../model/http.js";
 import { classifyProcessingError } from "../worker/job-handlers.js";
 import { DEVICE_MEMORY_OWNER } from "../namespace/memory-owner.js";
-import { retrievalEmbeddingScope, type SkillVectorOwner } from "./retrieval-work.js";
+import { retrievalEmbeddingScope, type VectorOwner } from "./retrieval-work.js";
 import { embeddingIdentity, type EmbeddingIdentity } from "../../model/embedding-identity.js";
 import type { EmbeddingRetryVectorField, Repositories } from "../../storage/repositories.js";
 import type { MemoryRow, UserMemoryRecord } from "../../types.js";
@@ -52,15 +52,16 @@ interface Run {
 
 // A duplicate discovered after enqueue must follow the original job, not
 // complete when the losing lease is retired. sameRunReadScope fences stale reads.
-export function followSkillVector(runtime: Repositories["runtime"], from: SkillVectorOwner, to: SkillVectorOwner) {
-  const key = `embedding-maintenance:${DEVICE_MEMORY_OWNER}`;
-  const run = runtime.getKv(key)?.value as Run | undefined;
-  if (!run || run.completedAt) return;
-  const target = run.targets.find(item => !item.result && item.jobId === from.jobId &&
-    (item.queue ?? "embedding_retry") === from.queue);
-  if (target) {
-    Object.assign(target, to);
-    runtime.setKv(key, run);
+export function followVector(runtime: Repositories["runtime"], from: VectorOwner, to: VectorOwner) {
+  for (const key of [`embedding-maintenance:${DEVICE_MEMORY_OWNER}`, EMBEDDING_PROVENANCE_UPGRADE_KEY]) {
+    const run = runtime.getKv(key)?.value as Run | undefined;
+    if (!run || run.completedAt) continue;
+    const target = run.targets.find(item => !item.result && item.jobId === from.jobId &&
+      (item.queue ?? "embedding_retry") === from.queue);
+    if (target) {
+      Object.assign(target, to);
+      runtime.setKv(key, run);
+    }
   }
 }
 
@@ -286,12 +287,15 @@ export class EmbeddingMaintenance {
       this.deps.repos.transaction(() => {
         for (const target of run!.targets) {
           if (target.result === "updated") continue;
-          const job = target.jobId ? this.deps.repos.runtime.getEmbeddingRetry(target.jobId) : undefined;
-          if (!target.result && job && ["pending", "in_progress"].includes(job.status)) continue;
+          if (!target.result && target.jobId) {
+            const job = target.queue === "main" ? this.deps.repos.runtime.getJob(target.jobId)
+              : this.deps.repos.runtime.getEmbeddingRetry(target.jobId);
+            if (job && ["pending", "in_progress", "queued", "leased"].includes(job.status)) continue;
+          }
           const memory = this.deps.repos.memories.get(target.id);
           if (!memory) { target.result = "failed"; continue; }
-          Object.assign(target, this.deps.enqueueMemory(memory, maintenanceText(memory, target.vectorField), at, target.vectorField));
-          target.result = undefined;
+          const work = this.deps.enqueueMemory(memory, maintenanceText(memory, target.vectorField), at, target.vectorField);
+          Object.assign(target, { jobId: undefined, queue: undefined, result: undefined }, work);
         }
         this.deps.repos.runtime.setKv(EMBEDDING_PROVENANCE_UPGRADE_KEY, run, at);
       });

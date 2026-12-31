@@ -626,8 +626,9 @@ describe("agent skill reconcile", () => {
     expect(currentText).toContain("Fresh body.");
   });
 
-  it("rebuilds L2, L3 and generated skills exactly as before", async () => {
-    const { db, service } = createTestService();
+  it("rebuilds L2, L3 and generated skills with the same text across both queues", async () => {
+    const seen: string[] = [];
+    const { db, service } = createTestService({ embedder: createCapturingEmbedder(seen) });
     service.reconcileAgentSkills({ namespace, sourceAgentId: "codex", complete: true, skills: [skill("imported", "Imported body.")] });
     await runWorkerRounds(service, 2, 50);
     const l2 = service.addMemory({ namespace, layer: "L2", title: "policy", content: "Prefer focused tests." });
@@ -661,13 +662,17 @@ describe("agent skill reconcile", () => {
       updatedAt: at
     } as Parameters<typeof repos.memories.insert>[0]);
 
-    await service.rebuildEmbeddings();
-
-    const text = (id: string) => (db.db.prepare(`SELECT source_text FROM embedding_retry_queue WHERE target_id = ?`).get(id) as { source_text: string } | undefined)?.source_text;
-    const value = (id: string) => (db.db.prepare(`SELECT memory_value FROM memories WHERE id = ?`).get(id) as { memory_value: string }).memory_value;
-    // Other records keep the embedding text the rebuild has always used for them.
-    for (const id of [l2.id, l3.id, generated.id]) expect(text(id)).toBe(embeddingTextForMemory(repos.memories.get(id)!));
-    expect(text(rows(db, "imported")[0]!.id)).not.toBe(value(rows(db, "imported")[0]!.id));
+    seen.length = 0;
+    const run = await service.rebuildEmbeddings();
+    await runWorkerRounds(service, 2, 50);
+    expect(await service.embeddingMaintenanceProgress(run.runId)).toMatchObject({ updated: 4, failed: 0 });
+    // Existing main jobs and maintenance retries must render each input exactly once.
+    for (const id of [l2.id, l3.id, generated.id, rows(db, "imported")[0]!.id]) {
+      const current = repos.memories.get(id)!;
+      const text = embeddingTextForMemory(current);
+      expect(seen.filter(input => input === text)).toHaveLength(1);
+      if (current.memoryLayer === "Skill") expect(text).not.toBe(current.memoryValue);
+    }
     void DEFAULT_MEMMY_CONFIG;
   });
 });

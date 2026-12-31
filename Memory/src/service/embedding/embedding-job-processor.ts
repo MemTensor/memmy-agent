@@ -58,12 +58,11 @@ import {
 } from "../user-memory/user-memory.js";
 import {
   embeddingTextForMemory,
-  traceSummaryEmbeddingText,
+  primaryEmbeddingText,
   updateMemoryVectorField
 } from "./embedding-pipeline.js";
-import { canonicalWorkMemoryText } from "../work-memory/work-memory-pipeline.js";
 import { isL3FieldSnapshotMemory } from "../l3-field/snapshot-memory.js";
-import { isObservationMemory, isObservationMemoryProcessed, observationJobPayload } from "../observation-memory-state.js";
+import { isObservationMemory, observationJobPayload } from "../observation-memory-state.js";
 
 type TraceMeta = NonNullable<ReturnType<typeof traceMetaFromMemory>>;
 type TurnCaptureDecision = {
@@ -259,7 +258,7 @@ export class EmbeddingJobProcessor {
     });
   }
 
-  prepareEmbeddingJob(job: EvolutionJobRecord): PreparedEmbeddingJob | null {
+  prepareEmbeddingJob(job: EvolutionJobRecord, onCached?: (item: PreparedEmbeddingJob) => void): PreparedEmbeddingJob | null {
     const memory = job.targetMemoryId ? this.deps.repos.memories.get(job.targetMemoryId) : undefined;
     if (!memory) {
       if (job.targetMemoryId && this.isRejectedCaptureTarget(job.targetMemoryId)) return null;
@@ -272,35 +271,14 @@ export class EmbeddingJobProcessor {
     if (!this.deps.repos.isImportedSkillEligibleForEmbedding(memory)) return null;
     if (isL3FieldSnapshotMemory(memory)) return null;
 
-    if (isObservationMemory(memory)) {
-      if (!isObservationMemoryProcessed(memory)) return null;
-      return { job, memory, text: embeddingTextForMemory(memory), role: "document", vectorField: "vec_summary" };
-    }
-
-    if (memory.memoryLayer === "L1" && kindFromMemory(memory) === "work_memory") {
-      const internal = memory.properties.internal_info;
-      const topic = typeof internal.work_topic === "string" ? internal.work_topic : "Work requirements";
-      const requirement = typeof internal.requirement === "string" ? internal.requirement : "";
-      const reason = typeof internal.reason === "string" ? internal.reason : "";
-      return {
-        job,
-        memory,
-        text: canonicalWorkMemoryText(topic, requirement, reason),
-        role: "document",
-        vectorField: "vec_summary"
-      };
-    }
     if (memory.memoryLayer === "L1") {
-      if (memoryNeedsImportSummary(memory)) {
+      const text = primaryEmbeddingText(memory);
+      if (!isObservationMemory(memory) && kindFromMemory(memory) !== "work_memory" &&
+          (!text || memoryNeedsImportSummary(memory))) {
         this.deps.enqueueImportSummaryIfMissing(memory, this.deps.nowIso());
         return null;
       }
-      const text = traceSummaryEmbeddingText(memory);
-      if (!text) {
-        this.deps.enqueueImportSummaryIfMissing(memory, this.deps.nowIso());
-        return null;
-      }
-      return { job, memory, text, role: "document", vectorField: "vec_summary" };
+      return text === undefined ? null : { job, memory, text, role: "document", vectorField: "vec_summary" };
     }
 
     const text = embeddingTextForMemory(memory);
@@ -319,6 +297,7 @@ export class EmbeddingJobProcessor {
     if (item.l2VectorCacheKey) {
       const cached = readL2VectorCache(this.deps.repos.runtime, item.l2VectorCacheKey, this.deps.embedder.config);
       if (cached) {
+        onCached?.(item);
         this.applyEmbeddingVector(item, cached);
         return null;
       }
@@ -397,7 +376,7 @@ export class EmbeddingJobProcessor {
     return saved;
   }
 
-  enqueueEmbeddingRetryAfterFailure(item: PreparedEmbeddingJob, error: unknown): boolean {
+  enqueueEmbeddingRetryAfterFailure(item: PreparedEmbeddingJob, error: unknown): boolean | EmbeddingRetryRecord {
     if (shouldStopModelFallback(error)) return false;
     return this.deps.repos.transaction(() => {
       let memory = item.memory;
@@ -419,7 +398,7 @@ export class EmbeddingJobProcessor {
         code: "embedding_error",
         message: error instanceof Error ? error.message : String(error)
       });
-      return true;
+      return retry;
     });
   }
 

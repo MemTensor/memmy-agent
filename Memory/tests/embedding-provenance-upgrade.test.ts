@@ -144,8 +144,16 @@ describe("manual repair of rejected embeddings", () => {
       service.reconcileWorkerStartup();
       const result = await repair(service);
       const resumes = mode === "recovered" || mode === "relaxed";
-      expect(result).toMatchObject({ updated: resumes ? 1 : 0, failed: resumes ? 0 : 1 });
-      expect(sends).toBe(before + Number(resumes));
+      // A different account can run its own request without reopening the
+      // rejected retry of the original account.
+      const processes = resumes || mode === "other-owner";
+      expect(result).toMatchObject({ updated: processes ? 1 : 0, failed: processes ? 0 : 1 });
+      expect(sends).toBe(before + Number(processes));
+      if (mode === "other-owner") {
+        const jobs = new Repositories(db.db).runtime;
+        expect(jobs.getEmbeddingRetry(row.id)).toEqual(row);
+        expect(jobs.latestJobForTarget("manual", "embedding")?.status).toBe("succeeded");
+      }
       expect(new Repositories(db.db).runtime.getEmbeddingRetry(row.id)?.status).toBe(resumes ? "succeeded" : "failed");
     }
   );
@@ -218,6 +226,33 @@ describe("upgrade dimension probe", () => {
     expect(send.mock.calls.map(([, options]) => JSON.parse(String(options.body)).input[0])
       .filter(text => text === "embedding compatibility check")).toHaveLength(1);
     expect(await service.embeddingMaintenanceProgress()).toMatchObject({ done: true, updated: 1 });
+  });
+});
+
+describe("ordinary main and maintenance ownership", () => {
+  it("keeps L1 action work separate while sharing the summary job", async () => {
+    const texts: string[] = [];
+    const { service, repos } = setup(embedder(texts));
+    const memory = repos.memories.insert(withVector(record("split", "L1"), "vec_action", null));
+    service["workerHandlers"].enqueueJob({ jobType: "embedding", targetMemoryId: memory.id, userId: memory.userId });
+    const run = await service.rebuildEmbeddings("rebuild");
+    await service.runWorkerOnce(10);
+    await service.runWorkerOnce(10);
+    expect(texts.sort()).toEqual(["Action split", expect.stringContaining("Summary split")]);
+    expect(await service.embeddingMaintenanceProgress(run.runId)).toMatchObject({ updated: 2, failed: 0, done: true });
+  });
+
+  it("follows a BYOK main job handed off to a transient retry", async () => {
+    const { service, repos, model } = setup();
+    const memory = repos.memories.insert(record("fallback", "L2"));
+    service["workerHandlers"].enqueueJob({ jobType: "embedding", targetMemoryId: memory.id, userId: memory.userId });
+    const run = await service.rebuildEmbeddings("repair");
+    vi.spyOn(model, "embed").mockRejectedValueOnce(new Error("temporary outage"));
+    vi.spyOn(model, "embedOne").mockRejectedValueOnce(new Error("temporary outage"));
+    await service.runWorkerOnce(1);
+    expect(repos.runtime.listEmbeddingRetries()).toHaveLength(1);
+    await service.runWorkerOnce(10);
+    expect(await service.embeddingMaintenanceProgress(run.runId)).toMatchObject({ updated: 1, failed: 0, done: true });
   });
 });
 
@@ -310,6 +345,25 @@ describe("one-time upgrade repair", () => {
     const restarted = fixture.createTestMemoryService({ db, embedder: model });
     await restarted.runWorkerOnce(200);
     expect(await restarted.embeddingMaintenanceProgress()).toMatchObject({ updated: 1, failed: 0, done: true });
+  });
+
+  it("lets upgrade and manual repair track one queued feedback vector job", async () => {
+    const inputs: string[] = [];
+    const { service, repos } = setup(embedder(inputs));
+    const memory = repos.memories.insert(withVector(record("pending-feedback", "L2", true), "vec", null));
+    const job = service["workerHandlers"].enqueueJob({
+      jobType: "embedding", targetMemoryId: memory.id, userId: memory.userId
+    });
+    const manual = await service.rebuildEmbeddings("repair");
+    await service["embeddingMaintenance"]().resumeUpgrade();
+    const upgrade = repos.runtime.getKv(key)!.value as { runId: string };
+    expect(upgrade).toMatchObject({ targets: [{ queue: "main", jobId: job.id }] });
+    expect(repos.runtime.listEmbeddingRetries()).toHaveLength(0);
+    await service.runWorkerOnce(10);
+    for (const runId of [manual.runId, upgrade.runId]) {
+      expect(await service.embeddingMaintenanceProgress(runId)).toMatchObject({ updated: 1, failed: 0, done: true });
+    }
+    expect(inputs).toHaveLength(1);
   });
 
   it("checks actual dimensions when the model has no declared dimensions", async () => {

@@ -1,9 +1,9 @@
 import type { MemmyConfig } from "../../config/index.js";
 import {
-  checkSkillVector, rememberSkillFailure, retrievalEmbeddingScope, retrievalEmbeddingWork,
-  skillRetryKey, SkillVectorCovered, type RetrievalEmbeddingScope, type SkillVectorRequest
+  checkVectorWork, rememberVectorFailure, retrievalEmbeddingScope, retrievalEmbeddingWork,
+  isPrimaryVector, vectorRetryKey, vectorSourceHash, vectorVersion, VectorWorkCovered, type RetrievalEmbeddingScope, type VectorRequest
 } from "../embedding/retrieval-work.js";
-import { followSkillVector } from "../embedding/embedding-maintenance.js";
+import { followVector } from "../embedding/embedding-maintenance.js";
 import { AccountModelPausedError, type AccountModelGate } from "../../model/account-gate.js";
 import { reservationDelay } from "../../model/credit-failure.js";
 import { MODEL_BACKGROUND_RECOVERY_MS, ModelExecutionInterruptedError } from "../../model/execution-continuity.js";
@@ -243,7 +243,7 @@ export class WorkerRunner {
   private readonly jobPolicies: JobPolicyRegistry;
   private readonly scheduler = new WorkerScheduler();
   private readonly leaseOwner = newId("worker");
-  private readonly skillRequests = new WeakMap<object, SkillVectorRequest>();
+  private readonly vectorRequests = new WeakMap<object, VectorRequest & { pendingBinding?: Record<string, unknown> }>();
   private readonly executionConfiguration = new WeakMap<object, string>();
   private readonly observedFinished = new WeakSet<object>();
   private readonly observedStarted = new WeakSet<object>();
@@ -461,8 +461,8 @@ export class WorkerRunner {
       let job = this.deps.repos.runtime.getPendingJob(memory.id, "embedding", memory.contentHash ?? undefined, String(observationMemoryState(memory)?.generation ?? "") || undefined,
         externalSkillGeneration(memory));
       if (!job) {
-        const work = memory.memoryLayer === "Skill" ? retrievalEmbeddingWork(this.deps.repos.runtime, memory, scope) : undefined;
-        if (memory.memoryLayer === "Skill" && !work) continue;
+        const work = retrievalEmbeddingWork(this.deps.repos.runtime, memory, scope);
+        if (!work) continue;
         job = this.deps.enqueueJob({
           jobType: "embedding",
           userId: memory.userId,
@@ -470,9 +470,9 @@ export class WorkerRunner {
           targetMemoryId: memory.id,
           payload: {
             reason: "startup.processing_repair",
-            ...observationJobPayload(memory), ...externalSkillJobPayload(memory), ...work?.payload
+            ...observationJobPayload(memory), ...externalSkillJobPayload(memory), ...work.payload
           },
-          dedupeKey: work?.dedupeKey,
+          dedupeKey: memory.memoryLayer === "Skill" ? work.dedupeKey : undefined,
           maxAttempts: 6,
           createdAt: at
         });
@@ -1095,10 +1095,11 @@ export class WorkerRunner {
       this.observeWork({ queue: "main", job }, "started");
       try {
         if (job.blockedReason === "embedding_dispatch") throw new InterruptedEmbeddingDispatch();
-        const item = this.withJobLease(job, () => this.deps.embeddingJobs.prepareEmbeddingJob(job));
+        const item = this.withJobLease(job, () => this.deps.embeddingJobs.prepareEmbeddingJob(job,
+          cached => this.checkMainVector(cached, "cache")));
         if (item) {
-          if (item.memory.memoryLayer === "Skill" && this.deps.embedder.config.actualModelContext?.source !== "account") {
-            this.checkMainSkill(item, false);
+          if (this.deps.embedder.config.actualModelContext?.source !== "account") {
+            this.checkMainVector(item, "prepare");
           }
           prepared.push(item);
         } else {
@@ -1171,50 +1172,67 @@ export class WorkerRunner {
       const batchSourceHash = item.sourceHash;
       item = current;
       this.captureExecutionConfiguration(item.job);
-      const skill = item.memory.memoryLayer === "Skill" ? item : undefined;
-      if (skill && (checkpointed || batchSourceHash !== skill.sourceHash)) {
-        this.checkMainSkill(skill, false, batchSourceHash);
+      if (checkpointed || batchSourceHash !== item.sourceHash) {
+        this.checkMainVector(item, "prepare", batchSourceHash);
       }
       const vector = checkpointed
-        ? await this.runWithJobCheckpoints(item.job, () => this.embedWithCreditCheckpoint(item.text || "(empty)", item.role), skill)
+        ? await this.runWithJobCheckpoints(item.job, () => this.embedWithCreditCheckpoint(item.text || "(empty)", item.role), item)
         : await this.deps.embedder.embedOne(item.text || "(empty)", item.role);
-      this.withJobLease(item.job, () => this.deps.embeddingJobs.applyEmbeddingVector(item, vector));
+      this.withJobLease(item.job, () => {
+        // An embedder cache hit has no HTTP dispatch to bind its input to the job.
+        const binding = this.vectorRequests.get(item.job)?.pendingBinding;
+        if (binding) this.deps.repos.runtime.updateLeasedVectorRequest(item.job, this.deps.nowIso(), binding);
+        this.deps.embeddingJobs.applyEmbeddingVector(item, vector);
+      });
       return this.completeLeasedWorkerJob(item.job);
     } catch (error) {
       // Keep a paid vector with this job so a local write failure can reuse it.
-      return checkpointed || error instanceof SkillVectorCovered
+      return checkpointed || error instanceof VectorWorkCovered
         ? this.failLeasedWorkerJob(item.job, error) : this.finishFailedEmbeddingItem(item, error);
     }
   }
 
-  private checkMainSkill(item: PreparedEmbeddingJob, dispatch: boolean, batchSourceHash?: string): void {
+  private checkMainVector(item: PreparedEmbeddingJob, phase: "prepare" | "dispatch" | "cache", batchSourceHash?: string): void {
+    const dispatch = phase === "dispatch";
     const { runtime } = this.deps.repos;
     const { memory, job } = item;
+    if (!job.targetMemoryId) {
+      if (dispatch) runtime.markEmbeddingDispatch(job, this.deps.nowIso());
+      return;
+    }
     const scope = retrievalEmbeddingScope(this.deps.embedder.config);
     this.deps.repos.transaction(() => {
-      const request = checkSkillVector(runtime, memory, scope, { queue: "main", jobId: job.id }, this.nowMs());
-      this.skillRequests.set(job, request);
+      const hash = vectorSourceHash(memory, item.text);
+      const version = vectorVersion(memory);
+      const request = checkVectorWork(runtime, memory, scope, { queue: "main", jobId: job.id }, this.nowMs(), hash);
+      if (request.pendingRetry) {
+        const from = { queue: "embedding_retry" as const, jobId: request.pendingRetry };
+        if (!runtime.coverPendingVectorRetry(from.jobId, this.nowMs())) throw new VectorWorkCovered("embedding_in_progress", from);
+        followVector(runtime, from, { queue: "main", jobId: job.id });
+      }
       const changed = job.payload.retrievalModelKey !== scope.modelKey || job.payload.retrievalDimension !== scope.dimension ||
-        (batchSourceHash ?? job.payload.retrievalSourceHash) !== item.sourceHash;
+        job.payload.retrievalVersion !== version || (batchSourceHash ?? job.payload.retrievalSourceHash) !== hash;
       const patch = changed ? { retrievalModelKey: scope.modelKey, retrievalRequestKey: scope.requestKey,
-        retrievalDimension: scope.dimension, retrievalSourceHash: item.sourceHash } : undefined;
+        retrievalDimension: scope.dimension, retrievalSourceHash: hash, retrievalVersion: version } : undefined;
+      const pendingBinding = phase === "prepare" && scope.owner ? patch : undefined;
       if (dispatch) runtime.markEmbeddingDispatch(job, this.deps.nowIso(), patch);
-      else if (patch && !scope.owner) runtime.updateLeasedSkillRequest(job, this.deps.nowIso(), patch);
+      else if (patch && !pendingBinding) runtime.updateLeasedVectorRequest(job, this.deps.nowIso(), patch);
+      this.vectorRequests.set(job, pendingBinding ? { ...request, pendingBinding } : request);
     }, "immediate");
   }
 
-  private clearSkillBackoff(job: object) {
-    const request = this.skillRequests.get(job);
-    if (request?.failures) this.deps.repos.runtime.clearSkillVectorGuard(request.key);
+  private clearVectorBackoff(job: object) {
+    const request = this.vectorRequests.get(job);
+    if (request?.failures) this.deps.repos.runtime.clearVectorGuard(request.key);
   }
 
-  private runWithJobCheckpoints<T>(job: EvolutionJobRecord, run: () => Promise<T>, skill?: PreparedEmbeddingJob): Promise<T> {
+  private runWithJobCheckpoints<T>(job: EvolutionJobRecord, run: () => Promise<T>, item?: PreparedEmbeddingJob): Promise<T> {
     return this.withJobLease(job, () => withCreditCheckpoints(
       key => (this.deps.repos.runtime.getJob(job.id)?.payload.modelSteps as Record<string, unknown> | undefined)?.[key],
       (key, value) => this.deps.repos.runtime.saveModelStep(job.id, key, value, this.deps.nowIso(), job),
       run,
       job.jobType === "embedding" || job.jobType === "user_memory_embedding"
-        ? () => skill ? this.checkMainSkill(skill, true) : this.deps.repos.runtime.markEmbeddingDispatch(job, this.deps.nowIso()) : undefined
+        ? () => item ? this.checkMainVector(item, "dispatch") : this.deps.repos.runtime.markEmbeddingDispatch(job, this.deps.nowIso()) : undefined
     ));
   }
 
@@ -1262,8 +1280,11 @@ export class WorkerRunner {
       if (current.text === item.text && classifyProcessingError(error).retryAction !== "retry") {
         return this.failLeasedWorkerJob(item.job, error);
       }
-      if (!this.withJobLease(item.job, () => this.deps.embeddingJobs.enqueueEmbeddingRetryAfterFailure(current, error))) {
-        return this.failLeasedWorkerJob(item.job, error);
+      const fallback = this.withJobLease(item.job, () => this.deps.embeddingJobs.enqueueEmbeddingRetryAfterFailure(current, error));
+      if (!fallback) return this.failLeasedWorkerJob(item.job, error);
+      if (typeof fallback !== "boolean") {
+        followVector(this.deps.repos.runtime, { queue: "main", jobId: item.job.id },
+          { queue: "embedding_retry", jobId: fallback.id });
       }
       return this.completeLeasedWorkerJob(item.job);
     });
@@ -1272,7 +1293,7 @@ export class WorkerRunner {
   completeLeasedWorkerJob(job: EvolutionJobRecord): WorkerJobRunResult {
     const completed = this.deps.repos.runtime.completeJob(job.id, this.deps.nowIso(), job);
     if (!completed) return this.lostLeaseResult(job);
-    this.clearSkillBackoff(job);
+    this.clearVectorBackoff(job);
     try {
       this.deps.appendJobChange(completed, "succeeded", job);
       if (job.payload.turnJudge === true || job.jobType === "skill_guide_upgrade" || job.jobType === "skill_display") this.deps.onJobSettled?.(completed, this.deps.nowIso());
@@ -1293,7 +1314,7 @@ export class WorkerRunner {
     if (error instanceof JobLeaseLostError || !this.deps.repos.runtime.isJobLeaseHeld(job, this.deps.nowIso())) {
       return this.lostLeaseResult(job);
     }
-    if (error instanceof SkillVectorCovered) {
+    if (error instanceof VectorWorkCovered) {
       return this.deps.repos.transaction(() => {
         const { runtime } = this.deps.repos;
         const at = this.deps.nowIso();
@@ -1301,7 +1322,7 @@ export class WorkerRunner {
           ? runtime.deferProcessingJob(job.id, new Date(error.retryAt).toISOString(), at, job)
           : runtime.failJob(job.id, error.message, at, true, job, { blockedReason: "skill_covered", countFailure: false });
         if (!row) return this.lostLeaseResult(job);
-        if (error.follow) followSkillVector(runtime, { queue: "main", jobId: job.id }, error.follow);
+        if (error.follow) followVector(runtime, { queue: "main", jobId: job.id }, error.follow);
         this.deps.appendJobChange(row, error.retryAt ? "queued" : "dead_letter", job);
         this.observeWork({ queue: "main", job }, "finished", "released");
         return { succeeded: 0, failed: 0, ref: jobToRef(row) };
@@ -1331,7 +1352,7 @@ export class WorkerRunner {
       return { succeeded: 0, failed: 0, ref: { ...jobToRef(deferred), status: "queued" } };
     }
     const classification = classifyProcessingError(error);
-    const request = this.skillRequests.get(job);
+    const request = this.vectorRequests.get(job);
     const delay = reservationDelay(classification.code, Math.max(job.failureCount ?? 0, request?.failures ?? 0), job.maxAttempts);
     if (classification.code === "PAUSED_CREDIT" || delay !== undefined) {
       const at = this.deps.nowIso();
@@ -1343,7 +1364,7 @@ export class WorkerRunner {
           const row = this.deps.repos.runtime.rescheduleFailedJob(job.id, {
             runAfter: new Date(retryAt).toISOString(), error: classification.code, at
           }, job);
-          if (row) rememberSkillFailure(this.deps.repos.runtime, request, classification.code, retryAt);
+          if (row) rememberVectorFailure(this.deps.repos.runtime, request, classification.code, retryAt);
           return row;
         });
       if (!queued) return this.lostLeaseResult(job);
@@ -1394,7 +1415,7 @@ export class WorkerRunner {
     );
     const failedJob = request ? this.deps.repos.transaction(() => {
       const row = fail();
-      if (row) rememberSkillFailure(this.deps.repos.runtime, request, classification.code);
+      if (row) rememberVectorFailure(this.deps.repos.runtime, request, classification.code);
       return row;
     }) : fail();
     if (!failedJob) return this.lostLeaseResult(job);
@@ -1596,7 +1617,7 @@ export class WorkerRunner {
 
         batch = batch.filter(item => {
           try {
-            this.checkRetrySkill(item.retry, item.claim, false);
+            this.checkRetryVector(item.retry, item.claim, false);
             return true;
           } catch (error) {
             results.push(this.failClaimedEmbeddingRetry(item.retry, item.claim, item.attemptNo, error));
@@ -1642,22 +1663,24 @@ export class WorkerRunner {
     }
   }
 
-  private checkRetrySkill(retry: EmbeddingRetryRecord, claim: EmbeddingRetryClaim, dispatch: boolean) {
+  private checkRetryVector(retry: EmbeddingRetryRecord, claim: EmbeddingRetryClaim, dispatch: boolean) {
     const { runtime, memories } = this.deps.repos;
-    if (retry.targetKind !== "skill" || retry.vectorField !== "vec") {
-      if (dispatch) runtime.markEmbeddingRetryDispatch(retry.id, claim, this.nowMs());
-      return;
-    }
     const scope = retrievalEmbeddingScope(this.deps.embedder.config);
     this.deps.repos.transaction(() => {
-      const skill = memories.getWithoutVectors(retry.targetId);
-      if (!skill || skill.memoryLayer !== "Skill" || embeddingTextForMemory(skill) !== retry.sourceText) {
-        throw new SkillVectorCovered("source_changed");
+      const memory = memories.getWithoutVectors(retry.targetId);
+      if (!memory || !isPrimaryVector(memory, retry.vectorField, retry.sourceText, retry.embedRole)) {
+        if (retry.targetKind === "skill" && retry.vectorField === "vec" &&
+            (!memory || memory.memoryLayer !== "Skill" || embeddingTextForMemory(memory) !== retry.sourceText)) {
+          throw new VectorWorkCovered("source_changed");
+        }
+        // Actions and historical renderings have no equivalent main job.
+        if (dispatch) runtime.markEmbeddingRetryDispatch(retry.id, claim, this.nowMs());
+        return;
       }
-      const request = checkSkillVector(runtime, skill, scope, { queue: "embedding_retry", jobId: retry.id }, this.nowMs());
-      this.skillRequests.set(retry, request);
-      if (dispatch) runtime.markEmbeddingRetryDispatch(retry.id, claim, this.nowMs(), skillRetryKey(scope, skill));
-      else if (!scope.owner) runtime.markSkillBatch(retry.id, claim, this.nowMs());
+      const request = checkVectorWork(runtime, memory, scope, { queue: "embedding_retry", jobId: retry.id }, this.nowMs());
+      this.vectorRequests.set(retry, request);
+      if (dispatch) runtime.markEmbeddingRetryDispatch(retry.id, claim, this.nowMs(), vectorRetryKey(scope, memory));
+      else if (!scope.owner) runtime.markVectorBatch(retry.id, claim, this.nowMs());
     }, "immediate");
   }
 
@@ -1674,14 +1697,14 @@ export class WorkerRunner {
       if (this.settleImportedSkillRetry(retry, claim, settled)) return settled[0]!;
       this.observeWork({ queue: "embedding_retry", retry }, "started");
       if (retry.blockedReason === "embedding_dispatch") throw new InterruptedEmbeddingDispatch();
-      this.checkRetrySkill(retry, claim, false);
+      this.checkRetryVector(retry, claim, false);
       this.captureExecutionConfiguration(claim);
       const vector = await withJobLeaseGuard(retry, () => this.isEmbeddingRetryLeaseHeld(retry, claim), () =>
         withCreditCheckpoints(
           key => this.deps.repos.runtime.getEmbeddingRetryModelSteps(retry.id)?.[key],
           (key, value) => this.deps.repos.runtime.saveEmbeddingRetryModelStep(retry.id, claim, key, value, this.nowMs()),
           () => this.embedWithCreditCheckpoint(retry.sourceText || "(empty)", retry.embedRole),
-          () => this.checkRetrySkill(retry, claim, true)
+          () => this.checkRetryVector(retry, claim, true)
         )
       );
       return this.applyEmbeddingRetryVector(retry, claim, vector);
@@ -1791,7 +1814,7 @@ export class WorkerRunner {
         }
       }));
       if (completed) {
-        this.clearSkillBackoff(retry);
+        this.clearVectorBackoff(retry);
         this.deps.appendEmbeddingRetryChange(completed, "succeeded", retry);
         workerLogger.info("embedding_retry.succeeded", embeddingRetryLogFields(completed));
         this.observeWork({ queue: "embedding_retry", retry }, "finished", "succeeded");
@@ -1815,7 +1838,7 @@ export class WorkerRunner {
       }
       const settled: EmbeddingRetryResult[] = [];
       if (this.settleImportedSkillRetry(retry, claim, settled)) return settled[0]!;
-      if (error instanceof SkillVectorCovered) {
+      if (error instanceof VectorWorkCovered) {
         const { runtime } = this.deps.repos;
         const now = this.nowMs();
         const row = error.retryAt
@@ -1825,7 +1848,7 @@ export class WorkerRunner {
           : runtime.markEmbeddingRetryFailedClaimed(retry.id, {
             ...claim, now, attempts: retry.attempts, blockedReason: "skill_covered", error: error.message
           });
-        if (row && error.follow) followSkillVector(runtime, { queue: "embedding_retry", jobId: retry.id }, error.follow);
+        if (row && error.follow) followVector(runtime, { queue: "embedding_retry", jobId: retry.id }, error.follow);
         if (row) this.deps.appendEmbeddingRetryChange(row, error.retryAt ? "retry" : "failed", retry);
         this.observeWork({ queue: "embedding_retry", retry }, "finished", row ? "released" : "fenced");
         return { succeeded: 0, failed: 0, item: row ? embeddingRetryToRunItem(row) : null };
@@ -1847,7 +1870,7 @@ export class WorkerRunner {
       }
       const message = sanitizeProcessingError(error);
       const classification = classifyProcessingError(error);
-      const request = this.skillRequests.get(retry);
+      const request = this.vectorRequests.get(retry);
       const delay = reservationDelay(classification.code, Math.max(retry.attempts, request?.failures ?? 0), retry.maxAttempts);
       if (classification.code === "PAUSED_CREDIT" || delay !== undefined) {
         const now = this.nowMs();
@@ -1856,7 +1879,7 @@ export class WorkerRunner {
           nextAttemptAt: delay === undefined ? 253402300799000 : now + delay
         });
         if (deferred) {
-          rememberSkillFailure(this.deps.repos.runtime, request, classification.code, deferred.nextAttemptAt);
+          rememberVectorFailure(this.deps.repos.runtime, request, classification.code, deferred.nextAttemptAt);
           this.deps.appendEmbeddingRetryChange(deferred, "retry", retry);
         }
         this.observeWork({ queue: "embedding_retry", retry }, "finished", deferred ? "released" : "fenced");
@@ -1868,8 +1891,7 @@ export class WorkerRunner {
       const terminal = Boolean(block) || classification.retryAction !== "retry" || attemptNo >= retry.maxAttempts;
       // A BYOK batch has no account dispatch marker. Record the actual rejected
       // request on failure only, so queued work remains eligible for batching.
-      const skill = terminal && error instanceof ModelHttpError && retry.targetKind === "skill" && retry.vectorField === "vec"
-        ? this.deps.repos.memories.getWithoutVectors(retry.targetId) : undefined;
+      const destination = terminal && error instanceof ModelHttpError ? request?.destination : undefined;
       const updated = configurationBlocked
         ? this.deps.repos.runtime.markEmbeddingRetryConfigurationBlockedClaimed(retry.id, {
           ...claim, error: message, now: this.nowMs()
@@ -1879,7 +1901,7 @@ export class WorkerRunner {
           ...claim,
           attempts: isInterruptedAccountCall(error) ? retry.attempts : attemptNo,
           blockedReason: block,
-          skillKey: skill && skillRetryKey(retrievalEmbeddingScope(this.deps.embedder.config), skill),
+          skillKey: destination,
           recoveryKey: block === "credit_risk" ? retrievalEmbeddingScope(this.deps.embedder.config).owner
             : error instanceof ModelInputLimitError ? retrievalEmbeddingScope(this.deps.embedder.config).modelKey : undefined,
           error: message,
@@ -1893,7 +1915,7 @@ export class WorkerRunner {
           now: this.nowMs()
         });
       if (updated) {
-        if (terminal) rememberSkillFailure(this.deps.repos.runtime, request, classification.code);
+        if (terminal) rememberVectorFailure(this.deps.repos.runtime, request, classification.code);
         if (configurationBlocked) observeWorker(this.deps.observer, { type: "skipped", lane: retry.queueLane, reason: "configuration" });
         this.observeWork({ queue: "embedding_retry", retry }, "finished", "failed");
         this.deps.appendEmbeddingRetryChange(updated, terminal ? "failed" : "retry", retry);

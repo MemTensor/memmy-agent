@@ -8,7 +8,7 @@ import { settleDisplay, matchesSkillJob, currentRule } from "../storage/skill-jo
 import { orderSkillJobs } from "../storage/skill-order.js";
 import { SkillCatalog } from "../storage/skill-catalog.js";
 import { skillPanelResource } from "./read-model/skill-panel.js";
-import { embeddingRecoveryKey, retrievalEmbeddingScope, retrievalEmbeddingWork, sameSkillRetry, skillMaintenanceJob, skillRequestStopped } from "./embedding/retrieval-work.js";
+import { embeddingRecoveryKey, retrievalEmbeddingScope, retrievalEmbeddingWork, isPrimaryVector, sameVectorRetry, vectorMaintenanceJob, vectorRequestStopped } from "./embedding/retrieval-work.js";
 import { AccountModelGate, AccountModelPausedError } from "../model/account-gate.js";
 import { modelCreditFailure } from "../model/http.js";
 import { rawTurnIdFromMemory, traceMetaWithSource } from "./evolution/trace-meta-with-source.js";
@@ -4270,14 +4270,14 @@ export class MemoryService {
       enqueueMemory: (memory, text, at, vectorField = embeddingRetryVectorFieldForMemory(memory)) => {
         const { runtime } = this.repos;
         const existing = runtime.getEmbeddingRetryByTarget(embeddingRetryTargetKindForMemory(memory), memory.id, vectorField);
-        const skill = memory.memoryLayer === "Skill" && vectorField === "vec";
-        if (skill) {
+        const primary = isPrimaryVector(memory, vectorField, text);
+        if (primary) {
           const scope = retrievalEmbeddingScope(this.embedder.config);
-          const original = skillMaintenanceJob(runtime, memory, scope);
+          const original = vectorMaintenanceJob(runtime, memory, scope);
           if (original) return { jobId: original.id, queue: "main",
             ...(original.status === "dead_letter" ? { result: "failed" as const } : {}) };
-          if (skillRequestStopped(runtime, memory, scope)) return { result: "failed" };
-          if (existing?.status === "failed" && !sameSkillRetry(runtime, existing, memory, scope)) {
+          if (vectorRequestStopped(runtime, memory, scope)) return { result: "failed" };
+          if (existing?.status === "failed" && !sameVectorRetry(runtime, existing, memory, scope)) {
             // There is only one retry row per target/field. Keep the older
             // outcome intact if a different account, model or revision needs work.
             const work = retrievalEmbeddingWork(runtime, memory, scope);
@@ -4300,7 +4300,11 @@ export class MemoryService {
           if (key && runtime.resumeRejectedEmbeddingRetry(existing, key, Date.parse(at))) {
             return { jobId: existing.id, queue: "embedding_retry" };
           }
-          if (skill) return { jobId: existing.id, queue: "embedding_retry", result: "failed" };
+          // A transient exhausted BYOK outage can be retried by the existing
+          // upgrade policy. Only protected outcomes block that recovery.
+          if (primary && (memory.memoryLayer === "Skill" || existing.blockedReason)) {
+            return { jobId: existing.id, queue: "embedding_retry", result: "failed" };
+          }
         }
         return { jobId: this.workerHandlers.enqueueEmbeddingRetry(memory, text, at, vectorField).id, queue: "embedding_retry" };
       },

@@ -4689,7 +4689,7 @@ export class RuntimeRepository {
     return { retries, changeLogs, auditLogs, apiLogs, recallEvents };
   }
 
-  clearSkillVectorGuard(key: string): void {
+  clearVectorGuard(key: string): void {
     cachedStatement(this.db, "DELETE FROM runtime_kv WHERE key=?").run(key);
   }
 
@@ -5217,7 +5217,7 @@ export class RuntimeRepository {
   }
 
   retrievalEmbeddingOutcome(target: string, user: string, hash: string, generation?: string,
-    modelKey?: string, requestKey?: string, legacyContentHash?: string | null, dimension?: number, excludeId?: string) {
+    modelKey?: string, requestKey?: string, legacyContentHash?: string | null, dimension?: number, excludeId?: string, version?: number) {
     // Older external Skill jobs predate retrievalSourceHash. Only the exact
     // same content AND external generation can stand in for that fingerprint.
     return cachedStatement(this.db, `SELECT id, status, blocked_reason, updated_at FROM evolution_jobs
@@ -5226,12 +5226,13 @@ export class RuntimeRepository {
         AND (json_extract(payload_json,'$.retrievalSourceHash')=? OR
              (json_extract(payload_json,'$.retrievalSourceHash') IS NULL AND json_extract(payload_json,'$.contentHash')=?))
         AND json_extract(payload_json,'$.externalSkillGeneration') IS ?
+        AND (json_extract(payload_json,'$.retrievalVersion') IS NULL OR json_extract(payload_json,'$.retrievalVersion')=?)
         AND (json_extract(payload_json,'$.retrievalDimension') IS NULL OR json_extract(payload_json,'$.retrievalDimension')=?)
         AND (json_extract(payload_json,'$.retrievalModelKey') IS NULL OR
              json_extract(payload_json,'$.retrievalModelKey') IS ? OR
              (blocked_reason IS NOT 'input_limit' AND json_extract(payload_json,'$.retrievalRequestKey')=?))
       ORDER BY rowid DESC LIMIT 1`).get(target, user, excludeId ?? null, hash, legacyContentHash || null,
-        generation ?? null, dimension ?? null, modelKey ?? null, requestKey ?? null) as
+        generation ?? null, version ?? null, dimension ?? null, modelKey ?? null, requestKey ?? null) as
       { id: string; status: JobStatus; blocked_reason: string | null; updated_at: string } | undefined;
   }
 
@@ -5547,7 +5548,7 @@ export class RuntimeRepository {
     if (!result.changes) throw new Error("CREDIT_CALL_UNCERTAIN");
   }
 
-  updateLeasedSkillRequest(job: EvolutionJobRecord, at: string, retrieval: Record<string, unknown>): void {
+  updateLeasedVectorRequest(job: EvolutionJobRecord, at: string, retrieval: Record<string, unknown>): void {
     const where = this.jobClaimWhere(job, at);
     const result = cachedStatement(this.db, `UPDATE evolution_jobs SET payload_json=json_patch(payload_json, ?)
       WHERE id=? AND job_type='embedding' AND ${where.sql}`).run(toJson(retrieval), job.id, ...where.params);
@@ -5968,9 +5969,18 @@ export class RuntimeRepository {
     return rows.map(embeddingRetryFromSql);
   }
 
+  // Called in the same immediate transaction as the winning lease check.
+  // Keep the existing covered-row marker understood by maintenance and older readers.
+  coverPendingVectorRetry(id: string, now: number): boolean {
+    return cachedStatement(this.db, `UPDATE embedding_retry_queue
+      SET status='failed', blocked_reason='skill_covered', updated_at=?
+      WHERE id=? AND status='pending' AND attempts=0 AND blocked_reason IS NULL
+        AND model_steps_json='{}' AND next_attempt_at<=?`).run(now, id, now).changes === 1;
+  }
+
   // A BYOK batch has no paid checkpoint. Identify its active owner without
   // turning normal batched rows into individually checkpointed calls.
-  markSkillBatch(id: string, claim: { workerId: string; leaseToken: string; leaseUntil: number }, now: number): void {
+  markVectorBatch(id: string, claim: { workerId: string; leaseToken: string; leaseUntil: number }, now: number): void {
     const result = cachedStatement(this.db, `UPDATE embedding_retry_queue SET blocked_reason='skill_batch'
       WHERE id=? AND status='in_progress' AND blocked_reason IS NOT 'embedding_dispatch'
         AND claimed_by=? AND lease_token=? AND lease_until=? AND lease_until>?`)
@@ -6070,7 +6080,7 @@ export class RuntimeRepository {
            AND claimed_by IS NOT NULL AND lease_until > ?) AS active,
          COUNT(*) FILTER (WHERE status = 'in_progress'
            AND (claimed_by IS NULL OR lease_until IS NULL OR lease_until <= ?)) AS stale,
-         COUNT(*) FILTER (WHERE status = 'failed') AS failed
+         COUNT(*) FILTER (WHERE status = 'failed' AND blocked_reason IS NOT 'skill_covered') AS failed
        FROM embedding_retry_queue`
     ).get(now, now) as { pending: number; active: number; stale: number; failed: number };
     return row;
@@ -6212,20 +6222,21 @@ export class RuntimeRepository {
     contentHash: string;
     sourceTexts: string[];
     since: string;
-    skill?: { userId: string; sourceHash: string; generation?: string; dimension: number };
+    primary?: { userId: string; sourceHash: string; generation?: string; dimension: number; version?: number };
   }): boolean {
-    if (input.skill) {
+    if (input.primary) {
       // Scan jobs identify the rendered document. Only legacy jobs without
       // that fingerprint may match by raw content. Zero means model default.
-      const { userId, sourceHash, generation, dimension } = input.skill;
+      const { userId, sourceHash, generation, dimension, version } = input.primary;
       const scan = cachedStatement(this.db, `SELECT 1 FROM evolution_jobs
         WHERE target_memory_id = ? AND job_type = 'embedding' AND user_id = ?
           AND status = 'succeeded' AND updated_at >= ?
           AND json_extract(payload_json, '$.externalSkillGeneration') IS ?
+          AND (json_extract(payload_json, '$.retrievalVersion') IS NULL OR json_extract(payload_json, '$.retrievalVersion') = ?)
           AND COALESCE(json_extract(payload_json, '$.retrievalDimension'), 0) IN (0, ?)
           AND (json_extract(payload_json, '$.retrievalSourceHash') = ? OR
             (json_type(payload_json, '$.retrievalSourceHash') IS NULL AND json_extract(payload_json, '$.contentHash') = ?))
-        LIMIT 1`).get(input.targetId, userId, input.since, generation ?? null, dimension, sourceHash, input.contentHash);
+        LIMIT 1`).get(input.targetId, userId, input.since, generation ?? null, version ?? null, dimension, sourceHash, input.contentHash);
       if (scan) return true;
     } else if (input.vectorField !== "vec_action") {
       const job = this.db.prepare(
