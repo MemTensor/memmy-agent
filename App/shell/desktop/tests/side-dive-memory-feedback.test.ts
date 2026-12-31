@@ -8,7 +8,7 @@ import { RecallHistory, RealtimeMemory, recallRequest, type FeedbackEvent } from
 function paged(data: (query: string) => string[]) {
   return vi.fn(async (query: string, _signal: AbortSignal, report?: (stats: Record<string, string | number>) => void,
     requested?: { id: string }[]) => {
-    const rows = data(query).map((text, i) => ({ text, id: "r" + i + text })).filter(r => !requested || requested.some(d => d.id === r.id));
+    const rows = data(query).map((text, i) => ({ text, id: "r" + i + text.slice(0, 64) })).filter(r => !requested || requested.some(d => d.id === r.id));
     const metrics: Record<string, string | number> = {};
     rows.forEach(({ id, text }, i) => {
       const k = "hit" + (i + 1);
@@ -640,6 +640,163 @@ describe("scoped evidence and exit policy", () => {
       expect(deliver.mock.calls.at(-1)?.[0].historicalReference).toBeNull();
       vi.restoreAllMocks();
     }
+  });
+});
+
+describe("multiple active tasks without a tool-call task ID", () => {
+  const query = "青山 交接";
+  const rows = Array.from({ length: 8 }, (_, i) => "交付" + i + "x".repeat(720));
+  function setup(recall = paged(() => rows)) {
+    const life = new AbortController().signal;
+    const port = { lifetime: life, recall };
+    const history = new RecallHistory();
+    const m = new RealtimeMemory(port, life, history);
+    m.restore("history", false, []);
+    m.trace("voice");
+    const activate = (id: number) => m.task("task_active", id, undefined, undefined, "spoken_summary");
+    activate(2);
+    activate(6);
+    const send = vi.fn(async (_r: RecallResult) => {});
+    const ask = async (mode: "refine" | "more" | "replace", q = query) => {
+      await m.lookup(q, send, undefined, { query: q, mode });
+      return send.mock.calls.at(-1)![0];
+    };
+    return { m, port, recall, history, send, ask, activate };
+  }
+
+  it("continues six outstanding passages through actions and identical task refreshes, once each", async () => {
+    vi.useFakeTimers();
+    const { ask, m, recall, activate } = setup();
+    const results = [await ask("refine")];
+    m.trace("action_dispatched");
+    m.task("task_done", 8);
+    activate(6);
+    for (const ms of [4580, 1675, 2000]) {
+      vi.advanceTimersByTime(ms);
+      results.push(await ask("more"));
+    }
+    expect(results.map(r => r.remainingRelevantCount)).toEqual([6, 4, 2, 0]);
+    expect(results.map(r => r.hasMoreRelevantEvidence)).toEqual([true, true, true, false]);
+    expect(results.flatMap(r => r.historicalReference?.map(v => v.content))).toEqual(rows);
+    expect(results.map(r => r.nextAction.startsWith(firstAction))).toEqual([true, false, false, false]);
+    expect(recall.mock.calls.map(c => c[3]?.length)).toEqual([undefined, 6, 4, 2]);
+    expect(await ask("more")).toMatchObject({ status: "exhausted", retryable: false, historicalReference: null });
+    expect(recall).toHaveBeenCalledTimes(4);
+  });
+
+  it("deduplicates within this turn, sharing the first hint across combined and independent lookups", async () => {
+    const { m, send, ask, recall } = setup(paged(q => q === query ? ["共同", "甲"] : ["共同", "乙"]));
+    await m.lookup(query, send, "pair", { query }, undefined, Promise.resolve({ foreground: true }));
+    expect(send.mock.calls[0][0].nextAction).toContain(firstAction);
+    expect((await ask("refine")).historicalReference).toBeNull();
+    const second = await ask("refine", "新线索");
+    expect(second.historicalReference?.map(r => r.content)).toEqual(["乙"]);
+    expect(second.nextAction).not.toContain(firstAction);
+    expect(recall).toHaveBeenCalledTimes(2);
+    m.trace("voice");
+    expect((await ask("refine")).nextAction).toContain(firstAction);
+  });
+
+  it("only continues the exact query and revalidates the recorded identity and content", async () => {
+    let data = rows;
+    const { ask, recall } = setup(paged(() => data));
+    await ask("refine");
+    expect((await ask("more", "青山交接")).historicalReference).toBeNull();
+    expect((await ask("more", "其他方向")).historicalReference).toBeNull();
+    expect(recall).toHaveBeenCalledOnce();
+    data = [...rows.slice(0, 2), "已修改", rows[3]];
+    const next = await ask("more");
+    expect(next.historicalReference?.map(v => v.content)).toEqual([rows[3]]);
+    expect(next.hasMoreRelevantEvidence).toBe(false);
+    expect(recall.mock.calls[1][3]).toHaveLength(6);
+  });
+
+  it("does not offer more for uncheckable passages, including a repeated query", async () => {
+    const { ask, recall } = setup();
+    recall.mockImplementation(async () => rows);
+    for (const r of [await ask("refine"), await ask("refine")]) {
+      expect(r).toMatchObject({ hasMoreRelevantEvidence: false, remainingRelevantCount: 0 });
+      expect(r.remainingTopics).toBeUndefined();
+      expect(r.nextAction).not.toContain("Use more");
+    }
+    expect((await ask("more")).historicalReference).toBeNull();
+    expect(recall).toHaveBeenCalledOnce();
+  });
+
+  it.each(["turn", "replace", "third", "survivor", "swap", "reset", "owner", "conflict", "timeout", "peer"])
+    ("discards the unassigned page on %s", async kind => {
+      vi.useFakeTimers();
+      const { m, port, ask, activate, recall, send, history } = setup();
+      await ask("refine");
+      if (kind === "turn") m.trace("voice");
+      if (kind === "replace") await ask("replace", "用户更正");
+      if (kind === "third") activate(7);
+      if (kind === "survivor") m.task("task_done", 6);
+      if (kind === "swap") { m.task("task_removed", 2); activate(3); }
+      if (kind === "reset") m.reset();
+      if (kind === "owner") port.lifetime = new AbortController().signal;
+      if (kind === "conflict") m.inputConflict();
+      if (kind === "timeout") vi.advanceTimersByTime(30_000);
+      const next = kind === "peer" ? new RealtimeMemory(port, port.lifetime, history) : m;
+      if (kind === "peer") next.restore("history", true, [{ id: 2, state: "active" }, { id: 6, state: "active" }]);
+      const calls = recall.mock.calls.length;
+      await next.lookup(query, send, "next", { query, mode: "more" });
+      expect(send.mock.calls.at(-1)![0]).toMatchObject({ historicalReference: null, hasMoreRelevantEvidence: false });
+      expect(recall).toHaveBeenCalledTimes(calls);
+    });
+
+  it("restores a pending page after an unsent duplicate or a rejected more, without repeating the first hint", async () => {
+    const { m, ask, recall } = setup();
+    await ask("refine");
+    await m.lookup(query, async () => false as const);
+    await m.lookup(query, async () => m.trackResult("event", "p", 1), "p", { query, mode: "more" });
+    m.limitExceeded("event");
+    const next = await ask("more");
+    expect(next.historicalReference?.map(v => v.content)).toEqual(rows.slice(2, 4));
+    expect(next.nextAction).not.toContain(firstAction);
+    expect(recall.mock.calls.map(c => c[3]?.length)).toEqual([undefined, 6, 6]);
+  });
+
+  it("keeps the verified task's page after an unassigned result fails to send", async () => {
+    const { m, ask, activate } = setup();
+    m.task("task_done", 6);
+    await ask("refine");
+    activate(6);
+    await m.lookup(query, async () => false as const);
+    m.task("task_done", 6);
+    expect((await ask("more")).historicalReference?.map(v => v.content)).toEqual(rows.slice(2, 4));
+  });
+
+  it("drops late evidence when speech changes without revoking the application's input scope", async () => {
+    const { m, ask, recall } = setup();
+    const input = m.requestScope;
+    let finish!: (items: string[]) => void;
+    recall.mockImplementationOnce(() => new Promise(resolve => { finish = resolve; }));
+    const late = ask("refine");
+    m.trace("voice");
+    const fresh = await ask("refine");
+    finish(["过时的内容"]);
+    expect(await late).toMatchObject({ historicalReference: null, hasMoreRelevantEvidence: false, retryable: false });
+    expect(input.aborted).toBe(false);
+    expect(fresh.nextAction).toContain(firstAction);
+    expect((await ask("more")).historicalReference?.map(v => v.content)).toEqual(rows.slice(2, 4));
+  });
+
+  it("does not fall back to a survivor's older same-name page, or discard unrelated pages", async () => {
+    let prefix = "旧";
+    const { m, ask, activate, recall } = setup(paged(q => rows.map(r => prefix + q + r)));
+    m.task("task_done", 6);
+    await ask("refine");
+    await ask("refine", "其他");
+    activate(6);
+    prefix = "新";
+    await ask("refine");
+    m.task("task_done", 6);
+    prefix = "旧";
+    expect((await ask("more")).historicalReference).toBeNull();
+    expect(recall).toHaveBeenCalledTimes(3);
+    expect((await ask("more", "其他")).newEvidenceCount).toBe(2);
+    expect((await ask("refine")).newEvidenceCount).toBe(2);
   });
 });
 

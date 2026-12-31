@@ -1,7 +1,7 @@
 import { sideDiveDiagnostic } from "./diagnostics.js";
 import { attachApplication, blocked, type ApplicationResult, MemoryEvidence, queryKey, sensitiveCategory, type PageRef, type RecallRequest, type RecallResult } from "./memory-evidence.js";
 import { shortEndpointMs } from "./voice-buffer.js";
-import { randomUUID } from "node:crypto";
+import { createHash, randomUUID } from "node:crypto";
 
 export type IndexStatus = { state: string; total: number; indexed: number; skipped: number; warmMs: number; restored?: number; persistent?: boolean;
     model?: string; dim?: number; modelReady?: boolean; pending?: number; failed?: number; scanning?: boolean;
@@ -95,6 +95,11 @@ export class RecallHistory {
     for (const id of this.tasks.keys()) if (!ids.has(id)) this.tasks.delete(id);
   }
 
+  supersedePages(active: Iterable<number>, query: string) {
+    const undo = Array.from(active, id => this.tasks.get(id)?.evidence.supersedePage(query));
+    return () => { for (const restore of undo) restore?.(); };
+  }
+
   clear() { this.tasks.clear(); }
 }
 
@@ -105,7 +110,7 @@ export class RealtimeMemory {
   private revision = 0;
   private owner?: AbortSignal;
   private taskId?: number;
-  private active = new Map<number, { title?: string; source?: InputSource }>();
+  private active = new Map<number, { title?: string; source?: InputSource; submission?: unknown; requestDigest?: string }>();
   private submission?: string;
   private historyId?: string;
   private spoken = false;
@@ -136,7 +141,7 @@ export class RealtimeMemory {
         continue;
       }
       const id = Number(task.id);
-      this.task("task_active", id, typeof task.title === "string" ? task.title : undefined, task.submission_id, task.source);
+      this.task("task_active", id, typeof task.title === "string" ? task.title : undefined, task.submission_id, task.source, task.request);
       this.trace("task_active", { diskOnly: true, reason: "resume", metrics: { taskId: id } });
     }
   }
@@ -170,7 +175,7 @@ export class RealtimeMemory {
     this.checkOwner();
     if (this.taskId == null) {
       this.submission = undefined;
-      this.switchTo(new MemoryEvidence(), "unbound_conflict");
+      this.switchTo(undefined, "unbound_conflict");
     }
     this.trace("input_conflict", { diskOnly: true, reason: this.taskId != null ? "task_retained" : "unbound" });
   }
@@ -180,14 +185,18 @@ export class RealtimeMemory {
     catch { /* Presentation must never hold up retrieval or dispatch. */ }
   }
 
-  task(stage: string, id: number, title?: string, submission?: unknown, source?: unknown) {
+  task(stage: string, id: number, title?: string, submission?: unknown, source?: unknown, request?: unknown) {
     if (this.life.aborted) return;
     this.checkOwner();
     const previous = this.taskId;
-    const wasActive = this.active.has(id);
+    const wasActive = this.active.get(id);
     if (stage === "task_active") {
       const trusted = source === "typed" || source === "spoken_summary" ? source : undefined;
-      this.active.set(id, { title, source: trusted });
+      // Notice changed requests without retaining the typed text or spoken summary.
+      const requestDigest = typeof request === "string" ? createHash("sha256").update(request).digest("hex") : undefined;
+      if (this.active.size > 1 && wasActive && wasActive.title === title && wasActive.source === trusted &&
+          wasActive.submission === submission && wasActive.requestDigest === requestDigest) return;
+      this.active.set(id, { title, source: trusted, submission, requestDigest });
       this.endedTurn = undefined;
     } else {
       this.history.retire(id, stage);
@@ -202,7 +211,7 @@ export class RealtimeMemory {
     if (previous !== current || current == null) {
       const promote = this.submission && this.submission === submission && previous == null && current === id;
       this.taskId = current;
-      const next = current == null ? new MemoryEvidence() : this.history.take(current, promote ? this.evidence : undefined);
+      const next = current == null ? undefined : this.history.take(current, promote ? this.evidence : undefined);
       const page = this.voicePage;
       const bind = previous == null && current === id && source === "spoken_summary" &&
         !this.submission && page?.evidence === this.evidence && page.assigned == null;
@@ -232,6 +241,9 @@ export class RealtimeMemory {
       this.quietAt = undefined;
       this.turn++;
       this.action = false;
+      // An unassigned cursor cannot cross a user turn. Rotating just the
+      // memory state leaves the application and input authorization alone.
+      if (this.active.size > 1) this.rotateEvidence(undefined, "unbound_turn");
     }
     if (stage === "first_action") {
       if (this.action) return;
@@ -273,11 +285,17 @@ export class RealtimeMemory {
       elapsedMs: Math.round(performance.now() - row.start) });
   }
 
-  private switchTo(evidence: MemoryEvidence, reason: string) {
-    this.voicePage = undefined;
+  private switchTo(evidence: MemoryEvidence | undefined, reason: string) {
     this.input.abort();
     this.input = new AbortController();
-    this.evidence = evidence;
+    this.rotateEvidence(evidence, reason);
+  }
+
+  private rotateEvidence(evidence: MemoryEvidence | undefined, reason: string) {
+    this.voicePage = undefined;
+    // No task ID accompanies tool.call. Keep a local, exact-query cursor
+    // for a stable active set only, never in a task's resumable history.
+    this.evidence = evidence ?? new MemoryEvidence(this.active.size > 1 ? "multi" : "standard");
     this.evidence.connect(this.peer);
     this.inflight = new Map();
     this.revision++;
@@ -317,13 +335,12 @@ export class RealtimeMemory {
     };
     if (request.mode === "replace") {
       if (task != null) this.history.retire(task, "correction");
-      this.switchTo(task == null ? new MemoryEvidence() : this.history.take(task), "correction");
+      this.switchTo(task == null ? undefined : this.history.take(task), "correction");
       this.feedback("correction");
     }
     const timeout = AbortSignal.timeout(500);
     const signal = AbortSignal.any([this.life, this.input.signal, owner, timeout]);
-    const { inflight, history, revision } = this;
-    const evidence = scope === "ambiguous" ? new MemoryEvidence() : this.evidence;
+    const { inflight, history, revision, evidence } = this;
     const valid = () => !this.life.aborted && !owner.aborted && this.port.lifetime === owner && this.inflight === inflight;
     const key = queryKey(query);
     // A voice task has no typed submission ID. Require the very next call
@@ -411,9 +428,12 @@ export class RealtimeMemory {
     Object.assign(metrics, stats(), { admittedAt, executed: Number(execute), mode: request.mode ?? "search" });
     if (segmentationRetry) metrics.segmentationRetry = 1;
     const recheck = !segmentationRetry && !duplicate && evidence.previouslySearched(query) && request.mode !== "more";
-    const { result: receipt, out: references, rollback } = reason
+    const { result: receipt, out: references, rollback: undoSelection } = reason
       ? { result: app ? attachApplication(blocked(reason), app) : blocked(reason), out: [], rollback: undefined }
       : evidence.select(request, result, metrics, duplicate, app);
+    const undoPages = scope === "ambiguous" && !reason && execute && !page
+      ? history.supersedePages(this.active.keys(), query) : undefined;
+    const rollback = undoPages ? () => { undoSelection?.(); undoPages(); } : undoSelection;
     if (recheck || page?.length) metrics.revalidated = 1;
     metrics.status = receipt.status;
     trace("retrieved", { metrics, reason: reason ?? receipt.reason, references, elapsedMs: localMs });
