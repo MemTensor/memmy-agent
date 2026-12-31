@@ -70,10 +70,10 @@
 
 ## 校验安装包
 
-以下校验值对应 [`ab90ac34d`](https://github.com/MemTensor/memmy-agent/tree/ab90ac34da442e577845cb81843667f6af359321) 构建的邮箱登录版。可在下载目录打开终端，运行 `shasum -a 256 Memmy-SideDive-2.0.0-Experimental.dmg`。若结果与下方 SHA-256 不一致，请勿安装。
+在下载目录打开终端，运行 `shasum -a 256 Memmy-SideDive-2.0.0-Experimental.dmg`。若结果与下方 SHA-256 不一致，请勿安装。
 
 ```text
-fbcca81f8d9722a649de8a5c77ac0b4659dbcd6ce811866b4ee4118143436eee
+d33470d3def4a5563325a979e7c87daea2b987f40844d1b7d1a530b61b519f34
 ```
 
 ## 更新
