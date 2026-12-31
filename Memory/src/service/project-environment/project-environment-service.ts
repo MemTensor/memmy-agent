@@ -1,4 +1,5 @@
 import { withModelSendGuard } from "../../model/request-scope.js";
+import { ModelHttpError, modelCreditFailure, shouldStopModelFallback } from "../../model/http.js";
 import { assertCurrentJobLease } from "../../storage/job-lease-context.js";
 import { currentIdentity, profileState, validProfileTarget } from "../l3-field/field-profiles.js";
 import { pathToFileURL } from "node:url";
@@ -155,11 +156,21 @@ export class ProjectEnvironmentService {
 
   async processProfileJob(job: EvolutionJobRecord): Promise<void> {
     if (job.payload.mode === L3_FIELD_MODE) {
+      let rejected = false;
       try {
         await this.processL3UnitProfileJob(job);
+      } catch (error) {
+        // Only a definite refusal releases the dispatch and its fingerprint.
+        // The queue owns credit pauses, retry budgets and the next admission.
+        rejected = modelCreditFailure(error) !== "CREDIT_CALL_UNCERTAIN" &&
+          (shouldStopModelFallback(error) ||
+            (error instanceof ModelHttpError && [401, 403, 429].includes(error.httpStatus)));
+        throw error;
       } finally {
-        this.deps.repos.db.prepare(`UPDATE field_profile SET state=CASE WHEN state='sent' THEN 'unknown' ELSE 'failed' END
-          WHERE job=? AND state IN ('queued','sent','received')`).run(job.id);
+        this.deps.repos.db.prepare(`UPDATE field_profile SET
+          state=CASE WHEN state='sent' AND NOT @rejected THEN 'unknown' ELSE 'failed' END,
+          pending=CASE WHEN NOT @rejected THEN pending END
+          WHERE job=@job AND state IN ('queued','sent','received')`).run({ job: job.id, rejected: Number(rejected) });
       }
       return;
     }

@@ -3,6 +3,8 @@ import { join } from "node:path";
 import { tmpdir } from "node:os";
 import Database from "better-sqlite3";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
+import { accountRuntimeConfig, createMemoryServiceFixture } from "../../fixtures/memory-service-fixture.js";
+import { ModelHttpError } from "../../../src/model/http.js";
 import { MemoryDb } from "../../../src/index.js";
 import { Repositories } from "../../../src/storage/repositories.js";
 import { FieldPanel } from "../../../src/service/l3-field/field-panel.js";
@@ -287,6 +289,84 @@ describe("project ownership and pinned field view", () => {
     x.repos.db.prepare("UPDATE field_profile SET state='unknown' WHERE unit=?").run(unit);
     expect(await row()).toMatchObject({ canGenerate: false, generating: false });
     expect(x.complete).not.toHaveBeenCalled();
+  });
+  it.each(["manual", "automatic", "legacy", "uncertain"])("handles profile billing on the worker (%s)", async (mode) => {
+    vi.useFakeTimers({ toFake: ["Date"] });
+    const fixture = createMemoryServiceFixture();
+    let blocked = true, calls = 0;
+    vi.stubGlobal("fetch", async (url: unknown) => {
+      if (String(url).endsWith("/credits/v1/summary"))
+        return Response.json({ code: 0, data: { account: { spendable: blocked ? "0.00" : "20.00" } } });
+      calls++;
+      if (blocked) {
+        const code = mode === "uncertain" ? "CREDIT_CALL_UNCERTAIN" : "CREDIT_INSUFFICIENT";
+        return Response.json({ code, message: code }, { status: mode === "uncertain" ? 502 : 422 });
+      }
+      const content = JSON.stringify({ op: "create", profile: "### Environment\nTypeScript repo, tested with vitest." });
+      return Response.json({ choices: [{ message: { content }, finish_reason: "stop" }] });
+    });
+    try {
+      x.item();
+      x.scan();
+      const scope = (await x.catalog())[0]!.id, unit = x.unit.unitKey;
+      const path = join(x.homeDir, "credit.sqlite");
+      await x.repos.db.backup(path);
+      const db = new MemoryDb({ path }), repos = new Repositories(db.db);
+      const config = structuredClone(accountRuntimeConfig());
+      config.algorithm.l3FieldCognition.enabled = true;
+      const service = fixture.createTestMemoryService({
+        config, db, mode: "dev", l3FieldEnvironment: () => ({ homeDir: x.homeDir, machineId: machine, tempRoots: [] })
+      });
+      const req = { op: "refresh" as const, scope, unit, revision: 0 };
+      if (mode === "automatic") {
+        const auto = new ProjectEnvironmentService({ repos, llm: x.llm });
+        expect(auto.requestL3UnitProfile({ userId: x.unit.userId, unitKey: unit, checkoutRoot: x.root })).toBe(true);
+      } else expect((await service.panelFields(req)).ok).toBe(true);
+      const id = db.db.prepare("SELECT id FROM evolution_jobs WHERE job_type='project_environment_profile'").pluck().get() as string;
+      await service.runWorkerOnce(1);
+      expect(calls).toBe(1);
+      if (mode !== "uncertain") expect(repos.runtime.getJob(id)?.payload.creditState).toBe("PAUSED_CREDIT");
+      if (mode === "legacy") db.db.prepare("UPDATE field_profile SET state='unknown',pending='old' WHERE job=?").run(id);
+      vi.setSystemTime(Date.now() + 31_000);
+      await service.runWorkerOnce(1);
+      expect(calls).toBe(1);
+      expect((await service.panelFields(req)).ok).toBe(false);
+      blocked = false;
+      vi.setSystemTime(Date.now() + 31_000);
+      await service.runWorkerOnce(1);
+      vi.setSystemTime(Date.now() + 3_600_000);
+      await service.runWorkerOnce(1);
+      const row = (await service.panelFields({ op: "open", scope })).directories![0]!;
+      if (mode === "uncertain") {
+        expect(calls).toBe(1);
+        expect(row).toMatchObject({ hasProfile: false, canGenerate: false });
+        expect((await service.panelFields(req)).ok).toBe(false);
+      } else {
+        expect(calls).toBe(2);
+        expect(row).toMatchObject({ hasProfile: true, revision: 1 });
+        expect(repos.runtime.getJob(id)?.status).toBe("succeeded");
+      }
+    } finally {
+      await fixture.cleanup();
+      vi.unstubAllGlobals();
+      vi.useRealTimers();
+    }
+  });
+  it("allows manual generation after a definite terminal rejection", async () => {
+    x.item();
+    x.scan();
+    const scope = (await x.catalog())[0]!.id, unit = x.unit.unitKey;
+    const req = { op: "refresh" as const, scope, unit, revision: 0 };
+    expect((await x.panel.run(req)).ok).toBe(true);
+    const id = x.repos.db.prepare("SELECT job FROM field_profile").pluck().get() as string;
+    const service = new ProjectEnvironmentService({ repos: x.repos, llm: x.llm });
+    x.complete.mockImplementation(async () => {
+      checkModelSend(true);
+      throw new ModelHttpError("too long", "test", 400, "CONTEXT_LENGTH_EXCEEDED", "");
+    });
+    await expect(service.processProfileJob(x.repos.runtime.getJob(id)!)).rejects.toThrow("too long");
+    x.repos.db.prepare("UPDATE evolution_jobs SET status='dead_letter' WHERE id=?").run(id);
+    expect((await x.panel.run(req)).ok).toBe(true);
   });
   it("never restores the profile if the user clears it while a result is in flight", async () => {
     x.item();
