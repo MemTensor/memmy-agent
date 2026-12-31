@@ -1,5 +1,5 @@
 import { describe, expect, it, vi } from "vitest";
-import { zhCNScheduleMessages, type ScheduleTranslate } from "../../i18n/schedule-messages.js";
+import { enUSScheduleMessages, zhCNScheduleMessages, type ScheduleTranslate } from "../../i18n/schedule-messages.js";
 import { formatMessage } from "../../i18n/messages.js";
 import type { EnterpriseScheduleJob } from "@memmy/local-api-contracts";
 import {
@@ -42,8 +42,8 @@ describe("enterprise schedule model", () => {
     expect(scheduleDefinitionFromDraft({ ...base, name: "n", prompt: "p", ...patchSchedulePeriod("monthly", base.weekdays), monthDay: 31 }, capabilities).rule).toEqual({ kind: "monthly", time: "18:30", day: 31 });
     expect(scheduleDefinitionFromDraft({ ...base, name: "n", prompt: "p", ...patchScheduleFrequencyMode("interval", base), intervalHours: 6 }, capabilities).rule).toEqual({ kind: "interval", everyHours: 6, weekdays: [1, 2, 3, 4, 5, 6, 7] });
     expect(scheduleDefinitionFromDraft({ ...base, name: "n", prompt: "p", ...patchScheduleFrequencyMode("once", base), onceDate: "2026-09-10", time: "09:15" }, capabilities).rule).toEqual({ kind: "once", date: "2026-09-10", time: "09:15" });
-    expect(defaultScheduleTimeZone()).toBe("Asia/Shanghai");
-    expect(emptyEnterpriseScheduleDraft().timeZone).toBe("Asia/Shanghai");
+    expect(defaultScheduleTimeZone()).toBe(Intl.DateTimeFormat().resolvedOptions().timeZone);
+    expect(emptyEnterpriseScheduleDraft().timeZone).toBe(defaultScheduleTimeZone());
     expect(scheduleDefinitionFromDraft({ ...base, name: "n", prompt: "p", timeZone: "UTC" }, capabilities).timeZone).toBe("UTC");
   });
 
@@ -150,7 +150,7 @@ describe("enterprise schedule model", () => {
       modelPresetId: null,
       model: null,
       rule: { kind: "daily", time: "08:00" },
-      timeZone: "Asia/Shanghai",
+      timeZone: defaultScheduleTimeZone(),
       activeFrom: "2026-10-01",
       activeUntil: "2026-10-31",
       delivery: { enabled: false, channel: null, recipientLabel: null },
@@ -158,8 +158,9 @@ describe("enterprise schedule model", () => {
       createdAt: "2026-09-08T08:00:00.000Z",
       updatedAt: "2026-09-08T08:00:00.000Z"
     };
-    const daily = scheduleDraftFromJob({ ...baseJob, timeZone: "UTC" });
-    expect(daily).toMatchObject({ frequencyMode: "custom", period: "daily", frequency: "daily", timeZone: "UTC" });
+    const otherZone = defaultScheduleTimeZone() === "UTC" ? "Asia/Shanghai" : "UTC";
+    const daily = scheduleDraftFromJob({ ...baseJob, timeZone: otherZone });
+    expect(daily).toMatchObject({ frequencyMode: "custom", period: "daily", frequency: "daily", timeZone: otherZone });
     expect(scheduleDefinitionFromDraft(daily, null).rule).toEqual({ kind: "daily", time: "08:00" });
 
     const weekly = scheduleDraftFromJob({ ...baseJob, rule: { kind: "weekly", time: "09:00", weekdays: [1, 3] } });
@@ -186,7 +187,7 @@ describe("enterprise schedule model", () => {
   it.each([
     { rule: { kind: "every", everySeconds: 37 }, label: "每 37 秒" },
     { rule: { kind: "cron", expression: "*/7 8-18 * * 1-5" }, label: "Cron · */7 8-18 * * 1-5" },
-    { rule: { kind: "at", at: "2026-11-02T01:02:03.456Z" }, label: "单次 2026-11-02T01:02:03.456Z" }
+    { rule: { kind: "at", at: "2026-11-02T01:02:03.456Z" }, label: "单次 2026/11/01 20:02" }
   ] as const)("reopens and saves tool-created $rule.kind rules without losing precision or timezone", ({ rule, label }) => {
     const definition = scheduleDefinitionFromDraft({ ...emptyEnterpriseScheduleDraft({ instanceId: "general", engineId: "codex" }), name: "Tool task", prompt: "Run this" }, null);
     const job: EnterpriseScheduleJob = { ...definition, rule, maxRuns: 11, scheduledRunCount: 7, timeZone: "America/New_York", id: "tool-job", version: 1, status: "active", runningCount: 0, nextRunAt: null,
@@ -196,7 +197,37 @@ describe("enterprise schedule model", () => {
     expect(scheduleDefinitionFromDraft({ ...draft, name: "Edited title" }, null)).toMatchObject({ rule, timeZone: job.timeZone, maxRuns: 11 });
     expect(scheduleDefinitionFromDraft({ ...draft, name: "Edited title" }, null)).not.toHaveProperty("scheduledRunCount");
     expect(JSON.parse(draft.customExpression!)).toMatchObject({ rule, timeZone: job.timeZone, maxRuns: 11 });
-    expect(scheduleRuleLabel(rule, t)).toBe(label);
+    expect(scheduleRuleLabel(rule, t, job.timeZone)).toBe(label);
+  });
+
+  it.each([
+    ["2 20 * * *", "每天 20:02", "Daily at 20:02"],
+    ["0 9 * * 1-5", "每周一至周五 09:00", "Every Mon–Fri at 09:00"],
+    ["0 9 * * 1", "每周一 09:00", "Every Mon at 09:00"],
+    ["0 9 1 * *", "每月 1 日 09:00", "Day 1 of each month at 09:00"],
+    ["0 0 * * 0", "每周日 00:00", "Every Sun at 00:00"],
+    ["59 23 * * 7", "每周日 23:59", "Every Sun at 23:59"],
+    ["0 8 * * 1-7", "每天 08:00", "Daily at 08:00"]
+  ])("labels fixed-time Cron %s without converting the hour", (expression, zh, en) => {
+    const rule = { kind: "cron", expression } as const;
+    const english: ScheduleTranslate = (key, values) => formatMessage(enUSScheduleMessages[key], values);
+    expect(scheduleRuleLabel(rule, t, "Asia/Shanghai")).toBe(zh);
+    expect(scheduleRuleLabel(rule, english, "America/New_York")).toBe(en);
+  });
+
+  it.each(["0 9 1 * 1", "0 9 * 2 *", "0 9,17 * * *", "*/5 * * * *", "0 9 * * 5-1", "0 24 * * *", "0 0 9 * * *"])(
+    "keeps unsupported Cron %s verbatim", (expression) => {
+      expect(scheduleRuleLabel({ kind: "cron", expression }, t, "Asia/Shanghai")).toBe("Cron · " + expression);
+    }
+  );
+
+  it("uses the same local date and time for manual, offset and legacy UTC one-time rules", () => {
+    const zone = "Asia/Shanghai";
+    const manual = scheduleRuleLabel({ kind: "once", date: "2027-01-02", time: "00:05" }, t, zone);
+    expect(manual).toBe("单次 2027/01/02 00:05");
+    for (const at of ["2027-01-02T00:05:30.000+08:00", "2027-01-01T16:05:30.000Z"]) {
+      expect(scheduleRuleLabel({ kind: "at", at }, t, zone)).toBe(manual);
+    }
   });
 
   it("preserves hidden run limits when changing modes and saves a complete custom configuration", () => {
@@ -207,6 +238,13 @@ describe("enterprise schedule model", () => {
     expect(scheduleDefinitionFromDraft(configured, null)).toMatchObject({ rule: { kind: "monthly", day: 15, time: "10:10" }, timeZone: "Europe/Berlin", activeFrom: "2026-11-01", activeUntil: "2027-01-31", maxRuns: 3 });
     const simple = { ...configured, ...patchScheduleFrequencyMode("interval", configured) };
     expect(scheduleDefinitionFromDraft(simple, null)).toMatchObject({ rule: { kind: "interval" }, maxRuns: 3 });
+  });
+
+  it("defaults a custom rule without a zone to the system on creation and the saved zone on edit", () => {
+    const draft = { ...emptyEnterpriseScheduleDraft(), frequencyMode: "custom" as const,
+      customExpression: JSON.stringify({ rule: { kind: "daily", time: "09:00" } }) };
+    expect(scheduleDefinitionFromDraft(draft, null).timeZone).toBe(defaultScheduleTimeZone());
+    expect(scheduleDefinitionFromDraft({ ...draft, timeZone: "Pacific/Honolulu" }, null).timeZone).toBe("Pacific/Honolulu");
   });
 
   it("round-trips general JSON weekly rules and hydrates the equivalent simple fields", () => {

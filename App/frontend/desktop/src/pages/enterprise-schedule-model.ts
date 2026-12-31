@@ -1,4 +1,4 @@
-import { formatScheduleExpression, parseScheduleExpression, type ScheduleExpression } from "@memmy/local-api-contracts";
+import { formatLocalTimestamp, getSystemTimeZone, formatScheduleExpression, parseScheduleExpression, type ScheduleExpression } from "@memmy/local-api-contracts";
 import type {
   EnterpriseScheduleAttachment,
   EnterpriseScheduleCapabilities,
@@ -147,9 +147,9 @@ export const SCHEDULE_WEEKDAYS = [
   { value: 7, labelKey: "weekday7" }
 ] as const;
 
-/** New tasks default to China time; saved and custom timezones remain explicit. */
+/** Only new tasks follow the system. Saved tasks retain their original zone. */
 export function defaultScheduleTimeZone(): string {
-  return "Asia/Shanghai";
+  return getSystemTimeZone();
 }
 
 export function defaultScheduleDate(now = new Date()): string {
@@ -183,7 +183,7 @@ export function emptyEnterpriseScheduleDraft(input: {
     maxRuns: null,
     everySeconds: 60,
     cronExpression: "0 9 * * *",
-    at: new Date().toISOString(),
+    at: formatLocalTimestamp(new Date(), defaultScheduleTimeZone()),
     onceDate: defaultScheduleDate(),
     activeFrom: "",
     activeUntil: "",
@@ -241,7 +241,7 @@ export function scheduleDraftFromJob(job: EnterpriseScheduleJob): EnterpriseSche
     maxRuns: job.maxRuns ?? null,
     everySeconds: job.rule.kind === "every" ? job.rule.everySeconds : 60,
     cronExpression: job.rule.kind === "cron" ? job.rule.expression : "0 9 * * *",
-    at: job.rule.kind === "at" ? job.rule.at : new Date().toISOString(),
+    at: job.rule.kind === "at" ? job.rule.at : formatLocalTimestamp(new Date(), job.timeZone),
     onceDate: job.rule.kind === "once" ? job.rule.date : defaultScheduleDate(),
     activeFrom: job.activeFrom ?? "",
     activeUntil: job.activeUntil ?? "",
@@ -337,15 +337,43 @@ function deliveryFromDraft(
   return { enabled: true, channel: target.channel, recipientLabel: target.recipientLabel };
 }
 
-export function scheduleRuleLabel(rule: EnterpriseScheduleRule, t: ScheduleTranslate): string {
+// Cron hours already use the job's time zone. Only describe unambiguous fixed-time rules.
+function formatCronLabel(expression: string, t: ScheduleTranslate): string | null {
+  const fields = expression.trim().split(/\s+/u);
+  const [minute, hour, day, month, weekday] = fields;
+  if (fields.length !== 5 || month !== "*" || !minute || !hour || !day || !weekday) return null;
+  if (!/^[0-5]?\d$/u.test(minute) || !/^(?:[01]?\d|2[0-3])$/u.test(hour)) return null;
+  const time = hour.padStart(2, "0") + ":" + minute.padStart(2, "0");
+  if (weekday === "*") {
+    if (day === "*") return t("ruleDaily", { time });
+    return /^(?:0?[1-9]|[12]\d|3[01])$/u.test(day) ? t("ruleMonthly", { day: Number(day), time }) : null;
+  }
+  // Restricted day-of-month and weekday fields can match independently.
+  if (day !== "*") return null;
+  if (/^[0-7]$/u.test(weekday)) {
+    return t("ruleWeekly", { days: weekdayLabel([Number(weekday) || 7], t), time });
+  }
+  if (!/^[0-6]-[1-7]$/u.test(weekday)) return null;
+  const start = Number(weekday[0]), end = Number(weekday[2]);
+  if (start >= end) return null;
+  if (end - start >= 6) return t("ruleDaily", { time });
+  const days = t("weekdayRange", { start: weekdayLabel([start || 7], t), end: weekdayLabel([end], t) });
+  return t("ruleWeekly", { days, time });
+}
+
+export function scheduleRuleLabel(rule: EnterpriseScheduleRule, t: ScheduleTranslate, timeZone: string): string {
   if (rule.kind === "daily") return t("ruleDaily", { time: rule.time });
   if (rule.kind === "weekly") return t("ruleWeekly", { days: weekdayLabel(rule.weekdays, t), time: rule.time });
   if (rule.kind === "monthly") return t("ruleMonthly", { day: rule.day, time: rule.time });
   if (rule.kind === "interval") return t("ruleInterval", { hours: rule.everyHours, days: weekdayLabel(rule.weekdays, t) });
   if (rule.kind === "every") return t("ruleEvery", { seconds: rule.everySeconds });
-  if (rule.kind === "cron") return t("ruleCron", { expression: rule.expression });
-  if (rule.kind === "at") return t("ruleAt", { at: rule.at });
-  return t("ruleOnce", { date: rule.date, time: rule.time });
+  if (rule.kind === "cron") return formatCronLabel(rule.expression, t) ?? t("ruleCron", { expression: rule.expression });
+  const onceLabel = (date: string, time: string) => t("ruleOnce", { date: date.replaceAll("-", "/"), time });
+  if (rule.kind === "once") return onceLabel(rule.date, rule.time);
+  const date = new Date(rule.at);
+  if (!Number.isFinite(date.getTime())) return t("ruleAt", { at: rule.at });
+  const local = formatLocalTimestamp(date, timeZone);
+  return onceLabel(local.slice(0, 10), local.slice(11, 16));
 }
 
 export function scheduleRunStatusLabel(status: EnterpriseScheduleRunStatus, t: ScheduleTranslate): string {

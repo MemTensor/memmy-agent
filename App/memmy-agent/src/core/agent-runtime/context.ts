@@ -1,3 +1,4 @@
+import { formatLocalTimestamp, getSystemTimeZone } from "@memmy/local-api-contracts";
 import { officeInstructions } from "../../integrations/office/runtime.js";
 import { getWorkspaceStatePath } from "../../config/paths.js";
 import fs from "node:fs";
@@ -15,16 +16,10 @@ export type AgentResponseLanguage = "zh-CN" | "en-US";
 
 function currentTimeStr(timezone?: string | null): string {
   const now = new Date();
-  if (!timezone) return now.toISOString();
   try {
-    return new Intl.DateTimeFormat("en-US", {
-      dateStyle: "medium",
-      timeStyle: "long",
-      timeZone: timezone,
-      timeZoneName: "short",
-    }).format(now);
+    return formatLocalTimestamp(now, timezone || getSystemTimeZone());
   } catch {
-    return now.toISOString();
+    return formatLocalTimestamp(now, getSystemTimeZone());
   }
 }
 
@@ -119,7 +114,8 @@ export class ContextBuilder {
       supplementalLines?: string[] | null;
     } | string | null = {},
   ): string {
-    const lines = [`Current Time: ${currentTimeStr(timezone)}`];
+    const zone = channel === "websocket" ? getSystemTimeZone() : timezone;
+    const lines = [`Current Time: ${currentTimeStr(zone)}`];
     if (channel && chatId) lines.push(`Channel: ${channel}`, `Chat ID: ${chatId}`);
     const sender = typeof opts === "string" ? opts : opts?.senderId;
     if (sender) lines.push(`Sender ID: ${sender}`);

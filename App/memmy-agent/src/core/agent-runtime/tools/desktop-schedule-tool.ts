@@ -1,6 +1,6 @@
 import { randomUUID } from "node:crypto";
 import { z } from "zod";
-import { parseScheduleExpression, type EnterpriseScheduleJob, type EnterpriseScheduleRule } from "@memmy/local-api-contracts";
+import { formatLocalTimestamp, getSystemTimeZone, parseScheduleExpression, ScheduleTimestampSchema, type EnterpriseScheduleJob, type EnterpriseScheduleRule } from "@memmy/local-api-contracts";
 import type { ScheduleAccess } from "../../../entrypoints/frontend-bridge/scheduled-tasks.js";
 import type { RequestContext } from "./context.js";
 
@@ -52,19 +52,21 @@ export async function executeDesktopSchedule(raw: Record<string, unknown>, acces
     const every = params.every_seconds ?? params.everySeconds, expression = params.cron_expr ?? params.cronExpr;
     const selectors = [every, expression, params.at, params.schedule_expression].filter(value => value !== undefined && value !== null && value !== "").length;
     if (selectors > 1 || !existing && selectors !== 1) throw new Error("Provide exactly one of every_seconds, cron_expr, at, or schedule_expression.");
-    const timeZone = params.tz || existing?.timeZone || Intl.DateTimeFormat().resolvedOptions().timeZone;
-    new Intl.DateTimeFormat("en-US", { timeZone }).format();
+    const timeZone = existing?.timeZone ?? getSystemTimeZone();
     const rule: EnterpriseScheduleRule | undefined = every != null ? { kind: "every", everySeconds: every }
       : expression ? { kind: "cron", expression } : params.at ? { kind: "at", at: parseScheduleTimestamp(params.at, timeZone) } : existing?.rule;
     const defaults = { timeZone, activeFrom: params.active_from !== undefined ? params.active_from : existing?.activeFrom ?? null,
       activeUntil: params.active_until !== undefined ? params.active_until : existing?.activeUntil ?? null,
       maxRuns: params.max_runs !== undefined ? params.max_runs : existing?.maxRuns ?? null };
     const schedule = parseScheduleExpression(params.schedule_expression ?? JSON.stringify({ rule, ...defaults }), defaults);
-    // Do not silently resolve two contradictory limits/areas in favor of JSON.
+    // A model-supplied zone (including one inside JSON) cannot override the desktop clock.
+    schedule.timeZone = timeZone;
+    if (params.schedule_expression && schedule.rule.kind === "at") {
+      schedule.rule.at = parseScheduleTimestamp(schedule.rule.at, timeZone);
+    }
     if (params.max_runs !== undefined && params.max_runs !== schedule.maxRuns
       || params.active_from !== undefined && params.active_from !== schedule.activeFrom
-      || params.active_until !== undefined && params.active_until !== schedule.activeUntil
-      || params.tz != null && params.tz !== schedule.timeZone) throw new Error("Schedule fields conflict with schedule_expression. Use one consistent schedule configuration.");
+      || params.active_until !== undefined && params.active_until !== schedule.activeUntil) throw new Error("Schedule fields conflict with schedule_expression. Use one consistent schedule configuration.");
     const channel = context.channel === "weixin" ? "wechat" : context.channel;
     const source = channel && !["websocket", "cli", "heartbeat", "system"].includes(channel) ? { channel } : null;
     const target = catalog.capabilities.imTargets.find(item => item.channel === source?.channel)
@@ -89,7 +91,7 @@ export async function executeDesktopSchedule(raw: Record<string, unknown>, acces
       source: source ? { kind: "im", channel: source.channel, actorLabel: null } : { kind: "desktop", channel: null, actorLabel: null },
     }, guard);
     return result({ message: `${existing ? "Updated" : "Created"} job '${created.job.name}' (id: ${created.job.id})`, job: created.job,
-      schedule: { ...schedule, scheduledRunCount: created.job.scheduledRunCount ?? 0, nextRunAt: created.job.nextRunAt, status: created.job.status },
+      schedule: { ...schedule, rule: created.job.rule, scheduledRunCount: created.job.scheduledRunCount ?? 0, nextRunAt: created.job.nextRunAt, status: created.job.status },
       requirements: "Keep this computer awake and Memmy running and signed in. Name/message text never changes the persisted schedule or limit.",
       delivery: delivery.enabled ? `Results will be sent to ${delivery.recipientLabel}.` : "Results remain in Memmy Scheduled Tasks." });
   } catch (error) {
@@ -102,8 +104,8 @@ function result(value: unknown) { return JSON.stringify(value); }
 /** Preserve Memmy's naive ISO interpretation using the configured local zone, including seconds. */
 export function parseScheduleTimestamp(value: string, timeZone: string): string {
   if (/(?:Z|[+-]\d{2}:\d{2})$/iu.test(value)) {
-    const date = new Date(value); if (Number.isFinite(date.getTime())) return date.toISOString();
-    throw new Error("Invalid ISO datetime");
+    // Explicit instants (including UTC) are converted, never relabelled as local.
+    return formatLocalTimestamp(new Date(ScheduleTimestampSchema.parse(value.toUpperCase())), timeZone);
   }
   const match = /^(\d{4})-(\d{2})-(\d{2})T(\d{2}):(\d{2})(?::(\d{2})(?:\.(\d{1,3}))?)?$/u.exec(value);
   if (!match) throw new Error("Expected an ISO datetime, such as YYYY-MM-DDTHH:MM:SS");
@@ -113,5 +115,8 @@ export function parseScheduleTimestamp(value: string, timeZone: string): string 
     return Date.UTC(parts.year!, parts.month! - 1, parts.day!, parts.hour!, parts.minute!, parts.second!) - Math.floor(ms / 1000) * 1000;
   };
   const guess = local - offset(local);
-  return new Date(local - offset(guess)).toISOString();
+  const result = formatLocalTimestamp(new Date(local - offset(guess)), timeZone);
+  const wallTime = `${match[1]}-${match[2]}-${match[3]}T${match[4]}:${match[5]}:${match[6] ?? "00"}`;
+  if (!result.startsWith(wallTime + ".")) throw new Error("Invalid or nonexistent local time");
+  return result;
 }

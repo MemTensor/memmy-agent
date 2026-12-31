@@ -14,7 +14,7 @@ import { normalizeOutputLanguage } from "./output-language.js";
 import { DesktopContentSchema } from "./desktop-content.js";
 
 export { normalizeOutputLanguage } from "./output-language.js";
-export { formatMessageTimestamp } from "./time-format.js";
+export { formatLocalTimestamp, formatMessageTimestamp, getSystemTimeZone } from "./time-format.js";
 
 export * from "./model-catalog-resolver.js";
 export * from "./model-thinking-levels.js";
