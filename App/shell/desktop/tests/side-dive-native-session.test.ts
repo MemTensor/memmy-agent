@@ -512,6 +512,51 @@ describe("continuous native speech and desktop observation", () => {
     } };
   }
 
+  it("keeps a combined lookup pageable across repeated active tasks without binding it to either task", async () => {
+    const data = Array.from({ length: 8 }, (_, i) => "线索" + i + "x".repeat(720));
+    const recall = vi.fn<import("../src/main/side-dive/realtime-memory.js").RealtimeMemoryPort["recall"]>(
+      async (_q, _signal, report, page) => {
+        const ids = page?.map(p => Number(p.id)) ?? data.map((_, i) => i);
+        const meta: Record<string, string | number> = {};
+        ids.forEach((id, i) => {
+          const key = "hit" + (i + 1);
+          Object.assign(meta, { [key + "Id"]: String(id), [key + "FieldType"]: "summary",
+            [key + "Start"]: 0, [key + "End"]: data[id].length, [key + "Fingerprint"]: "a".repeat(64) });
+        });
+        report?.(meta);
+        return ids.map(id => data[id]);
+      });
+    const { speak, peer, execute, results, trace, close } = await openCombined(recall);
+    const update = (revision: number, request: string) => ({ type: "memory.update", update: {
+      update_id: "update-" + revision, base_revision: revision, next_task_id: 3,
+      upsert_tasks: [1, 2].map(id => ({ id, state: "active", source: "spoken_summary", title: "task " + id, request })),
+    } });
+    const more = (id: string) => ({ ...standalone(id), arguments: { query: "白云 周报", mode: "more" } });
+    execute.mockResolvedValue({ dispatch: "sent", foreground: true, afterMs: 50 });
+    try {
+      await speak(false);
+      peer.events.push(update(0, "private summary"), pair("first"));
+      await vi.waitFor(() => expect(results("first")[0]?.output).toMatchObject({
+        application: { foreground: true }, newEvidenceCount: 2, remainingRelevantCount: 6,
+      }));
+      peer.events.push(update(1, "private summary"), more("next"));
+      await vi.waitFor(() => expect(results("next")[0]?.output).toMatchObject({
+        historicalReference: [{ content: data[2] }, { content: data[3] }], remainingRelevantCount: 4,
+      }));
+      peer.events.push(update(2, "private correction"), more("late"));
+      await vi.waitFor(() => expect(results("late")[0]?.output).toMatchObject({
+        historicalReference: null, hasMoreRelevantEvidence: false,
+      }));
+      expect(execute).toHaveBeenCalledOnce();
+      expect(recall).toHaveBeenCalledTimes(2);
+      expect(recall.mock.calls[1][3]).toHaveLength(6);
+      expect(recall.mock.calls[1][4]).toBeUndefined();
+      expect(trace).toHaveBeenCalledWith(expect.objectContaining({ stage: "retrieved", call: "next",
+        scope: "ambiguous", task: undefined, metrics: expect.objectContaining({ firstGuidance: 0, revalidated: 1 }) }));
+      expect(JSON.stringify(trace.mock.calls)).not.toContain("private");
+    } finally { close(); }
+  });
+
   it.each(["app", "recall"])("dispatches both branches and sends one joined receipt when %s completes first", async first => {
     let finishLookup!: () => void, finishApp!: () => void;
     const recall = vi.fn(() => new Promise<string[]>(resolve => { finishLookup = () => resolve(["代号 M76"]); }));

@@ -115,12 +115,22 @@ export function sensitiveCategory(text: string) {
   if (/https?:|[\\/@]/i.test(text)) return "address";
   return "none";
 }
-function topics(pool: Hit[]) {
-  const labels = ["时间", "负责人", "偏好", "操作", "要求", "决定", "代号", "交付", "流程", "设计", "版本"];
-  return labels.filter(label => pool.some(p => p.text.includes(label))).slice(0, 3);
+const labels = ["时间", "负责人", "偏好", "操作", "要求", "决定", "代号", "交付", "流程", "设计", "版本"];
+type Candidate = Token & { topics: string[] };
+function candidate({ text, meta: _meta, ...token }: Hit): Candidate {
+  return { ...token, topics: labels.filter(label => text.includes(label)) };
 }
 
-type Direction = { pool: Hit[]; until: number; misses: number; pageOnly?: boolean; filteredMiss?: string; ambiguous?: boolean };
+// Match validRecheck in the memory service before advertising a continuation.
+function checkable(hit: Token) {
+  return !!hit.id && hit.id.length <= 256 && !!hit.fieldType &&
+    /^(userText|agentText|summary|observation|userMemory)$/.test(hit.fieldType) &&
+    !!hit.fingerprint && /^[a-f0-9]{64}$/.test(hit.fingerprint) &&
+    hit.start != null && Number.isSafeInteger(hit.start) && hit.start >= 0 &&
+    hit.end != null && Number.isSafeInteger(hit.end) && hit.end > hit.start && hit.end - hit.start <= 1024;
+}
+
+type Direction = { pool: Candidate[]; until: number; misses: number; exact?: string; pageOnly?: boolean; filteredMiss?: string; ambiguous?: boolean };
 
 // A page is a shortlist, never proof of current access. Only the local
 // service may rehydrate it. A new peer can also ask for the first page again.
@@ -131,6 +141,8 @@ export class MemoryEvidence {
   private readonly directions = new Map<string, Direction>();
   private connection?: string;
   private guided?: symbol;
+
+  constructor(private readonly scope: "standard" | "multi" = "standard") {}
 
   connect(peer: string) {
     if (this.connection === peer) return;
@@ -154,9 +166,24 @@ export class MemoryEvidence {
   }
   previouslySearched(query: string) { return this.searched.has(hash(queryKey(query))); }
 
+  // A newer unassigned search shadows only the old cursor. Keep delivered
+  // facts and allow a fresh search to establish a new page for this task.
+  supersedePage(query: string) {
+    const key = queryKey(query);
+    const prior = this.directions.get(key);
+    if (!prior || (!prior.pool.length && !prior.pageOnly)) return;
+    const peer = this.connection;
+    const masked = { ...prior, pool: [], pageOnly: true };
+    this.directions.set(key, masked);
+    return () => {
+      if (this.connection === peer && this.directions.get(key) === masked) this.directions.set(key, prior);
+    };
+  }
+
   // Only the explicitly resumed direction is eligible. Its text must still
   // survive the normal PageRef recheck in the local service.
   continuePage(previous: MemoryEvidence, query: string) {
+    if (this.scope === "multi" || previous.scope === "multi") return false;
     if (this.searched.size || this.directions.size || !previous.page(query).length) return false;
     const key = queryKey(query);
     this.directions.set(key, previous.directions.get(key)!);
@@ -169,7 +196,7 @@ export class MemoryEvidence {
 
   page(query: string): PageRef[] {
     const entry = this.directions.get(queryKey(query));
-    if (!entry || performance.now() >= entry.until) return [];
+    if (!entry || (entry.exact != null && entry.exact !== query) || performance.now() >= entry.until) return [];
     return entry.pool.flatMap(hit => {
       const { id, fieldType, fingerprint, start, end } = hit;
       if (this.seen.some(old => same(hit, old)) || !id || !fieldType || !fingerprint ||
@@ -183,7 +210,7 @@ export class MemoryEvidence {
     const now = performance.now();
     const query = queryKey(request.query);
     const prior = this.directions.get(query);
-    if ((more || duplicate) && !prior) {
+    if ((more || duplicate) && (!prior || (prior.exact != null && prior.exact !== request.query))) {
       Object.assign(metrics, { remaining: 0, reused: 1, page: Number(more) });
       const result: RecallResult = { ...blocked("stale_query"), status: "exhausted",
         nextAction: "No page for this direction. Use existing facts or ask for a specific missing detail." };
@@ -199,14 +226,14 @@ export class MemoryEvidence {
     // dispatch replaces the direction, even if the correction also misses.
     if (!direction.ambiguous && !more && !duplicate && (!prior || prior.pageOnly) && !references.length && Number(metrics.filtered_project) > 0)
       direction.filteredMiss = segmentation(request.query);
+    const hits: Hit[] = [];
     if (!duplicate) {
-      const pool: Hit[] = [];
+      if (this.scope === "multi") direction.exact = request.query;
       for (const hit of windows(references, metrics)) {
         if (more && !direction.pool.some(old => old.digest === hit.digest && old.id === hit.id &&
           old.fingerprint === hit.fingerprint && old.fieldType === hit.fieldType && old.start === hit.start && old.end === hit.end)) continue;
-        if (!pool.some(old => same(old, hit))) pool.push(hit);
+        if (!hits.some(old => same(old, hit))) hits.push(hit);
       }
-      direction.pool = pool;
       if (this.searched.size >= 128) this.searched.delete(this.searched.values().next().value!);
       this.searched.add(hash(query));
     }
@@ -215,7 +242,8 @@ export class MemoryEvidence {
     this.directions.set(query, direction);
     // Select by the existing body limits first. Only reserve the final
     // whole passages, keeping every deferred candidate in its original order.
-    const eligible = direction.pool.filter(hit => !this.seen.some(old => same(hit, old)));
+    const unseen = (hit: Token) => !this.seen.some(old => same(old, hit));
+    const eligible = hits.filter(unseen);
     const selected: Hit[] = [];
     let budget = 2048;
     if (!duplicate) for (const hit of eligible) {
@@ -233,7 +261,10 @@ export class MemoryEvidence {
         for (const [k, v] of Object.entries(hit.meta)) metadata[k.replace(/^hit\d+/, "hit" + (i + 1))] = v;
       });
       const redelivered = selected.filter(hit => this.known.some(old => same(old, hit))).length;
-      const pool = eligible.filter(hit => !selected.includes(hit));
+      // Keep only identifiers, digests and generic topic labels between
+      // calls. Every page needs fresh text and source metadata from recall.
+      const pool = duplicate ? direction.pool.filter(unseen)
+        : eligible.filter(hit => !selected.includes(hit) && (this.scope !== "multi" || checkable(hit))).map(candidate);
       const misses = out.length ? 0 : direction.misses + 1;
       const left = pool.length;
       const fresh = out.length - redelivered;
@@ -249,7 +280,7 @@ export class MemoryEvidence {
       const result: RecallResult = {
         historicalReference: out.length ? out.map((text, i) => reference(text, i, metadata)) : null,
         status, newEvidenceCount: fresh, hasMoreRelevantEvidence: left > 0, remainingRelevantCount: left,
-        ...(left && { remainingTopics: topics(pool) }),
+        ...(left && { remainingTopics: labels.filter(label => pool.some(p => p.topics.includes(label))).slice(0, 3) }),
         ...(Number(metadata.expansion) > 0 && { expanded: true }),
         retryable: status !== "exhausted" && !duplicate && (status !== "no_new_evidence" || !!left),
         nextAction: nextAction + " Progress may not have been shown. Give one self-contained final answer including all requested facts, preferably in one label." +
@@ -272,13 +303,13 @@ export class MemoryEvidence {
     let final = project(application);
     while (selected.length && final.bytes > maxReceiptBytes) {
       if (selected.length === 1) {
-        const canPage = !!application && project().bytes <= maxReceiptBytes && !!selected[0].fingerprint;
+        const canPage = !!application && project().bytes <= maxReceiptBytes && checkable(selected[0]);
         selected.pop();
         final = project(application);
         const fallback = blocked("receipt_too_large");
         if (canPage) {
           fallback.retryable = fallback.hasMoreRelevantEvidence = true;
-          fallback.remainingRelevantCount = eligible.length;
+          fallback.remainingRelevantCount = final.pool.length;
           fallback.nextAction = "No references delivered. Use recall_memory with more for this query. Do not launch again.";
         } else final.pool = [];
         if (application) attachApplication(fallback, application);
@@ -306,7 +337,7 @@ export class MemoryEvidence {
     for (const key of Object.keys(metrics)) if (/^hit\d/.test(key)) delete metrics[key];
     Object.assign(metrics, final.metadata, { remaining: pool.length, noGain: direction.misses, redelivered,
       fresh: result.newEvidenceCount, reused: Number(more || duplicate), page: Number(more), candidates: references.length,
-      firstGuidance: Number(!!guide), receiptBytes: final.bytes, deferred: eligible.length - selected.length });
+      firstGuidance: Number(!!guide), receiptBytes: final.bytes, deferred: pool.length });
     metrics.returnedUnits = out.reduce((n, text) => n + text.length, 0);
     // A rejected transport releases this call only. Parallel receipts and
     // the next connection retain their own reservations.
@@ -320,7 +351,7 @@ export class MemoryEvidence {
         if (i >= 0) entries.splice(i, 1);
       }
       if (this.directions.get(query) === direction) {
-        if (prior && (more || prior.filteredMiss)) this.directions.set(query, prior);
+        if (prior && (duplicate || more || prior.filteredMiss)) this.directions.set(query, prior);
         else this.directions.delete(query);
       }
     };
