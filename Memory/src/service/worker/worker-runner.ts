@@ -1166,10 +1166,15 @@ export class WorkerRunner {
     try {
       const current = this.refreshImportedEmbeddingItem(item);
       if (!current) return this.completeLeasedWorkerJob(item.job);
+      // A split batch can re-read a changed Skill, even one reverted to its
+      // original title. Compare with the batch we prepared, not the queued job.
+      const batchSourceHash = item.sourceHash;
       item = current;
       this.captureExecutionConfiguration(item.job);
       const skill = item.memory.memoryLayer === "Skill" ? item : undefined;
-      if (checkpointed && skill) this.checkMainSkill(skill, false);
+      if (skill && (checkpointed || batchSourceHash !== skill.sourceHash)) {
+        this.checkMainSkill(skill, false, batchSourceHash);
+      }
       const vector = checkpointed
         ? await this.runWithJobCheckpoints(item.job, () => this.embedWithCreditCheckpoint(item.text || "(empty)", item.role), skill)
         : await this.deps.embedder.embedOne(item.text || "(empty)", item.role);
@@ -1177,18 +1182,20 @@ export class WorkerRunner {
       return this.completeLeasedWorkerJob(item.job);
     } catch (error) {
       // Keep a paid vector with this job so a local write failure can reuse it.
-      return checkpointed ? this.failLeasedWorkerJob(item.job, error) : this.finishFailedEmbeddingItem(item, error);
+      return checkpointed || error instanceof SkillVectorCovered
+        ? this.failLeasedWorkerJob(item.job, error) : this.finishFailedEmbeddingItem(item, error);
     }
   }
 
-  private checkMainSkill(item: PreparedEmbeddingJob, dispatch: boolean): void {
+  private checkMainSkill(item: PreparedEmbeddingJob, dispatch: boolean, batchSourceHash?: string): void {
     const { runtime } = this.deps.repos;
     const { memory, job } = item;
     const scope = retrievalEmbeddingScope(this.deps.embedder.config);
     this.deps.repos.transaction(() => {
       const request = checkSkillVector(runtime, memory, scope, { queue: "main", jobId: job.id }, this.nowMs());
       this.skillRequests.set(job, request);
-      const changed = job.payload.retrievalModelKey !== scope.modelKey || job.payload.retrievalDimension !== scope.dimension;
+      const changed = job.payload.retrievalModelKey !== scope.modelKey || job.payload.retrievalDimension !== scope.dimension ||
+        (batchSourceHash ?? job.payload.retrievalSourceHash) !== item.sourceHash;
       const patch = changed ? { retrievalModelKey: scope.modelKey, retrievalRequestKey: scope.requestKey,
         retrievalDimension: scope.dimension, retrievalSourceHash: item.sourceHash } : undefined;
       if (dispatch) runtime.markEmbeddingDispatch(job, this.deps.nowIso(), patch);

@@ -395,6 +395,10 @@ describe("imported Skill embedding asynchronous completion", () => {
         gate.finish(new ModelHttpError(message, "openai_compatible", status, code, message));
         await run;
 
+        if (queue === "ordinary") {
+          expect(repos.runtime.latestJobForTarget(target!, "embedding")?.payload.retrievalSourceHash)
+            .toBe(retrievalDocumentSourceHash(current));
+        }
         expect(gate.batches.slice(1).flat().some((text) => text.includes(marker))).toBe(false);
         await runWorkerRounds(service, 2, 50);
         expect(gate.inputs).toContain(embeddingTextForMemory(current));
@@ -403,6 +407,42 @@ describe("imported Skill embedding asynchronous completion", () => {
       });
     }
   }
+
+  it.each([false, true])("rechecks a reverted Skill before isolating a rejected batch (protected: %s)", async protectedText => {
+    const gate = gatedEmbedder();
+    const { db, service } = createTestService({ llm: createFailingLlm(), embedder: gate.embedder });
+    const repos = new Repositories(db.db);
+    const [target, sibling] = service.reconcileAgentSkills({
+      namespace, sourceAgentId: "codex", complete: true,
+      skills: [skill(), skill("stable-sibling", "A valid sibling guide.")]
+    }).skills.map(item => item.memoryId!);
+    const original = repos.memories.get(target!)!;
+    const job = repos.runtime.getPendingJob(target!, "embedding")!;
+    if (protectedText) {
+      repos.runtime.enqueueJob({
+        ...job, id: "previous-dispatch", dedupeKey: undefined, status: "dead_letter",
+        blockedReason: "credit_uncertain", payload: { retrievalSourceHash: retrievalDocumentSourceHash(original) }
+      });
+    }
+    const edited = replaceRetrievalText(repos, target!, "Temporary guide.");
+    gate.arm();
+    const run = service.runWorkerOnce(2, { targetMemoryIds: [target!, sibling!] });
+    await gate.entered;
+    const batchHash = repos.runtime.getJob(job.id)?.payload.retrievalSourceHash;
+    repos.memories.updateMaintenance(original);
+    gate.finish(new ModelHttpError("Invalid input", "openai_compatible", 400, "20015", "Invalid input"));
+    await run;
+    expect(batchHash).toBe(retrievalDocumentSourceHash(edited));
+    expect(gate.inputs.includes(embeddingTextForMemory(original))).toBe(!protectedText);
+    expect(repos.memories.hasVector(sibling!, "vec")).toBe(true);
+    expect(repos.runtime.getEmbeddingRetryByTarget("skill", target!, "vec")).toBeUndefined();
+    if (protectedText) {
+      expect(repos.runtime.getJob(job.id)).toMatchObject({ blockedReason: "skill_covered", failureCount: 0 });
+      expect(repos.runtime.getJob("previous-dispatch")?.blockedReason).toBe("credit_uncertain");
+    } else {
+      expect(repos.runtime.getJob(job.id)?.payload.retrievalSourceHash).toBe(retrievalDocumentSourceHash(original));
+    }
+  });
 
   for (const status of [400, 401] as const) {
     it.each<Transition>(["delete", "user_archive", "manual", "disconnect"])(

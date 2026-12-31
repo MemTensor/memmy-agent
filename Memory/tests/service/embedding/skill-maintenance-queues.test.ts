@@ -2,6 +2,7 @@ import "../../fixtures/isolated-user-home.js";
 import { createHash } from "node:crypto";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { MemoryDb, type MemoryService } from "../../../src/index.js";
+import { retrievalDocumentSourceHash } from "../../../src/algorithm/plugin-algorithms.js";
 import { createEmbedder } from "../../../src/model/embedder.js";
 import { Repositories } from "../../../src/storage/repositories.js";
 import { accountRuntimeConfig, byokRuntimeConfig, createMemoryServiceFixture } from "../../fixtures/memory-service-fixture.js";
@@ -13,12 +14,13 @@ afterEach(async () => {
   await fixture.cleanup();
 });
 
-function scan(service: MemoryService, content = "Review the diff.") {
+function scan(service: MemoryService, content = "Review the diff.", folder?: string) {
+  const sourceSkillId = folder ?? "review";
   return service.reconcileAgentSkills({
     namespace: { userId: "skill-reconcile-user", source: "claude_code", profileId: "default" },
     sourceAgentId: "codex", complete: true,
     skills: [{
-      sourceSkillId: "review", sourceSkillPath: "/skills/review/SKILL.md", title: "Review", content,
+      sourceSkillId, sourceSkillPath: `/skills/${sourceSkillId}/SKILL.md`, title: folder ?? "Review", content,
       contentHash: createHash("sha256").update(content).digest("hex"), modifiedAt: "2026-10-01T00:00:00.000Z"
     }]
   }).skills[0]!.memoryId!;
@@ -130,6 +132,79 @@ describe.each(["repair", "rebuild"] as const)("Skill %s across both embedding qu
     await restarted.rebuildEmbeddings(mode);
     await drain(restarted);
     expect(calls).toEqual([0, 30, 150]);
+  });
+});
+
+it("recovers a dispatch under the title actually sent when the queued Skill moved", async () => {
+  const { service, id, job, repos, drain, reopen } = setup();
+  const rescan = (current: MemoryService) => scan(current, undefined, "review-v2");
+  expect(rescan(service)).toBe(id);
+  expect(repos.runtime.getPendingJob(id, "embedding")?.id).toBe(job.id);
+  const hash = retrievalDocumentSourceHash(repos.memories.getWithoutVectors(id)!);
+  expect(hash).not.toBe(job.payload.retrievalSourceHash);
+  let snapshot: MemoryService | undefined;
+  const inputs: string[] = [];
+  vi.stubGlobal("fetch", async (url: string | URL, init: RequestInit) => {
+    if (!String(url).endsWith("/embeddings")) return Response.json({ code: 0 });
+    inputs.push(...JSON.parse(String(init.body)).input);
+    // Reopen the database as it was after dispatch, before the response was saved.
+    snapshot ??= await reopen();
+    return ok();
+  });
+  await drain();
+  const restarted = snapshot!;
+  const runtime = restarted["repos"].runtime;
+  expect(runtime.getJob(job.id)?.blockedReason).toBe("embedding_dispatch");
+  vi.setSystemTime(Date.now() + 620_000);
+  restarted.reconcileWorkerStartup();
+  await drain(restarted);
+  for (let i = 0; i < 3; i++) {
+    expect(rescan(restarted)).toBe(id);
+    await drain(restarted);
+  }
+  expect(inputs).toEqual([expect.stringContaining("review-v2")]);
+  expect(runtime.getJob(job.id)).toMatchObject({
+    status: "dead_letter", blockedReason: "credit_uncertain", failureCount: 0,
+    payload: { retrievalSourceHash: hash }
+  });
+  expect(runtime.latestJobForTarget(id, "embedding")?.id).toBe(job.id);
+});
+
+it("keeps a BYOK rejection for a moved Skill but allows new content", async () => {
+  const { service, id, drain, repos, job } = setup(byokRuntimeConfig());
+  const send = vi.fn(async () => ok()).mockImplementationOnce(async () =>
+    Response.json({ error: { message: "invalid input" } }, { status: 400 }));
+  mockEmbeddings(send);
+  for (let i = 0; i < 4; i++) {
+    expect(scan(service, undefined, "review-v2")).toBe(id);
+    await drain();
+  }
+  expect(send).toHaveBeenCalledOnce();
+  expect(repos.runtime.getJob(job.id)?.status).toBe("dead_letter");
+  const next = scan(service, "Review the updated diff.", "review-v2");
+  await service.runWorkerOnce(10, { targetMemoryIds: [next] });
+  expect(send).toHaveBeenCalledTimes(2);
+  expect(repos.memories.hasVector(next, "vec")).toBe(true);
+});
+
+it("keeps the original reservation budget across a rename during backoff", async () => {
+  const { service, id, drain, repos, job } = setup();
+  const start = Date.now();
+  const calls: number[] = [];
+  mockEmbeddings(async () => {
+    calls.push((Date.now() - start) / 1000);
+    return Response.json({ code: "CREDIT_BALANCE_RESERVED" }, { status: 409 });
+  });
+  await drain();
+  for (const seconds of [1, 29, 30, 149, 150, 600]) {
+    vi.setSystemTime(start + seconds * 1000);
+    expect(scan(service, undefined, "review-v2")).toBe(id);
+    await drain();
+  }
+  expect(calls).toEqual([0, 30, 150]);
+  expect(repos.runtime.getJob(job.id)).toMatchObject({
+    blockedReason: "credit_reserved_exhausted",
+    payload: { retrievalSourceHash: retrievalDocumentSourceHash(repos.memories.getWithoutVectors(id)!) }
   });
 });
 
@@ -294,7 +369,7 @@ async function rejectedDimension() {
   return { ...ctx, dimensions };
 }
 
-it.each(["queued", "settled", "reopened", "startup"])(
+it.each(["queued", "settled", "renamed", "reopened", "startup"])(
   "uses the corrected Skill vector without a second repair request (%s)", async phase => {
     const { service, config, drain, id, repos, reopen, dimensions } = await rejectedDimension();
     config.embedding.extraBody = { dimensions: 1024 };
@@ -302,7 +377,8 @@ it.each(["queued", "settled", "reopened", "startup"])(
       scan(service);
       expect(repos.runtime.getPendingJob(id, "embedding")?.payload.retrievalDimension).toBe(1024);
     }
-    if (phase === "settled" || phase === "reopened") await drain();
+    if (phase === "renamed") expect(scan(service, undefined, "review-v2")).toBe(id);
+    if (phase === "settled" || phase === "renamed" || phase === "reopened") await drain();
     const current = phase === "reopened" || phase === "startup" ? await reopen() : service;
     if (current !== service) {
       current.reconcileWorkerStartup();
