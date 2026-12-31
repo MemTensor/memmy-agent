@@ -832,6 +832,60 @@ describe("field presentation work", () => {
     expect(x.repos.db.prepare("SELECT state FROM field_request").pluck().get()).toBe("unknown");
     expect(enqueueFieldWork(x.repos, now + 3600000)).toBeUndefined();
   });
+  it("restores a withdrawn intro once after the original sources return, respecting the hour limit", async () => {
+    x.item();
+    x.item(["other"]);
+    x.scan();
+    const scope = (await x.catalog())[0]!.id;
+    const read = async () => (await x.catalog()).find((v) => v.id === scope)?.intro;
+    const plan = (elapsed: number) => planIntro(x.repos, scope, x.unit.userId, now + elapsed);
+    const move = (projectId: string) => {
+      x.put("thread-project-assignments", { parent: { projectId }, other: { projectId: "a" } });
+      x.scan();
+    };
+    plan(0);
+    x.complete.mockResolvedValue(JSON.stringify(brief));
+    await run(enqueue());
+    x.repos.db.prepare("UPDATE field_request SET sent_ms=?").run(now);
+    expect(await read()).toEqual(brief);
+    move("b");
+    expect(await read()).toBeUndefined();
+    plan(60_000);
+    move("a");
+    plan(120_000);
+    plan(180_000);
+    expect(await read()).toBeUndefined();
+    expect(enqueueFieldWork(x.repos, now + 3_599_999)).toBeUndefined();
+    const restored = enqueueFieldWork(x.repos, now + 3_600_000);
+    expect(restored).toBeTruthy();
+    plan(3_600_001);
+    expect(enqueueFieldWork(x.repos, now + 3_600_002)).toBeUndefined();
+    await run(x.repos.runtime.getJob(restored!)!);
+    expect(await read()).toEqual(brief);
+    x.scan();
+    plan(100 * 3_600_000);
+    expect(enqueueFieldWork(x.repos, now + 101 * 3_600_000)).toBeUndefined();
+    expect(x.complete).toHaveBeenCalledTimes(2);
+    expect(x.repos.db.prepare("SELECT attempts,state FROM field_request").all()).toEqual([{ attempts: 2, state: "done" }]);
+  });
+  it.each(["unknown", "failed", "exhausted"])("does not rearm an %s intro after a round trip", async (mode) => {
+    x.item();
+    x.scan();
+    const scope = (await x.catalog())[0]!.id;
+    const plan = (name: string, hours: number) => {
+      x.put("local-projects", { a: { ...x.projects.a, name } });
+      x.scan();
+      planIntro(x.repos, scope, x.unit.userId, now + hours * 3_600_000);
+    };
+    plan("Main", 0);
+    x.repos.db.prepare("UPDATE field_request SET state=?, attempts=?, sent_ms=?")
+      .run(mode === "exhausted" ? "expired" : mode, mode === "exhausted" ? 2 : 1, now);
+    plan("Other", 1);
+    plan("Main", 2);
+    plan("Main", 100);
+    expect(enqueueFieldWork(x.repos, now + 101 * 3_600_000)).toBeUndefined();
+    expect(x.complete).not.toHaveBeenCalled();
+  });
   it("limits project refresh to 72 hours or one hour after a withdrawal", async () => {
     x.item();
     x.scan();

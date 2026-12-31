@@ -168,13 +168,19 @@ export function planIntro(repos: Repositories, scope: string, owner: string, now
   const fingerprint = stableHash([INTRO_VERSION, input]);
   const valid = current && liveIntro(repos, scope, JSON.parse(current.evidence!));
   if (current && !valid) withdrawIntro(db, scope);
-  const pending = history.find((r) => r.state === "pending" || r.state === "queued");
-  if (pending && pending.fingerprint !== fingerprint)
-    db.prepare("DELETE FROM field_request WHERE target=? AND attempts=0 AND fingerprint=?").run(
-      scope,
-      pending.fingerprint
-    );
-  if (!input || history.some((r) => r.fingerprint === fingerprint)) return;
+  const pending = history.find((r) => !r.result && (r.state === "pending" || r.state === "queued"));
+  if (pending && pending.fingerprint !== fingerprint) {
+    // A reactivated introduction still owns its original send history. Never
+    // delete that budget if its sources move again during the debounce window.
+    if (pending.attempts === 0)
+      db.prepare(`DELETE FROM field_request WHERE target=? AND fingerprint=? AND attempts=0
+        AND state IN ('pending','queued')`).run(scope, pending.fingerprint);
+    else
+      db.prepare(`UPDATE field_request SET state='expired', job=NULL WHERE target=? AND fingerprint=?
+        AND state IN ('pending','queued') AND result IS NULL`).run(scope, pending.fingerprint);
+  }
+  const existing = history.find((r) => r.fingerprint === fingerprint);
+  if (!input || (existing && (existing.state !== "expired" || existing.result !== null || existing.attempts >= 2))) return;
   const lastSent = Math.max(...history.map((r) => r.sent_ms ?? 0), 0);
   const first = pending?.first_ms ?? now;
   // The first usable brief has no previous content to protect from rapid updates.
@@ -185,8 +191,12 @@ export function planIntro(repos: Repositories, scope: string, owner: string, now
       )
     : now;
   db.prepare(
-    `INSERT OR IGNORE INTO field_request(target,fingerprint,owner,scope,op,version,first_ms,changed_ms,due_ms,evidence,state)
-    VALUES(?,?,?,?,'intro',?,?,?,?,?,'pending')`
+    `INSERT INTO field_request(target,fingerprint,owner,scope,op,version,first_ms,changed_ms,due_ms,evidence,state)
+    VALUES(?,?,?,?,'intro',?,?,?,?,?,'pending')
+    ON CONFLICT(target,fingerprint) DO UPDATE SET first_ms=excluded.first_ms,changed_ms=excluded.changed_ms,
+      due_ms=excluded.due_ms,evidence=excluded.evidence,state='pending',job=NULL
+    WHERE op='intro' AND owner=excluded.owner AND scope=excluded.scope AND version=excluded.version
+      AND state='expired' AND result IS NULL AND attempts<2`
   ).run(
     scope,
     fingerprint,
@@ -247,7 +257,7 @@ export function enqueueFieldWork(repos: Repositories, now = Date.now()) {
       .all(COPY_VERSION) as Work[];
     const groups = new Map<string, Work[]>();
     for (const r of ready) {
-      const key = r.state === "repair" || r.op === "intro" ? r.target : r.scope + ":cards";
+      const key = r.state === "repair" || r.op === "intro" ? JSON.stringify([r.target, r.fingerprint]) : r.scope + ":cards";
       const group = groups.get(key) ?? [];
       group.push(r);
       groups.set(key, group);
