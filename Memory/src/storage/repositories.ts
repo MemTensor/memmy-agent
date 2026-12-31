@@ -6212,13 +6212,29 @@ export class RuntimeRepository {
     contentHash: string;
     sourceTexts: string[];
     since: string;
+    skill?: { userId: string; sourceHash: string; generation?: string; dimension: number };
   }): boolean {
-    const job = input.vectorField !== "vec_action" && this.db.prepare(
-      `SELECT 1 FROM evolution_jobs WHERE target_memory_id = ? AND job_type = ?
-       AND status = 'succeeded' AND updated_at >= ?
-       AND json_extract(payload_json, '$.contentHash') = ? LIMIT 1`
-    ).get(input.targetId, input.userMemory ? "user_memory_embedding" : "embedding", input.since, input.contentHash);
-    if (job) return true;
+    if (input.skill) {
+      // Scan jobs identify the rendered document. Only legacy jobs without
+      // that fingerprint may match by raw content. Zero means model default.
+      const { userId, sourceHash, generation, dimension } = input.skill;
+      const scan = cachedStatement(this.db, `SELECT 1 FROM evolution_jobs
+        WHERE target_memory_id = ? AND job_type = 'embedding' AND user_id = ?
+          AND status = 'succeeded' AND updated_at >= ?
+          AND json_extract(payload_json, '$.externalSkillGeneration') IS ?
+          AND COALESCE(json_extract(payload_json, '$.retrievalDimension'), 0) IN (0, ?)
+          AND (json_extract(payload_json, '$.retrievalSourceHash') = ? OR
+            (json_type(payload_json, '$.retrievalSourceHash') IS NULL AND json_extract(payload_json, '$.contentHash') = ?))
+        LIMIT 1`).get(input.targetId, userId, input.since, generation ?? null, dimension, sourceHash, input.contentHash);
+      if (scan) return true;
+    } else if (input.vectorField !== "vec_action") {
+      const job = this.db.prepare(
+        `SELECT 1 FROM evolution_jobs WHERE target_memory_id = ? AND job_type = ?
+         AND status = 'succeeded' AND updated_at >= ?
+         AND json_extract(payload_json, '$.contentHash') = ? LIMIT 1`
+      ).get(input.targetId, input.userMemory ? "user_memory_embedding" : "embedding", input.since, input.contentHash);
+      if (job) return true;
+    }
     if (input.userMemory) return false;
     return Boolean(this.db.prepare(
       `SELECT 1 FROM embedding_retry_queue WHERE target_id = ? AND vector_field = ?

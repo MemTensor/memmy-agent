@@ -27,7 +27,8 @@ function scan(service: MemoryService, content = "Review the diff.") {
 function setup(config = accountRuntimeConfig(), dimensions = 2) {
   vi.useFakeTimers({ toFake: ["Date"] });
   config.embedding = { ...config.embedding, extraBody: { dimensions }, cache: false };
-  const first = fixture.createTestService({ config, embedder: createEmbedder(config.embedding) });
+  const configLoader = () => ({ config });
+  const first = fixture.createTestService({ config, configLoader, embedder: createEmbedder(config.embedding) });
   const id = scan(first.service);
   const repos = new Repositories(first.db.db);
   const job = repos.runtime.getPendingJob(id, "embedding")!;
@@ -36,7 +37,7 @@ function setup(config = accountRuntimeConfig(), dimensions = 2) {
     const path = first.root + "/restart.sqlite";
     await first.db.db.backup(path);
     const db = new MemoryDb({ path });
-    return fixture.createTestMemoryService({ config, mode: "dev", db, embedder: createEmbedder(config.embedding) });
+    return fixture.createTestMemoryService({ config, configLoader, mode: "dev", db, embedder: createEmbedder(config.embedding) });
   };
   return { ...first, id, repos, job, drain, reopen, config };
 }
@@ -132,13 +133,17 @@ describe.each(["repair", "rebuild"] as const)("Skill %s across both embedding qu
   });
 });
 
-it.each(["content", "vector", "generation"])("does not report an update when the %s changed before progress was read", async change => {
-  const { service, id, drain, repos } = setup();
+it.each(["content", "vector", "model", "generation"])("does not report an update when the %s changed before progress was read", async change => {
+  const { service, id, drain, repos, db } = setup();
   mockEmbeddings(async () => ok());
   const run = await service.rebuildEmbeddings("repair");
   await drain();
   const current = repos.memories.get(id)!;
   if (change === "vector") repos.memories.deleteVector(id, "vec");
+  if (change === "model") {
+    db.db.prepare("UPDATE memory_vector_entries SET embedding_model='other' WHERE memory_id=?").run(id);
+    expect(await service.embeddingMaintenanceStats()).toMatchObject({ modelMismatch: 1, needsRepair: 1 });
+  }
   if (change === "content") repos.memories.updateMaintenance({ ...current, memoryValue: "A different skill." });
   if (change === "generation") repos.memories.updateMaintenance({
     ...current, properties: { ...current.properties, internal_info: {
@@ -160,7 +165,7 @@ it("allows new retrieval content after an uncertain scan", async () => {
   expect(await service.embeddingMaintenanceProgress(run.runId)).toMatchObject({ updated: 1, done: true });
 });
 
-it("allows repair after a real account recovery but not before", async () => {
+it.each(["direct", "scan"])("allows %s repair after a real account recovery but not before", async route => {
   const { service, drain } = setup();
   let calls = 0;
   vi.stubGlobal("fetch", async (url: string) => {
@@ -174,10 +179,35 @@ it("allows repair after a real account recovery but not before", async () => {
   expect(await service.rebuildEmbeddings("repair")).toMatchObject({ updated: 0, failed: 1 });
   vi.setSystemTime(Date.now() + 600_000);
   await service["llm"].complete([{ role: "user", content: "probe" }], { operation: "test" });
+  if (route === "scan") scan(service);
   const run = await service.rebuildEmbeddings("repair");
   await drain();
+  expect(await service.embeddingMaintenanceProgress(run.runId)).toMatchObject({ updated: 1, failed: 0, done: true });
+  expect(await service.rebuildEmbeddings("repair")).toMatchObject({ enqueued: 0, done: true });
+  await drain();
   expect(calls).toBe(2);
-  expect(await service.embeddingMaintenanceProgress(run.runId)).toMatchObject({ updated: 1, done: true });
+});
+
+it("counts B's successful scan without releasing A's uncertain request", async () => {
+  const { service, config, drain, repos, id, job } = setup();
+  const original = config.embedding.actualModelContext!;
+  const send = vi.fn(async () => ok()).mockImplementationOnce(async () => uncertain());
+  mockEmbeddings(send);
+  await drain();
+  config.embedding.actualModelContext = { ...original, ownerAccountId: "other" };
+  scan(service);
+  expect(repos.runtime.getPendingJob(id, "embedding")?.status).toBe("queued");
+  const run = await service.rebuildEmbeddings("repair");
+  await drain();
+  expect(await service.embeddingMaintenanceProgress(run.runId)).toMatchObject({ done: true, updated: 1, failed: 0 });
+  expect(await service.rebuildEmbeddings("repair")).toMatchObject({ enqueued: 0 });
+  await drain();
+  config.embedding.actualModelContext = original;
+  expect(await service.embeddingMaintenanceStats()).toMatchObject({ ready: 1, needsRepair: 0 });
+  expect(await service.rebuildEmbeddings("rebuild")).toMatchObject({ failed: 1 });
+  await drain();
+  expect(repos.runtime.getJob(job.id)?.blockedReason).toBe("credit_uncertain");
+  expect(send).toHaveBeenCalledTimes(2);
 });
 
 it("joins a queued scan when the effective account changes before dispatch", async () => {
@@ -249,18 +279,87 @@ it("stays on the original failed job until its scheduled retry", async () => {
   expect(await service.embeddingMaintenanceProgress(run.runId)).toMatchObject({ updated: 1, done: true });
 });
 
+async function rejectedDimension() {
+  const ctx = setup(byokRuntimeConfig(), 2048);
+  const dimensions: number[] = [];
+  vi.stubGlobal("fetch", async (url: string | URL, init: RequestInit) => {
+    if (!String(url).endsWith("/embeddings")) return Response.json({ code: 0 });
+    const { dimensions: n } = JSON.parse(String(init.body));
+    dimensions.push(n);
+    return n === 2048 ? Response.json({ error: { message: "unsupported dimensions" } }, { status: 400 })
+      : Response.json({ data: [{ embedding: Array(n).fill(0.1) }] });
+  });
+  await ctx.drain();
+  vi.setSystemTime(Date.now() + 1000);
+  return { ...ctx, dimensions };
+}
+
+it.each(["queued", "settled", "reopened", "startup"])(
+  "uses the corrected Skill vector without a second repair request (%s)", async phase => {
+    const { service, config, drain, id, repos, reopen, dimensions } = await rejectedDimension();
+    config.embedding.extraBody = { dimensions: 1024 };
+    if (phase !== "startup") {
+      scan(service);
+      expect(repos.runtime.getPendingJob(id, "embedding")?.payload.retrievalDimension).toBe(1024);
+    }
+    if (phase === "settled" || phase === "reopened") await drain();
+    const current = phase === "reopened" || phase === "startup" ? await reopen() : service;
+    if (current !== service) {
+      current.reconcileWorkerStartup();
+      await drain(current);
+    }
+    const run = await current.rebuildEmbeddings("repair");
+    await drain(current);
+    expect(await current.embeddingMaintenanceProgress(run.runId)).toMatchObject({
+      done: true, updated: phase === "queued" ? 1 : 0, failed: 0, statsAfter: { needsRepair: 0 }
+    });
+    expect(await current.embeddingMaintenanceStats()).toMatchObject({
+      dimension: 1024, ready: 1, contentMismatch: 0, needsRepair: 0, retryQueue: { failed: 0 }
+    });
+    expect(current["repos"].vectors.getMany([id]).get(id)?.[0]?.vector).toHaveLength(1024);
+    expect(current["repos"].runtime.listEmbeddingRetries()).toHaveLength(0);
+    expect(await current.rebuildEmbeddings("repair")).toMatchObject({ enqueued: 0, done: true });
+    await drain(current);
+    expect(dimensions).toEqual([2048, 1024]);
+  }
+);
+
+it.each([
+  { evidence: "legacy", patch: { retrievalSourceHash: null, retrievalDimension: null }, failed: 0 },
+  { evidence: "model default", patch: { retrievalDimension: 0 }, failed: 0 },
+  { evidence: "wrong retrieval text", patch: { retrievalSourceHash: "old" }, failed: 1 },
+  { evidence: "wrong generation", patch: { externalSkillGeneration: "previous" }, failed: 1 },
+  { evidence: "wrong dimension", patch: { retrievalDimension: 2048 }, failed: 1 },
+  { evidence: "wrong local user", patch: {}, failed: 1 },
+  { evidence: "later failure", patch: {}, failed: 1 }
+])(
+  "requires current successful scan evidence in both maintenance reads ($evidence)", async ({ evidence, patch, failed }) => {
+    const { service, config, drain, id, repos, db, job } = await rejectedDimension();
+    config.embedding.extraBody = { dimensions: 1024 };
+    scan(service);
+    const run = await service.rebuildEmbeddings("repair");
+    await drain();
+    // A matching raw hash must not override different retrieval text or a different generation.
+    const payload = { contentHash: repos.memories.getWithoutVectors(id)!.contentHash, ...patch };
+    const change = db.db.prepare(`UPDATE evolution_jobs SET payload_json=json_patch(payload_json, ?)
+      WHERE target_memory_id=? AND job_type='embedding' AND status='succeeded'`).run(JSON.stringify(payload), id);
+    expect(change.changes).toBe(1);
+    if (evidence === "wrong local user") {
+      db.db.prepare("UPDATE evolution_jobs SET user_id='other' WHERE target_memory_id=? AND status='succeeded'").run(id);
+    }
+    if (evidence === "later failure") {
+      db.db.prepare("UPDATE evolution_jobs SET updated_at=? WHERE id=?").run(new Date(Date.now() + 1000).toISOString(), job.id);
+    }
+    expect(await service.embeddingMaintenanceStats()).toMatchObject({ needsRepair: failed, contentMismatch: failed });
+    expect(await service.embeddingMaintenanceProgress(run.runId)).toMatchObject({
+      done: true, updated: 1 - failed, failed, statsAfter: { needsRepair: failed }
+    });
+  }
+);
+
 describe.each(["repair", "rebuild"] as const)("Skill %s after a dimension correction", mode => {
   it("sends the corrected request once and persists a vector of the requested size", async () => {
-    const { service, config, drain, id, db, reopen } = setup(byokRuntimeConfig(), 2048);
-    const dimensions: number[] = [];
-    vi.stubGlobal("fetch", async (url: string | URL, init: RequestInit) => {
-      if (!String(url).endsWith("/embeddings")) return Response.json({ code: 0 });
-      const { dimensions: n } = JSON.parse(String(init.body));
-      dimensions.push(n);
-      return n === 2048 ? Response.json({ error: { message: "unsupported dimensions" } }, { status: 400 })
-        : Response.json({ data: [{ embedding: Array(n).fill(0.1) }] });
-    });
-    await drain();
+    const { service, config, drain, id, db, reopen, dimensions } = await rejectedDimension();
     expect(await service.rebuildEmbeddings(mode)).toMatchObject({ failed: 1 });
     config.embedding.extraBody = { dimensions: 1024 };
     const run = await service.rebuildEmbeddings(mode);

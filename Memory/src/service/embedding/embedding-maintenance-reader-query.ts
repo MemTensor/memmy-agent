@@ -1,3 +1,4 @@
+import { retrievalDocumentSourceHash } from "../../algorithm/plugin-algorithms.js";
 import { sameEmbeddingIdentity, type EmbeddingIdentity } from "../../model/embedding-identity.js";
 import {
   kindFromMemory,
@@ -13,6 +14,7 @@ import {
   traceActionEmbeddingText,
   traceSummaryEmbeddingText
 } from "./embedding-pipeline.js";
+import { externalSkillGeneration } from "../evidence/history-skill-policy.js";
 import { retrievalJobSourceCurrent } from "./retrieval-work.js";
 import { canonicalWorkMemoryText } from "../work-memory/work-memory-pipeline.js";
 
@@ -191,7 +193,14 @@ function readTargetProgress(
   // one-time repair complete while the panel still reports needsRepair.
   // Everything below is scoped to these targets: neither the queue scan nor the
   // history lookup may grow with unrelated retry history on the machine.
-  const outdatedVectors = outdatedTargetsFor(repos, request, entries, memories, userMemories);
+  const { outdatedVectors, checkTask } = maintenanceWorkState(repos, request.dimension, request.identity, byKey, {
+    memory: id => memories.get(id),
+    userMemory: id => userMemories.get(id)
+  });
+  for (const task of repos.runtime.embeddingMaintenanceTasksForTargets({
+    memoryIds: memoryTargets.map(target => target.id),
+    userMemoryIds: userTargets.map(target => target.id)
+  })) checkTask(task);
   return request.targets.map(target => {
     const entry = byKey.get(targetKey(target));
     const health = entry
@@ -238,69 +247,6 @@ function readTargetProgress(
   });
 }
 
-/**
- * Outdated target keys for a fixed target set, computed from the scoped queue
- * rows only. Mirrors currentEmbeddingMaintenanceState's per-task rules without
- * reading any row that belongs to another target.
- */
-function outdatedTargetsFor(
-  repos: Repositories,
-  request: EmbeddingMaintenanceReaderTargetsRequest,
-  entries: EmbeddingMaintenanceEntry[],
-  memories: Map<string, MemoryRow>,
-  userMemories: Map<string, { content: string; status: string }>
-): Set<string> {
-  const outdated = new Set<string>();
-  const byKey = new Map(entries.map(entry => [targetKey(entry), entry]));
-  const tasks = repos.runtime.embeddingMaintenanceTasksForTargets({
-    memoryIds: request.targets.filter(target => target.kind === "memory").map(target => target.id),
-    userMemoryIds: request.targets.filter(target => target.kind === "user_memory").map(target => target.id)
-  });
-  for (const task of tasks) {
-    const id = task.targetId;
-    let contentHash: string;
-    let sourceTexts: string[];
-    let vectorField = task.vectorField;
-    let entry: EmbeddingMaintenanceEntry | undefined;
-    if (task.userMemory) {
-      const memory = userMemories.get(id);
-      if (!memory || memory.status !== "active") continue;
-      contentHash = stableHash(memory.content);
-      sourceTexts = [memory.content];
-      vectorField = "vec";
-      entry = byKey.get(targetKey({ id, kind: "user_memory", vectorField }));
-    } else {
-      const memory = memories.get(id);
-      if (!memory || memory.status === "deleted" || memory.deletedAt) continue;
-      contentHash = memory.contentHash ?? stableHash(memory.memoryValue);
-      vectorField ??= memory.memoryLayer === "L1" ? "vec_summary" : "vec";
-      entry = byKey.get(targetKey({ id, kind: "memory", vectorField }));
-      sourceTexts = maintenanceSourceTexts(memory, vectorField);
-      if (!sourceTextIsCurrent(memory, vectorField, task.sourceText)) continue;
-    }
-    if (task.contentHash && task.contentHash !== contentHash) continue;
-    if (!entry || request.dimension === 0) continue;
-    if (entry.dimension !== request.dimension) continue;
-    if (!sameEmbeddingIdentity(entry, request.identity)) continue;
-    const completed = repos.runtime.hasSuccessfulEmbeddingWork({
-      targetId: id,
-      userMemory: task.userMemory,
-      vectorField: vectorField ?? "vec",
-      contentHash,
-      sourceTexts,
-      since: task.updatedAt
-    });
-    if (!completed) {
-      outdated.add(targetKey({
-        id,
-        kind: task.userMemory ? "user_memory" : "memory",
-        vectorField
-      }));
-    }
-  }
-  return outdated;
-}
-
 function resolveDimension(
   entries: EmbeddingMaintenanceEntry[],
   request: EmbeddingMaintenanceReaderStatsRequest
@@ -341,44 +287,79 @@ function currentEmbeddingMaintenanceState(
   retryQueue: { pending: number; active: number; stale: number; failed: number };
   outdatedVectors: Set<string>;
 } {
-  const outdatedVectors = new Set<string>();
   const memories = new Map<string, ReturnType<typeof repos.memories.getWithoutVectors>>();
   const userMemories = new Map<string, ReturnType<typeof repos.userMemories.get>>();
   const byKey = new Map(entries.map(entry => [targetKey(entry), entry]));
-  const isCurrentWork = (task: EmbeddingMaintenanceTask): boolean => {
+  const { outdatedVectors, checkTask } = maintenanceWorkState(repos, dimension, identity, byKey, {
+    memory(id) {
+      if (!memories.has(id)) memories.set(id, repos.memories.getWithoutVectors(id));
+      return memories.get(id);
+    },
+    userMemory(id) {
+      if (!userMemories.has(id)) userMemories.set(id, repos.userMemories.get(id));
+      return userMemories.get(id);
+    }
+  });
+  const retryQueue = repos.runtime.embeddingMaintenanceQueueStats(userId, Date.now(), checkTask);
+  return { retryQueue, outdatedVectors };
+}
+
+// Progress and global stats use the same evidence. Only the source lookups
+// differ: progress reads a fixed target set and stats load sources on demand.
+function maintenanceWorkState(
+  repos: Repositories,
+  dimension: number,
+  identity: EmbeddingIdentity,
+  byKey: ReadonlyMap<string, EmbeddingMaintenanceEntry>,
+  sources: {
+    memory(id: string): MemoryRow | undefined;
+    userMemory(id: string): { content: string; status: string; deletedAt?: string | null } | undefined;
+  }
+) {
+  const outdatedVectors = new Set<string>();
+  const skillHashes = new Map<string, string>();
+  const checkTask = (task: EmbeddingMaintenanceTask): boolean => {
     const id = task.targetId;
     const retainQueueRow = task.status !== "failed";
     let contentHash: string;
     let sourceTexts: string[];
     let vectorField = task.vectorField;
     let entry: EmbeddingMaintenanceEntry | undefined;
+    let skill: MemoryRow | undefined;
     if (task.userMemory) {
-      if (!userMemories.has(id)) userMemories.set(id, repos.userMemories.get(id));
-      const memory = userMemories.get(id);
+      const memory = sources.userMemory(id);
       if (!memory || memory.status !== "active" || memory.deletedAt) return retainQueueRow;
       contentHash = stableHash(memory.content);
       sourceTexts = [memory.content];
       vectorField = "vec";
       entry = byKey.get(targetKey({ id, kind: "user_memory", vectorField }));
     } else {
-      if (!memories.has(id)) memories.set(id, repos.memories.getWithoutVectors(id));
-      const memory = memories.get(id);
+      const memory = sources.memory(id);
       if (!memory || memory.status === "deleted" || memory.deletedAt) return retainQueueRow;
       contentHash = memory.contentHash ?? stableHash(memory.memoryValue);
       vectorField ??= memory.memoryLayer === "L1" ? "vec_summary" : "vec";
       entry = byKey.get(targetKey({ id, kind: "memory", vectorField }));
+      if (memory.memoryLayer === "Skill" && vectorField === "vec") skill = memory;
       sourceTexts = maintenanceSourceTexts(memory, vectorField);
       if (!sourceTextIsCurrent(memory, vectorField, task.sourceText)) return retainQueueRow;
     }
     if (task.contentHash && task.contentHash !== contentHash) return retainQueueRow;
     if (!entry || dimension === 0 || entry.dimension !== dimension || !sameEmbeddingIdentity(entry, identity)) return true;
+    // Several historical failures may refer to one large imported Skill.
+    if (skill && !skillHashes.has(id)) skillHashes.set(id, retrievalDocumentSourceHash(skill));
     const completed = repos.runtime.hasSuccessfulEmbeddingWork({
       targetId: id,
       userMemory: task.userMemory,
       vectorField: vectorField ?? "vec",
       contentHash,
       sourceTexts,
-      since: task.updatedAt
+      since: task.updatedAt,
+      skill: skill && {
+        userId: skill.userId,
+        sourceHash: skillHashes.get(id)!,
+        generation: externalSkillGeneration(skill),
+        dimension
+      }
     });
     if (!completed) outdatedVectors.add(targetKey({
       id,
@@ -387,8 +368,7 @@ function currentEmbeddingMaintenanceState(
     }));
     return retainQueueRow || !completed;
   };
-  const retryQueue = repos.runtime.embeddingMaintenanceQueueStats(userId, Date.now(), isCurrentWork);
-  return { retryQueue, outdatedVectors };
+  return { checkTask, outdatedVectors };
 }
 
 /**
