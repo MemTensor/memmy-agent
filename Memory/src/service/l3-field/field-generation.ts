@@ -3,6 +3,7 @@ import { newId, stableHash } from "../../utils/id.js";
 import { sha256Hex } from "../../contracts/index.js";
 import { assertCurrentJobLease } from "../../storage/job-lease-context.js";
 import { withModelSendGuard } from "../../model/request-scope.js";
+import { fieldSnapshot, fieldTaskJoin, fieldTaskVisible } from "./field-ownership.js";
 import { metadata, setMetadata } from "./field-index.js";
 import { modelCreditFailure, ModelHttpError } from "../../model/http.js";
 import type { LlmClient } from "../../model/types.js";
@@ -90,9 +91,8 @@ export function introduction({ db }: Repositories, scope: string) {
   const rows = db
     .prepare(
       `SELECT e.id, f.agent||':'||f.native thread,e.title,e.summary,e.turn_count turns,e.opened_at at
-    FROM field_source f JOIN episodes e ON e.session_id=f.session JOIN sessions s ON s.id=f.session
-    WHERE f.scope=? AND f.basis!='revoked' AND e.user_id=s.user_id AND e.status='closed' AND trim(e.title)!=''
-    AND e.turn_count>0 AND EXISTS (SELECT 1 FROM raw_turns r WHERE r.episode_id=e.id AND r.redacted_at IS NULL AND r.deleted_at IS NULL)
+    FROM ${fieldTaskJoin}
+    WHERE f.scope=? AND ${fieldTaskVisible} AND trim(e.title)!='' AND e.turn_count>0
     `
     )
     .all(scope) as Task[];
@@ -106,9 +106,7 @@ export function liveIntro({ db }: Repositories, scope: string, ids: string[]) {
     ids.every((id) =>
       db
         .prepare(
-          `SELECT 1 FROM episodes e JOIN field_source f ON f.session=e.session_id
-    WHERE e.id=? AND e.status='closed' AND f.scope=? AND f.basis!='revoked' AND EXISTS
-    (SELECT 1 FROM raw_turns r WHERE r.episode_id=e.id AND r.redacted_at IS NULL AND r.deleted_at IS NULL)`
+          `SELECT 1 FROM ${fieldTaskJoin} WHERE e.id=? AND f.scope=? AND ${fieldTaskVisible}`
         )
         .get(id, scope)
     )
@@ -132,7 +130,7 @@ interface Work {
   job: string | null;
 }
 export function readable(scopeAlias = "f") {
-  return `i.status='active' AND s.status='activated' AND s.deleted_at IS NULL AND s.user_id=u.user_id
+  return `i.status='active' AND ${fieldSnapshot}
     AND ${scopeAlias}.revoked=0 AND ${scopeAlias}.owner=u.user_id AND ${scopeAlias}.machine=u.machine_id`;
 }
 export const entryJoin = `field_entry e JOIN field_scope f ON f.id=e.scope JOIN l3_items i ON i.id=e.item

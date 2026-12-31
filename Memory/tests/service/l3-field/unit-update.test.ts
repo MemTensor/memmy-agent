@@ -6,6 +6,8 @@ import { DEFAULT_MEMMY_CONFIG, MemoryDb } from "../../../src/index.js";
 import { DEVICE_MEMORY_OWNER } from "../../../src/service/namespace/memory-owner.js";
 import { ModelHttpError } from "../../../src/model/http.js";
 import type { LlmClient } from "../../../src/model/types.js";
+import { rebuildFieldIndex } from "../../../src/service/l3-field/field-index.js";
+import { introduction } from "../../../src/service/l3-field/field-generation.js";
 import { L3UnitUpdatePipeline } from "../../../src/service/l3-field/unit-update-pipeline.js";
 import { validateL3UnitOps, type L3UpdateGroup } from "../../../src/service/l3-field/unit-ops.js";
 import type { EvidenceFragment, L3ItemRecord, L3UnitRecord } from "../../../src/service/l3-field/types.js";
@@ -108,7 +110,7 @@ function projectUnitKey(repos: Repositories, name = "demo"): string {
 
 describe("new L3 update pipeline", () => {
   it.each([DEVICE_MEMORY_OWNER, "historical-owner"])("processes %s evidence on a retained historical Session and unit", async (evidenceOwner) => {
-    const { service, repos, pipeline, project } = setup();
+    const { service, repos, pipeline, project, home } = setup();
     await captureTurn(service, "historical-batch", project);
     const job = queuedUnitJob(repos);
     const batch = repos.l3Field.getBatch(job.payload.batchId as string)!;
@@ -125,6 +127,33 @@ describe("new L3 update pipeline", () => {
     expect(repos.l3Field.getUnit(historicalMachine.unitKey)!.userId).toBe(owner);
     expect(repos.runtime.getRawTurn(batch.rawTurnIds[0]!)!.userId).toBe(evidenceOwner);
     expect(repos.db.prepare(`SELECT COUNT(*) AS n FROM l3_items i JOIN l3_units u ON u.unit_key = i.unit_key WHERE u.user_id = ?`).get(owner)).toEqual({ n: 2 });
+    // Resumed sessions retain their historical owner even when newly written turns,
+    // task and snapshot are device-owned. Exercise the whole reader boundary.
+    repos.db.prepare("UPDATE episodes SET user_id=?,title='Build',status='closed' WHERE session_id=?").run(evidenceOwner, batch.sessionId);
+    repos.db.prepare("UPDATE memories SET info_json=? WHERE id=?").run('{"summary":"Build summary"}', batch.l1MemoryIds[0]);
+    const scan = () => Array.from(rebuildFieldIndex(repos, { homeDir: home, machineId: MACHINE_ID }, () => true, {
+      resolve: s => ({ agent: s.source, native: s.id, basis: "direct", scope: {
+        id: "demo", owner, machine: MACHINE_ID, kind: "project", name: "Demo", roots: [project]
+      } }),
+      close: () => {}
+    }));
+    scan();
+    scan();
+    const scope = "demo";
+    const catalog = async () => (await service.panelFields({ op: "catalog" })).projects!.find(p => p.id === scope);
+    expect(await catalog()).toMatchObject({ count: 2, conversations: 1 });
+    const refs = (await service.panelFields({ op: "open", scope })).refs!;
+    const page = async () => (await service.panelFields({ op: "page", scope, refs })).cards!;
+    const source = (await page())[0]!.evidence[0]!;
+    expect(source).toMatchObject({ id: batch.l1MemoryIds[0], turn: batch.rawTurnIds[0], summary: "Build summary" });
+    const task = await service.panelFields({ op: "task", scope, ref: refs[0]!, memory: source.id, offset: 0 });
+    expect(task.task?.turns[0]?.rawTurnId).toBe(batch.rawTurnIds[0]);
+    expect(introduction(repos, scope)?.tasks[0]?.id).toBe(source.task);
+    repos.db.prepare("UPDATE raw_turns SET user_id='foreign' WHERE id=?").run(batch.rawTurnIds[0]);
+    expect((await page())[0]?.evidence).toEqual([]);
+    expect(introduction(repos, scope)).toBeUndefined();
+    repos.db.prepare("UPDATE memories SET properties_json=json_set(properties_json,'$.internal_info.l3_field.unit_key','other') WHERE memory_layer='L3'").run();
+    expect(await catalog()).toBeUndefined();
   });
 
   it.each(["foreign-owner", "l1-owner", "l1-session", "raw-session"])("rejects mismatched batch evidence: %s", async (mismatch) => {

@@ -16,6 +16,7 @@ import type { PanelReadModel } from "../read-model/panel-read.js";
 import type { ProjectEnvironmentService } from "../project-environment/project-environment-service.js";
 import { entryJoin, liveIntro, readable } from "./field-generation.js";
 import { fieldId } from "./native-sources.js";
+import { fieldSourceJoin, fieldSourceMatches } from "./field-ownership.js";
 import { metadata } from "./field-index.js";
 import { COPY_VERSION, INTRO_VERSION } from "./field-copy.js";
 import { fieldDirectory, clearFieldProfile, profileState } from "./field-profiles.js";
@@ -180,23 +181,19 @@ export class FieldPanel {
   }
 
   private evidence(id: string, owner: string): FieldEvidence[] {
-    const refs = this.repos.l3Field.getItem(id)?.evidence.l1MemoryIds ?? [];
+    const item = this.repos.l3Field.getItem(id);
+    if (!item) return [];
     const sources = this.repos.db
       .prepare(
         `SELECT DISTINCT m.id,coalesce(f.agent,s.source,'') agent,m.timeline at,
-       e.id task,r.id turn FROM json_each(?) ids JOIN memories m ON m.id=ids.value
-       LEFT JOIN sessions s ON s.id=m.session_id LEFT JOIN field_source f ON f.session=s.id
+       e.id task,r.id turn FROM ${fieldSourceJoin}
        LEFT JOIN field_scope p ON p.id=f.scope
-       LEFT JOIN l3_world_model_input_traces t ON t.session_id=m.session_id AND t.l1_memory_id=m.id
-       LEFT JOIN raw_turns r ON r.session_id=m.session_id AND r.user_id=m.user_id
-         AND r.id=coalesce(t.raw_turn_id,json_extract(m.properties_json,'$.internal_info.source_raw_turn_id'),
-           json_extract(m.properties_json,'$.internal_info.raw_turn_id'),json_extract(m.properties_json,'$.internal_info.trace.raw_turn_id'))
        LEFT JOIN episodes e ON e.id=r.episode_id AND e.user_id=m.user_id AND e.session_id=r.session_id
-       WHERE m.user_id=? AND m.memory_layer='L1' AND m.status='activated' AND m.deleted_at IS NULL
+       WHERE ${fieldSourceMatches} AND m.status='activated' AND m.deleted_at IS NULL
        AND coalesce(p.revoked,0)=0 AND coalesce(f.basis,'')!='revoked' AND r.redacted_at IS NULL AND r.deleted_at IS NULL
        ORDER BY at DESC,m.id`
       )
-      .all(JSON.stringify(refs), owner) as FieldEvidence[];
+      .all({ ids: JSON.stringify(item.evidence.l1MemoryIds), owner, batch: item.batchId ?? null }) as FieldEvidence[];
     return sources.flatMap((row) => {
       const memory = this.repos.memories.getWithoutVectors(row.id);
       const summary = memory && storedTraceSummary(memory);
@@ -246,7 +243,10 @@ export class FieldPanel {
     if (input.op === "task") {
       const source = this.card(scope, input.ref)?.evidence.find((e) => e.id === input.memory);
       if (!source?.task) return unavailable();
-      return FieldPanelOutputSchema.parse(this.deps.tasks.skillTaskConversation(source.task, owner, input.offset));
+      // The evidence join verifies that the task and its source share an owner.
+      const taskOwner = this.repos.memories.getWithoutVectors(source.id)?.userId;
+      if (!taskOwner) return unavailable();
+      return FieldPanelOutputSchema.parse(this.deps.tasks.skillTaskConversation(source.task, taskOwner, input.offset));
     }
     const directories = await this.directories(owner, view);
     const current = this.scopes(scope, input.op === "open" ? input.language ?? "zh" : undefined)[0];

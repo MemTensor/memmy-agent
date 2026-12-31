@@ -2,6 +2,7 @@ import { sha256Hex } from "../../contracts/index.js";
 import { isStrictL3WorldModelV2Memory, type Repositories } from "../../storage/repositories.js";
 import { reconcileFieldLocations } from "./field-profiles.js";
 import { isPathWithin } from "./project-resolver.js";
+import { fieldSnapshot, fieldSourceJoin, fieldSourceMatches } from "./field-ownership.js";
 import { fieldId, NativeSources, type FieldOrigin, type FieldScope } from "./native-sources.js";
 import type { L3FieldEnvironment } from "./session-units.js";
 import type { L3UserProject } from "./types.js";
@@ -96,12 +97,10 @@ export function indexFieldItem(repos: Repositories, id: string) {
   const prior = db.prepare("SELECT prior FROM field_entry WHERE item=?").pluck().get(id) as string | undefined;
   const sources = db
     .prepare(
-      `SELECT DISTINCT s.session,s.agent,s.native,s.scope,s.basis,s.roots
-    FROM json_each(?) x JOIN memories m ON m.id=x.value
-    LEFT JOIN field_source s ON s.session=m.session_id
-    WHERE m.user_id=? AND m.memory_layer='L1'`
+      `SELECT DISTINCT f.session,f.agent,f.native,f.scope,f.basis,f.roots
+       FROM ${fieldSourceJoin} WHERE ${fieldSourceMatches}`
     )
-    .all(JSON.stringify(item.evidence.l1MemoryIds), unit.userId) as Source[];
+    .all({ ids: JSON.stringify(item.evidence.l1MemoryIds), owner: unit.userId, batch: item.batchId ?? null }) as Source[];
   let decision: Decision;
   if (unit.kind === "machine") {
     const machine = unit.machineId,
@@ -249,11 +248,8 @@ export function* rebuildFieldIndex(
       metadata(repos, "archived") ||
       !db
         .prepare(
-          `SELECT 1 FROM l3_units u JOIN memories m ON m.id=u.snapshot_memory_id
-      WHERE u.machine_id=? AND m.user_id=u.user_id AND m.status='activated' AND m.deleted_at IS NULL AND
-      json_extract(properties_json,'$.internal_info.source')='worker.l3_field.v1'
-      AND json_extract(properties_json,'$.internal_info.schema_version')=3
-      AND json_extract(properties_json,'$.internal_info.l3_field.unit_key')=u.unit_key LIMIT 1`
+          `SELECT 1 FROM l3_units u JOIN memories s ON s.id=u.snapshot_memory_id
+      WHERE u.machine_id=? AND ${fieldSnapshot} LIMIT 1`
         )
         .get(env.machineId)
     )
