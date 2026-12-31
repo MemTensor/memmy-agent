@@ -1,5 +1,5 @@
 import { useTranslation } from "../../i18n/use-translation.js";
-import { useEffect, useLayoutEffect, useRef, useState, type CSSProperties } from "react";
+import { useEffect, useId, useLayoutEffect, useRef, useState, type CSSProperties } from "react";
 import { ChevronDown, ChevronRight } from "lucide-react";
 import type {
   FieldCard,
@@ -18,7 +18,16 @@ export const fieldPageSize = 10;
 export const itemRef = ({ id, kind, version, copy }: FieldRef) => ({ id, kind, version, copy });
 const icons = {
   list: (
-    <path d="M4.75 2.5h8.5a2.25 2.25 0 0 1 2.25 2.25v8.5a2.25 2.25 0 0 1-2.25 2.25h-8.5a2.25 2.25 0 0 1-2.25-2.25v-8.5A2.25 2.25 0 0 1 4.75 2.5ZM6.5 2.5v13" />
+    <>
+      <path
+        className="wm-index-fill"
+        fill="currentColor"
+        stroke="none"
+        d="M4.75 2.5H6.5v13H4.75A2.25 2.25 0 0 1 2.5 13.25v-8.5A2.25 2.25 0 0 1 4.75 2.5Z"
+      />
+      <rect x="2.5" y="2.5" width="13" height="13" rx="2.25" />
+      <path d="M6.5 2.5v13" />
+    </>
   ),
   original: (
     <path d="M4.75 2.5h5.75l4 4v7.75a1.25 1.25 0 0 1-1.25 1.25h-8.5a1.25 1.25 0 0 1-1.25-1.25V3.75A1.25 1.25 0 0 1 4.75 2.5ZM10.5 2.75v3q0 .75 .75 .75h3M6.5 9.5h5M6.5 12.5h3.4" />
@@ -86,6 +95,7 @@ export function FieldReader(props: {
   const { t, language } = useTranslation(),
     english = language === "en-US";
   const { width, setWidth, folded, fold, summaries, showSummaries } = props.layout;
+  const indexId = useId();
   const [expanded, setExpanded] = useState<Set<string>>(() => new Set());
   const list = useRef<HTMLDivElement>(null),
     pane = useRef<HTMLElement>(null),
@@ -202,7 +212,7 @@ export function FieldReader(props: {
       style={{ "--wm-width": width + "%" } as CSSProperties}
       aria-busy={props.busy}
     >
-      <aside className="wm-index" hidden={folded}>
+      <aside id={indexId} className="wm-index" hidden={folded}>
         <div className="wm-tabs" lang={language}>
           {tabs}
         </div>
@@ -277,6 +287,7 @@ export function FieldReader(props: {
                   <IconButton
                     tone="wm-fold"
                     label={folded ? t("memory.field.expandList") : t("memory.field.collapseList")}
+                    controls={indexId}
                     expanded={!folded}
                     onClick={() => {
                       if (!folded) listScroll.current = list.current?.scrollTop ?? 0;

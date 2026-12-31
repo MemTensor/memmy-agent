@@ -412,7 +412,7 @@
   display: flex;
   flex: none;
   gap: clamp(9px, 1.4cqw, 17px);
-  padding: 0 10px 0 18px;
+  padding: 8px 10px 0 18px;
   min-height: 52px;
   border-bottom: 1px solid var(--wm-faint);
 }
@@ -562,15 +562,18 @@
 .wm-folded .wm-reader {
   padding-inline: 18px;
 }
-.wm-folded .wm-fold svg {
-  transform: scaleX(-1);
+.wm-index-fill {
+  opacity: 0;
+}
+.wm-fold[aria-expanded="true"] .wm-index-fill {
+  opacity: 0.62;
 }
 .wm-focus {
-  padding: 12px 0 20px;
+  padding: 20px 0;
 }
 .wm-focus header {
   align-items: flex-start;
-  margin-bottom: 5px;
+  margin-bottom: 8px;
   gap: 10px;
 }
 .wm-focus h2 {
@@ -838,7 +841,7 @@
     padding: 10px 0;
   }
   .wm-focus {
-    padding-top: 6px;
+    padding-top: 14px;
   }
   .wm .wm-icon {
     width: 44px;
@@ -871,6 +874,7 @@
     flex: auto;
   }
   .wm-tabs {
+    padding-top: 0;
     flex-wrap: wrap;
   }
 }

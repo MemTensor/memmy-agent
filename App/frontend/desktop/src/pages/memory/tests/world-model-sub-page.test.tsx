@@ -280,6 +280,25 @@ describe("project reader", () => {
     await act(async () => second.blur());
     expect(tooltip()).toBeNull();
   });
+  it("keeps the left panel glyph and toolbar in place when folding the list", async () => {
+    await x.render();
+    await x.esc();
+    const toggle = x.get("收起认知列表")!;
+    const index = x.container.querySelector(".wm-index")!;
+    const icon = toggle.querySelector("svg")!;
+    expect(toggle.getAttribute("aria-controls")).toBe(index.id);
+    expect(index.id).toBeTruthy();
+    expect(icon.querySelector(".wm-index-fill")).not.toBeNull();
+    const shape = icon.innerHTML;
+    for (const collapsed of [true, false]) {
+      await x.click(collapsed ? "收起认知列表" : "展开认知列表");
+      expect(x.get(collapsed ? "展开认知列表" : "收起认知列表")).toBe(toggle);
+      expect(toggle.getAttribute("aria-expanded")).toBe(String(!collapsed));
+      expect(index.hasAttribute("hidden")).toBe(collapsed);
+      expect(x.container.querySelector(".wm-focus .wm-tools")?.firstElementChild).toBe(toggle);
+      expect(toggle.querySelector("svg")?.innerHTML).toBe(shape);
+    }
+  });
   it("keeps the pane width, list and summary preferences across entries and projects", async () => {
     await x.render();
     await x.esc();
