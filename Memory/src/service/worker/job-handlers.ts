@@ -1,5 +1,4 @@
 import { episodeGeneration } from "../evolution/episode-revision.js";
-import { EmbeddingInputLimitError } from "../../model/openai-embedding-inputs.js";
 /**
  * Worker job routing and durable write-back helpers.
  *
@@ -15,7 +14,7 @@ import type {
   Repositories,
   SessionRecord
 } from "../../storage/repositories.js";
-import { modelCreditFailure, ModelHttpError, ModelRequestTimeoutError } from "../../model/http.js";
+import { accountFailureReason, isProviderInputLimit, modelCreditFailure, ModelHttpError, ModelInputLimitError, ModelRequestTimeoutError } from "../../model/http.js";
 import type { JobType,MemoryRow,RuntimeNamespace } from "../../types.js";
 import { newId,stableHash } from "../../utils/id.js";
 import { isRecord } from "../../utils/json.js";
@@ -646,10 +645,17 @@ export function classifyProcessingError(error: unknown): {
   if (error instanceof ModelRequestTimeoutError) {
     return { code: "transient_provider_error", retryAction: "retry" };
   }
-  if (error instanceof EmbeddingInputLimitError) {
+  if (error instanceof ModelInputLimitError) {
     return { code: "model_input_too_long", retryAction: "none" };
   }
   const creditCode = error instanceof ModelHttpError ? error.errorCode?.toUpperCase() : undefined;
+  if (error instanceof ModelHttpError && isProviderInputLimit(error)) {
+    return { code: "model_input_too_long", retryAction: "none" };
+  }
+  const account = error instanceof ModelHttpError && accountFailureReason(error);
+  if (account === "input_limit") return { code: "model_input_too_long", retryAction: "none" };
+  if (account === "risk") return { code: "credit_risk_limit", retryAction: "none" };
+  if (account === "login") return { code: "authentication_required", retryAction: "open_settings" };
   const billing = modelCreditFailure(error);
   if (billing) return { code: billing, retryAction: billing === "CREDIT_CALL_UNCERTAIN" ? "none" : "retry" };
   if (error instanceof ModelHttpError && (creditCode === "40308" || creditCode === "40309") &&
@@ -717,10 +723,6 @@ export function classifyProcessingError(error: unknown): {
   if (/trace payload is missing|memory content is missing|corrupt|malformed memory/.test(normalized)) {
     return { code: "memory_corrupt", retryAction: "none" };
   }
-  if (error instanceof ModelHttpError && error.httpStatus === 400 &&
-    /maximum.{0,40}(?:input|context).{0,40}(?:length|tokens?)|input.{0,40}(?:too long|token limit)|too many tokens/i.test(message)) {
-    return { code: "model_input_too_long", retryAction: "none" };
-  }
   if (error instanceof ModelHttpError && error.httpStatus >= 400 && error.httpStatus < 500 &&
     error.httpStatus !== 408 && error.httpStatus !== 429) {
     return { code: "invalid_model_request", retryAction: "none" };
@@ -768,6 +770,8 @@ const CANNOT_CONNECT_CODES = new Set([
  */
 export function l3FailureHandling(job: EvolutionJobRecord, error: unknown): L3FailureHandling {
   if (!L3_RETRY_JOB_TYPES.includes(job.jobType) || isTerminalL3WorldModelError(error)) return { kind: "default" };
+  const classification = classifyProcessingError(error);
+  if (classification.retryAction === "none" || classification.code === "CREDIT_BALANCE_RESERVED") return { kind: "dead_letter" };
   if (cannotConnect(error)) return { kind: "suspend" };
   const message = error instanceof Error ? error.message : String(error);
   // What the model clients really throw (model/http.ts, model/llm.ts): an empty body or missing
@@ -777,7 +781,6 @@ export function l3FailureHandling(job: EvolutionJobRecord, error: unknown): L3Fa
     .test(message);
   const network = error instanceof Error && (error.name === "AbortError" || error.name === "TimeoutError" ||
     (error instanceof TypeError && /fetch failed|network|socket/i.test(message)));
-  const classification = classifyProcessingError(error);
   if (!emptyReply && !network && classification.retryAction === "open_settings") {
     return isQuotaProcessingErrorCode(classification.code) ? { kind: "suspend" } : { kind: "default" };
   }

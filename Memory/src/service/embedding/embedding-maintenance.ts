@@ -1,4 +1,11 @@
 import type { Embedder } from "../../model/types.js";
+import { AccountModelPausedError } from "../../model/account-gate.js";
+import { withCreditCheckpoints } from "../../model/credit-checkpoint.js";
+import { reservationDelay } from "../../model/credit-failure.js";
+import { accountFailureReason, ModelHttpError, ModelInputLimitError } from "../../model/http.js";
+import { classifyProcessingError } from "../worker/job-handlers.js";
+import { DEVICE_MEMORY_OWNER } from "../namespace/memory-owner.js";
+import { retrievalEmbeddingScope, type VectorOwner } from "./retrieval-work.js";
 import { embeddingIdentity, type EmbeddingIdentity } from "../../model/embedding-identity.js";
 import type { EmbeddingRetryVectorField, Repositories } from "../../storage/repositories.js";
 import type { MemoryRow, UserMemoryRecord } from "../../types.js";
@@ -17,6 +24,15 @@ type Mode = "repair" | "rebuild";
 interface Target extends EmbeddingMaintenanceReaderTarget {
   result?: "updated" | "failed";
 }
+interface DimensionProbe {
+  attempts: number;
+  failures: number;
+  dimension?: number;
+  error?: string;
+  stopped?: boolean;
+  localLimit?: string;
+  retryAt?: number;
+}
 interface Run {
   runId: string;
   mode: Mode;
@@ -30,7 +46,25 @@ interface Run {
   candidates?: Target[];
   completedAt?: string;
   nextAttemptAt?: number;
+  probes?: Record<string, DimensionProbe>;
+  pendingProbe?: string;
 }
+
+// A duplicate discovered after enqueue must follow the original job, not
+// complete when the losing lease is retired. sameRunReadScope fences stale reads.
+export function followVector(runtime: Repositories["runtime"], from: VectorOwner, to: VectorOwner) {
+  for (const key of [`embedding-maintenance:${DEVICE_MEMORY_OWNER}`, EMBEDDING_PROVENANCE_UPGRADE_KEY]) {
+    const run = runtime.getKv(key)?.value as Run | undefined;
+    if (!run || run.completedAt) continue;
+    const target = run.targets.find(item => !item.result && item.jobId === from.jobId &&
+      (item.queue ?? "embedding_retry") === from.queue);
+    if (target) {
+      Object.assign(target, to);
+      runtime.setKv(key, run);
+    }
+  }
+}
+
 interface CachedStats {
   stats: EmbeddingMaintenanceStats;
   readAt: string;
@@ -61,7 +95,9 @@ interface Dependencies {
   reader: EmbeddingMaintenanceReader;
   embedder: Embedder;
   userId: string;
-  enqueueMemory(memory: MemoryRow, text: string, at: string, vectorField?: EmbeddingRetryVectorField): string;
+  enqueueMemory(memory: MemoryRow, text: string, at: string, vectorField?: EmbeddingRetryVectorField): {
+    jobId: string; queue: "main" | "embedding_retry"; result?: "failed";
+  } | { result: "failed" };
   enqueueUserMemory(memory: UserMemoryRecord, at: string): string;
 }
 
@@ -104,7 +140,7 @@ export class EmbeddingMaintenance {
         const target: Target = { id: entry.id, kind: entry.kind, vectorField: entry.vectorField };
         if (entry.kind === "memory") {
           const memory = this.deps.repos.memories.get(entry.id);
-          if (memory) target.jobId = this.deps.enqueueMemory(memory, maintenanceText(memory, entry.vectorField), at, entry.vectorField);
+          if (memory) Object.assign(target, this.deps.enqueueMemory(memory, maintenanceText(memory, entry.vectorField), at, entry.vectorField));
         } else {
           const memory = this.deps.repos.userMemories.get(entry.id);
           if (memory) target.jobId = this.deps.enqueueUserMemory(memory, at);
@@ -129,6 +165,61 @@ export class EmbeddingMaintenance {
     return this.result(run, initialStates, initialStats);
   }
 
+  /** The compatibility check runs before a queue job exists. Give this paid
+   * step its own durable budget, including when switching away and back. */
+  private async probeDimension(run: Run): Promise<number | undefined> {
+    const { embedder, repos } = this.deps;
+    const scope = retrievalEmbeddingScope(embedder.config);
+    const key = scope.requestKey;
+    const previous = run.probes?.[key];
+    if (previous?.dimension) return previous.dimension;
+    const save = (probe: DimensionProbe) => {
+      (run.probes ??= {})[key] = probe;
+      run.pendingProbe = probe.dimension ? undefined : key;
+      run.error = probe.error;
+      run.nextAttemptAt = probe.retryAt;
+      repos.runtime.setKv(EMBEDDING_PROVENANCE_UPGRADE_KEY, run);
+    };
+    if (previous && ((previous.stopped && (!previous.localLimit || previous.localLimit === scope.modelKey)) ||
+        (previous.retryAt ?? 0) > Date.now())) {
+      if (run.pendingProbe !== key) save(previous);
+      return;
+    }
+    const counts = { attempts: previous?.attempts ?? 0, failures: previous?.failures ?? 0 };
+    const request = () => embedder.embedOne("embedding compatibility check", "query");
+    let dimension: number;
+    try {
+      if (!scope.owner) counts.attempts++;
+      const vector = scope.owner ? await withCreditCheckpoints(
+        () => undefined, () => {}, request, () => {
+          // If the process stops before an outcome is durable the next worker
+          // must not send the same account request a second time.
+          counts.attempts++;
+          save({ ...counts, error: "CREDIT_CALL_UNCERTAIN", stopped: true });
+        }
+      ) : await request();
+      dimension = vector.length;
+      if (!dimension) throw new Error("Embedding dimension is unavailable");
+    } catch (error) {
+      const { code, retryAction } = classifyProcessingError(error);
+      const hold = error instanceof ModelHttpError ? accountFailureReason(error) : undefined;
+      if (error instanceof AccountModelPausedError || (hold && hold !== "input_limit")) {
+        // The shared gate owns login, balance and risk recovery deadlines.
+        save({ ...counts, error: error instanceof AccountModelPausedError ? error.kind : code });
+      } else {
+        const delay = code === "CREDIT_BALANCE_RESERVED" ? reservationDelay(code, counts.failures, 3)
+          : retryAction === "retry" && counts.failures < 2 ? UPGRADE_RETRY_MS : undefined;
+        save({ ...counts, error: code, failures: counts.failures + 1, stopped: delay === undefined,
+          localLimit: error instanceof ModelInputLimitError ? scope.modelKey : undefined,
+          retryAt: delay === undefined ? undefined : Date.now() + delay });
+      }
+      return;
+    }
+    // A failure reading local targets after this point must reuse the result.
+    save({ ...counts, dimension });
+    return dimension;
+  }
+
   /** One upgrade, only existing action vectors and feedback-derived L2 vectors. */
   async resumeUpgrade(): Promise<void> {
     let run = this.upgradeRun();
@@ -137,7 +228,7 @@ export class EmbeddingMaintenance {
     const identity = embeddingIdentity(this.deps.embedder.config);
     try {
       const identityChanged = run && (run.identity.provider !== identity.provider || run.identity.model !== identity.model);
-      if (run && !identityChanged) {
+      if (run && !identityChanged && !run.pendingProbe) {
         const targetSnapshot = await this.readTargets(run.targets, run.identity, run.dimension ?? 0);
         const current = this.upgradeRun();
         if (!current || !sameRunReadScope(run, current)) return;
@@ -165,11 +256,13 @@ export class EmbeddingMaintenance {
         return;
       }
       if (!this.deps.embedder.status().configured) throw new Error("Embedding model is unavailable; upgrade repair is pending.");
-      if (!run.initialized || identityChanged) {
+      if (!run.initialized || identityChanged || run.pendingProbe) {
         const requested = this.deps.embedder.config.extraBody?.dimensions;
         const dimension = typeof requested === "number" && Number.isSafeInteger(requested) && requested > 0 ? requested
           : identity.provider === "local" && identity.model === "Xenova/all-MiniLM-L6-v2" ? 384
-          : candidates.length || run.targets.length ? (await this.deps.embedder.embedOne("embedding compatibility check", "query")).length : 0;
+          : candidates.length || run.targets.length ? await this.probeDimension(run) : 0;
+        if (dimension === undefined) return;
+        run.pendingProbe = undefined;
         if ((candidates.length || run.targets.length) && !dimension) throw new Error("Embedding dimension is unavailable");
         const current = embeddingIdentity(this.deps.embedder.config);
         if (current.provider !== identity.provider || current.model !== identity.model) {
@@ -194,12 +287,15 @@ export class EmbeddingMaintenance {
       this.deps.repos.transaction(() => {
         for (const target of run!.targets) {
           if (target.result === "updated") continue;
-          const job = target.jobId ? this.deps.repos.runtime.getEmbeddingRetry(target.jobId) : undefined;
-          if (!target.result && job && ["pending", "in_progress"].includes(job.status)) continue;
+          if (!target.result && target.jobId) {
+            const job = target.queue === "main" ? this.deps.repos.runtime.getJob(target.jobId)
+              : this.deps.repos.runtime.getEmbeddingRetry(target.jobId);
+            if (job && ["pending", "in_progress", "queued", "leased"].includes(job.status)) continue;
+          }
           const memory = this.deps.repos.memories.get(target.id);
           if (!memory) { target.result = "failed"; continue; }
-          target.jobId = this.deps.enqueueMemory(memory, maintenanceText(memory, target.vectorField), at, target.vectorField);
-          target.result = undefined;
+          const work = this.deps.enqueueMemory(memory, maintenanceText(memory, target.vectorField), at, target.vectorField);
+          Object.assign(target, { jobId: undefined, queue: undefined, result: undefined }, work);
         }
         this.deps.repos.runtime.setKv(EMBEDDING_PROVENANCE_UPGRADE_KEY, run, at);
       });
@@ -251,6 +347,7 @@ export class EmbeddingMaintenance {
   async upgradeProgress(): Promise<EmbeddingMaintenanceRunResult | null> {
     const run = this.upgradeRun();
     if (!run) return null;
+    if (run.pendingProbe) return this.result(run, []);
     if (run.completedAt) return this.result(run, [], this.cachedStats(run)?.stats);
     try {
       const targets = await this.readTargets(run.targets, run.identity, run.dimension ?? 0);
@@ -302,7 +399,7 @@ export class EmbeddingMaintenance {
       changed = true;
     }
     if (changed) this.deps.repos.runtime.setKv(run.purpose === "upgrade" ? EMBEDDING_PROVENANCE_UPGRADE_KEY : this.key, run);
-    if (run.purpose === "upgrade" && !run.completedAt &&
+    if (run.purpose === "upgrade" && !run.completedAt && !run.pendingProbe &&
         (run.error || run.targets.some(target => target.result === "failed")) && !run.nextAttemptAt) {
       run.nextAttemptAt = Date.now() + UPGRADE_RETRY_MS;
       this.deps.repos.runtime.setKv(EMBEDDING_PROVENANCE_UPGRADE_KEY, run);
@@ -363,7 +460,7 @@ export class EmbeddingMaintenance {
       ...(typeof requested === "number" ? { requestedDimension: requested } : {}),
       ...(includePlan ? { includePlan: true } : {}),
       ...(targets ? { targets: targets.map(target => ({
-        id: target.id, kind: target.kind, vectorField: target.vectorField, jobId: target.jobId
+        id: target.id, kind: target.kind, vectorField: target.vectorField, jobId: target.jobId, queue: target.queue
       })) } : {})
     };
   }
@@ -372,7 +469,7 @@ export class EmbeddingMaintenance {
     return (await this.deps.reader.readTargets({
       userId: this.deps.userId, identity, dimension,
       targets: targets.map(target => ({
-        id: target.id, kind: target.kind, vectorField: target.vectorField, jobId: target.jobId
+        id: target.id, kind: target.kind, vectorField: target.vectorField, jobId: target.jobId, queue: target.queue
       }))
     })).targets;
   }
@@ -413,6 +510,7 @@ export class EmbeddingMaintenance {
 
 function sameRunReadScope(expected: Run, current: Run): boolean {
   return expected.runId === current.runId &&
+    expected.pendingProbe === current.pendingProbe &&
     expected.createdAt === current.createdAt &&
     expected.identity.provider === current.identity.provider &&
     expected.identity.model === current.identity.model &&
@@ -422,6 +520,6 @@ function sameRunReadScope(expected: Run, current: Run): boolean {
     expected.targets.every((target, index) => {
       const other = current.targets[index];
       if (!other) return false;
-      return targetKey(target) === targetKey(other) && target.jobId === other.jobId;
+      return targetKey(target) === targetKey(other) && target.jobId === other.jobId && target.queue === other.queue;
     });
 }

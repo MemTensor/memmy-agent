@@ -529,7 +529,7 @@ describe("new L3 update pipeline", () => {
     expect(truncated[0]).toContain("droppedUserTextFragments=0");
   });
 
-  it("asks once more with a smaller input when the model rejects the input as too long", async () => {
+  it("does not regenerate a rejected oversized input", async () => {
     const sizes: number[] = [];
     const reply: Reply = (input) => {
       const size = JSON.stringify(input).length;
@@ -559,10 +559,9 @@ describe("new L3 update pipeline", () => {
     }
     service.closeSession(opened.sessionId);
     const job = repos.runtime.listJobs("queued", 500).find((candidate) => candidate.jobType === "l3_unit_update")!;
-    await pipeline.process(job);
-    expect(sizes).toHaveLength(2);
-    expect(sizes[1]!).toBeLessThan(20_000);
-    expect(repos.l3Field.getBatch(job.payload.batchId as string)!.status).toBe("applied");
+    await expect(pipeline.process(job)).rejects.toThrow("model request failed");
+    expect(sizes).toHaveLength(1);
+    expect(repos.l3Field.getBatch(job.payload.batchId as string)!.status).not.toBe("applied");
     expect(complete.mock.calls.every(([, options]) => options?.maxTokens === 16_384)).toBe(true);
   });
 

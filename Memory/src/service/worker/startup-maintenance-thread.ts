@@ -1,3 +1,4 @@
+import type { RetrievalEmbeddingScope } from "../embedding/retrieval-work.js";
 import { on } from "node:events";
 import { Worker } from "node:worker_threads";
 import type { PolicyEvidenceRecovery, PolicyMaintenanceAlgorithm } from "../evolution/policy-evidence-maintenance.js";
@@ -9,6 +10,7 @@ export type MaintenanceTask = SkillTask | PolicyTask;
 
 interface Settings {
   embedAfterCapture: boolean;
+  retrievalScope?: RetrievalEmbeddingScope;
   algorithm?: PolicyMaintenanceAlgorithm;
 }
 
@@ -45,8 +47,8 @@ export async function runMaintenanceWorker(
     try {
       for (;;) {
         signal.throwIfAborted();
-        const { algorithm, embedAfterCapture } = env.settings();
-        worker.postMessage({ type: "step", settings: { embedAfterCapture,
+        const { algorithm, embedAfterCapture, retrievalScope } = env.settings();
+        worker.postMessage({ type: "step", settings: { embedAfterCapture, retrievalScope,
           ...(algorithm !== algorithmSent ? { algorithm } : {}) } } satisfies MaintenanceCommand);
         algorithmSent = algorithm;
         const message = await replies.next();

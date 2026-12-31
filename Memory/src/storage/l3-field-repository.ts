@@ -420,7 +420,7 @@ export class L3FieldRepository {
         `SELECT j.id, b.id AS batch_id FROM evolution_jobs j
          JOIN l3_unit_batches b ON b.id = CAST(json_extract(j.payload_json, '$.batchId') AS TEXT)
          WHERE j.job_type = 'l3_unit_update' AND j.status = 'dead_letter' AND b.status != 'applied' ${filter}
-           AND j.blocked_reason IS NOT 'credit_uncertain'
+           AND COALESCE(j.blocked_reason, '') NOT IN ('credit_uncertain', 'input_limit', 'credit_reserved_exhausted','credit_risk')
            AND (j.last_error IS NULL OR (
              instr(upper(j.last_error), 'CREDIT_CALL_UNCERTAIN') = 0
              AND instr(j.last_error, '平台调用结果待核实') = 0

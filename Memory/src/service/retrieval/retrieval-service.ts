@@ -3,7 +3,7 @@ import { pendingRecallIds } from "../../storage/recall-index.js";
 import { matchesRecallVersion, SkillRecall } from "./skill-recall.js";
 import { interactiveModelSignal, interactiveWorkBudget, withInteractiveModelTimeout } from "../../model/request-scope.js";
 import { startRetrievalTask } from "../../model/retrieval-task.js";
-import { isCreditModelError } from "../../model/http.js";
+import { shouldStopModelFallback } from "../../model/http.js";
 import { importedSkillDescription, importedSkillSourceDir, isImportedSkill } from "../../storage/imported-skill.js";
 import { PROJECT_RANK_WINDOW_MS, projectRankingQuery } from "./project-evidence.js";
 import { budgetInjection } from "./injection-budget.js";
@@ -2991,7 +2991,7 @@ export class RetrievalService {
         result = await completeFilter(filterLlm, usesSummaryLlm);
       } catch (primaryError) {
         interactiveModelSignal()?.throwIfAborted();
-        if (isCreditModelError(primaryError)) throw primaryError;
+        if (shouldStopModelFallback(primaryError)) throw primaryError;
         const evolutionFallback = !joint && usesSummaryLlm &&
           this.deps.skillLlm.isConfigured() &&
           this.deps.skillLlm !== filterLlm
@@ -3064,7 +3064,7 @@ export class RetrievalService {
       };
     } catch (error) {
       interactiveModelSignal()?.throwIfAborted();
-      if (isCreditModelError(error)) throw error;
+      if (shouldStopModelFallback(error)) throw error;
       if (projectRankAdmission?.aborted && error === projectRankAdmission.reason) {
         return { hits: fallback(), status: ["llm_filter:joint_timeout_fallback"] };
       }
@@ -3121,7 +3121,7 @@ export class RetrievalService {
       return [raw];
     } catch (error) {
       interactiveModelSignal()?.throwIfAborted();
-      if (isCreditModelError(error)) throw error;
+      if (shouldStopModelFallback(error)) throw error;
       pipelineLogger.warn("fallback.used", {
         operation: "retrieval.query_rewrite.v1",
         pipeline: "retrieval.query_rewrite",
@@ -3185,7 +3185,7 @@ export class RetrievalService {
       };
     } catch (error) {
       interactiveModelSignal()?.throwIfAborted();
-      if (isCreditModelError(error)) throw error;
+      if (shouldStopModelFallback(error)) throw error;
       pipelineLogger.warn("fallback.used", {
         operation: `${RETRIEVAL_QUERY_EXTRACT_PROMPT.id}.v${RETRIEVAL_QUERY_EXTRACT_PROMPT.version}`,
         pipeline: "retrieval.query_extract",
@@ -3313,7 +3313,7 @@ export class RetrievalService {
         : this.deps.withTimeout(embed(), timeoutMs));
     } catch (error) {
       interactiveModelSignal()?.throwIfAborted();
-      if (isCreditModelError(error)) throw error;
+      if (shouldStopModelFallback(error)) throw error;
       pipelineLogger.warn("fallback.used", {
         operation: "retrieval.query_embedding",
         pipeline: "retrieval.query_vector",

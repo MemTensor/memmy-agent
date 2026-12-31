@@ -1,7 +1,9 @@
 import { localCalendarDate } from "@memmy/agent-source-core";
 import { MEMORY_BYOK_BUDGET_KV_KEY } from "../src/service/memory-token-budget-ledger.js";
 import { join } from "node:path";
-import { afterEach, describe, expect, it } from "vitest";
+import { afterEach, describe, expect, it, vi } from "vitest";
+import { createEmbedder } from "../src/model/embedder.js";
+import { MemoryDb } from "../src/storage/db.js";
 import { DEFAULT_MEMMY_CONFIG, type Embedder, type MemoryRow } from "../src/index.js";
 import { createMemoryHttpServer, closeMemoryHttpServer } from "../src/server/http.js";
 import { rememberEmbeddingIdentity } from "../src/model/embedding-identity.js";
@@ -11,6 +13,7 @@ import { accountRuntimeConfig, byokRuntimeConfig, createMemoryServiceFixture } f
 
 const fixture = createMemoryServiceFixture();
 afterEach(() => fixture.cleanup());
+afterEach(() => { vi.unstubAllGlobals(); vi.useRealTimers(); });
 const key = "embedding-provenance-upgrade:v1";
 const identity = { provider: "openai_compatible", model: "current" } as const;
 const at = "2026-10-01T00:00:00.000Z";
@@ -83,6 +86,173 @@ describe("PR689 feedback vector provenance", () => {
     release(); await pending;
     expect(repos.vectors.exportRows().find(row => row.vector_field === "vec")).toMatchObject({ embedding_model: "current" });
     expect(repos.memories.searchVectorIds(rememberEmbeddingIdentity(vector(), { ...identity, model: "new-model" }), "vec")).toHaveLength(0);
+  });
+});
+
+function riskRejected() {
+  return Response.json({ code: "CREDIT_METER_UNAVAILABLE", message: "待结算风险额度已达上限，请稍后重试" }, { status: 503 });
+}
+
+describe("manual repair of rejected embeddings", () => {
+  it.each(["recovered", "no-probe", "other-owner", "relaxed", "still-oversize", "uncertain", "remote-limit", "reserved"])(
+    "respects the existing outcome across restart (%s)", async mode => {
+      vi.useFakeTimers({ toFake: ["Date"] });
+      const config = accountRuntimeConfig();
+      const local = mode === "relaxed" || mode === "still-oversize";
+      config.embedding = { ...config.embedding, cache: false, extraBody: { dimensions: 3 }, maxInputBytes: local ? 3 : undefined };
+      const first = fixture.createTestService({ config, embedder: createEmbedder(config.embedding) });
+      const runtime = new Repositories(first.db.db);
+      runtime.memories.insert(record("manual", "L2"));
+      const repair = async (service: typeof first.service) => {
+        const request = await service.rebuildEmbeddings("repair");
+        await service.runWorkerOnce(5);
+        return service.embeddingMaintenanceProgress(request.runId);
+      };
+      let sends = 0;
+      let denied = true;
+      vi.stubGlobal("fetch", async (url: string | URL) => {
+        if (!String(url).endsWith("/embeddings")) return Response.json({ choices: [{ message: { content: "ok" } }] });
+        sends++;
+        if (!denied) return Response.json({ data: [{ embedding: vector() }] });
+        if (mode === "uncertain") return Response.json({}, { status: 503 });
+        if (mode === "remote-limit") return Response.json({ code: "CONTEXT_LENGTH_EXCEEDED" }, { status: 400 });
+        if (mode === "reserved") return Response.json({ code: "CREDIT_BALANCE_RESERVED" }, { status: 409 });
+        return riskRejected();
+      });
+      await repair(first.service);
+      if (mode === "reserved") {
+        for (const wait of [30_000, 120_000]) {
+          vi.setSystemTime(Date.now() + wait);
+          await first.service.runWorkerOnce(5);
+        }
+        await first.service.embeddingMaintenanceProgress();
+      }
+      const before = local ? 0 : mode === "reserved" ? 3 : 1;
+      expect(sends).toBe(before);
+      const row = runtime.runtime.listEmbeddingRetries()[0]!;
+      expect(row.status).toBe("failed");
+      denied = false;
+      vi.setSystemTime(Date.now() + 600_000);
+      if (mode !== "no-probe") await first.service["llm"].complete([{ role: "user", content: "probe" }], { operation: "test" });
+      const path = first.db.path;
+      await first.service.stop();
+      first.db.close();
+      config.embedding.maxInputBytes = mode === "still-oversize" ? 4 : 12_000;
+      if (mode === "other-owner") config.embedding.actualModelContext = { ...config.embedding.actualModelContext!, ownerAccountId: "different" };
+      const db = new MemoryDb({ path });
+      const service = fixture.createTestMemoryService({ db, mode: "dev", config, embedder: createEmbedder(config.embedding) });
+      service.reconcileWorkerStartup();
+      const result = await repair(service);
+      const resumes = mode === "recovered" || mode === "relaxed";
+      // A different account can run its own request without reopening the
+      // rejected retry of the original account.
+      const processes = resumes || mode === "other-owner";
+      expect(result).toMatchObject({ updated: processes ? 1 : 0, failed: processes ? 0 : 1 });
+      expect(sends).toBe(before + Number(processes));
+      if (mode === "other-owner") {
+        const jobs = new Repositories(db.db).runtime;
+        expect(jobs.getEmbeddingRetry(row.id)).toEqual(row);
+        expect(jobs.latestJobForTarget("manual", "embedding")?.status).toBe("succeeded");
+      }
+      expect(new Repositories(db.db).runtime.getEmbeddingRetry(row.id)?.status).toBe(resumes ? "succeeded" : "failed");
+    }
+  );
+});
+
+describe("upgrade dimension probe", () => {
+  it.each(["uncertain", "reserved", "risk", "login", "oversize", "malformed", "success-after-reservation"])(
+    "persists the %s outcome across restarts and progress reads", async mode => {
+      vi.useFakeTimers({ toFake: ["Date"] });
+      const start = Date.now();
+      const config = accountRuntimeConfig();
+      config.embedding = { ...config.embedding, extraBody: undefined, cache: false,
+        maxInputBytes: mode === "oversize" ? 3 : undefined };
+      const path = join(fixture.createTestRoot(), "upgrade.sqlite");
+      const sends: number[] = [];
+      const vectors: number[] = [];
+      vi.stubGlobal("fetch", async (_url: string | URL, options: RequestInit) => {
+        const text = JSON.parse(String(options.body)).input[0];
+        const seconds = (Date.now() - start) / 1000;
+        if (text === "embedding compatibility check") {
+          sends.push(seconds);
+          if (mode === "uncertain") return Response.json({}, { status: 503 });
+          if (mode === "malformed") return Response.json({});
+          if (mode === "login" && seconds < 600) return Response.json({}, { status: 401 });
+          if (mode === "risk") return riskRejected();
+          if (mode === "reserved" || (mode === "success-after-reservation" && sends.length < 3)) {
+            return Response.json({ code: "CREDIT_BALANCE_RESERVED" }, { status: 409 });
+          }
+        } else vectors.push(seconds);
+        return Response.json({ data: [{ embedding: vector() }] });
+      });
+      for (const seconds of [0, 29, 30, 149, 150, 300, 599, 600, 900, 1200]) {
+        vi.setSystemTime(start + seconds * 1000);
+        if (seconds === 600 && mode === "login") config.embedding.apiKey = "renewed";
+        if (seconds === 600 && mode === "oversize") config.embedding.maxInputBytes = 12_000;
+        const db = new MemoryDb({ path });
+        const service = fixture.createTestMemoryService({ db, mode: "dev", config, embedder: createEmbedder(config.embedding) });
+        const repos = new Repositories(db.db);
+        if (!seconds) repos.memories.insert(withVector(record("old", "L2", true), "vec", "legacy"));
+        await service.runWorkerOnce(5);
+        await service.embeddingMaintenanceProgress();
+        if (seconds >= 150 && ["uncertain", "reserved", "malformed"].includes(mode)) {
+          const state = repos.runtime.getKv(key)?.value as { completedAt?: string; nextAttemptAt?: number };
+          expect(state.nextAttemptAt).toBeUndefined();
+          expect(state.completedAt).toBeUndefined();
+        }
+        await service.stop();
+        db.close();
+      }
+      expect(sends).toEqual(mode === "risk" ? [0, 600, 1200] : mode === "login" ? [0, 600] : mode === "oversize" ? [600]
+        : mode.includes("reserv") ? [0, 30, 150] : [0]);
+      expect(vectors).toEqual(mode === "success-after-reservation" ? [150] : ["oversize", "login"].includes(mode) ? [600] : []);
+    }
+  );
+
+  it("reuses a confirmed dimension after a local read failure", async () => {
+    vi.useFakeTimers({ toFake: ["Date"] });
+    const config = accountRuntimeConfig();
+    config.embedding.cache = false;
+    const { service, db } = fixture.createTestService({ config, embedder: createEmbedder(config.embedding) });
+    const repos = new Repositories(db.db);
+    repos.memories.insert(withVector(record("old", "L2", true), "vec", "legacy"));
+    const send = vi.fn(async (_url: string, _options: RequestInit) => Response.json({ data: [{ embedding: vector() }] }));
+    vi.stubGlobal("fetch", send);
+    vi.spyOn(service["embeddingMaintenanceReader"], "readTargets").mockRejectedValueOnce(new Error("unavailable"));
+    await service.runWorkerOnce(5);
+    expect(send).toHaveBeenCalledTimes(1);
+    vi.setSystemTime(Date.now() + 300_000);
+    await service.runWorkerOnce(5);
+    expect(send.mock.calls.map(([, options]) => JSON.parse(String(options.body)).input[0])
+      .filter(text => text === "embedding compatibility check")).toHaveLength(1);
+    expect(await service.embeddingMaintenanceProgress()).toMatchObject({ done: true, updated: 1 });
+  });
+});
+
+describe("ordinary main and maintenance ownership", () => {
+  it("keeps L1 action work separate while sharing the summary job", async () => {
+    const texts: string[] = [];
+    const { service, repos } = setup(embedder(texts));
+    const memory = repos.memories.insert(withVector(record("split", "L1"), "vec_action", null));
+    service["workerHandlers"].enqueueJob({ jobType: "embedding", targetMemoryId: memory.id, userId: memory.userId });
+    const run = await service.rebuildEmbeddings("rebuild");
+    await service.runWorkerOnce(10);
+    await service.runWorkerOnce(10);
+    expect(texts.sort()).toEqual(["Action split", expect.stringContaining("Summary split")]);
+    expect(await service.embeddingMaintenanceProgress(run.runId)).toMatchObject({ updated: 2, failed: 0, done: true });
+  });
+
+  it("follows a BYOK main job handed off to a transient retry", async () => {
+    const { service, repos, model } = setup();
+    const memory = repos.memories.insert(record("fallback", "L2"));
+    service["workerHandlers"].enqueueJob({ jobType: "embedding", targetMemoryId: memory.id, userId: memory.userId });
+    const run = await service.rebuildEmbeddings("repair");
+    vi.spyOn(model, "embed").mockRejectedValueOnce(new Error("temporary outage"));
+    vi.spyOn(model, "embedOne").mockRejectedValueOnce(new Error("temporary outage"));
+    await service.runWorkerOnce(1);
+    expect(repos.runtime.listEmbeddingRetries()).toHaveLength(1);
+    await service.runWorkerOnce(10);
+    expect(await service.embeddingMaintenanceProgress(run.runId)).toMatchObject({ updated: 1, failed: 0, done: true });
   });
 });
 
@@ -175,6 +345,25 @@ describe("one-time upgrade repair", () => {
     const restarted = fixture.createTestMemoryService({ db, embedder: model });
     await restarted.runWorkerOnce(200);
     expect(await restarted.embeddingMaintenanceProgress()).toMatchObject({ updated: 1, failed: 0, done: true });
+  });
+
+  it("lets upgrade and manual repair track one queued feedback vector job", async () => {
+    const inputs: string[] = [];
+    const { service, repos } = setup(embedder(inputs));
+    const memory = repos.memories.insert(withVector(record("pending-feedback", "L2", true), "vec", null));
+    const job = service["workerHandlers"].enqueueJob({
+      jobType: "embedding", targetMemoryId: memory.id, userId: memory.userId
+    });
+    const manual = await service.rebuildEmbeddings("repair");
+    await service["embeddingMaintenance"]().resumeUpgrade();
+    const upgrade = repos.runtime.getKv(key)!.value as { runId: string };
+    expect(upgrade).toMatchObject({ targets: [{ queue: "main", jobId: job.id }] });
+    expect(repos.runtime.listEmbeddingRetries()).toHaveLength(0);
+    await service.runWorkerOnce(10);
+    for (const runId of [manual.runId, upgrade.runId]) {
+      expect(await service.embeddingMaintenanceProgress(runId)).toMatchObject({ updated: 1, failed: 0, done: true });
+    }
+    expect(inputs).toHaveLength(1);
   });
 
   it("checks actual dimensions when the model has no declared dimensions", async () => {
@@ -366,5 +555,126 @@ describe("automatic provenance repair budget gates", () => {
     expect(repos.runtime.getKv(key)).toBeUndefined();
     repos.runtime.setKv(key, { nextAttemptAt: Date.now() + 1000 });
     expect(service.nextWorkerRunAt()).toBeUndefined();
+  });
+});
+
+describe("Viewer maintenance dimension probe", () => {
+  it.each(["uncertain", "reserved", "success", "byok"] as const)(
+    "reuses the settled %s probe per destination across restarts without polling writes", async mode => {
+      const config = mode === "byok" ? byokRuntimeConfig() : accountRuntimeConfig();
+      config.embedding = { ...config.embedding, cache: false, maxRetries: 0 };
+      const first = fixture.createTestService({ config, embedder: createEmbedder(config.embedding) });
+      const sends: string[] = [];
+      let recovered = false;
+      vi.stubGlobal("fetch", async (url: string | URL, init: RequestInit) => {
+        if (!String(url).endsWith("/embeddings")) return Response.json({ choices: [{ message: { content: "ok" } }] });
+        const model = JSON.parse(String(init.body)).model as string;
+        sends.push(model);
+        if (recovered || mode === "success") return Response.json({ data: [{ embedding: vector() }] });
+        if (mode === "reserved") return Response.json({ code: "CREDIT_BALANCE_RESERVED" }, { status: 409 });
+        return Response.json({ error: { message: "sensitive provider detail" } }, { status: 503 });
+      });
+      const expected = mode === "success" ? 3 : 0;
+      const original = config.embedding.model;
+      await Promise.all([first.service.embeddingMaintenanceStats(), first.service.embeddingMaintenanceStats()]);
+      config.embedding.model = "second";
+      await first.service.embeddingMaintenanceStats();
+      config.embedding.model = original;
+      config.embedding.apiKey = "refreshed";
+      config.embedding.maxInputBytes = 3000;
+      expect((await first.service.embeddingMaintenanceStats()).dimension).toBe(expected);
+      expect(sends).toEqual([original, "second"]);
+      const path = join(first.root, "reopened.sqlite");
+      await first.db.db.backup(path);
+      const db = new MemoryDb({ path });
+      const reopened = fixture.createTestMemoryService({ config, db, mode: "dev", embedder: createEmbedder(config.embedding) });
+      const changes = () => db.db.prepare("SELECT total_changes() AS n").get();
+      const before = changes();
+      for (let i = 0; i < 8; i++) expect((await reopened.embeddingMaintenanceStats()).dimension).toBe(expected);
+      expect(changes()).toEqual(before);
+      expect(sends).toEqual([original, "second"]);
+      const history = new Repositories(db.db).runtime.listKv("embedding-probe:");
+      expect(history).toHaveLength(2);
+      expect(JSON.stringify(history)).not.toMatch(/sensitive provider detail|refreshed|cloud-uuid|connectivity test/);
+      recovered = true;
+      await reopened.rebuildEmbeddings("repair");
+      expect((await reopened.embeddingMaintenanceStats()).dimension).toBe(3);
+      expect(sends).toHaveLength(mode === "success" ? 2 : 3);
+    });
+
+  it("does not persist an account hold that stopped the probe before dispatch", async () => {
+    vi.useFakeTimers({ toFake: ["Date"] });
+    const config = accountRuntimeConfig();
+    const { service, db } = fixture.createTestService({ config, embedder: createEmbedder(config.embedding) });
+    let sends = 0;
+    vi.stubGlobal("fetch", async (url: string | URL) => {
+      if (!String(url).endsWith("/embeddings")) return riskRejected();
+      sends++;
+      return Response.json({ data: [{ embedding: vector() }] });
+    });
+    await expect(service["llm"].complete([{ role: "user", content: "test" }], { operation: "test" })).rejects.toThrow();
+    expect((await service.embeddingMaintenanceStats()).dimension).toBe(0);
+    expect(sends).toBe(0);
+    expect(new Repositories(db.db).runtime.listKv("embedding-probe:")).toHaveLength(0);
+    vi.setSystemTime(Date.now() + 600_000);
+    expect((await service.embeddingMaintenanceStats()).dimension).toBe(3);
+    expect(sends).toBe(1);
+  });
+
+  it.each(["uncertain", "reserved", "success", "configured"])(
+    "does not dispatch again on refresh or reopening the panel (%s)", async mode => {
+      vi.useFakeTimers({ toFake: ["Date"] });
+      const start = Date.now();
+      const config = accountRuntimeConfig();
+      config.embedding.cache = false;
+      if (mode === "configured") config.embedding.extraBody = { dimensions: 3 };
+      const { service } = fixture.createTestService({ config, embedder: createEmbedder(config.embedding) });
+      const server = createMemoryHttpServer({ auth: { allowAnonymous: true }, service });
+      const local = globalThis.fetch;
+      let sends = 0;
+      vi.stubGlobal("fetch", async (url: string | URL) => {
+        if (!String(url).endsWith("/embeddings")) return Response.json({ code: 0 });
+        sends++;
+        if (mode === "reserved") return Response.json({ code: "CREDIT_BALANCE_RESERVED" }, { status: 409 });
+        if (mode === "uncertain") return Response.json({}, { status: 503 });
+        return Response.json({ data: [{ embedding: vector() }] });
+      });
+      try {
+        await new Promise<void>(resolve => server.listen(0, "127.0.0.1", resolve));
+        const address = server.address();
+        if (!address || typeof address === "string") throw new Error("No local port");
+        for (const seconds of [0, 5, 10, 15, 20, 25, 30, 35, 150, 600]) {
+          vi.setSystemTime(start + seconds * 1000);
+          const response = await local(`http://127.0.0.1:${address.port}/api/v1/embeddings/maintenance`,
+            { headers: { "x-memmy-viewer": "1" } });
+          expect(response.status).toBe(200);
+          const stats = await response.json();
+          if (mode === "uncertain" || mode === "reserved") expect(stats.dimensionError).toBeTruthy();
+          else expect(stats.dimension).toBe(3);
+        }
+        expect(sends).toBe(mode === "configured" ? 0 : 1);
+      } finally {
+        await closeMemoryHttpServer(server);
+      }
+    }
+  );
+
+  it.each(["model", "account", "repair", "test"])("allows a fresh probe on %s and reuses success", async action => {
+    const config = accountRuntimeConfig();
+    const model = embedder();
+    Object.assign(model.config, config.embedding, { extraBody: undefined });
+    const probe = vi.spyOn(model, "embedOne").mockRejectedValueOnce(new Error("probe failed"));
+    const { service } = fixture.createTestService({ config, embedder: model });
+    vi.stubGlobal("fetch", async () => Response.json({ choices: [{ message: { content: "ok" } }] }));
+    expect(await service.embeddingMaintenanceStats()).toMatchObject({ dimensionError: "probe failed" });
+    model.config.apiKey = "refreshed";
+    expect(await service.embeddingMaintenanceStats()).toMatchObject({ dimensionError: "probe failed" });
+    if (action === "model") model.config.model = "other-model";
+    if (action === "account") model.config.actualModelContext = { ...model.config.actualModelContext!, ownerAccountId: "other" };
+    if (action === "repair") await Promise.all([service.rebuildEmbeddings("repair"), service.rebuildEmbeddings("repair")]);
+    if (action === "test") expect((await service.testModels()).models.embedding.ok).toBe(true);
+    expect(await service.embeddingMaintenanceStats()).toMatchObject({ dimension: 3 });
+    expect(await service.embeddingMaintenanceStats()).toMatchObject({ dimension: 3 });
+    expect(probe).toHaveBeenCalledTimes(2);
   });
 });

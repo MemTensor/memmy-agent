@@ -294,6 +294,42 @@ describe("HttpMemoryClient", () => {
       ? client.search({ query: "find the order" })
       : client.startTurn({ sessionId: "session-1", turnId: "turn-1", query: "find the order" });
 
+    it.each([401, 409, 422, 500, 502, 503, 504])("does not replay a possibly accepted HTTP %s", async status => {
+      const fetchImpl = vi.fn<typeof fetch>(async () => Response.json({
+        error: { code: "internal", message: "model failed" }
+      }, { status }));
+      const client = createHttpMemoryClient({ baseUrl: "http://memory.test", token: "", timeoutMs: 500, maxRetries: 3 }, { fetchImpl });
+      await expect(recall(client)).rejects.toMatchObject({ status });
+      expect(fetchImpl).toHaveBeenCalledOnce();
+    });
+
+    it.each([["ECONNREFUSED", 3, 2], ["ECONNREFUSED", 0, 1], ["ECONNRESET", 3, 1], ["ETIMEDOUT", 3, 1]] as const)(
+      "retries only refused connections (%s, limit %s)", async (code, maxRetries, calls) => {
+        const fetchImpl = vi.fn<typeof fetch>(async () => { throw new TypeError("fetch failed", { cause: { code } }); });
+        const client = createHttpMemoryClient({ baseUrl: "http://memory.test", token: "", timeoutMs: 1000, maxRetries }, { fetchImpl });
+        await expect(recall(client)).rejects.toBeInstanceOf(MemoryLayerNetworkError);
+        expect(fetchImpl).toHaveBeenCalledTimes(calls);
+      }
+    );
+
+    it.each(["memory_starting", "memory_upgrading"])("honors Retry-After and remaining time for %s", async code => {
+      vi.useFakeTimers();
+      try {
+        const fetchImpl = vi.fn<typeof fetch>(async () => Response.json({ error: { code, message: "starting" } },
+          { status: 503, headers: { "retry-after": "1" } }));
+        const client = (timeoutMs: number) => createHttpMemoryClient({
+          baseUrl: "http://memory.test", token: "", timeoutMs, maxRetries: 3
+        }, { fetchImpl });
+        await expect(recall(client(900))).rejects.toMatchObject({ code });
+        const result = recall(client(5000)).catch(error => error);
+        await vi.advanceTimersByTimeAsync(999);
+        expect(fetchImpl).toHaveBeenCalledTimes(2);
+        await vi.advanceTimersByTimeAsync(1);
+        expect(await result).toMatchObject({ code });
+        expect(fetchImpl).toHaveBeenCalledTimes(3);
+      } finally { vi.useRealTimers(); }
+    });
+
     it("stops after the Memory service reports an exhausted budget", async () => {
       const fetchImpl = vi.fn<typeof fetch>(async () => Response.json({
         error: { code: "memory_retrieval_deadline_exceeded", message: "Memory retrieval deadline exceeded" }
@@ -319,7 +355,7 @@ describe("HttpMemoryClient", () => {
         budgetHeaders.push(Number(new Headers(init?.headers).get("x-memmy-retrieval-budget-ms")));
         signals.push(init?.signal);
         if (budgetHeaders.length === 1) return Response.json({
-          error: { code: "memory_layer_unavailable", message: "temporarily unavailable" }
+          error: { code: "memory_starting", message: "starting" }
         }, { status: 503 });
         return new Promise<Response>((_resolve, reject) => {
           init!.signal!.addEventListener("abort", () => reject(init!.signal!.reason), { once: true });
@@ -349,7 +385,7 @@ describe("HttpMemoryClient", () => {
       vi.useFakeTimers();
       try {
         const controller = new AbortController();
-        const fetchImpl = vi.fn<typeof fetch>(async () => Response.json({}, { status: 503 }));
+        const fetchImpl = vi.fn<typeof fetch>(async () => Response.json({ error: { code: "memory_upgrading", message: "upgrading" } }, { status: 503 }));
         const client = createHttpMemoryClient({
           baseUrl: "http://memory.test", token: "", timeoutMs: 8_000, maxRetries: 2
         }, { fetchImpl });
@@ -366,7 +402,7 @@ describe("HttpMemoryClient", () => {
     it("does not send a retry after the deadline expires during backoff", async () => {
       vi.useFakeTimers({ toFake: ["setTimeout", "clearTimeout", "performance"] });
       try {
-        const fetchImpl = vi.fn<typeof fetch>(async () => Response.json({}, { status: 503 }));
+        const fetchImpl = vi.fn<typeof fetch>(async () => Response.json({ error: { code: "memory_upgrading", message: "upgrading" } }, { status: 503 }));
         const client = createHttpMemoryClient({
           baseUrl: "http://memory.test", token: "test", timeoutMs: 40, maxRetries: 2
         }, { fetchImpl });

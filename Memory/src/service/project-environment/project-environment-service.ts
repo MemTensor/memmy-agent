@@ -114,7 +114,7 @@ export class ProjectEnvironmentService {
        WHERE job_type = 'project_environment_profile'
          AND json_extract(payload_json, '$.mode') = ?
          AND json_extract(payload_json, '$.unitKey') = ?
-         AND (status IN ('queued', 'leased', 'failed') OR (status = 'succeeded' AND updated_at >= ?))
+         AND (status IN ('queued', 'leased', 'failed') OR (status IN ('succeeded', 'dead_letter') AND updated_at > ?))
        LIMIT 1`
       )
       .get(L3_FIELD_MODE, input.unitKey, new Date(Date.parse(at) - L3_UNIT_PROFILE_INTERVAL_MS).toISOString());

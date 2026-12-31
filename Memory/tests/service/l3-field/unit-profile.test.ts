@@ -48,13 +48,13 @@ function setup(reply = '{"op":"create","profile":"Node 项目，测试用 vitest
 }
 
 describe("L3 field cognition project profile", () => {
-  it("queues at most one pending profile job per unit, and scans a unit at most once in ten minutes", () => {
+  it.each(["succeeded", "dead_letter"])("keeps the ten-minute per-unit cooldown after %s", status => {
     const { service, unit, project, db } = setup();
     const request = () => service.requestL3UnitProfile({ userId: "u1", unitKey: unit.unitKey, checkoutRoot: project });
     expect(request()).toBe(true);
     expect(request()).toBe(false);
-    db.db.prepare(`UPDATE evolution_jobs SET status = 'succeeded', updated_at = ? WHERE job_type = 'project_environment_profile'`)
-      .run(new Date(Date.now() - 9 * 60_000).toISOString());
+    db.db.prepare(`UPDATE evolution_jobs SET status = ?, updated_at = ? WHERE job_type = 'project_environment_profile'`)
+      .run(status, new Date(Date.now() - 9 * 60_000).toISOString());
     expect(request()).toBe(false);
     db.db.prepare(`UPDATE evolution_jobs SET updated_at = ? WHERE job_type = 'project_environment_profile'`)
       .run(new Date(Date.now() - 11 * 60_000).toISOString());

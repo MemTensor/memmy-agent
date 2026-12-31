@@ -8,7 +8,9 @@ import { settleDisplay, matchesSkillJob, currentRule } from "../storage/skill-jo
 import { orderSkillJobs } from "../storage/skill-order.js";
 import { SkillCatalog } from "../storage/skill-catalog.js";
 import { skillPanelResource } from "./read-model/skill-panel.js";
-import { accountHasCredits } from "../model/credit-checkpoint.js";
+import { embeddingRecoveryKey, retrievalEmbeddingScope, retrievalEmbeddingWork, isPrimaryVector, sameVectorRetry, vectorMaintenanceJob, vectorRequestStopped } from "./embedding/retrieval-work.js";
+import { AccountModelGate, AccountModelPausedError } from "../model/account-gate.js";
+import { modelCreditFailure } from "../model/http.js";
 import { rawTurnIdFromMemory, traceMetaWithSource } from "./evolution/trace-meta-with-source.js";
 import { prunedTurnJudgeInput } from "./evolution/turn-judge.js";
 import { runMaintenanceWorker, type MaintenanceEnvironment } from "./worker/startup-maintenance-thread.js";
@@ -92,7 +94,7 @@ import {
   MemoryModelTaskRouter,
   type MemoryModelTaskContext
 } from "../model/task-routing.js";
-import { interactiveModelSignal, withInteractiveModelRequest } from "../model/request-scope.js";
+import { interactiveModelSignal, withInteractiveModelRequest, withModelSendGuard } from "../model/request-scope.js";
 import {
   jobTypeConsumesMemoryBudget,
   jobTypeBudgetRoles,
@@ -264,7 +266,7 @@ import { DependencyRecovery } from "./worker/dependency-recovery.js";
 import { ObservationMemoryPipeline } from "./evidence/observation-memory-pipeline.js";
 import { lookupExternalEvidence, lookupExternalEvidenceSkill, externalEvidenceSourceMatchesMemory, externalEvidenceNamespaceForMemory, namespaceIdFromMemory, namespaceIdFromContext } from "./external-evidence-source.js";
 import { observationMemoryState, isObservationMemoryProcessed, OBSERVATION_SUMMARY_MODEL_UNCONFIGURED } from "./observation-memory-state.js";
-import { editedSkillDisplay, externalSkillJobPayload, HISTORY_SKILL_INITIAL_ETA, historySkillDraftIsUnmodified, historySkillObservationSummary,
+import { editedSkillDisplay, externalSkillGeneration, externalSkillJobPayload, HISTORY_SKILL_INITIAL_ETA, historySkillDraftIsUnmodified, historySkillObservationSummary,
   historySkillProcedure, historySkillSteps, isHistoryEvidenceSkill, isSubstantiveHistoryAction } from "./evidence/history-skill-policy.js";
 import {
   buildSearchQuery,
@@ -479,6 +481,7 @@ export class MemoryService {
   private readonly mode: "local" | "cloud" | "dev";
   private config: MemmyConfig;
   private readonly modelTasks: MemoryModelTaskRouter;
+  private readonly accountGate: AccountModelGate;
   private readonly concurrency: WorkerConcurrencyController;
   private readonly workerMetrics: WorkerObservability;
   private readonly stopConcurrencyMetrics: () => void;
@@ -489,7 +492,8 @@ export class MemoryService {
   private llm: LlmClient;
   private skillLlm: LlmClient;
   private embedder: Embedder;
-  private embeddingDimensionProbe?: { key: string; value: Promise<number> };
+  private readonly embeddingProbes = new Map<string, Promise<ModelProbeResult>>();
+  private lastEmbeddingProbe?: { key: string; result: ModelProbeResult };
   private embeddingUpgradeInFlight?: Promise<void>;
   private readonly embeddingRetryWorkerId = `embedding-retry-${newId("worker")}`;
   private readonly tokenBudgetLedger: MemoryTokenBudgetLedger;
@@ -568,7 +572,8 @@ export class MemoryService {
     this.fetchAppMemoryBudgetFn = options.fetchAppMemoryBudget
       ?? ((signal) => fetchAppMemoryBudget({ signal }));
     this.startAppBudgetReconcile();
-    this.modelTasks = new MemoryModelTaskRouter(() => this.resolveModelTaskContext(), this.concurrency, this.workerMetrics);
+    this.accountGate = new AccountModelGate(this.repos, () => this.workerRunner?.notifyWorkAvailable());
+    this.modelTasks = new MemoryModelTaskRouter(() => this.resolveModelTaskContext(), this.concurrency, this.workerMetrics, this.accountGate);
     this.llm = this.modelTasks.client("summary");
     this.skillLlm = this.modelTasks.client("evolution");
     this.embedder = this.modelTasks.embedder();
@@ -797,6 +802,7 @@ export class MemoryService {
       repos: this.repos,
       nowIso,
       embedAfterCapture: () => importJobOwner.config.algorithm.capture.embedAfterCapture,
+      retrievalScope: () => retrievalEmbeddingScope(this.effectiveModelConfig().embedding),
       resolveUserId: (request) => this.resolveContext(request).userId,
       buildMemory: (input) => this.buildMemory(input as Parameters<MemoryService["buildMemory"]>[0]),
       enqueueJob: (input) => this.enqueueJob(input),
@@ -900,18 +906,24 @@ export class MemoryService {
       embeddingRetryWorkerId: this.embeddingRetryWorkerId,
       memoryAddEnabled: this.memoryAddEnabled.bind(this),
       memoryBudgetPaused: () => this.isMemoryBudgetPaused(),
-      memoryBudgetJobConsumes: (jobType) => this.memoryBudgetJobConsumes(jobType),
-      memoryBudgetModelSources: () => this.budgetModelSources(),
+      // Admission passes the fill's config. Once leased, use that same routed
+      // snapshot even if the reload notification was missed. Usage stays live.
+      memoryBudgetJobConsumes: (jobType, config = this.modelTasks.currentOrResolve().config) =>
+        this.memoryBudgetJobConsumes(jobType, config),
+      modelConfig: () => this.effectiveModelConfig(),
+      memoryBudgetModelSources: config => this.budgetModelSources(config),
       memoryBudgetNextWakeAtMs: () => this.tokenBudgetLedger.nextWakeAtMs(),
       memoryBudgetNextReconcileAtMs: () => this.nextAppBudgetReconcileAtMs(),
       skillMaintenanceEnabled,
       summaryModelConfigured: () => workerRunnerOwner.llm.isConfigured(),
-      configurationFingerprint: () => {
-        const config = workerRunnerOwner.effectiveModelConfig();
+      configurationFingerprint: (config = this.effectiveModelConfig()) => {
         return stableHash({ summary: config.summary, evolution: config.evolution,
           embedding: config.embedding, roleRouting: config.roleRouting });
       },
+      retrievalScope: () => retrievalEmbeddingScope(this.effectiveModelConfig().embedding),
+      accountAdmission: (config = this.effectiveModelConfig()) => this.accountGate.admission(config),
       beforeRun: async request => {
+        await this.accountGate.checkBalances(this.effectiveModelConfig());
         await this.ensureAppBudgetReconciled();
         if (request && !request.targetMemoryIds && this.mode !== "cloud" && this.memoryAddEnabled()) {
           // Discover files/records from other writers. Execution belongs to the
@@ -928,17 +940,17 @@ export class MemoryService {
           await this.embeddingUpgradeInFlight;
         }
       },
-      maintenanceNextRunAtMs: () => this.nextMaintenanceAt(),
+      maintenanceNextRunAtMs: config => this.nextMaintenanceAt(config),
       afterRun: async () => {
         if (this.config.algorithm.enableMemoryAdd) await this.embeddingMaintenance().upgradeProgress();
         this.reconcileAutomaticHistorySkills(nowIso());
       },
-      canResumeCredits: async (jobType) => {
-        const configs = jobTypeBudgetRoles(jobType).map(role => role === "memory_summary" ? this.config.summary
-          : role === "memory_evolution" ? resolveEvolutionConfig(this.config) : this.config.embedding);
+      canResumeCredits: async (jobType, config = this.effectiveModelConfig()) => {
+        const configs = jobTypeBudgetRoles(jobType).map(role => role === "memory_summary" ? config.summary
+          : role === "memory_evolution" ? resolveEvolutionConfig(config) : config.embedding);
         const platform = configs.filter(config => config.actualModelContext?.source === "account");
         if (!platform.length) return true;
-        return accountHasCredits(platform[0]!);
+        return this.accountGate.canResume(platform[0]!);
       },
       nowIso,
       encodeChangeCursor: this.encodeChangeCursor.bind(this),
@@ -1235,27 +1247,28 @@ export class MemoryService {
     } catch { /* Diagnostics must not change token persistence or budget accounting. */ }
   }
 
-  private budgetModelSources(): MemoryBudgetModelSources {
+  private budgetModelSources(config = this.config): MemoryBudgetModelSources {
     return {
       memory_summary: {
-        source: this.config.summary.actualModelContext?.source
+        source: config.summary.actualModelContext?.source
       },
       memory_evolution: {
-        source: resolveEvolutionConfig(this.config).actualModelContext?.source
+        source: resolveEvolutionConfig(config).actualModelContext?.source
       },
       embedding: {
-        source: this.config.embedding.actualModelContext?.source,
-        mode: this.config.embedding.mode
+        source: config.embedding.actualModelContext?.source,
+        mode: config.embedding.mode
       }
     };
   }
 
-  private memoryBudgetJobConsumes(jobType: string): boolean {
-    return jobTypeConsumesMemoryBudget(jobType, this.budgetModelSources());
+  private memoryBudgetJobConsumes(jobType: string, config = this.config): boolean {
+    return jobTypeConsumesMemoryBudget(jobType, this.budgetModelSources(config));
   }
 
-  private shouldDeferBudgetedEmbedding(): boolean {
-    return this.isMemoryBudgetPaused() && this.memoryBudgetJobConsumes("embedding");
+  private shouldDeferBudgetedEmbedding(config = this.effectiveModelConfig()): boolean {
+    return this.accountGate.admission(config).held.has("embedding") ||
+      (this.isMemoryBudgetPaused() && jobTypeConsumesMemoryBudget("embedding", this.budgetModelSources(config)));
   }
 
   private shouldDeferBudgetedEvolutionLlm(): boolean {
@@ -1377,8 +1390,8 @@ export class MemoryService {
       : this.config;
   }
 
-  private resolveModelTaskContext(): MemoryModelTaskContext {
-    const taskConfig = cloneMemmyConfig(this.effectiveModelConfig());
+  private resolveModelTaskContext(config = this.effectiveModelConfig()): MemoryModelTaskContext {
+    const taskConfig = cloneMemmyConfig(config);
     const summary = this.options.llm
       ?? this.createConfiguredMemoryLlm(taskConfig, "memory_summary");
     const evolution = this.options.skillLlm
@@ -1395,10 +1408,10 @@ export class MemoryService {
     };
   }
 
-  private prepareWorkerExecutionBatch(): (work: FairClaimedWork) => PreparedWorkerExecution {
+  private prepareWorkerExecutionBatch(config?: MemmyConfig): (work: FairClaimedWork) => PreparedWorkerExecution {
     // One synchronous fill observes one configuration snapshot. Provider work is
     // still resolved per candidate; injected runner factories may vary per work.
-    const context = this.modelTasks.snapshot();
+    const context = Object.freeze(this.resolveModelTaskContext(config));
     return work => this.prepareWorkerExecution(work, context);
   }
 
@@ -1694,7 +1707,7 @@ export class MemoryService {
     const [summary, evolution, embedding] = await Promise.all([
       summaryProbe,
       evolutionProbe,
-      probeEmbedding(this.embedder)
+      this.withModelTaskContext(() => this.viewerEmbeddingProbe("test"))
     ]);
     return {
       ok: summary.ok && evolution.ok && embedding.ok,
@@ -2595,7 +2608,7 @@ export class MemoryService {
       const result = await runScanSteps(
         this.repos,
         this.panelWrites,
-        this.agentSkills.scan(request, control, metrics),
+        this.agentSkills.forBatch().scan(request, control, metrics),
         control,
         metrics
       );
@@ -2635,7 +2648,7 @@ export class MemoryService {
     if (request.scanControl) return this.scanAgentSkills(request,request.scanControl);
     let result: AgentSkillReconcileResult;
     try {
-      result = this.agentSkills.reconcile(request);
+      result = this.agentSkills.forBatch().reconcile(request);
     } catch (error) {
       this.scheduleSkillWithdrawalReplay();
       throw error;
@@ -2961,11 +2974,15 @@ export class MemoryService {
 
   private scheduleExternalSkillEmbedding(memory: MemoryRow, reason: string, at: string): void {
     this.repos.memories.deleteVector(memory.id, "vec");
-    const payload = externalSkillJobPayload(memory);
-    const job = this.config.algorithm.capture.embedAfterCapture ? this.enqueueJob({ jobType: "embedding",
-      userId: memory.userId, targetMemoryId: memory.id, payload: { source: reason, ...payload },
-      dedupeKey: `embedding:external-skill:${memory.id}:${String(payload.externalSkillGeneration ?? memory.contentHash)}`,
-      maxAttempts: 6, createdAt: at }) : undefined;
+    const work = this.config.algorithm.capture.embedAfterCapture
+      ? retrievalEmbeddingWork(this.repos.runtime, memory, retrievalEmbeddingScope(this.effectiveModelConfig().embedding))
+      : undefined;
+    const job = work ? this.enqueueJob({ jobType: "embedding",
+      userId: memory.userId, targetMemoryId: memory.id,
+      payload: { source: reason, ...externalSkillJobPayload(memory), ...work.payload },
+      dedupeKey: work.dedupeKey, maxAttempts: 6, createdAt: at })
+      : this.repos.runtime.getPendingJob(memory.id, "embedding", memory.contentHash ?? undefined,
+        undefined, externalSkillGeneration(memory));
     this.repos.processing.save({ memoryId: memory.id, state: job ? "embedding_pending" : "ready_text_only",
       stage: job ? "embedding" : null, activeJobId: job?.id ?? null, attemptCount: 0, manualRetryCount: 0,
       retryAction: "retry", errorCode: null, errorMessage: null, failedAt: null, updatedAt: at });
@@ -4544,12 +4561,45 @@ export class MemoryService {
       embedder: this.embedder,
       userId: DEVICE_MEMORY_OWNER,
       enqueueMemory: (memory, text, at, vectorField = embeddingRetryVectorFieldForMemory(memory)) => {
-        const existing = this.repos.runtime.getEmbeddingRetryByTarget(
-          embeddingRetryTargetKindForMemory(memory), memory.id, vectorField
-        );
+        const { runtime } = this.repos;
+        const existing = runtime.getEmbeddingRetryByTarget(embeddingRetryTargetKindForMemory(memory), memory.id, vectorField);
+        const primary = isPrimaryVector(memory, vectorField, text);
+        if (primary) {
+          const scope = retrievalEmbeddingScope(this.embedder.config);
+          const original = vectorMaintenanceJob(runtime, memory, scope);
+          if (original) return { jobId: original.id, queue: "main",
+            ...(original.status === "dead_letter" ? { result: "failed" as const } : {}) };
+          if (vectorRequestStopped(runtime, memory, scope)) return { result: "failed" };
+          if (existing?.status === "failed" && !sameVectorRetry(runtime, existing, memory, scope)) {
+            // There is only one retry row per target/field. Keep the older
+            // outcome intact if a different account, model or revision needs work.
+            const work = retrievalEmbeddingWork(runtime, memory, scope);
+            if (work) {
+              const job = this.workerHandlers.enqueueJob({
+                jobType: "embedding", targetMemoryId: memory.id, userId: memory.userId, sessionId: memory.sessionId,
+                payload: { ...externalSkillJobPayload(memory), ...work.payload }, dedupeKey: work.dedupeKey, createdAt: at
+              });
+              return { jobId: job.id, queue: "main" };
+            }
+          }
+        }
         // Join an already running job without clearing its worker lease.
-        if (existing?.status === "pending" || existing?.status === "in_progress") return existing.id;
-        return this.workerHandlers.enqueueEmbeddingRetry(memory, text, at, vectorField).id;
+        if (existing?.status === "pending" || existing?.status === "in_progress") {
+          return { jobId: existing.id, queue: "embedding_retry" };
+        }
+        if (existing?.status === "failed" && existing.sourceText === text &&
+            existing.embedRole === (memory.memoryLayer === "L1" ? "document" : "query")) {
+          const key = embeddingRecoveryKey(runtime, existing, retrievalEmbeddingScope(this.embedder.config));
+          if (key && runtime.resumeRejectedEmbeddingRetry(existing, key, Date.parse(at))) {
+            return { jobId: existing.id, queue: "embedding_retry" };
+          }
+          // A transient exhausted BYOK outage can be retried by the existing
+          // upgrade policy. Only protected outcomes block that recovery.
+          if (primary && (memory.memoryLayer === "Skill" || existing.blockedReason)) {
+            return { jobId: existing.id, queue: "embedding_retry", result: "failed" };
+          }
+        }
+        return { jobId: this.workerHandlers.enqueueEmbeddingRetry(memory, text, at, vectorField).id, queue: "embedding_retry" };
       },
       enqueueUserMemory: (memory, at) => this.workerHandlers.enqueueJob({
         jobType: "user_memory_embedding", userId: memory.userId, targetMemoryId: memory.id,
@@ -4561,7 +4611,7 @@ export class MemoryService {
   rebuildEmbeddings(mode: "repair" | "rebuild" = "rebuild") {
     this.assertMemoryAddEnabled();
     return this.withModelTaskContext(async () => {
-      const dimension = mode === "repair" ? await this.currentEmbeddingDimension() : undefined;
+      const dimension = mode === "repair" ? await this.currentEmbeddingDimension("repair") : undefined;
       if (mode === "repair" && !dimension) throw new MemoryServiceError("invalid_argument", "embedding model is not configured");
       return this.embeddingMaintenance().start(mode, dimension);
     });
@@ -4575,7 +4625,7 @@ export class MemoryService {
     return this.withModelTaskContext(async () => {
       let dimension: number;
       try {
-        dimension = await this.currentEmbeddingDimension();
+        dimension = await this.currentEmbeddingDimension("stats");
       } catch (error) {
         return { ...await this.embeddingMaintenance().stats(0), dimensionError: error instanceof Error ? error.message : String(error) };
       }
@@ -4583,27 +4633,57 @@ export class MemoryService {
     });
   }
 
-  private currentEmbeddingDimension(): Promise<number> {
-    if (!this.embedder.status().configured) return Promise.resolve(0);
+  private async currentEmbeddingDimension(trigger: "stats" | "repair"): Promise<number> {
+    if (!this.embedder.status().configured) return 0;
     const requested = this.embedder.config.extraBody?.dimensions;
-    if (typeof requested === "number" && Number.isSafeInteger(requested) && requested > 0) return Promise.resolve(requested);
-    if (this.embedder.config.provider === "local" && this.embedder.config.model === "Xenova/all-MiniLM-L6-v2") return Promise.resolve(384);
-    // Pin the routed model for the probe; changing any embedding configuration
-    // invalidates the cached result. Concurrent panel refreshes share one probe.
-    const key = stableHash(stableStringify(this.embedder.config));
-    if (this.embeddingDimensionProbe?.key === key) return this.embeddingDimensionProbe.value;
-    const value = probeEmbedding(this.embedder).then(result => {
-      if (!result.ok || !result.dimensions) {
-        throw new MemoryServiceError("internal", result.error ?? "embedding model returned no dimension", 502);
+    if (typeof requested === "number" && Number.isSafeInteger(requested) && requested > 0) return requested;
+    if (this.embedder.config.provider === "local" && this.embedder.config.model === "Xenova/all-MiniLM-L6-v2") return 384;
+    const result = await this.viewerEmbeddingProbe(trigger);
+    if (!result.ok || !result.dimensions) {
+      throw new MemoryServiceError("internal", result.error ?? "embedding model returned no dimension", 502);
+    }
+    return result.dimensions;
+  }
+
+  private async viewerEmbeddingProbe(trigger: "stats" | "repair" | "test"): Promise<ModelProbeResult> {
+    const config = this.embedder.config;
+    const scope = retrievalEmbeddingScope(config);
+    const key = "embedding-probe:" + stableHash([scope.requestKey, config.mode, config.sourceProvider, config.extraBody]);
+    const pending = this.embeddingProbes.get(key);
+    if (pending) return pending;
+
+    // A local input limit can change before a send. It must never grant a new
+    // probe after an actual request with the same body and destination.
+    const localKey = key + scope.modelKey;
+    if (trigger !== "test") {
+      const cached = this.lastEmbeddingProbe;
+      if (cached?.key === localKey && (trigger === "stats" || cached.result.ok)) return cached.result;
+      const saved = this.repos.runtime.getKv(key)?.value as { dimension?: number; failure?: string } | undefined;
+      if (saved?.dimension || (saved?.failure && trigger === "stats")) {
+        return { provider: config.provider, model: config.model, latencyMs: 0, ok: Boolean(saved.dimension),
+          dimensions: saved.dimension, error: saved.failure };
       }
-      return result.dimensions;
-    });
-    const probe = { key, value };
-    this.embeddingDimensionProbe = probe;
-    void value.catch(() => {
-      if (this.embeddingDimensionProbe === probe) this.embeddingDimensionProbe = undefined;
-    });
-    return value;
+    }
+
+    let sent = false;
+    let failure: unknown;
+    const probe = withModelSendGuard(() => { sent = true; }, () =>
+      probeEmbedding(this.embedder, error => { failure = error; }));
+    this.embeddingProbes.set(key, probe);
+    try {
+      const result = await probe;
+      // The account gate runs after the send guard. A local hold has no
+      // provider outcome and must allow the first probe after recovery.
+      if (failure instanceof AccountModelPausedError) return result;
+      this.lastEmbeddingProbe = { key: localKey, result };
+      if (result.ok || sent) {
+        this.repos.runtime.setKv(key, result.ok ? { dimension: result.dimensions }
+          : { failure: modelCreditFailure(failure) ?? "embedding_probe_failed" });
+      }
+      return result;
+    } finally {
+      this.embeddingProbes.delete(key);
+    }
   }
 
   private restartFailedProcessing(at: string, limit = 10000): number {
@@ -4619,8 +4699,9 @@ export class MemoryService {
   }
 
   nextWorkerRunAt(): number | undefined {
-    const workerAt = this.workerRunner.nextWorkerRunAt();
-    const upgradeAt = this.nextMaintenanceAt();
+    const config = this.effectiveModelConfig();
+    const workerAt = this.workerRunner.nextWorkerRunAt(config);
+    const upgradeAt = this.nextMaintenanceAt(config);
     const times = [workerAt, upgradeAt].filter((time): time is number => Number.isFinite(time));
     return times.length ? Math.min(...times) : undefined;
   }
@@ -4641,7 +4722,7 @@ export class MemoryService {
     const pageSize = Math.max(1, Math.min(limit, 32));
     finishStartupSteps(this.sessionTurns.migrateLegacyCaptures());
     try {
-      finishStartupSteps(this.agentSkills.startupMaintenance(pageSize, () => this.memoryAddEnabled()));
+      finishStartupSteps(this.agentSkills.forBatch().startupMaintenance(pageSize, () => this.memoryAddEnabled()));
     } catch (error) {
       serviceLogger.error("agent_skill.legacy_migration_failed", memoryErrorFields(error));
     }
@@ -4668,9 +4749,9 @@ export class MemoryService {
   private fieldPass?: Promise<void>;
   private fieldDue = 0;
 
-  private nextMaintenanceAt() {
+  private nextMaintenanceAt(config?: MemmyConfig) {
     const embedding =
-      this.memoryAddEnabled() && !this.shouldDeferBudgetedEmbedding()
+      this.memoryAddEnabled() && !this.shouldDeferBudgetedEmbedding(config)
         ? this.embeddingMaintenance().nextUpgradeAttemptAt()
         : undefined;
     return !this.fieldPass && this.fieldDue && this.memoryAddEnabled() && this.l3FieldActive()
@@ -4716,10 +4797,11 @@ export class MemoryService {
   }
 
   private maintenanceEnvironment(): MaintenanceEnvironment {
+    const retrievalScope = retrievalEmbeddingScope(this.effectiveModelConfig().embedding);
     return {
       writeEnabled: this.maintenanceWriteEnabled,
       acquire: signal => this.panelWrites.acquire(signal),
-      settings: () => ({ embedAfterCapture: this.config.algorithm.capture.embedAfterCapture, algorithm: this.config.algorithm })
+      settings: () => ({ embedAfterCapture: this.config.algorithm.capture.embedAfterCapture, algorithm: this.config.algorithm, retrievalScope })
     };
   }
 
@@ -4733,8 +4815,9 @@ export class MemoryService {
         await runMaintenanceWorker(path, { type, pageSize }, signal, this.maintenanceEnvironment());
       } else {
         const enabled = () => this.memoryAddEnabled();
-        const steps = type === "skills" ? this.agentSkills.startupMaintenance(pageSize, enabled)
-          : this.agentSkills.upgradeRetrievalRepresentation(pageSize, enabled);
+        const batch = this.agentSkills.forBatch();
+        const steps = type === "skills" ? batch.startupMaintenance(pageSize, enabled)
+          : batch.upgradeRetrievalRepresentation(pageSize, enabled);
         await runStartupSteps<void | number>(steps, signal);
       }
     }).catch(error => {
@@ -5732,7 +5815,7 @@ async function probeLlm(client: LlmClient, operation: string): Promise<ModelProb
   }
 }
 
-async function probeEmbedding(embedder: Embedder): Promise<ModelProbeResult> {
+async function probeEmbedding(embedder: Embedder, onFailure: (error: unknown) => void): Promise<ModelProbeResult> {
   const startedAt = Date.now();
   const status = embedder.status();
   try {
@@ -5748,6 +5831,7 @@ async function probeEmbedding(embedder: Embedder): Promise<ModelProbeResult> {
       dimensions: vector.length
     };
   } catch (error) {
+    onFailure(error);
     return {
       ok: false,
       provider: status.provider,

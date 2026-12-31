@@ -16,6 +16,7 @@ const database = new MemoryDb({ path, skipMigrations: true });
 const repos = new Repositories(database.db);
 const enableMemoryAdd = () => Atomics.load(writeEnabled, 0) !== 0;
 let embedAfterCapture = false;
+let retrievalScope: Extract<MaintenanceCommand, { type: "step" }>["settings"]["retrievalScope"];
 let algorithm: PolicyMaintenanceAlgorithm;
 function* maintenanceSteps() {
   if (task.type === "fields") {
@@ -30,6 +31,7 @@ function* maintenanceSteps() {
   const skills = new AgentSkillLibrary<SkillMaintenanceDeps>({
     repos, nowIso, namespaceIdFromMemory,
     embedAfterCapture: () => embedAfterCapture,
+    retrievalScope: () => retrievalScope,
     enqueueJob: input => enqueueJob({ repos, nowIso }, input)
   });
   if (task.type === "retrieval") yield* skills.upgradeRetrievalRepresentation(task.pageSize, enableMemoryAdd);
@@ -40,6 +42,7 @@ port.on("message", (command: MaintenanceCommand) => {
   try {
     if (command.type === "step") {
       embedAfterCapture = command.settings.embedAfterCapture;
+      retrievalScope = command.settings.retrievalScope;
       if (command.settings.algorithm) algorithm = command.settings.algorithm;
       const step = steps.next();
       if (!step.done) {

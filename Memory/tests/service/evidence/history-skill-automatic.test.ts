@@ -1,6 +1,7 @@
 import { randomUUID } from "node:crypto";
 import { contentJobs, retryVersion } from "../../../src/storage/skill-jobs.js";
-import { afterEach, describe, expect, it } from "vitest";
+import { afterEach, describe, expect, it, vi } from "vitest";
+import { createEmbedder } from "../../../src/model/embedder.js";
 import { DEFAULT_MEMMY_CONFIG, type LlmClient } from "../../../src/index.js";
 import type { LlmMessage, LlmCompletionOptions } from "../../../src/model/types.js";
 import type { MemoryRow } from "../../../src/types.js";
@@ -8,10 +9,11 @@ import {SkillCatalog} from "../../../src/storage/skill-catalog.js";
 import { Repositories } from "../../../src/storage/repositories.js";
 import { stableHash } from "../../../src/utils/id.js";
 import { externalSkillGeneration } from "../../../src/service/evidence/history-skill-policy.js";
-import { createCapturingEmbedder, createMemoryServiceFixture, runWorkerRounds } from "../../fixtures/memory-service-fixture.js";
+import { accountRuntimeConfig, createCapturingEmbedder, createMemoryServiceFixture, runWorkerRounds } from "../../fixtures/memory-service-fixture.js";
 
 const { createTestService, cleanup } = createMemoryServiceFixture();
 afterEach(cleanup);
+afterEach(() => { vi.unstubAllGlobals(); });
 const namespace = { source: "memmy", profileId: "default", userId: "automatic-history-user", tenantId: "tenant-a" };
 const ids = ["2026-10-09T10-00-00Z-10min-summary", "2026-10-09T10-10-00Z-10min-summary"];
 const revision = "2026-10-09T10:20:00.000Z";
@@ -60,6 +62,34 @@ function legacyCandidate(template: MemoryRow, id: string): MemoryRow {
 }
 
 describe("automatic History Skill lifecycle", () => {
+  it.each([false, true])("does not reissue an unconfirmed automatic Skill on startup (legacy=%s)", async legacy => {
+    const config = accountRuntimeConfig();
+    config.embedding.cache = false;
+    const { service, db } = createTestService({ config, llm: observationModel(), skillLlm: skillModel(),
+      embedder: createEmbedder(config.embedding) });
+    vi.stubGlobal("fetch", async () => Response.json({ data: [{ embedding: [1, 0] }] }));
+    const result = await service.suggestExternalEvidenceSkill(await seed(service));
+    expect(result.status).toBe("active");
+    const id = result.id!;
+    const runtime = new Repositories(db.db).runtime;
+    const job = runtime.getPendingJob(id, "embedding")!;
+    expect(job.payload).toMatchObject({ retrievalSourceHash: expect.any(String), retrievalModelKey: expect.any(String),
+      externalSkillGeneration: expect.any(String), contentHash: expect.any(String) });
+    const send = vi.fn(async () => Response.json({}, { status: 503 }));
+    vi.stubGlobal("fetch", send);
+    const drain = () => service.runWorkerOnce(10, { targetMemoryIds: [id] });
+    await drain();
+    expect(runtime.getJob(job.id)?.blockedReason).toBe("credit_uncertain");
+    if (legacy) db.db.prepare(`UPDATE evolution_jobs SET payload_json=json_remove(payload_json,
+      '$.retrievalSourceHash','$.retrievalModelKey','$.retrievalRequestKey') WHERE id=?`).run(job.id);
+    for (let i = 0; i < 2; i++) {
+      service.reconcileWorkerStartup();
+      await drain();
+    }
+    expect(send).toHaveBeenCalledTimes(1);
+    expect(runtime.latestJobForTarget(id, "embedding")?.id).toBe(job.id);
+  });
+
   it.each([
     { app: "zh-CN", mode: "follow_policy", expected: "zh-CN" },
     { app: "en-US", mode: "follow_policy", expected: "en-US" },
