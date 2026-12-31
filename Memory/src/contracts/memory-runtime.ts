@@ -1176,6 +1176,7 @@ const fieldProfile = z.object({
   shared: z.array(z.string()),
   state: z.string().optional()
 });
+const fieldProfileTarget = { scope: fieldKey, unit: fieldKey, path: z.string().max(32768).optional() };
 export const FieldPanelInputSchema = z.discriminatedUnion("op", [
   z.object({ op: z.literal("catalog"), reference: fieldKey.optional() }).strict(),
   z.object({ op: z.literal("open"), scope: fieldKey, language: z.enum(["zh", "en"]).optional() }).strict(),
@@ -1190,18 +1191,9 @@ export const FieldPanelInputSchema = z.discriminatedUnion("op", [
     })
     .strict(),
   z.object({ op: z.literal("delete"), scope: fieldKey, ref: fieldRef }).strict(),
-  z.object({ op: z.literal("profile"), scope: fieldKey, unit: fieldKey }).strict(),
-  z
-    .object({ op: z.literal("clear"), scope: fieldKey, unit: fieldKey, revision: z.number().int().nonnegative() })
-    .strict(),
-  z
-    .object({
-      op: z.literal("refresh"),
-      scope: fieldKey,
-      unit: fieldKey,
-      revision: z.number().int().nonnegative()
-    })
-    .strict()
+  z.object({ op: z.literal("profile"), ...fieldProfileTarget }).strict(),
+  z.object({ op: z.literal("clear"), ...fieldProfileTarget, revision: z.number().int().nonnegative() }).strict(),
+  z.object({ op: z.literal("refresh"), ...fieldProfileTarget, revision: z.number().int().nonnegative() }).strict()
 ]);
 export const FieldPanelOutputSchema = z.object({
   ready: z.boolean().optional(),

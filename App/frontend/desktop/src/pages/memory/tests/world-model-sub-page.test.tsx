@@ -583,7 +583,7 @@ describe("project reader", () => {
     expect(x.get("暂无环境画像")).toBeUndefined();
     await x.click("生成环境画像");
     expect(x.calls.filter((c) => c.op === "refresh")).toEqual([
-      { op: "refresh", unit: "docs", scope: "main", revision: 7 }
+      { op: "refresh", unit: "docs", path: "/work/docs", scope: "main", revision: 7 }
     ]);
     expect(x.container.querySelector<HTMLButtonElement>(".wm-generate button")?.disabled).toBe(true);
     expect(x.container.querySelector('[role="dialog"]')).toBeNull();
@@ -670,7 +670,7 @@ describe("project reader", () => {
     await x.click("清除画像");
     await act(async () => x.container.querySelector<HTMLButtonElement>(".wm-confirm .wm-danger")!.click());
     expect(x.calls.filter((c) => c.op === "clear")).toEqual([
-      { op: "clear", scope: "main", unit: "docs", revision: 5 }
+      { op: "clear", scope: "main", unit: "docs", path: "/work/docs", revision: 5 }
     ]);
     expect(x.container.textContent).toContain("已清除环境画像");
     await x.esc();
@@ -715,6 +715,29 @@ describe("project reader", () => {
     expect(x.container.querySelector(".wm-message[role=alert]")).toBeTruthy();
     await x.click("返回「Main」");
     expect(x.container.querySelector("article h2")?.textContent).toBe("标题 card2");
+  });
+  it("keeps the selected checkout when two directories share a profile", async () => {
+    const path = "/work/feature";
+    x.folders.push({ path, unit: "unit", accessible: true, hasProfile: true, canGenerate: true, revision: 3 });
+    x.override.mockImplementation((input) => {
+      if (input.op === "profile" && input.path === path)
+        return { profile: { path, unit: "unit", accessible: true, text: "Shared profile", revision: 3, shared: [] } };
+      if (input.op === "refresh") return { ok: false };
+    });
+    await x.render();
+    await x.esc();
+    await x.click("关联目录");
+    await act(async () => {
+      x.container.querySelectorAll<HTMLButtonElement>('.wm-folder-actions [aria-haspopup="dialog"]')[1]!.click();
+    });
+    expect(x.container.querySelector(".wm-profile-path")?.textContent).toBe(path);
+    await x.click("main");
+    expect(x.container.querySelector(".wm-profile-path")?.textContent).toBe("/work/main");
+    await x.click("feature");
+    await x.click("重新生成");
+    expect(x.calls.filter((c) => c.op === "refresh")).toEqual([
+      { op: "refresh", unit: "unit", path, scope: "main", revision: 3 }
+    ]);
   });
   it("preserves the old profile if a refresh is rejected", async () => {
     x.folders[0] = { ...x.folders[0]!, accessible: true, canGenerate: true };

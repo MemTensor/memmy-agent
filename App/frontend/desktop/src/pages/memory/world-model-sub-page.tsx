@@ -19,7 +19,8 @@ import {
   Folders,
   Historical,
   IconButton,
-  ProfileAction
+  ProfileAction,
+  type ProfileTarget
 } from "./field-controls.js";
 import { ProjectPicker } from "./field-project-picker.js";
 import { Example, FirstGuide, GuideMenu, UpgradeGuide, type Guide } from "./field-guides.js";
@@ -391,7 +392,7 @@ function ProjectBook({
   const { dirs, showDirs } = layout;
   const [link, setLink] = useState<SourceLink>(),
     [remove, setRemoval] = useState<FieldCard>(),
-    [profile, setProfile] = useState("");
+    [profile, setProfile] = useState<ProfileTarget>();
   const [flash, highlight] = useState(0);
   const [dirty, check] = useState(0);
   const changed = useCallback(() => check((n) => n + 1), []);
@@ -459,7 +460,9 @@ function ProjectBook({
         setRemoval((card) => (card && kept.some((r) => matches(r, card)) ? card : undefined));
         setLink((old) => (old && kept.some((r) => matches(r, old.ref)) ? old : undefined));
       }
-      setProfile((old) => (fresh.directories?.some((d) => d.unit === old) ? old : ""));
+      setProfile((old) =>
+        old && fresh.directories?.some((d) => d.unit === old.unit && d.path === old.path) ? old : undefined
+      );
     },
     [refs]
   );
@@ -467,7 +470,7 @@ function ProjectBook({
     if (!visible) {
       suspended.current = true;
       setLink(undefined);
-      setProfile("");
+      setProfile(undefined);
       setRemoval(undefined);
       return;
     }
@@ -676,9 +679,10 @@ function ProjectBook({
         <ProfileDrawer
           read={read}
           directories={directories}
-          unit={profile}
+          target={profile}
+          select={setProfile}
           scope={scope}
-          close={() => setProfile("")}
+          close={() => setProfile(undefined)}
           changed={changed}
         />
       )}

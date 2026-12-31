@@ -1,4 +1,4 @@
-import { mkdirSync, mkdtempSync, realpathSync, rmSync, writeFileSync } from "node:fs";
+import { mkdirSync, mkdtempSync, realpathSync, renameSync, rmSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { tmpdir } from "node:os";
 import Database from "better-sqlite3";
@@ -23,7 +23,8 @@ import {
   generateFieldWork,
   planIntro
 } from "../../../src/service/l3-field/field-generation.js";
-import { FieldPanelOutputSchema } from "../../../src/contracts/index.js";
+import { currentIdentity } from "../../../src/service/l3-field/field-profiles.js";
+import { FieldPanelInputSchema, FieldPanelOutputSchema } from "../../../src/contracts/index.js";
 import { runMaintenanceWorker } from "../../../src/service/worker/startup-maintenance-thread.js";
 import { checkModelSend } from "../../../src/model/request-scope.js";
 import type { LlmClient } from "../../../src/model/types.js";
@@ -271,6 +272,42 @@ describe("project ownership and pinned field view", () => {
     x.put("projectless-thread-ids", ["parent"]);
     x.scan();
     expect(await x.catalog()).toEqual([]);
+  });
+  it.each(["both", "offline-first", "feature-first"])("pins profile jobs to a checked-out directory (%s)", async (mode) => {
+    const main = join(x.homeDir, "main"), feature = join(x.homeDir, "feature");
+    for (const path of [main, feature]) {
+      mkdirSync(join(path, ".git"), { recursive: true });
+      writeFileSync(join(path, ".git", "config"), '[remote "origin"]\nurl = https://example.invalid/org/demo.git');
+    }
+    const identity = currentIdentity(feature)!;
+    expect(identity).toBe(currentIdentity(main));
+    const { unitKey: unit } = x.repos.l3Field.ensureProjectUnit({
+      userId: x.unit.userId, machineId: machine, project: { identity, checkoutRoot: feature, displayName: "demo", source: "git" }
+    });
+    x.item();
+    const rootPaths = mode === "feature-first" ? [feature, main] : [main, feature];
+    x.put("local-projects", { a: { ...x.projects.a, rootPaths } });
+    x.scan();
+    if (mode === "offline-first") renameSync(main, main + "-detached");
+    x.scan();
+    const scope = (await x.catalog())[0]!.id;
+    const rows = (await x.panel.run({ op: "open", scope })).directories!;
+    expect(rows.map((r) => r.unit)).toEqual([unit, unit]);
+    expect(rows.find((r) => r.path === feature)?.canGenerate).toBe(true);
+    const target = { scope, unit, path: feature };
+    const run = (input: unknown) => x.panel.run(FieldPanelInputSchema.parse(input));
+    await expect(run({ op: "refresh", scope, unit, revision: 0 })).rejects.toThrow("unavailable");
+    await expect(run({ op: "clear", ...target, path: x.root, revision: 0 })).rejects.toThrow("unavailable");
+    expect((await run({ op: "profile", ...target })).profile).toMatchObject({ path: feature, accessible: true });
+    expect((await run({ op: "refresh", ...target, revision: 0 })).ok).toBe(true);
+    const id = x.repos.db.prepare("SELECT job FROM field_profile").pluck().get() as string;
+    const job = x.repos.runtime.getJob(id)!;
+    expect(job.payload.checkoutRoot).toBe(feature);
+    if (mode === "both") x.put("local-projects", { a: { ...x.projects.a, rootPaths: [main] } });
+    else renameSync(feature, feature + "-detached");
+    x.scan();
+    await new ProjectEnvironmentService({ repos: x.repos, llm: x.llm }).processProfileJob(job);
+    expect(x.complete).not.toHaveBeenCalled();
   });
   it("offers a first profile only for an eligible unit and never queues work from a read", async () => {
     x.item();

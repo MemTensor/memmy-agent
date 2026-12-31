@@ -212,10 +212,11 @@ export function folderName(path: string) {
   return path.split(/[\\/]/).filter(Boolean).at(-1) || path;
 }
 
+export type ProfileTarget = { unit: string; path: string };
 export type ProfileActions = {
   read: ReadFields;
   scope: string;
-  profile: (unit: string) => void;
+  profile: (target: ProfileTarget) => void;
   changed: () => void;
 };
 
@@ -244,6 +245,7 @@ export function ProfileAction({ row, actions }: { row: FieldDirectory; actions: 
         op: "refresh",
         scope: actions.scope,
         unit,
+        path: row.path,
         revision: row.revision
       });
       if (result.ok) setSubmitted(row);
@@ -257,7 +259,7 @@ export function ProfileAction({ row, actions }: { row: FieldDirectory; actions: 
   };
   if (unit && row.hasProfile)
     return (
-      <button type="button" className="wm-view" aria-haspopup="dialog" onClick={() => actions.profile(unit)}>
+      <button type="button" className="wm-view" aria-haspopup="dialog" onClick={() => actions.profile({ unit, path: row.path })}>
         {device && <FileText size={16} />}
         {t("memory.field.viewProfile")}
       </button>

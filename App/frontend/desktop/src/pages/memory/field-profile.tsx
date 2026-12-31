@@ -13,7 +13,7 @@ import {
 } from "lucide-react";
 import type { FieldDirectory, FieldProfile } from "@memmy/local-api-contracts";
 import { useTranslation } from "../../i18n/use-translation.js";
-import { Dialog, folderName, IconButton, Layer, restoreFieldFocus } from "./field-controls.js";
+import { Dialog, folderName, IconButton, Layer, restoreFieldFocus, type ProfileTarget } from "./field-controls.js";
 import type { ReadFields } from "./field-reader.js";
 import { MemoryMarkdown } from "./memory-markdown.js";
 import "./field-profile.css";
@@ -92,15 +92,15 @@ function ClearProfile({ profile, name, cancel, clear }: ClearRequest & { cancel:
 type ProfileProps = {
   read: ReadFields;
   scope: string;
-  unit: string;
+  target: ProfileTarget;
+  select: (target: ProfileTarget) => void;
   directories: FieldDirectory[];
   close: () => void;
   changed: () => void;
 };
 
 export function ProfileDrawer(props: ProfileProps) {
-  const { directories, unit, close } = props;
-  const [active, select] = useState(unit);
+  const { directories, target: active, select, close } = props;
   const [confirm, setConfirm] = useState<ClearRequest>();
   const [outline, showOutline] = useState(false);
   const sheet = useRef<HTMLElement>(null);
@@ -111,7 +111,7 @@ export function ProfileDrawer(props: ProfileProps) {
         ?.querySelector<HTMLElement>('.wm-profile-tabs [aria-pressed="true"]')
         ?.focus({ preventScroll: true });
   }, [active]);
-  const row = directories.find((d) => d.unit === active);
+  const row = directories.find((d) => d.unit === active.unit && d.path === active.path);
   const dismiss = () => {
     if (outline) {
       showOutline(false);
@@ -136,9 +136,8 @@ export function ProfileDrawer(props: ProfileProps) {
       >
         <ProfileContent
           {...props}
-          key={active}
+          key={JSON.stringify([active.unit, active.path])}
           row={row}
-          unit={active}
           confirm={confirm}
           setConfirm={setConfirm}
           outline={outline}
@@ -156,7 +155,7 @@ export function ProfileDrawer(props: ProfileProps) {
 }
 
 function ProfileContent({
-  unit,
+  target: { unit, path },
   read,
   scope,
   directories,
@@ -170,7 +169,6 @@ function ProfileContent({
   showOutline
 }: ProfileProps & {
   row: FieldDirectory;
-  select: (unit: string) => void;
   outline: boolean;
   showOutline: (open: boolean) => void;
   confirm?: ClearRequest;
@@ -193,13 +191,8 @@ function ProfileContent({
   const destination = useRef<{ index: number; top: number } | undefined>(undefined);
   const device = !row.path;
   const name = device ? t("memory.field.computer") : folderName(row.path);
-  // Worktrees can share a single repository profile.
-  const choices = directories.filter(
-    (d, i) =>
-      d.unit &&
-      (d.hasProfile || d.unit === unit) &&
-      directories.findIndex((other) => other.unit === d.unit) === i
-  );
+  // Worktrees share profile data, but regeneration scans a specific checkout.
+  const choices = directories.filter((d) => d.unit && (d.hasProfile || d.path === path));
   const processing = ["queued", "sent", "received"].includes(profile?.state ?? "");
   const text = profile?.text?.trim() ? profile.text : undefined;
   const offline = !row.accessible || profile?.accessible === false;
@@ -213,10 +206,10 @@ function ProfileContent({
     if (busy || confirm) return;
     const controller = new AbortController();
     let timer: ReturnType<typeof setTimeout>;
-    void read({ op: "profile", scope, unit }, controller.signal)
+    void read({ op: "profile", scope, unit, path }, controller.signal)
       .then(({ profile: fresh }) => {
         if (controller.signal.aborted) return;
-        if (!fresh || fresh.unit !== unit) throw Error("Profile unavailable");
+        if (!fresh || fresh.unit !== unit || fresh.path !== path) throw Error("Profile unavailable");
         setProfile(fresh);
         setError((previous) => (previous === "read" ? undefined : previous));
         if (fresh.text?.trim()) setCleared(false);
@@ -241,7 +234,7 @@ function ProfileContent({
       controller.abort();
       clearTimeout(timer);
     };
-  }, [read, scope, unit, busy, confirm, tick, changed]);
+  }, [read, scope, unit, path, busy, confirm, tick, changed]);
 
   async function mutate(op: "clear" | "refresh") {
     if (!profile || busy) return;
@@ -249,7 +242,7 @@ function ProfileContent({
     setError(undefined);
     setUpdated(false);
     try {
-      const { ok } = await read({ op, scope, unit, revision: profile.revision });
+      const { ok } = await read({ op, scope, unit, path, revision: profile.revision });
       if (!ok) setError(op);
       else if (op === "clear") {
         pending.current = undefined;
@@ -398,9 +391,9 @@ function ProfileContent({
             <button
               key={d.path}
               type="button"
-              aria-pressed={d.unit === unit}
+              aria-pressed={d.path === path}
               disabled={busy}
-              onClick={() => select(d.unit!)}
+              onClick={() => select({ unit: d.unit!, path: d.path })}
             >
               <Folder size={14} />
               {folderName(d.path)}

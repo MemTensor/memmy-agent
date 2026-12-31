@@ -262,7 +262,9 @@ export class FieldPanel {
       }
       return { current: current.view, refs: current.refs, directories };
     }
-    const directory = directories.find((d) => d.unit === input.unit);
+    // Accept older clients without a path only when the checkout is unambiguous.
+    const matches = directories.filter((d) => d.unit === input.unit && (input.path === undefined || d.path === input.path));
+    const directory = matches.length === 1 ? matches[0] : undefined;
     const unit = this.repos.l3Field.getUnit(input.unit);
     if (!directory || !unit || unit.userId !== owner || unit.machineId !== this.machine) return unavailable();
     const state = profileState(this.repos, input.unit);
