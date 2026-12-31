@@ -264,6 +264,10 @@ class HttpEmbedder implements Embedder {
     url: string,
     role: "query" | "document"
   ): Promise<number[][]> {
+    // Checkpoints hash JSON in insertion order. Keep input before the provider
+    // options as in released clients, without letting options override the plan.
+    const extraBody = { ...this.config.extraBody };
+    delete extraBody.input;
     const response = await postJsonWithRetry<OpenAiEmbeddingResponse>({
       actualModelContext: this.config.actualModelContext,
       validateAccountResponse(result) {
@@ -288,8 +292,8 @@ class HttpEmbedder implements Embedder {
       ...(this.config.sourceProvider === "memmy_account" ? { businessEnvelope: "memmy_account" as const } : {}),
       body: {
         model: this.config.model,
-        ...(this.config.extraBody ?? {}),
-        input: inputs
+        input: inputs,
+        ...extraBody
       }
     });
     const vectors = validateVectors(provider, response.data?.map((row) => row.embedding), inputs.length);

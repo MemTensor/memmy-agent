@@ -4,6 +4,7 @@ import { MemoryDb, MemoryService } from "../../../src/index.js";
 import { localCalendarDate } from "@memmy/agent-source-core";
 import { MEMORY_BYOK_BUDGET_KV_KEY } from "../../../src/service/memory-token-budget-ledger.js";
 import { createEmbedder } from "../../../src/model/embedder.js";
+import { embeddingTextForMemory } from "../../../src/service/embedding/embedding-pipeline.js";
 import { Repositories } from "../../../src/storage/repositories.js";
 import { stableHash } from "../../../src/utils/id.js";
 import { accountRuntimeConfig, byokRuntimeConfig, createFailingLlm, createMemoryServiceFixture } from "../../fixtures/memory-service-fixture.js";
@@ -60,6 +61,39 @@ function rows(queue: Queue, db: MemoryDb, id: string) {
 const ok = () => Response.json({ data: [{ embedding: [0.3, 0.4] }] });
 
 describe.each(["embedding", "user_memory_embedding", "embedding_retry"] as const)("%s paid dispatch", queue => {
+  it.each(["unchanged", "input", "dimensions"])("recovers a pre-upgrade HTTP checkpoint (%s)", async change => {
+    const config = accountRuntimeConfig();
+    config.embedding.cache = false;
+    const extraBody = Object.freeze({ dimensions: 2, input: ["must not override the checked text"] });
+    config.embedding.extraBody = extraBody;
+    const { db, service } = fixture.createTestService({ llm: createFailingLlm(), config, embedder: createEmbedder(config.embedding) });
+    const repos = new Repositories(db.db);
+    const id = seed(queue, service, repos);
+    const text = queue === "embedding" ? embeddingTextForMemory(repos.memories.get(id)!) : content;
+    const operation = queue === "embedding" ? "embedding.query" : "embedding.document";
+    // The released client stored the response under this exact JSON order, before saving the final vector.
+    const identity = { input: [change === "input" ? "older text" : text], dimensions: change === "dimensions" ? 3 : 2 };
+    const key = createHash("sha256").update(JSON.stringify([operation, identity])).digest("hex") + "_0";
+    const steps = JSON.stringify({ [key]: { data: [{ embedding: [0.3, 0.4] }] } });
+    if (queue === "embedding_retry") {
+      db.db.prepare("UPDATE embedding_retry_queue SET model_steps_json=? WHERE target_id=?").run(steps, id);
+    } else {
+      db.db.prepare("UPDATE evolution_jobs SET payload_json=json_set(payload_json,'$.modelSteps',json(?)) WHERE target_memory_id=? AND job_type=?")
+        .run(steps, id, queue);
+    }
+    const send = vi.fn(async (_url: string, init: RequestInit) => {
+      expect(JSON.parse(String(init.body))).toMatchObject({ input: [text], dimensions: 2 });
+      return Response.json({ data: [{ embedding: [0.6, 0.8] }] });
+    });
+    vi.stubGlobal("fetch", send);
+    await service.runWorkerOnce(10, { targetMemoryIds: [id] });
+    expect(send).toHaveBeenCalledTimes(change === "unchanged" ? 0 : 1);
+    expect(rows(queue, db, id)).toEqual([{ status: "succeeded", blocked_reason: null }]);
+    const vector = queue === "user_memory_embedding" ? repos.userMemories.get(id)?.embedding
+      : repos.vectors.getMany([id]).get(id)?.[0]?.vector;
+    expect(vector?.[0]).toBeCloseTo(change === "unchanged" ? 0.3 : 0.6);
+  });
+
   it.each(["before send", "in flight", "response saved"] as const)("recovers a database snapshot taken %s", async stage => {
     const config = accountRuntimeConfig();
     config.embedding.cache = false;
