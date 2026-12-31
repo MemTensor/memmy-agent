@@ -4,6 +4,7 @@ import { processingJobMatchesMemory } from "../worker/job-handlers.js";
 import { isL3FieldSnapshotMemory } from "../l3-field/snapshot-memory.js";
 import { retrievalDocumentSourceHash } from "../../algorithm/plugin-algorithms.js";
 import type { EmbeddingConfig } from "../../config/index.js";
+import { creditFailure } from "../../model/credit-failure.js";
 import { accountKey } from "../../model/account-gate.js";
 import { EmbeddingInputLimitError, planOpenAiEmbeddingInputs } from "../../model/openai-embedding-inputs.js";
 import type { EmbeddingRetryRecord, EmbeddingRetryVectorField, EvolutionJobRecord, Repositories } from "../../storage/repositories.js";
@@ -86,10 +87,21 @@ function retainedRetrievalJob(
   runtime: Repositories["runtime"], memory: MemoryRow, scope?: RetrievalEmbeddingScope,
   sourceHash = vectorSourceHash(memory), generation = externalSkillGeneration(memory), excludeId?: string
 ) {
-  const previous = runtime.retrievalEmbeddingOutcome(memory.id, memory.userId, sourceHash, generation,
-    scope?.modelKey, scope?.requestKey, generation || memory.memoryLayer !== "Skill" ? memory.contentHash : undefined,
-    scope?.dimension, excludeId, vectorVersion(memory));
+  const previous = runtime.retrievalEmbeddingOutcome({
+    target: memory.id, user: memory.userId, hash: sourceHash, generation, excludeId,
+    modelKey: scope?.modelKey, requestKey: scope?.requestKey, dimension: scope?.dimension,
+    version: vectorVersion(memory),
+    legacyContentHash: generation || memory.memoryLayer !== "Skill" ? memory.contentHash : undefined,
+    legacyUnboundSince: memory.memoryLayer === "Skill" ? undefined : memory.updatedAt
+  });
   if (!previous || previous.status === "succeeded") return;
+  // Import processing can explicitly reopen a failed L1 stage after a
+  // transient outage. Only that recovery job may pass its own old failure.
+  if (excludeId && memory.memoryLayer === "L1" && previous.status === "dead_letter" && !previous.blocked_reason) {
+    const recovery = runtime.getJob(excludeId)?.payload;
+    if ((recovery?.source === "memory.processing.manual_retry" || recovery?.source === "memory.processing.lifecycle_retry") &&
+        !creditFailure(String(recovery.previousErrorCode ?? ""))) return;
+  }
   // Only a confirmed risk rejection is cleared by a later healthy probe.
   if (previous.status === "dead_letter" && previous.blocked_reason === "credit_risk" && scope?.owner) {
     const recovery = runtime.getKv(scope.owner)?.value as { recoveredAt?: number } | undefined;

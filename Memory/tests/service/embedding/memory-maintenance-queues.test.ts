@@ -160,6 +160,40 @@ describe.each(["L1", "L2", "L3"] as const)("%s overlapping queues", layer => {
   });
 });
 
+it.each(["manual_retry", "lifecycle_retry"])("keeps protected L1 failures closed on %s", async source => {
+  const { service, calls, memory, repos, queue, drain } = setup("L1");
+  const original = queue()!;
+  // A legacy job can carry the only evidence that a request was sent.
+  repos.db.prepare("UPDATE evolution_jobs SET status='dead_letter', blocked_reason='credit_uncertain' WHERE id=?")
+    .run(original.id);
+  service["workerHandlers"].enqueueJob({
+    jobType: "embedding", targetMemoryId: memory.id, userId: memory.userId,
+    payload: { source: `memory.processing.${source}`, previousErrorCode: "embedding_failed", contentHash: memory.contentHash }
+  });
+  await drain();
+  expect(calls).toHaveLength(0);
+  expect(repos.runtime.getPendingJob(memory.id, "embedding")).toBeUndefined();
+  expect(repos.runtime.getJob(original.id)?.blockedReason).toBe("credit_uncertain");
+});
+
+it("does not bind a new revision to an old L2 failure lacking input hashes", async () => {
+  const { memory, repos, queue, drain, service, calls, start } = setup("L2");
+  const original = queue()!;
+  repos.db.prepare("UPDATE evolution_jobs SET status='dead_letter', blocked_reason='credit_reserved_exhausted' WHERE id=?")
+    .run(original.id);
+  const before = await service.rebuildEmbeddings("repair");
+  await drain();
+  expect(await service.embeddingMaintenanceProgress(before.runId)).toMatchObject({ done: true, failed: 1 });
+  expect(calls).toHaveLength(0);
+  const updatedAt = new Date(start + 1_000).toISOString();
+  vi.setSystemTime(start + 1_000);
+  repos.memories.update({ ...memory, memoryValue: "new revision", updatedAt });
+  const after = await service.rebuildEmbeddings("repair");
+  await drain();
+  expect(calls).toHaveLength(1);
+  expect(await service.embeddingMaintenanceProgress(after.runId)).toMatchObject({ updated: 1, failed: 0, done: true });
+});
+
 it("preserves A's unknown request while B finishes and permits a freshly saved version of A", async () => {
   const { service, config, calls, reply, drain, memory, repos } = setup("L2");
   const rebuild = async () => {

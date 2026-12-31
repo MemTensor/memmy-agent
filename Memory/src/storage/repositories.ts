@@ -5216,24 +5216,35 @@ export class RuntimeRepository {
     return row ? jobFromSql(row) : undefined;
   }
 
-  retrievalEmbeddingOutcome(target: string, user: string, hash: string, generation?: string,
-    modelKey?: string, requestKey?: string, legacyContentHash?: string | null, dimension?: number, excludeId?: string, version?: number) {
-    // Older external Skill jobs predate retrievalSourceHash. Only the exact
-    // same content AND external generation can stand in for that fingerprint.
+  retrievalEmbeddingOutcome(input: {
+    target: string; user: string; hash: string; generation?: string; excludeId?: string;
+    modelKey?: string; requestKey?: string; dimension?: number; version?: number;
+    legacyContentHash?: string | null; legacyUnboundSince?: string;
+  }) {
+    // Older ordinary jobs can lack both hashes. Preserve an explicit dispatch
+    // or block only for jobs created since this revision was saved. Skill
+    // jobs still require an exact hash and external generation.
     return cachedStatement(this.db, `SELECT id, status, blocked_reason, updated_at FROM evolution_jobs
-      WHERE target_memory_id=? AND job_type='embedding' AND user_id=?
-        AND id IS NOT ? AND blocked_reason IS NOT 'skill_covered'
-        AND (json_extract(payload_json,'$.retrievalSourceHash')=? OR
-             (json_extract(payload_json,'$.retrievalSourceHash') IS NULL AND json_extract(payload_json,'$.contentHash')=?))
-        AND json_extract(payload_json,'$.externalSkillGeneration') IS ?
-        AND (json_extract(payload_json,'$.retrievalVersion') IS NULL OR json_extract(payload_json,'$.retrievalVersion')=?)
-        AND (json_extract(payload_json,'$.retrievalDimension') IS NULL OR json_extract(payload_json,'$.retrievalDimension')=?)
+      WHERE target_memory_id=@target AND job_type='embedding' AND user_id=@user
+        AND id IS NOT @excludeId AND blocked_reason IS NOT 'skill_covered'
+        AND (json_extract(payload_json,'$.retrievalSourceHash')=@hash OR
+             (json_extract(payload_json,'$.retrievalSourceHash') IS NULL AND (
+              json_extract(payload_json,'$.contentHash')=@legacyContentHash OR
+              (json_extract(payload_json,'$.contentHash') IS NULL AND created_at>=@legacyUnboundSince AND
+               (blocked_reason IN ('embedding_dispatch','credit_uncertain','credit_reserved_exhausted','credit_risk','input_limit')
+                OR last_error='CREDIT_BALANCE_RESERVED')))))
+        AND json_extract(payload_json,'$.externalSkillGeneration') IS @generation
+        AND (json_extract(payload_json,'$.retrievalVersion') IS NULL OR json_extract(payload_json,'$.retrievalVersion')=@version)
+        AND (json_extract(payload_json,'$.retrievalDimension') IS NULL OR json_extract(payload_json,'$.retrievalDimension')=@dimension)
         AND (json_extract(payload_json,'$.retrievalModelKey') IS NULL OR
-             json_extract(payload_json,'$.retrievalModelKey') IS ? OR
-             (blocked_reason IS NOT 'input_limit' AND json_extract(payload_json,'$.retrievalRequestKey')=?))
-      ORDER BY rowid DESC LIMIT 1`).get(target, user, excludeId ?? null, hash, legacyContentHash || null,
-        generation ?? null, version ?? null, dimension ?? null, modelKey ?? null, requestKey ?? null) as
-      { id: string; status: JobStatus; blocked_reason: string | null; updated_at: string } | undefined;
+             json_extract(payload_json,'$.retrievalModelKey') IS @modelKey OR
+             (blocked_reason IS NOT 'input_limit' AND json_extract(payload_json,'$.retrievalRequestKey')=@requestKey))
+      ORDER BY rowid DESC LIMIT 1`).get({
+        target: input.target, user: input.user, hash: input.hash, generation: input.generation ?? null,
+        excludeId: input.excludeId ?? null, modelKey: input.modelKey ?? null, requestKey: input.requestKey ?? null,
+        dimension: input.dimension ?? null, version: input.version ?? null,
+        legacyContentHash: input.legacyContentHash || null, legacyUnboundSince: input.legacyUnboundSince ?? null
+      }) as { id: string; status: JobStatus; blocked_reason: string | null; updated_at: string } | undefined;
   }
 
   // The newest job of a type for a memory, whatever its status; rebuilt jobs
