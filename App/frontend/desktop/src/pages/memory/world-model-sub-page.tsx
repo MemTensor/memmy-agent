@@ -403,9 +403,12 @@ function ProjectBook({
   }, [book?.view.kind]);
   const notify = useRef(invalid);
   notify.current = invalid;
+  // Sort once when opening a project. Switching languages keeps the same page and selection.
+  const openLanguage = useRef<"zh" | "en">("zh");
+  openLanguage.current = english ? "en" : "zh";
   useEffect(() => {
     const abort = new AbortController();
-    void read({ op: "open", scope }, abort.signal)
+    void read({ op: "open", scope, language: openLanguage.current }, abort.signal)
       .then((data) => {
         if (abort.signal.aborted) return;
         if (!data.current || !data.refs) return notify.current();

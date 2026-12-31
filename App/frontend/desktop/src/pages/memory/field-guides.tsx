@@ -16,7 +16,7 @@ import {
 } from "lucide-react";
 import { useTranslation } from "../../i18n/use-translation.js";
 import { Agent, Historical, IconButton, Layer } from "./field-controls.js";
-import { fieldTitle } from "./field-reader.js";
+import { fieldCopy } from "./field-reader.js";
 
 export type Guide = "first" | "upgrade" | "example";
 
@@ -212,6 +212,7 @@ export function FirstGuide({
   const { t, language } = useTranslation();
   const english = language === "en-US";
   const agreement = card.kind === "project_constraint";
+  const copy = fieldCopy(card, english);
   const title = t("memory.field.firstTitle");
   return (
     <GuideDialog title={title} close={close} action={reveal} label={t("memory.field.seeMore")}>
@@ -230,8 +231,8 @@ export function FirstGuide({
           {agreement ? <ClipboardCheck size={15} /> : <Lightbulb size={15} />}
           {agreement ? t("memory.field.agreements") : t("memory.field.discoveries")}
         </span>
-        {card.values && <h3>{fieldTitle(card, english)}</h3>}
-        <p>{card.values?.[english ? 3 : 1] ?? card.raw}</p>
+        {copy && <h3>{copy.title}</h3>}
+        <p>{copy?.body ?? card.raw}</p>
       </div>
     </GuideDialog>
   );

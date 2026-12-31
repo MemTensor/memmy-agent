@@ -63,8 +63,10 @@ export function nextAfterRemoval(refs: FieldRef[], id: string, live: FieldRef[])
     remaining.has(r.id)
   )?.id;
 }
-export function fieldTitle(card: FieldCard, english: boolean) {
-  return card.values?.[english ? 2 : 0] ?? card.raw;
+export function fieldCopy(card: FieldCard, english: boolean) {
+  const title = card.values?.[english ? 2 : 0];
+  const body = card.values?.[english ? 3 : 1];
+  return title && body ? { title, body } : undefined;
 }
 // Layout belongs to the reading session. The selected item, source and
 // original text remain local to each project snapshot.
@@ -177,7 +179,8 @@ export function FieldReader(props: {
       </button>
     ) : null;
   });
-  const hasOriginal = !!card?.values && card.raw !== card.values[english ? 3 : 1];
+  const copy = card && fieldCopy(card, english);
+  const hasOriginal = !!copy && card?.raw !== copy.body;
   const raw = hasOriginal && expanded.has(props.id);
   const toggleRaw = async () => {
     if (!card || (!raw && !(await props.recheck(card))) || pane.current?.dataset.item !== card.id) return;
@@ -220,7 +223,7 @@ export function FieldReader(props: {
         <div className="wm-list" ref={list}>
           {group.slice(start, start + fieldPageSize).map((r) => {
             const entry = props.cards.find((c) => c.id === r.id);
-            const label = entry ? fieldTitle(entry, english) : "";
+            const label = entry ? fieldCopy(entry, english)?.title ?? entry.raw : "";
             return (
               <Tooltip
                 key={r.id}
@@ -282,7 +285,7 @@ export function FieldReader(props: {
           <>
             <div className="wm-focus">
               <header className="wm-row">
-                <h2>{card.values ? fieldTitle(card, english) : title}</h2>
+                <h2>{copy?.title ?? title}</h2>
                 <div className="wm-tools">
                   <IconButton
                     tone="wm-fold"
@@ -315,8 +318,8 @@ export function FieldReader(props: {
                   </IconButton>
                 </div>
               </header>
-              <p>{card.values?.[english ? 3 : 1] ?? card.raw}</p>
-              {raw && card.values && (
+              <p>{copy?.body ?? card.raw}</p>
+              {raw && (
                 <section aria-label={title} className="wm-raw">
                   {card.raw}
                 </section>

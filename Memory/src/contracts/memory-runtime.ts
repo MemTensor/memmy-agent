@@ -1109,7 +1109,11 @@ const fieldEvidence = z.object({
 });
 const fieldCard = fieldRef.extend({
   raw: z.string(),
-  values: z.tuple([z.string(), z.string(), z.string(), z.string()]).optional(),
+  values: z.union([
+    z.tuple([z.string(), z.string(), z.string(), z.string()]),
+    z.tuple([z.string(), z.string(), z.null(), z.null()]),
+    z.tuple([z.null(), z.null(), z.string(), z.string()])
+  ]).optional(),
   evidence: z.array(fieldEvidence)
 });
 const fieldProfile = z.object({
@@ -1123,7 +1127,7 @@ const fieldProfile = z.object({
 });
 export const FieldPanelInputSchema = z.discriminatedUnion("op", [
   z.object({ op: z.literal("catalog"), reference: fieldKey.optional() }).strict(),
-  z.object({ op: z.literal("open"), scope: fieldKey }).strict(),
+  z.object({ op: z.literal("open"), scope: fieldKey, language: z.enum(["zh", "en"]).optional() }).strict(),
   z.object({ op: z.literal("page"), scope: fieldKey, refs: z.array(fieldRef).max(10) }).strict(),
   z
     .object({

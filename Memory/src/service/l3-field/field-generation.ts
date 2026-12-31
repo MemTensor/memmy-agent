@@ -11,12 +11,15 @@ import {
   INTRO_VERSION,
   CARD_PROMPT,
   INTRO_PROMPT,
-  REPAIR,
+  REPAIR_VERSION,
+  repairPrompt,
   protectFact,
   unsafe,
   parseResponse,
   cardSchema,
-  checkCard,
+  missingLanguage,
+  validatedCard,
+  type Card,
   checkIntro
 } from "./field-copy.js";
 
@@ -309,10 +312,14 @@ export async function generateFieldWork(
     pauseDisplay(repos);
     return;
   }
-  const update = (r: Work, state: string, result?: unknown) =>
+  const update = (r: Work, state: string, result?: unknown) => {
+    // Transport errors must not erase a validated language from the first pass.
+    const stored = state === "expired" ? null : result ? JSON.stringify(result) : r.result;
     db
       .prepare(`UPDATE field_request SET state=?,result=? WHERE job=? AND target=? AND fingerprint=?`)
-      .run(state, result ? JSON.stringify(result) : null, job.id, r.target, r.fingerprint);
+      .run(state, stored, job.id, r.target, r.fingerprint);
+  };
+  const repair = job.payload.repair === true;
   const inputs: Record<string, ReturnType<typeof protectFact>> = {};
   const accepted: Work[] = [];
   let intro: ReturnType<typeof introduction>;
@@ -326,16 +333,24 @@ export async function generateFieldWork(
       update(row, "failed");
       continue;
     }
-    if (typeof input === "string") inputs["ABCD"[accepted.length]!] = protectFact(input);
-    else intro = input;
+    if (typeof input === "string") {
+      const fact = protectFact(input);
+      if (repair) fact.form = "T";
+      inputs["ABCD"[accepted.length]!] = fact;
+    } else intro = input;
     accepted.push(row);
   }
   if (!accepted.length) return;
   const keys = Object.keys(inputs);
+  // Repairs are queued one item at a time. The persisted pair is local only,
+  // including after worker restarts and credit-checkpoint replays.
+  const previous: { values: Card; form: string } | undefined =
+    repair && accepted[0]!.result ? JSON.parse(accepted[0]!.result) : undefined;
+  const language = missingLanguage(previous?.values);
   const messages = [
     {
       role: "system" as const,
-      content: intro ? INTRO_PROMPT : CARD_PROMPT + (job.payload.repair ? "\n" + REPAIR : "")
+      content: intro ? INTRO_PROMPT : repair ? repairPrompt(language) : CARD_PROMPT
     },
     { role: "user" as const, content: JSON.stringify(intro ?? inputs) }
   ];
@@ -375,7 +390,7 @@ export async function generateFieldWork(
           timeoutMs: 60000,
           jsonMode: true,
           maxTokens: intro ? 450 : 3000,
-          jsonSchema: intro ? undefined : cardSchema(keys),
+          jsonSchema: intro ? undefined : cardSchema(keys, language),
           onInputPrepared: (actual) => {
             if (actual.some((v, i) => v.content !== messages[i]?.content)) throw new Error("Field input too long");
           }
@@ -413,20 +428,27 @@ export async function generateFieldWork(
           update(row, "expired");
           continue;
         }
-        const key = keys[i]!;
-        const card = intro ? checkIntro(raw) : checkCard(inputs[key]!, parsed[key]);
-        if (card) {
-          if (intro)
+        if (intro) {
+          const brief = checkIntro(raw);
+          if (brief)
             db.prepare("UPDATE field_request SET result=NULL,state='expired' WHERE target=? AND state='done'").run(
               row.target
             );
-          update(row, "done", intro ? card : { form: inputs[key]!.form, values: card });
-        } else {
-          const repair = !intro && !job.payload.repair && row.attempts === 0;
-          update(row, repair ? "repair" : "failed");
-          if (repair)
-            db.prepare("UPDATE field_request SET due_ms=0 WHERE job=? AND target=?").run(job.id, row.target);
+          update(row, brief ? "done" : "failed", brief);
+          continue;
         }
+        const key = keys[i]!;
+        const input = inputs[key]!;
+        const values = validatedCard(input, parsed[key], previous?.values);
+        const needsRepair = !repair && row.attempts === 0 && (!values || !!missingLanguage(values));
+        const result = values && {
+          form: previous?.form ?? input.form,
+          values,
+          ...(repair && { repair: { version: REPAIR_VERSION, target: language ?? "both", form: input.form } })
+        };
+        update(row, needsRepair ? "repair" : values ? "done" : "failed", result);
+        if (needsRepair)
+          db.prepare("UPDATE field_request SET due_ms=0 WHERE job=? AND target=?").run(job.id, row.target);
       }
     }, "immediate");
   try {

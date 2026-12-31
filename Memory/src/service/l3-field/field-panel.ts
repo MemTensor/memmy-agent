@@ -46,6 +46,10 @@ type Entry = {
   sources: string;
   scope: string;
 };
+// A transport failure during repair may still leave one validated language.
+// Only settled results can enter a new reading snapshot.
+const cardJoin = `LEFT JOIN field_request r ON r.target=i.id AND r.fingerprint=e.fingerprint||?
+  AND r.op='card' AND r.state IN ('done','failed','unknown') AND r.result IS NOT NULL`;
 function unavailable(): never {
   throw new MemoryServiceError("not_found", "Field record is unavailable");
 }
@@ -57,7 +61,7 @@ export class FieldPanel {
     this.repos = deps.repos;
     this.machine = deps.machine;
   }
-  private scopes(id?: string) {
+  private scopes(id?: string, language?: "zh" | "en") {
     const db = this.repos.db;
     const rows = db
       .prepare(
@@ -77,15 +81,17 @@ export class FieldPanel {
         agent: null
       });
     const grouped = new Map<string, Entry[]>();
+    // Catalog and access checks only need membership. Parse titles once per project open.
+    const title = language === "en" ? "$.values[2]" : "$.values[0]";
     const entries = db
       .prepare(
         `SELECT i.id,i.kind,e.fingerprint version,r.result IS NOT NULL copy,
       max(i.evidence_at,i.last_confirmed_at) at,e.sources,f.id scope FROM ${entryJoin}
-      LEFT JOIN field_request r ON r.target=i.id AND r.fingerprint=e.fingerprint||? AND r.state='done'
+      ${cardJoin}
       WHERE f.machine=? AND u.machine_id=f.machine AND ${readable()} AND (? IS NULL OR f.id=?)
-      ORDER BY copy DESC, at DESC, i.id ASC`
+      ORDER BY CASE WHEN ? IS NOT NULL THEN json_extract(r.result, ?) IS NOT NULL END DESC, at DESC, i.id ASC`
       )
-      .all(COPY_VERSION, this.machine, id ?? null, id ?? null) as Entry[];
+      .all(COPY_VERSION, this.machine, id ?? null, id ?? null, language ?? null, title) as Entry[];
     for (const e of entries) {
       if (!grouped.has(e.scope)) grouped.set(e.scope, []);
       grouped.get(e.scope)!.push(e);
@@ -204,7 +210,7 @@ export class FieldPanel {
     const row = this.repos.db
       .prepare(
         `SELECT i.content raw,r.result,f.owner FROM ${entryJoin}
-      LEFT JOIN field_request r ON r.target=i.id AND r.fingerprint=e.fingerprint||? AND r.state='done'
+      ${cardJoin}
       WHERE f.id=? AND f.machine=? AND u.machine_id=f.machine AND i.id=? AND i.kind=? AND e.fingerprint=? AND ${readable()}`
       )
       .get(COPY_VERSION, scope, this.machine, ref.id, ref.kind, ref.version) as
@@ -243,7 +249,7 @@ export class FieldPanel {
       return FieldPanelOutputSchema.parse(this.deps.tasks.skillTaskConversation(source.task, owner, input.offset));
     }
     const directories = await this.directories(owner, view);
-    const current = this.scopes(scope)[0];
+    const current = this.scopes(scope, input.op === "open" ? input.language ?? "zh" : undefined)[0];
     if (!current || JSON.stringify(current.view.roots) !== JSON.stringify(view.roots)) return unavailable();
     if (input.op === "open") {
       for (const row of directories) {

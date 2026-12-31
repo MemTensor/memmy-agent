@@ -7,7 +7,13 @@ import { MemoryDb } from "../../../src/index.js";
 import { Repositories } from "../../../src/storage/repositories.js";
 import { FieldPanel } from "../../../src/service/l3-field/field-panel.js";
 import { decideScope, rebuildFieldIndex } from "../../../src/service/l3-field/field-index.js";
-import { COPY_VERSION, protectFact, checkCard, parseResponse } from "../../../src/service/l3-field/field-copy.js";
+import {
+  COPY_VERSION,
+  protectFact,
+  checkCard,
+  validatedCard,
+  parseResponse
+} from "../../../src/service/l3-field/field-copy.js";
 import {
   planCards,
   planFieldWork,
@@ -350,6 +356,117 @@ describe("field presentation work", () => {
     await generateFieldWork(x.repos, job, x.llm, () => true);
     x.repos.db.prepare("UPDATE evolution_jobs SET status='succeeded' WHERE id=?").run(job.id);
   };
+  const readCards = async (language: "zh" | "en") => {
+    const scope = (await x.catalog())[0]!.id;
+    const refs = (await x.panel.run({ op: "open", scope, language })).refs!;
+    return FieldPanelOutputSchema.parse(await x.panel.run({ op: "page", scope, refs })).cards!;
+  };
+  it("repairs only the missing translation, keeping the accepted question through a rescan", async () => {
+    x.item(["side"], "上线前必须先确认，再发布。");
+    x.scan();
+    planCards(x.repos, now);
+    const zh = ["上线前先做什么？", "必须先确认，再发布。"];
+    const en = ["Release sequence", "Confirm first, then release."];
+    x.complete
+      .mockResolvedValueOnce(JSON.stringify({ A: [...zh, "", ""] }))
+      .mockResolvedValueOnce(JSON.stringify({ A: en }));
+    await run(enqueue());
+    expect(x.repos.db.prepare("SELECT state, attempts FROM field_request").get()).toEqual({
+      state: "repair",
+      attempts: 1
+    });
+    x.scan();
+    planCards(x.repos, now);
+    await run(enqueue());
+    const [messages, options] = x.complete.mock.calls[1]!;
+    expect(options).toMatchObject({
+      maxRetries: 0,
+      thinkingMode: "disabled",
+      jsonSchema: { properties: { A: { minItems: 2, maxItems: 2 } } }
+    });
+    expect(messages[0]!.content).toContain("English topic");
+    expect(messages[1]!.content).not.toContain(zh[0]);
+    expect(JSON.parse(messages[1]!.content).A.form).toBe("T");
+    expect((await readCards("en"))[0]!.values).toEqual([...zh, ...en]);
+    planCards(x.repos, now);
+    expect(enqueueFieldWork(x.repos, now + 3600000)).toBeUndefined();
+    expect(x.complete).toHaveBeenCalledTimes(2);
+  });
+  it("falls back to a faithful bilingual translation on the single repair if both questions fail", async () => {
+    x.item(["side"], "发布前必须校验 plugin.json。");
+    x.scan();
+    planCards(x.repos, now);
+    x.complete.mockResolvedValueOnce("{}").mockResolvedValueOnce(
+      JSON.stringify({
+        A: ["发布检查", "发布前必须校验 @1@。", "Pre-release check", "Check @1@ before release."]
+      })
+    );
+    await run(enqueue());
+    await run(enqueue());
+    const [messages, options] = x.complete.mock.calls[1]!;
+    expect(options?.jsonSchema).toMatchObject({ properties: { A: { minItems: 4, maxItems: 4 } } });
+    expect(JSON.parse(messages[1]!.content).A).toMatchObject({ form: "T", literal: ["plugin.json"] });
+    expect((await readCards("zh"))[0]!.values).toEqual([
+      "发布检查",
+      "发布前必须校验 plugin.json。",
+      "Pre-release check",
+      "Check plugin.json before release."
+    ]);
+    expect(enqueueFieldWork(x.repos, now + 3600000)).toBeUndefined();
+  });
+  it("uses each language's usable titles first, retaining partial cards when repairs fail", async () => {
+    x.item();
+    x.item();
+    x.scan();
+    planCards(x.repos, now);
+    const zh = ["文档格式", "文档有两种格式。"];
+    const en = ["Formats", "Two formats."];
+    x.complete
+      .mockResolvedValueOnce(
+        JSON.stringify({
+          A: [...zh, "Incorrect?", "Two formats."],
+          B: ["几种格式？", "两种格式。", ...en]
+        })
+      )
+      .mockResolvedValue("{}");
+    await run(enqueue());
+    await run(enqueue());
+    await run(enqueue());
+    expect(x.complete.mock.calls[2]![0][0]!.content).toContain("中文主题");
+    const cnCards = await readCards("zh");
+    const enCards = await readCards("en");
+    expect(cnCards.map((r) => r.values)).toEqual([
+      [...zh, null, null],
+      [null, null, ...en]
+    ]);
+    expect(enCards.map((r) => r.id)).toEqual(cnCards.map((r) => r.id).reverse());
+    planCards(x.repos, now);
+    expect(enqueueFieldWork(x.repos, now + 3600000)).toBeUndefined();
+    expect(x.complete).toHaveBeenCalledTimes(3);
+  });
+  it("uses the accepted language after a repair timeout and never retries an uncertain request", async () => {
+    x.item();
+    x.scan();
+    planCards(x.repos, now);
+    x.complete
+      .mockResolvedValueOnce(JSON.stringify({ A: ["", "", "Formats", "Two formats."] }))
+      .mockImplementationOnce(async () => {
+        checkModelSend(false);
+        throw Error("timeout");
+      });
+    await run(enqueue());
+    const job = enqueue();
+    await run(job);
+    await run(job);
+    expect(x.repos.db.prepare("SELECT state, attempts FROM field_request").get()).toEqual({
+      state: "unknown",
+      attempts: 2
+    });
+    expect((await readCards("en"))[0]!.values).toEqual([null, null, "Formats", "Two formats."]);
+    planCards(x.repos, now);
+    expect(enqueueFieldWork(x.repos, now + 86400000)).toBeUndefined();
+    expect(x.complete).toHaveBeenCalledTimes(2);
+  });
   it("flushes the last upgrade batch once, even after interruption, keeping new edits debounced", () => {
     for (let i = 0; i < 7; i++) x.item();
     x.scan();
@@ -515,6 +632,50 @@ describe("field presentation work", () => {
     planIntro(x.repos, scope, owner, now + 120000);
     expect(next()).toBe(now + 3600000);
     expect((await x.catalog())[0]?.intro).toBeUndefined();
+  });
+  it("preserves product names, paths and negation even when only one language passes", () => {
+    const input = protectFact(
+      "Publishing workflow still relies on GitHub Actions (.github/workflows/publish.yml etc.) and has not been migrated to Codeup CI"
+    );
+    expect(input.literal).toEqual([".github/workflows/publish.yml"]);
+    const zh = ["发布工作流", "发布工作流仍依赖 GitHub Actions（如 @1@），尚未迁移至 Codeup CI。"];
+    const en = ["Publishing workflow", input.fact];
+    const saved = validatedCard(input, [zh[0], zh[1]!.replace("尚未", "已"), ...en]);
+    expect(saved).toEqual([null, null, en[0], input.fact.replace("@1@", input.literal[0]!)]);
+    expect(validatedCard(input, [zh[0], zh[1]!.replace("GitHub", "Hub")], saved)).toEqual(saved);
+    expect(validatedCard(input, [zh[0], zh[1]!.replace("@1@", "@2@")], saved)).toEqual(saved);
+    expect(validatedCard(input, [...zh, ...en], saved)).toEqual(saved);
+    expect(validatedCard(input, zh, saved)?.[1]).toContain(".github/workflows/publish.yml");
+    expect(validatedCard(input, [...zh, en[0], "https://example.com"])).toBeUndefined();
+    expect(validatedCard(input, null)).toBeUndefined();
+  });
+  it("keeps paths intact without treating slash-separated words as file names", () => {
+    expect(protectFact("个人在定位/设计/指导实施中参与").literal).toEqual([]);
+    expect(protectFact("保存到 优化专项一期/交付文档/后续安排/").literal).toEqual([
+      "优化专项一期/交付文档/后续安排/"
+    ]);
+    expect(protectFact("使用 CR报告模板.md 和 docs/release-notes-<version>.md").literal).toEqual([
+      "CR报告模板.md",
+      "docs/release-notes-<version>.md"
+    ]);
+    expect(
+      protectFact("位置 /Users/test/Library/Application Support/Memmy 及 /opt/homebrew/opt/node@22/bin/node")
+        .literal
+    ).toEqual(["/Users/test/Library/Application Support/Memmy", "/opt/homebrew/opt/node@22/bin/node"]);
+  });
+  it("compares ordinals, units and versions while preserving the language that passed", () => {
+    const input = protectFact("第四节记录第三阶段的 120 秒超时，版本 1.3.3。");
+    const zh = ["超时记录", input.fact];
+    const en = ["Timeout", "Section 4 records a 120-second timeout for the third phase in version 1.3.3."];
+    expect(checkCard(input, [...zh, ...en])).toEqual([...zh, ...en]);
+    for (const [from, to] of [
+      ["second", "milliseconds"],
+      ["third", "fourth"],
+      ["1.3.3", "1.3.2"]
+    ] as const) {
+      const body = en[1]!.replace(from, to);
+      expect(validatedCard(input, [...zh, en[0], body])).toEqual([...zh, null, null]);
+    }
   });
   it("protects literal paths, rejects swapped measurements and isolates duplicate ids", () => {
     const fact = protectFact("在「一期/交付文档/」保存，备份最多 120 秒");

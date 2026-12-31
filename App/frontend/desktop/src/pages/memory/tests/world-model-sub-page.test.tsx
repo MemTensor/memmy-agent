@@ -437,6 +437,66 @@ describe("project reader", () => {
     await x.click("Environment notes");
     expect(x.container.textContent).toContain("正文 card11");
   });
+  it("uses only the current language in the guide, index and detail, preserving the selected card", async () => {
+    x.change(x.refs.slice(0, 2));
+    x.override.mockImplementation((input) => {
+      if (input.op === "page")
+        return {
+          cards: input.refs.map((ref) => ({
+            ...ref,
+            raw: "Source " + ref.id,
+            values:
+              ref.id === "card0"
+                ? ["发布流程", "发布前检查配置。", null, null]
+                : [null, null, "Tools", "Use Git."],
+            evidence: [{ id: "memo", at: "2026-01-01", agent: "codex", summary: "summary" }]
+          }))
+        };
+    });
+    await x.render();
+    expect(x.container.querySelector(".wm-guide-fact h3")?.textContent).toBe("发布流程");
+    expect(x.container.querySelector(".wm-guide-fact p")?.textContent).toBe("发布前检查配置。");
+    await x.esc();
+    expect(x.get("展开认知原文")).toBeTruthy();
+    await x.click("展开认知原文");
+    await x.render("en-US");
+    expect(x.get("Source card0")).toBeTruthy();
+    expect(x.container.querySelector(".wm-focus h2")?.textContent).toBe("Original insight");
+    expect(x.container.querySelector(".wm-focus p")?.textContent).toBe("Source card0");
+    expect(x.container.querySelector(".wm-raw")).toBeNull();
+    expect(x.get("Show original insight")).toBeFalsy();
+    expect(x.container.textContent).toContain("summary");
+    await x.click("Tools");
+    expect(x.container.querySelector(".wm-focus p")?.textContent).toBe("Use Git.");
+    await x.render();
+    expect(x.container.querySelector(".wm-focus p")?.textContent).toBe("Source card1");
+    expect(x.get("删除这条认知")).toBeTruthy();
+    expect(x.calls.filter((r) => r.op === "open")).toEqual([{ op: "open", scope: "main", language: "zh" }]);
+  });
+  it("opens in English without presenting an unavailable title or duplicating the original body", async () => {
+    x.change(x.refs.slice(0, 1));
+    x.override.mockImplementation((input) => {
+      if (input.op === "page")
+        return {
+          cards: input.refs.map((ref) => ({
+            ...ref,
+            raw: "Use Git.",
+            values: [null, null, "Tools", "Use Git."],
+            evidence: []
+          }))
+        };
+    });
+    await x.render("en-US");
+    expect(x.calls.find((r) => r.op === "open")).toMatchObject({ language: "en" });
+    expect(x.container.querySelector(".wm-guide-fact h3")?.textContent).toBe("Tools");
+    await x.render();
+    expect(x.container.querySelector(".wm-guide-fact h3")).toBeNull();
+    expect(x.container.querySelector(".wm-guide-fact p")?.textContent).toBe("Use Git.");
+    await x.esc();
+    await x.render("en-US");
+    expect(x.container.querySelector(".wm-focus h2")?.textContent).toBe("Tools");
+    expect(x.get("Show original insight")).toBeFalsy();
+  });
   it("cancels from the keyboard, deletes just the selected entry and advances", async () => {
     await x.render();
     await x.esc();
