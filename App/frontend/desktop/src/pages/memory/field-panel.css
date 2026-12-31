@@ -1,30 +1,49 @@
 .wm {
   --wm-ink: var(--color-text-ink, #111d1c);
   --wm-paper: var(--color-background-paper, #fff);
-  --wm-line: color-mix(in srgb, var(--wm-ink) 9%, transparent);
+  --wm-line: var(--border-content-panel, color-mix(in srgb, var(--wm-ink) 9%, transparent));
+  --wm-faint: color-mix(in srgb, var(--color-border-stone) 34%, transparent);
+  --wm-deep: light-dark(#247e71, #7ce2ca);
+  --wm-bloom: var(--color-nav-active-bg);
+  --wm-danger-text: light-dark(#b23635, #f39a93);
   --wm-sub: color-mix(in srgb, var(--wm-ink) 66%, transparent);
   --wm-primary: color-mix(in srgb, var(--wm-ink) 86%, transparent);
   --wm-body: color-mix(in srgb, var(--wm-ink) 78%, transparent);
   --wm-green: var(--color-action-sky-hover, #087e71);
-  --wm-wash: color-mix(in srgb, var(--wm-green) 7%, var(--wm-paper));
-  --wm-soft: color-mix(in srgb, var(--wm-ink) 4%, var(--wm-paper));
+  --wm-wash: color-mix(in srgb, var(--color-action-sky) 9%, var(--wm-paper));
+  --wm-soft: var(--color-canvas-oat);
   color: var(--wm-ink);
   font-size: 13px;
   line-height: 1.65;
   overflow-wrap: anywhere;
 }
-/* Only the active memory subpage gets the available height. The board
-   absorbs changes to the project header and the surrounding window. */
-.memory-page-main .app-frame-page-content > div:has(> .wm) {
-  height: 100%;
+/* The native window drag strip is above the web page even with pointer-events:
+   none. Keep the entire first row below it on both types of title bar. */
+.memory-page-main .app-frame-page-content:has(> :not([hidden]) > .wm) {
+  padding-top: max(var(--app-frame-menu-padding-top, 0px), calc(var(--codex-toolbar-height) + 6px));
 }
-.wm {
-  height: 100%;
-  display: flex;
-  flex-direction: column;
+.wm-location:not([hidden]) {
+  display: contents;
 }
-.wm > :not(.wm-workspace) {
-  flex-shrink: 0;
+.wm-location[hidden] {
+  display: none;
+}
+.wm-top .wm-link,
+.wm-top .wm-link * {
+  -webkit-app-region: no-drag;
+}
+.wm-top .wm-link {
+  min-height: 32px;
+  padding-inline: 6px;
+  line-height: 1.55;
+  gap: 5px;
+}
+.wm-top .wm-link:is(:hover, :focus-visible) svg {
+  color: inherit;
+}
+.wm .wm-warning,
+.wm [role="alert"]:not(.wm-message) {
+  color: var(--wm-danger-text);
 }
 .wm :where(button, input) {
   font: inherit;
@@ -66,8 +85,6 @@
 .wm-evidence button,
 .wm-source footer,
 .wm-source footer > span,
-.wm-profile-bar,
-.wm-profile-bar button,
 .wm-example h3 {
   display: flex;
   align-items: center;
@@ -79,7 +96,7 @@
 }
 .wm-top {
   margin-bottom: 14px;
-  min-height: 28px;
+  min-height: 32px;
   flex-wrap: wrap;
 }
 .wm-top h3 {
@@ -96,8 +113,7 @@
 .wm-link,
 .wm-meta,
 .wm-folders small,
-.wm-project h2 small,
-.wm-profile small {
+.wm-project h2 small {
   font-size: 12px;
   color: var(--wm-sub);
 }
@@ -112,18 +128,25 @@
 }
 .wm-help {
   position: relative;
-  padding-left: 14px;
+}
+.wm-device-link + .wm-help::before {
+  content: "";
+  position: absolute;
+  top: 10px;
+  left: -7px;
+  height: 12px;
   border-left: 1px solid var(--wm-line);
 }
 .wm-project,
 .wm-board,
 .wm-example > div section {
   border: 1px solid var(--wm-line);
-  border-radius: 11px;
+  border-radius: 10px;
   background: var(--wm-paper);
 }
 .wm-project {
-  padding: 14px 18px 16px;
+  padding: 14px 18px 10px;
+  container: project / inline-size;
   margin-bottom: 16px;
 }
 .wm-project h2 {
@@ -134,25 +157,56 @@
 .wm-project > p {
   margin: 6px 0 0;
   color: var(--wm-body);
+  line-height: 20px;
 }
 .wm-project .wm-tools {
   flex-shrink: 0;
 }
+.wm-project .wm-row h2 {
+  flex: 1;
+}
+.wm-filter {
+  display: flex;
+  align-items: center;
+  font-size: 12px;
+  background: var(--wm-soft);
+  border-radius: 7px;
+  padding-inline: 8px 3px;
+}
+.wm-filter button {
+  display: flex;
+  align-items: center;
+  min-height: 28px;
+}
+.wm-filter button:last-child {
+  padding-inline: 4px;
+}
 .wm-meta {
-  margin-top: 15px;
+  margin-top: 10px;
   flex-wrap: wrap;
-  row-gap: 8px;
+  min-height: 30px;
+  line-height: 16px;
+  gap: 6px 14px;
 }
 .wm-meta > div,
 .wm-meta span {
   flex-wrap: wrap;
 }
 .wm-meta > div {
-  gap: 8px 15px;
+  gap: 8px 16px;
 }
 .wm-meta > div > span + span {
   border-left: 1px solid var(--wm-line);
-  padding-left: 15px;
+  padding-left: 16px;
+  color: color-mix(in srgb, var(--wm-ink) 56%, transparent);
+}
+.wm-meta button {
+  gap: 6px;
+  min-height: 30px;
+}
+.wm-meta .wm-agent img {
+  width: 17px;
+  height: 17px;
 }
 .wm-agent {
   display: inline-flex;
@@ -160,8 +214,7 @@
   color: var(--wm-body);
   vertical-align: middle;
 }
-.wm-agent img,
-.wm-folders img {
+.wm-agent img {
   width: 16px;
   height: 16px;
   object-fit: contain;
@@ -193,7 +246,6 @@
   border-radius: 8px;
 }
 .wm-icon:is(:hover, :focus-visible):not(:disabled),
-.wm-folders button:not(:disabled):hover,
 .wm-help nav button:hover,
 .wm-agents button:hover,
 .wm-results button:hover {
@@ -202,7 +254,10 @@
 }
 .wm-icon.wm-original:is([aria-expanded="true"], :hover, :focus-visible) {
   background: var(--wm-wash);
-  color: var(--wm-green);
+  color: var(--wm-deep);
+}
+.wm-icon.wm-original[aria-expanded="true"] {
+  background: var(--wm-bloom);
 }
 .wm-icon.wm-remove:is(:hover, :focus-visible) {
   background: #e0434312;
@@ -214,38 +269,135 @@
   max-height: min(36vh, 160px);
   overflow: hidden;
 }
-.wm-folders > div {
+.wm-device {
   display: flex;
   align-items: center;
-  gap: 8px;
+  gap: 15px;
+  padding: 13px 18px 13px 20px;
+  margin: 0;
+  min-height: 89px;
+}
+.wm-device > span {
+  display: grid;
+  place-items: center;
+  width: 52px;
+  height: 52px;
+  border-radius: 14px;
+  background: var(--wm-bloom);
+  color: var(--wm-green);
+}
+.wm-device h2 {
+  font-size: 15px;
+  line-height: 20px;
+}
+.wm-device p {
+  color: color-mix(in srgb, var(--wm-ink) 62%, transparent);
+  font-size: 12px;
+  line-height: 1.35;
+  margin-top: 4px;
+}
+.wm-device-tools {
   flex-wrap: wrap;
-  padding: 12px 0 2px;
+  gap: 10px;
+  padding: 9px 0;
+}
+.wm-device-tools .wm-link {
+  color: var(--wm-green);
+  min-height: 32px;
+  gap: 6px;
+  font: 510 13px/1.55 var(--font-sans);
+}
+.wm-folders {
   margin-top: 10px;
-  border-top: 1px solid var(--wm-line);
 }
-.wm-folders > div > div {
-  flex: 1 0 160px;
+.wm-folder-row {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px 16px;
+  padding: 12px 0;
+  border-top: 1px solid var(--wm-faint);
 }
-.wm-folders strong {
+.wm-folder-row:last-child {
+  padding-bottom: 4px;
+}
+.wm-folder-info {
+  display: flex;
+  gap: 10px;
+  min-width: 0;
+  color: color-mix(in srgb, var(--wm-ink) 62%, transparent);
+  font-size: 13px;
+  line-height: 20px;
+}
+.wm-folder-info > svg {
+  margin-top: 2px;
+}
+.wm-folder-info strong {
   font-weight: 500;
+  color: var(--wm-ink);
 }
-.wm-folders small,
-.wm-profile small {
+.wm-folders small {
   display: block;
+  line-height: 18px;
+  margin-top: 2px;
   user-select: text;
 }
-.wm-folders button,
-.wm-profile-bar button,
-.wm-dialog footer button {
-  font-size: 12px;
-  border: 1px solid var(--wm-line);
-  border-radius: 8px;
-  padding: 5px 10px;
+.wm-folder-actions {
+  display: grid;
+  grid-template-columns: max-content 96px;
+  align-items: center;
+  gap: 16px;
+  flex: none;
+}
+.wm-folder-actions button,
+.wm-empty-profile,
+.wm-device-tools .wm-view {
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  gap: 7px;
+  padding: 0 8px;
+  min-height: 28px;
+  font: 400 12px/18px var(--font-sans);
+  border-radius: 6px;
+  border: 0;
+  background: transparent;
+  color: color-mix(in srgb, var(--wm-ink) 62%, transparent);
+}
+.wm-folder-actions .wm-view {
+  padding-inline: 2px;
+  line-height: 16px;
+}
+.wm-generate button {
+  width: 100%;
+}
+.wm .wm-view {
+  background: var(--wm-soft);
+  color: var(--wm-deep);
+}
+.wm-folder-actions button:enabled:hover,
+.wm-view:enabled:hover {
+  color: var(--wm-deep);
+  background: var(--wm-bloom);
+}
+@container project (max-width: 524px) {
+  .wm-folder-row {
+    align-items: flex-start;
+    flex-direction: column;
+  }
+  .wm-folder-actions {
+    margin-left: 26px;
+    gap: 8px;
+  }
+  .wm-project header,
+  .wm-project .wm-tools {
+    flex-wrap: wrap;
+  }
 }
 .wm-board {
-  flex: 1 0 385px;
-  min-height: 0;
   display: flex;
+  height: clamp(385px, calc(100dvh - 307px), 840px);
+  overflow: hidden;
   container: wm / inline-size;
 }
 .wm-index:not([hidden]) {
@@ -254,7 +406,7 @@
   width: clamp(max(25%, 260px), var(--wm-width), min(56%, 100% - 320px));
   display: flex;
   flex-direction: column;
-  border-right: 1px solid var(--wm-line);
+  border-right: 1px solid var(--wm-faint);
   position: relative;
 }
 .wm-tabs {
@@ -263,7 +415,7 @@
   gap: clamp(9px, 1.4cqw, 17px);
   padding: 0 10px 0 18px;
   min-height: 52px;
-  border-bottom: 1px solid var(--wm-line);
+  border-bottom: 1px solid var(--wm-faint);
 }
 .wm-tabs button {
   position: relative;
@@ -275,6 +427,16 @@
   line-height: 18px;
   min-width: 0;
   padding-block: 6px;
+  min-height: 52px;
+}
+.wm-tabs:lang(en) {
+  gap: 10px;
+}
+.wm-tabs:lang(en) button {
+  gap: 4px;
+}
+.wm-tabs:lang(en) small {
+  padding-inline: 4px;
 }
 .wm-tabs small {
   flex: none;
@@ -296,8 +458,8 @@
 }
 .wm-tabs button[aria-pressed="true"] small,
 .wm-agents button[aria-pressed="true"] {
-  color: var(--wm-green);
-  background: var(--wm-wash);
+  color: var(--wm-deep);
+  background: var(--wm-bloom);
 }
 .wm-list,
 .wm-reader {
@@ -307,9 +469,11 @@
   min-height: 0;
   flex: 1;
   scrollbar-width: thin;
+  scrollbar-color: var(--wm-line) transparent;
 }
 .wm-list {
-  padding: 8px;
+  padding: 8px 2px 8px 8px;
+  margin-right: 6px;
 }
 .wm-list button {
   display: block;
@@ -318,7 +482,7 @@
   text-align: left;
   min-height: 42px;
   line-height: 20px;
-  border-radius: 8px;
+  border-radius: 7px;
   color: var(--wm-primary);
   margin-bottom: 2px;
 }
@@ -332,9 +496,11 @@
 .wm-list button:hover {
   background: var(--wm-soft);
 }
-.wm-list button[aria-pressed="true"],
-.wm-results button[aria-pressed="true"] {
+.wm-list button[aria-pressed="true"] {
   background: var(--wm-wash);
+}
+.wm-results .wm-result[aria-pressed="true"] {
+  font-weight: 500;
 }
 .wm-pages {
   padding: 6px 12px;
@@ -342,15 +508,17 @@
   font-size: 12px;
   color: var(--wm-sub);
   border-top: 1px solid var(--wm-line);
+  gap: 10px;
+  line-height: 16px;
 }
 .wm-pages span:first-child {
   margin-right: auto;
 }
 .wm-grip {
   position: absolute;
-  width: 9px;
+  width: 8px;
   height: 100%;
-  right: -5px;
+  right: -4px;
   top: 0;
   cursor: col-resize;
   touch-action: none;
@@ -358,20 +526,29 @@
   place-items: center;
   z-index: 1;
 }
+.wm-grip::before,
 .wm-grip::after {
   content: "";
+  position: absolute;
+  height: 100%;
+  width: 1px;
+  left: 3px;
+  background: var(--color-action-sky);
+  opacity: 0;
+  pointer-events: none;
+}
+.wm-grip::after {
   height: 28px;
   width: 3px;
-  background: color-mix(in srgb, var(--wm-ink) 16%, transparent);
+  left: 2px;
   border-radius: 2px;
 }
-.wm-grip:is(:hover, :active, :focus-visible)::after {
-  background: var(--wm-green);
-  height: 100%;
+.wm-grip:is(:hover, .wm-moving, :focus-visible)::before,
+.wm-grip:is(:hover, .wm-moving, :focus-visible)::after {
+  opacity: 1;
 }
 .wm-reader {
-  padding: 0 18px 20px 26px;
-  border-radius: 11px;
+  padding: 0 18px 24px 26px;
 }
 .wm-folded .wm-reader {
   padding-inline: 18px;
@@ -385,11 +562,14 @@
 .wm-focus header {
   align-items: flex-start;
   margin-bottom: 5px;
+  gap: 10px;
 }
 .wm-focus h2 {
   padding: 2px 0;
   font-size: 16px;
+  color: var(--wm-ink);
   line-height: 24px;
+  flex: 1;
 }
 .wm-focus .wm-tools {
   gap: 5px;
@@ -414,7 +594,7 @@
   color: var(--wm-body);
 }
 .wm-evidence {
-  border-top: 1px solid var(--wm-line);
+  border-top: 1px solid var(--wm-faint);
   padding-top: 14px;
 }
 .wm-evidence > button {
@@ -423,13 +603,23 @@
   font-size: 14px;
   font-weight: 500;
   text-align: left;
+  line-height: 20px;
+}
+.wm-evidence > button:is(:hover, :focus-visible),
+.wm-evidence > button:is(:hover, :focus-visible) svg {
+  color: var(--wm-deep);
+}
+.wm-evidence button small {
+  line-height: 18px;
+  padding: 0 6px;
+  color: color-mix(in srgb, var(--wm-ink) 62%, transparent);
 }
 .wm-evidence button svg {
   margin-left: auto;
   color: var(--wm-sub);
 }
 .wm-source {
-  margin-top: 12px;
+  margin-top: 10px;
   container: source / inline-size;
 }
 .wm-source + .wm-source {
@@ -438,16 +628,20 @@
 }
 .wm-source p {
   font-size: 13px;
-  color: var(--wm-body);
-  line-height: 1.7;
+  color: color-mix(in srgb, var(--wm-ink) 76%, transparent);
+  line-height: 1.65;
 }
 .wm-source footer {
-  margin-top: 7px;
+  margin-top: 5px;
   justify-content: space-between;
-  gap: 3px 10px;
+  gap: 6px;
   flex-wrap: wrap;
-  color: color-mix(in srgb, var(--wm-ink) 57%, transparent);
+  color: color-mix(in srgb, var(--wm-ink) 56%, transparent);
   font-size: 12px;
+  line-height: 18px;
+}
+.wm-source footer > span:first-child {
+  gap: 6px;
 }
 .wm-source .wm-agent {
   color: inherit;
@@ -462,8 +656,12 @@
 .wm-source .wm-links button {
   gap: 2px;
   min-height: 24px;
+  color: var(--wm-sub);
 }
 @media (hover: hover) and (pointer: fine) {
+  .wm-source .wm-links button:is(:hover, :focus-visible) {
+    color: var(--wm-green);
+  }
   .wm-source:not(:hover, :focus-within) .wm-links {
     opacity: 0;
     pointer-events: none;
@@ -503,8 +701,35 @@
   background: var(--wm-paper);
   box-shadow: var(--shadow-popover);
 }
-.wm-dialog > header {
-  margin-bottom: 15px;
+.wm-confirm {
+  width: min(422px, calc(100vw - 30px));
+  max-height: calc(100dvh - 36px);
+  padding: 23px 24px;
+  border-radius: 15px;
+}
+.wm-confirm h2 {
+  font-size: 17px;
+  font-weight: 600;
+  line-height: 1.4;
+}
+.wm-confirm footer button {
+  font-size: 13px;
+  font-weight: 500;
+  line-height: 1.4;
+  padding: 8px 17px;
+  border-radius: 8px;
+  border: 1px solid var(--wm-line);
+}
+.wm-confirm footer button:enabled:hover {
+  background: var(--wm-soft);
+}
+.wm-confirm footer .wm-danger {
+  background: var(--wm-danger-text);
+  border-color: transparent;
+  color: light-dark(white, #2b1715);
+}
+.wm-confirm footer .wm-danger:enabled:hover {
+  background: light-dark(#982c2c, #ffada7);
 }
 .wm-dialog > footer {
   display: flex;
@@ -516,33 +741,23 @@
   margin: 10px 0;
   color: var(--wm-body);
 }
-.wm-dialog blockquote {
-  max-height: 38vh;
+.wm-confirm p {
+  color: color-mix(in srgb, var(--wm-ink) 62%, transparent);
+}
+.wm-confirm blockquote {
+  max-height: 227px;
   overflow: auto;
-  padding: 14px 16px;
-  border-radius: 10px;
-  background: var(--wm-wash);
+  padding: 11px 13px;
+  margin: 14px 0 12px;
+  font-size: 13.5px;
+  line-height: 1.65;
+  border-radius: 8px;
+  background: var(--wm-soft);
 }
-.wm-dialog blockquote h3 {
-  margin-bottom: 6px;
-}
-.wm .wm-primary,
-.wm .wm-danger {
+.wm .wm-primary {
   color: white;
   background: var(--wm-green);
   padding-inline: 15px;
-}
-.wm .wm-danger {
-  background: #c93635;
-}
-.wm-profile-bar {
-  margin: 0 20px;
-  padding: 14px 0;
-  border-bottom: 1px solid var(--wm-line);
-  flex-wrap: wrap;
-}
-.wm-profile-bar p {
-  width: 100%;
 }
 .wm-message {
   font-size: 13px;
@@ -588,7 +803,34 @@
     flex: auto;
   }
 }
+@container wm (max-width: 380px) {
+  .wm-focus .wm-tools {
+    gap: 1px;
+  }
+  .wm-tabs {
+    gap: 9px;
+    padding-right: 6px;
+  }
+  .wm-tabs button {
+    gap: 3px;
+  }
+  .wm-focus h2 {
+    font-size: 15px;
+  }
+}
 @media (pointer: coarse) {
+  .wm-evidence > button {
+    min-height: 44px;
+  }
+  .wm-tabs button {
+    min-height: 56px;
+  }
+  .wm-focus h2 {
+    padding: 10px 0;
+  }
+  .wm-focus {
+    padding-top: 6px;
+  }
   .wm .wm-icon {
     width: 44px;
     height: 44px;
@@ -604,27 +846,25 @@
 }
 .wm-workspace {
   container: workspace / inline-size;
-  flex: 1 0 385px;
-  display: flex;
-  flex-direction: column;
-  min-height: 0;
 }
 @container workspace (max-width:639px) {
   .wm-board {
     display: block;
-    flex: none;
+    height: auto;
   }
   .wm-reader {
     overflow: visible;
   }
-  .wm-project header {
-    flex-wrap: wrap;
+  .wm-list {
+    margin-right: 0;
+    padding-right: 8px;
+    max-height: 165px;
+    flex: auto;
   }
   .wm-tabs {
     flex-wrap: wrap;
   }
 }
-
 /* Keep the first visible project readable during the metadata pass. */
 .wm-progress {
   display: grid;
@@ -674,7 +914,6 @@
   width: 69%;
   margin-top: 16px;
 }
-
 /* Project search shares its search bar and paging with the selected source. */
 .wm-layer:has(> .wm-picker) {
   background: rgba(17, 29, 28, 0.15);
@@ -700,6 +939,9 @@
   height: 52px;
   color: var(--wm-sub);
   border-bottom: 1px solid var(--wm-line);
+}
+.wm-search svg {
+  color: color-mix(in srgb, var(--wm-ink) 56%, transparent);
 }
 .wm-search input {
   flex: 1;
@@ -729,7 +971,7 @@
 }
 .wm-agents {
   padding: 12px 8px;
-  border-right: 1px solid var(--wm-line);
+  border-right: 1px solid var(--wm-faint);
 }
 .wm-agents h3 {
   margin: 0 10px 8px;
@@ -746,11 +988,14 @@
   gap: 9px;
   text-align: left;
   padding: 8px 10px;
-  border-radius: 7px;
+  border-radius: 6px;
   color: var(--wm-body);
   min-height: 36px;
   margin-bottom: 3px;
-  line-height: 18px;
+  line-height: 1.55;
+}
+.wm-agents button[aria-pressed="true"] {
+  font-weight: 500;
 }
 .wm-agents .wm-agent {
   gap: 9px;
@@ -775,10 +1020,13 @@
   position: relative;
 }
 .wm-result {
+  line-height: 18px;
   padding: 7px 10px;
   min-height: 41px;
   margin: 0;
   color: var(--wm-ink);
+  gap: 8px;
+  border-radius: 8px;
 }
 .wm-result-name {
   flex: 1;
@@ -846,7 +1094,6 @@
     transform: none;
   }
 }
-
 /* Help and onboarding */
 .wm-help > div {
   position: absolute;
@@ -862,7 +1109,7 @@
 }
 .wm-help h3 {
   font-size: 14px;
-  line-height: 22px;
+  line-height: 24px;
 }
 .wm-help .wm-icon {
   width: 24px;
@@ -870,7 +1117,7 @@
   margin-right: -4px;
 }
 .wm-help p {
-  color: var(--wm-body);
+  color: color-mix(in srgb, var(--wm-ink) 62%, transparent);
   margin: 8px 0 14px;
   line-height: 21px;
   text-wrap: balance;
@@ -893,8 +1140,12 @@
   margin-inline: -8px;
   line-height: 20px;
 }
+.wm-help nav svg:first-child {
+  color: var(--wm-green);
+}
 .wm-help nav svg:last-child {
   margin-left: auto;
+  color: var(--wm-sub);
 }
 .wm-guide {
   position: relative;
@@ -941,10 +1192,13 @@
   align-items: center;
   gap: 6px;
   border: 0;
-  font-size: 13px;
-  font-weight: 500;
+  font-size: 13.5px;
+  font-weight: 560;
   min-height: 37px;
   padding: 8px 16px;
+  border-radius: 9px;
+  background: var(--color-action-sky);
+  line-height: 1.4;
 }
 .wm-guide .wm-primary:hover {
   background: color-mix(in srgb, var(--wm-green) 87%, var(--wm-ink));
@@ -991,6 +1245,9 @@
   width: min(602px, calc(100vw - 32px));
   padding: 27px 22px 20px;
 }
+.wm-guide > footer {
+  margin-top: 19px;
+}
 .wm-example-dialog > footer {
   justify-content: center;
 }
@@ -1004,27 +1261,30 @@
 }
 .wm-guide .wm-example {
   margin: 0;
+  padding-top: 8px;
 }
 .wm-example small {
   color: var(--wm-green);
-  font-weight: 500;
+  font-weight: 570;
   font-size: 12px;
   margin-bottom: 9px;
+  line-height: 1.55;
 }
 .wm-example h2 {
-  margin-top: 7px;
+  margin: 7px 0 6px;
 }
 .wm-example > strong {
   display: flex;
   align-items: center;
   gap: 8px;
   font-size: 16px;
-  font-weight: 500;
+  font-weight: 540;
   color: var(--wm-green);
   background: var(--wm-wash);
   border-radius: 20px 20px 20px 5px;
   margin-top: 21px;
   padding: 12px 20px;
+  line-height: 1.55;
 }
 .wm-example > svg {
   width: 52%;
@@ -1049,21 +1309,22 @@
   gap: 8px;
   font-size: 14px;
   margin-bottom: 13px;
+  line-height: 21px;
 }
 .wm-example h3 span {
   display: grid;
   place-items: center;
-  width: 30px;
-  height: 30px;
-  border-radius: 8px;
-  background: color-mix(in srgb, var(--accent) 10%, transparent);
-  color: var(--accent);
+  width: 18px;
+  height: 18px;
+  color: color-mix(in srgb, var(--wm-ink) 62%, transparent);
 }
 .wm-example li {
   display: flex;
   gap: 7px;
-  color: var(--wm-body);
+  color: color-mix(in srgb, var(--wm-ink) 62%, transparent);
   margin-top: 7px;
+  font-size: 12px;
+  line-height: 1.65;
 }
 .wm-example li svg {
   color: var(--accent);
@@ -1073,7 +1334,7 @@
   max-width: 480px;
   line-height: 1.7;
   margin: 21px auto 0;
-  color: var(--wm-sub);
+  color: color-mix(in srgb, var(--wm-ink) 56%, transparent);
 }
 @media (max-width: 590px) {
   .wm-example > div {

@@ -46,7 +46,15 @@ export async function fieldDirectory(
       .get(owner, machine, path) as string | undefined;
   }
   const unit = key ? repos.l3Field.getUnit(key) : undefined;
-  return { path, accessible, unit: unit?.unitKey, hasProfile: !!unit?.profileText };
+  const text = unit?.profileText?.trim();
+  const row: FieldDirectory = { path, accessible, unit: unit?.unitKey, hasProfile: !!text };
+  if (!path && text) {
+    // Read only the two fields produced by renderMachineProfile. Do not probe on a panel read.
+    const system = /^- 系统：(.+)$/m.exec(text)?.[1];
+    const shell = /^- shell：(.+)$/m.exec(text)?.[1];
+    if (system) row.deviceSummary = [system.replace(/（([^（）]+)）$/, " · $1"), shell].filter(Boolean).join(" · ");
+  }
+  return row;
 }
 
 // Check visible roots on the maintenance worker. Never scan other projects

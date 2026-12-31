@@ -54,7 +54,7 @@ export function ProjectPicker({
   const list = useRef<HTMLDivElement>(null);
   const [name, setName] = useState("");
   const [agent, setAgent] = useState(filter);
-  const agents = [...new Set(projects.flatMap((p) => p.agents))].sort();
+  const agents = [...new Set(projects.flatMap((p) => p.agents))];
   const query = normalize(name.trim());
   const matches = search(projects, agent, query);
   const [requested, setPage] = useState(() =>

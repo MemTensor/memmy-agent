@@ -2,16 +2,16 @@ import type { ReactNode } from "react";
 import type { FieldCard, FieldView } from "@memmy/local-api-contracts";
 import {
   ArrowRight,
-  ChartColumn,
   Check,
   ChevronRight,
   ClipboardCheck,
-  FileSpreadsheet,
+  Monitor,
   LayoutGrid,
   Lightbulb,
   MessageSquareText,
   MessagesSquare,
   Sparkles,
+  Unplug,
   X
 } from "lucide-react";
 import { useTranslation } from "../../i18n/use-translation.js";
@@ -98,14 +98,14 @@ export function Example({ close }: { close?: () => void }) {
   const { t } = useTranslation();
   const examples = [
     {
-      Icon: FileSpreadsheet,
-      title: t("memory.field.quote"),
-      lines: [t("memory.field.includeTax"), t("memory.field.validity"), t("memory.field.hideCosts")]
+      Icon: Monitor,
+      title: t("memory.field.desktopExample"),
+      lines: [t("memory.field.upgradeData"), t("memory.field.testInstall"), t("memory.field.restartSettings")]
     },
     {
-      Icon: ChartColumn,
-      title: t("memory.field.weekly"),
-      lines: [t("memory.field.cutoff"), t("memory.field.comparison"), t("memory.field.explain")]
+      Icon: Unplug,
+      title: t("memory.field.pluginExample"),
+      lines: [t("memory.field.checkManifest"), t("memory.field.testPlugin"), t("memory.field.releaseNotes")]
     }
   ];
   const body = (

@@ -1,14 +1,15 @@
 import { useEffect, useLayoutEffect, useRef, useState, type ReactNode } from "react";
-import { ChevronLeft, ChevronRight, Folder, X } from "lucide-react";
+import { ChevronLeft, ChevronRight, FileText, Folder } from "lucide-react";
 import type { FieldDirectory, FieldView } from "@memmy/local-api-contracts";
-import { agentSourceDisplayName, agentSourceLogoUrl } from "../agent-source-logos.js";
+import { agentSourceDisplayName, agentSourceSquareLogoUrl } from "../agent-source-logos.js";
 import { useTranslation } from "../../i18n/use-translation.js";
 import { Tooltip } from "../../components/tooltip.js";
+import type { ReadFields } from "./field-reader.js";
 import { isWindowsDesktopPlatform } from "../../utils/window-fullscreen.js";
 
 export function Agent({ id, iconOnly }: { id: string; iconOnly?: boolean }) {
   const name = id === "memmy-agent" ? "memmy" : id;
-  const icon = agentSourceLogoUrl(name);
+  const icon = agentSourceSquareLogoUrl(name);
   if (iconOnly && icon) {
     const label = agentSourceDisplayName(name);
     return (
@@ -25,12 +26,21 @@ export function Agent({ id, iconOnly }: { id: string; iconOnly?: boolean }) {
     </span>
   );
 }
+// A dialog restoring focus should not cover the control with a hover tooltip.
+export function restoreFieldFocus(target: HTMLElement | null | undefined) {
+  if (!target) return;
+  target.dataset.restoringFocus = "";
+  target.focus({ preventScroll: true });
+  delete target.dataset.restoringFocus;
+}
+
 export function IconButton({
   label,
   children,
   onClick,
   disabled,
   expanded,
+  controls,
   tone = ""
 }: {
   label: string;
@@ -38,10 +48,11 @@ export function IconButton({
   onClick: () => void;
   disabled?: boolean;
   expanded?: boolean;
+  controls?: string;
   tone?: string;
 }) {
   return (
-    <Tooltip content={label} shouldShow={(button) => !button.matches(":disabled")}>
+    <Tooltip content={label} shouldShow={(button) => !button.matches(":disabled, [data-restoring-focus]")}>
       <button
         type="button"
         className={"wm-icon " + tone}
@@ -49,6 +60,7 @@ export function IconButton({
         onClick={onClick}
         disabled={disabled}
         aria-expanded={expanded}
+        aria-controls={controls}
       >
         {children}
       </button>
@@ -104,8 +116,18 @@ export function Pages({
   );
 }
 
-export function Layer({ children, close }: { children: ReactNode; close: () => void }) {
+export function Layer({
+  children,
+  close,
+  paused
+}: {
+  children: ReactNode;
+  close: () => void;
+  paused?: boolean;
+}) {
   const root = useRef<HTMLDivElement>(null);
+  const inactive = useRef(paused);
+  inactive.current = paused;
   const back = useRef(close);
   back.current = close;
   useLayoutEffect(() => {
@@ -114,9 +136,10 @@ export function Layer({ children, close }: { children: ReactNode; close: () => v
     const stops = () =>
       Array.from(
         node.querySelectorAll<HTMLElement>('input,button:not(:disabled):not([tabindex="-1"]),[tabindex="0"]')
-      ).filter((e) => !e.closest("[hidden]"));
-    (node.querySelector<HTMLElement>("[data-first]") ?? stops()[0] ?? node).focus({ preventScroll: true });
+      ).filter((e) => !e.closest("[hidden], [inert]"));
+    restoreFieldFocus(node.querySelector<HTMLElement>("[data-first]") ?? stops()[0] ?? node);
     const key = (event: KeyboardEvent) => {
+      if (inactive.current || event.isComposing) return;
       if (event.key === "Escape") {
         event.preventDefault();
         event.stopPropagation();
@@ -133,7 +156,7 @@ export function Layer({ children, close }: { children: ReactNode; close: () => v
     document.addEventListener("keydown", key, true);
     return () => {
       document.removeEventListener("keydown", key, true);
-      target?.focus({ preventScroll: true });
+      restoreFieldFocus(target);
     };
   }, []);
   return (
@@ -158,16 +181,10 @@ export function Dialog({
   children: ReactNode;
   close: () => void;
 }) {
-  const { t } = useTranslation();
   return (
     <Layer close={close}>
-      <section className="wm-dialog" role="dialog" aria-label={title} aria-modal="true">
-        <header className="wm-row">
-          <h3>{title}</h3>
-          <IconButton label={t("memory.field.close")} onClick={close}>
-            <X size={16} />
-          </IconButton>
-        </header>
+      <section className="wm-dialog wm-confirm" role="alertdialog" aria-label={title} aria-modal="true">
+        <h2>{title}</h2>
         {children}
       </section>
     </Layer>
@@ -191,46 +208,105 @@ export function disambiguate(project: FieldView, projects: FieldView[]) {
   }
   return path;
 }
-export function Folders({ rows, profile }: { rows: FieldDirectory[]; profile: (unit: string) => void }) {
+export function folderName(path: string) {
+  return path.split(/[\\/]/).filter(Boolean).at(-1) || path;
+}
+
+export type ProfileActions = {
+  read: ReadFields;
+  scope: string;
+  profile: (unit: string) => void;
+  changed: () => void;
+};
+
+export function ProfileAction({ row, actions }: { row: FieldDirectory; actions: ProfileActions }) {
   const { t } = useTranslation();
-  const [icon, setIcon] = useState<string | null>(null),
-    [failed, setFailed] = useState("");
-  const windows = isWindowsDesktopPlatform();
+  const [pending, setPending] = useState(false);
+  const [failed, setFailed] = useState(false);
+  const [submitted, setSubmitted] = useState<FieldDirectory>();
+  // A successful enqueue is not a completed generation. Keep the action locked
+  // until we receive a new directory snapshot, including very short jobs.
   useEffect(() => {
-    const file = windows ? "C:\\Windows\\explorer.exe" : "/System/Library/CoreServices/Finder.app";
-    void window.memmy
-      ?.getSystemFileIcon?.(file)
-      .then(setIcon)
-      .catch(() => {});
-  }, [windows]);
-  const tip = windows ? t("memory.field.openExplorer") : t("memory.field.openFinder");
+    if (!submitted || submitted === row || row.generating) return;
+    setSubmitted(undefined);
+    setFailed(!row.hasProfile);
+  }, [row, submitted]);
+  const unit = row.unit;
+  const device = !row.path;
+  const busy = pending || !!submitted || row.generating;
+  const available = unit && row.accessible && row.canGenerate && row.revision !== undefined;
+  const generate = async () => {
+    if (!unit || !available || row.revision === undefined || busy) return;
+    setPending(true);
+    setFailed(false);
+    try {
+      const result = await actions.read({
+        op: "refresh",
+        scope: actions.scope,
+        unit,
+        revision: row.revision
+      });
+      if (result.ok) setSubmitted(row);
+      else setFailed(true);
+    } catch {
+      setFailed(true);
+    } finally {
+      setPending(false);
+      actions.changed();
+    }
+  };
+  if (unit && row.hasProfile)
+    return (
+      <button type="button" className="wm-view" aria-haspopup="dialog" onClick={() => actions.profile(unit)}>
+        {device && <FileText size={16} />}
+        {t("memory.field.viewProfile")}
+      </button>
+    );
+  if (!available && !busy) return <span className="wm-empty-profile">{t("memory.field.noProfile")}</span>;
+  return (
+    <div className="wm-generate" aria-live="polite">
+      <button type="button" className="wm-view" disabled={!!busy} onClick={() => void generate()}>
+        {busy ? t("memory.field.generating") : t("memory.field.generate")}
+      </button>
+      {failed && <small role="alert">{t("memory.field.generateFailed")}</small>}
+    </div>
+  );
+}
+
+export function Folders({ rows, actions }: { rows: FieldDirectory[]; actions: ProfileActions }) {
+  const { t } = useTranslation();
+  const [failed, setFailed] = useState("");
+  const tip = isWindowsDesktopPlatform() ? t("memory.field.openExplorer") : t("memory.field.openFinder");
   return (
     <div className="wm-folders">
       {rows.map((row) => (
-        <div key={row.path}>
-          <div>
-            <strong>{row.path.split(/[\\/]/).at(-1)}</strong>
-            <small>{row.path}</small>
-            {(!row.accessible || failed === row.path) && <small>{t("memory.field.unavailable")}</small>}
+        <div key={row.path} className="wm-folder-row">
+          <div className="wm-folder-info">
+            <Folder size={16} />
+            <div>
+              <strong>{folderName(row.path)}</strong>
+              <small>{row.path}</small>
+              {!row.accessible && <small className="wm-warning">{t("memory.field.unavailable")}</small>}
+              {failed === row.path && row.accessible && (
+                <small role="alert">{t("memory.field.openFailed")}</small>
+              )}
+            </div>
           </div>
-          <Tooltip content={tip}>
-            <button
-              disabled={!row.accessible}
-              type="button"
-              onClick={async () => {
-                const ok = await window.memmy?.openFieldDirectory?.(row.path).catch(() => false);
-                setFailed(ok ? "" : row.path);
-              }}
-            >
-              {icon ? <img src={icon} alt="" /> : <Folder size={15} />}
-              {t("memory.field.open")}
-            </button>
-          </Tooltip>
-          {row.unit && (
-            <button type="button" onClick={() => profile(row.unit!)}>
-              {row.hasProfile ? t("memory.field.viewProfile") : t("memory.field.profile")}
-            </button>
-          )}
+          <div className="wm-folder-actions" role="group" aria-label={row.path}>
+            <Tooltip content={tip}>
+              <button
+                disabled={!row.accessible}
+                type="button"
+                onClick={async () => {
+                  const ok = await window.memmy?.openFieldDirectory?.(row.path).catch(() => false);
+                  setFailed(ok ? "" : row.path);
+                }}
+              >
+                {t("memory.field.open")}
+              </button>
+            </Tooltip>
+            <ProfileAction key={row.unit} row={row} actions={actions} />
+          </div>
         </div>
       ))}
     </div>

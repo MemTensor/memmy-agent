@@ -117,6 +117,16 @@ beforeEach(() => {
 afterEach(() => x.close());
 
 describe("project ownership and pinned field view", () => {
+  it("shows only the stored OS, architecture and shell in the device header, even without a summary model", async () => {
+    const unit = x.repos.l3Field.ensureMachineUnit({ userId: x.unit.userId, machineId: machine });
+    vi.spyOn(x.llm, "isConfigured").mockReturnValue(false);
+    const scope = (await x.panel.run({ op: "catalog" })).projects!.find((p) => p.kind === "machine")!.id;
+    const directory = async () => FieldPanelOutputSchema.parse(await x.panel.run({ op: "open", scope })).directories![0]!;
+    expect(await directory()).toMatchObject({ hasProfile: false, canGenerate: true });
+    x.repos.l3Field.setProfile(unit.unitKey, { text: "- 系统：macOS 26.6.2（arm64）\n- shell：zsh\n- 已安装：git", fingerprint: "fixture" });
+    expect((await directory()).deviceSummary).toBe("macOS 26.6.2 · arm64 · zsh");
+    expect(x.complete).not.toHaveBeenCalled();
+  });
   it("re-resolves attached threads without new messages, preserving direct and explicit opt-outs", async () => {
     x.item();
     x.item(["side", "other"]);
@@ -254,6 +264,24 @@ describe("project ownership and pinned field view", () => {
     x.scan();
     expect(await x.catalog()).toEqual([]);
   });
+  it("offers a first profile only for an eligible unit and never queues work from a read", async () => {
+    x.item();
+    x.scan();
+    const scope = (await x.catalog())[0]!.id, unit = x.unit.unitKey;
+    const row = async () => FieldPanelOutputSchema.parse(await x.panel.run({ op: "open", scope })).directories![0];
+    expect(await row()).toMatchObject({ hasProfile: false, canGenerate: true, generating: false, revision: 0 });
+    const configured = vi.spyOn(x.llm, "isConfigured").mockReturnValue(false);
+    const request = { op: "refresh" as const, scope, unit, revision: 0 };
+    expect((await row())?.canGenerate).toBe(false);
+    expect((await x.panel.run(request)).ok).toBe(false);
+    configured.mockReturnValue(true);
+    expect((await x.panel.run(request)).ok).toBe(true);
+    expect(await row()).toMatchObject({ canGenerate: false, generating: true });
+    expect((await x.panel.run(request)).ok).toBe(false);
+    x.repos.db.prepare("UPDATE field_profile SET state='unknown' WHERE unit=?").run(unit);
+    expect(await row()).toMatchObject({ canGenerate: false, generating: false });
+    expect(x.complete).not.toHaveBeenCalled();
+  });
   it("never restores the profile if the user clears it while a result is in flight", async () => {
     x.item();
     x.repos.l3Field.setProfile(x.unit.unitKey, { text: "old", fingerprint: "unchanged" });
@@ -297,6 +325,9 @@ describe("project ownership and pinned field view", () => {
       profileText: undefined
     });
     expect((await x.catalog())[0]?.count).toBe(1);
+    expect((await x.panel.run({ op: "open", scope })).directories?.[0]).toMatchObject({
+      hasProfile: false, canGenerate: true, revision: 1
+    });
     mkdirSync(join(x.root, ".git"));
     writeFileSync(join(x.root, ".git", "config"), '[remote "origin"]\nurl = https://example.com/new.git');
     expect((await x.panel.run({ op: "open", scope })).directories?.[0]?.unit).toBeUndefined();

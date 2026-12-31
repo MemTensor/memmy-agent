@@ -1,4 +1,4 @@
-import { useCallback, useContext, useEffect, useMemo, useRef, useState } from "react";
+import { useCallback, useContext, useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
 import { ArrowLeft, X, ChevronDown, CircleHelp, Clock3, Folder, Globe2, Monitor, Search } from "lucide-react";
 import type {
   FieldCard,
@@ -11,10 +11,19 @@ import type { MemoryRuntimeClient } from "../../api/memory-runtime-client.js";
 import { useTranslation } from "../../i18n/use-translation.js";
 import type { MemoryReferenceOpenRequest, OpenMemoryReference } from "./memory-reference-tags.js";
 import { PanelVisibilityContext, usePanelVisible } from "./panel-visibility.js";
-import { Agent, Arrow, disambiguate, Folders, Historical, IconButton } from "./field-controls.js";
+import {
+  Agent,
+  Arrow,
+  disambiguate,
+  Folders,
+  Historical,
+  IconButton,
+  ProfileAction
+} from "./field-controls.js";
 import { ProjectPicker } from "./field-project-picker.js";
 import { Example, FirstGuide, GuideMenu, UpgradeGuide, type Guide } from "./field-guides.js";
-import { DeleteInsight, ProfileDrawer, SourceDrawer } from "./field-drawers.js";
+import { ProfileDrawer } from "./field-profile.js";
+import { DeleteInsight, SourceDrawer } from "./field-drawers.js";
 import {
   FieldReader,
   useReaderLayout,
@@ -71,6 +80,11 @@ function FieldPanel({ client, openRequest, readerId = "local" }: WorldModelSubPa
   const { t } = useTranslation();
   const visible = usePanelVisible();
   const layout = useReaderLayout();
+  const deviceLayout = useReaderLayout();
+  const [visitingDevice, visitDevice] = useState(false);
+  const panel = useRef<HTMLElement>(null);
+  const savedScroll = useRef<number | undefined>(undefined);
+  const previousDevice = useRef(false);
   const displayed = useRef("");
   const [catalog, setCatalog] = useState<FieldPanelOutput>(),
     [where, go] = useState<Location>();
@@ -89,12 +103,29 @@ function FieldPanel({ client, openRequest, readerId = "local" }: WorldModelSubPa
   );
   const projects = (catalog?.projects ?? []).filter((p) => p.kind !== "machine");
   const computer = catalog?.projects?.find((p) => p.kind === "machine");
-  const machine = where?.scope === computer?.id && !!computer;
+  const directDevice = !!computer && where?.scope === computer.id;
+  const machine = !!computer && (directDevice || visitingDevice);
+  const previous = projects.find((p) => p.id === (directDevice ? last : where?.scope));
+  const scroller = () => panel.current?.closest(".app-frame-page-content");
+  useLayoutEffect(() => {
+    if (machine === previousDevice.current) return;
+    previousDevice.current = machine;
+    const viewport = scroller();
+    if (viewport) viewport.scrollTop = machine ? 0 : (savedScroll.current ?? 0);
+    if (!machine) {
+      savedScroll.current = undefined;
+      panel.current?.querySelector<HTMLButtonElement>(".wm-device-link")?.focus({ preventScroll: true });
+    }
+  }, [machine]);
+  useEffect(() => {
+    visitDevice(false);
+  }, [openRequest?.requestId]);
   const choices = projects.filter((p) => !filter || p.agents.includes(filter));
   const pos = choices.findIndex((p) => p.id === where?.scope);
   const canStep = pos >= 0 && choices.length > 1;
   const open = (scope: string, item?: string) => {
     showPicker(false);
+    visitDevice(false);
     setGuide(undefined);
     if (scope !== computer?.id) {
       preference(key + ".last", scope);
@@ -110,6 +141,7 @@ function FieldPanel({ client, openRequest, readerId = "local" }: WorldModelSubPa
     go(undefined);
     setCatalog(undefined);
     showPicker(false);
+    visitDevice(false);
     setGuide(undefined);
     filterBy("");
     retry();
@@ -188,35 +220,58 @@ function FieldPanel({ client, openRequest, readerId = "local" }: WorldModelSubPa
     showHelp(false);
     menu.current?.querySelector("button")?.focus({ preventScroll: true });
   };
+  const backToProject = () => {
+    visitDevice(false);
+    if (directDevice) {
+      if (previous) open(previous.id);
+      else go(undefined);
+    }
+  };
+  const renderBook = (location: Location, device: boolean) =>
+    client && (
+      <ProjectBook
+        key={location.scope + ":" + location.serial}
+        device={device}
+        layout={device ? deviceLayout : layout}
+        preparing={preparing}
+        client={client}
+        read={read}
+        visible={visible && device === machine}
+        where={location}
+        projects={projects}
+        filter={filter}
+        clear={() => filterBy("")}
+        prev={canStep ? () => open(choices.at(pos - 1)!.id) : undefined}
+        next={canStep ? () => open(choices[(pos + 1) % choices.length]!.id) : undefined}
+        pick={pick}
+        open={open}
+        invalid={invalid}
+        guide={device === machine ? guide : undefined}
+        dismiss={() => setGuide(undefined)}
+        onReady={onReady}
+        back={backToProject}
+        previous={previous?.name}
+      />
+    );
   return (
-    <section className="memory-panel wm">
+    <section ref={panel} className="memory-panel wm">
       <header className="wm-row wm-top">
         <h3>
           <Globe2 size={17} />
           {t("memory.worldModel.title")}
         </h3>
         <div>
-          {computer && (
+          {computer && !machine && (
             <button
-              className="wm-link"
+              className="wm-link wm-device-link"
               type="button"
               onClick={() => {
-                if (!machine) open(computer.id);
-                else if (last) open(last);
-                else go(undefined);
+                savedScroll.current = scroller()?.scrollTop;
+                visitDevice(true);
               }}
             >
-              {machine ? (
-                <>
-                  <ArrowLeft size={15} />
-                  {t("memory.field.back")}
-                </>
-              ) : (
-                <>
-                  <Monitor size={15} />
-                  {t("memory.field.computer")}
-                </>
-              )}
+              <Monitor size={16} />
+              {t("memory.field.computer")}
             </button>
           )}
           <div className="wm-help" ref={menu}>
@@ -252,28 +307,14 @@ function FieldPanel({ client, openRequest, readerId = "local" }: WorldModelSubPa
               </p>
             </div>
           </div>
-          {where && client ? (
-            <ProjectBook
-              key={where.scope + ":" + where.serial}
-              layout={layout}
-              preparing={preparing}
-              client={client}
-              read={read}
-              visible={visible}
-              where={where}
-              projects={projects}
-              filter={filter}
-              clear={() => filterBy("")}
-              prev={canStep ? () => open(choices.at(pos - 1)!.id) : undefined}
-              next={canStep ? () => open(choices[(pos + 1) % choices.length]!.id) : undefined}
-              pick={pick}
-              open={open}
-              invalid={invalid}
-              guide={guide}
-              dismiss={() => setGuide(undefined)}
-              onReady={onReady}
-            />
-          ) : catalog.ready ? (
+          {where && !directDevice && (
+            <div className="wm-location" hidden={machine}>
+              {renderBook(where, false)}
+            </div>
+          )}
+          {machine && computer ? (
+            renderBook(directDevice ? where! : { scope: computer.id, serial: 0 }, true)
+          ) : where ? null : catalog.ready ? (
             <Example />
           ) : (
             <div className="wm-placeholder" aria-hidden="true">
@@ -301,6 +342,7 @@ function FieldPanel({ client, openRequest, readerId = "local" }: WorldModelSubPa
 }
 
 function ProjectBook({
+  device,
   layout,
   preparing,
   client,
@@ -317,8 +359,11 @@ function ProjectBook({
   clear,
   guide,
   dismiss,
+  back,
+  previous,
   onReady
 }: {
+  device: boolean;
   layout: ReturnType<typeof useReaderLayout>;
   preparing: boolean;
   client: MemoryRuntimeClient;
@@ -335,6 +380,8 @@ function ProjectBook({
   clear: () => void;
   guide?: Guide;
   dismiss: () => void;
+  back: () => void;
+  previous?: string;
   onReady: () => void;
 }) {
   const { t, language } = useTranslation(),
@@ -352,6 +399,12 @@ function ProjectBook({
   const [flash, highlight] = useState(0);
   const [dirty, check] = useState(0);
   const changed = useCallback(() => check((n) => n + 1), []);
+  const suspended = useRef(false);
+  const generating = book?.directories.some((d) => !d.hasProfile && d.generating);
+  const deviceBack = useRef<HTMLButtonElement>(null);
+  useLayoutEffect(() => {
+    if (book?.view.kind === "machine") deviceBack.current?.focus({ preventScroll: true });
+  }, [book?.view.kind]);
   const notify = useRef(invalid);
   notify.current = invalid;
   useEffect(() => {
@@ -410,6 +463,7 @@ function ProjectBook({
   );
   useEffect(() => {
     if (!visible) {
+      suspended.current = true;
       setLink(undefined);
       setProfile("");
       setRemoval(undefined);
@@ -454,18 +508,19 @@ function ProjectBook({
           return notify.current();
         if (!review) fail(true);
       }
-      if (!signal.aborted) timer = setTimeout(() => void load(true), 10000);
+      if (!signal.aborted) timer = setTimeout(() => void load(true), generating ? 2000 : 10000);
     }
-    void load(!!dirty);
+    void load(!!dirty || suspended.current);
+    suspended.current = false;
     return () => {
       controller.abort();
       clearTimeout(timer);
     };
-  }, [read, page, scope, visible, dirty, apply]);
+  }, [read, page, scope, visible, dirty, apply, generating]);
   const active = cards.find((c) => c.id === id);
   useEffect(() => {
-    if (active && !error && !link && !profile && !remove) onReady();
-  }, [active, error, link, profile, remove, onReady]);
+    if (visible && active && !error && !link && !profile && !remove) onReady();
+  }, [visible, active, error, link, profile, remove, onReady]);
   const recheck = async (ref: FieldRef, source?: SourceLink) => {
     try {
       const card = (await read({ op: "page", scope, refs: [itemRef(ref)] })).cards?.[0];
@@ -492,33 +547,60 @@ function ProjectBook({
     fail(false);
     reload((n) => n + 1);
   };
-  if (error) return <LoadError again={retry} />;
-  if (!book) return <p className="wm-message">{t("memory.field.loading")}</p>;
+  const backButton = (
+    <button type="button" ref={deviceBack} className="wm-link" onClick={back}>
+      <ArrowLeft size={16} />
+      {previous ? t("memory.field.backNamed", { name: previous }) : t("memory.field.back")}
+    </button>
+  );
+  if (error || !book)
+    return (
+      <>
+        {device && <div className="wm-row wm-device-tools">{backButton}</div>}
+        {error ? <LoadError again={retry} /> : <p className="wm-message">{t("memory.field.loading")}</p>}
+      </>
+    );
   const { view, directories } = book,
     computer = view.kind === "machine";
   const name = computer ? t("memory.field.computer") : view.name;
+  const actions = { read, scope, profile: setProfile, changed };
   return (
     <>
-      <section className="wm-project">
-        <header className="wm-row">
-          <h2>
-            {computer ? <Monitor size={17} /> : <Folder size={17} />}
-            <span>{name}</span>
-            <Historical project={view} />
-            {!computer && <small>{disambiguate(view, projects)}</small>}
-          </h2>
-          {!computer && (
+      {computer ? (
+        <>
+          <section className="wm-project wm-device">
+            <span>
+              <Monitor size={30} />
+            </span>
+            <div>
+              <h2>{name}</h2>
+              {directories[0]?.deviceSummary && <p>{directories[0].deviceSummary}</p>}
+            </div>
+          </section>
+          <div className="wm-row wm-device-tools">
+            {backButton}
+            {directories[0] && <ProfileAction row={directories[0]} actions={actions} />}
+          </div>
+        </>
+      ) : (
+        <section className="wm-project">
+          <header className="wm-row">
+            <h2>
+              <Folder size={16} />
+              <span>{name}</span>
+              <Historical project={view} />
+              {disambiguate(view, projects) && <small>{disambiguate(view, projects)}</small>}
+            </h2>
             <nav className="wm-tools">
               {filter && (
-                <button
-                  type="button"
-                  className="wm-link"
-                  onClick={clear}
-                  aria-label={t("memory.field.clearFilter")}
-                >
-                  <Agent id={filter} />
-                  <X size={12} />
-                </button>
+                <span className="wm-filter">
+                  <button type="button" onClick={pick}>
+                    <Agent id={filter} />
+                  </button>
+                  <button type="button" onClick={clear} aria-label={t("memory.field.clearFilter")}>
+                    <X size={14} />
+                  </button>
+                </span>
               )}
               <IconButton label={t("memory.field.search")} onClick={pick}>
                 <Search size={16} />
@@ -526,50 +608,46 @@ function ProjectBook({
               {prev && <Arrow label={t("memory.field.previousProject")} disabled={false} onClick={prev} />}
               {next && <Arrow next label={t("memory.field.nextProject")} disabled={false} onClick={next} />}
             </nav>
-          )}
-        </header>
-        {view.intro && <p>{english ? view.intro.en : view.intro.zh}</p>}
-        <div className="wm-row wm-meta">
-          <div>
-            <span>
-              {t(preparing ? "memory.field.preparedCount" : "memory.field.stats", {
-                count: view.count,
-                conversations: view.conversations,
-                insights: view.count === 1 ? "insight" : "insights",
-                chats: view.conversations === 1 ? "conversation" : "conversations"
-              })}
-            </span>
-            {!!view.agents.length && (
+          </header>
+          {view.intro && <p>{english ? view.intro.en : view.intro.zh}</p>}
+          <div className="wm-row wm-meta">
+            <div>
               <span>
-                {t("memory.field.source")}
-                {view.agents.map((a) => (
-                  <Agent key={a} id={a} />
-                ))}
+                {t(
+                  preparing
+                    ? "memory.field.preparedCount"
+                    : view.conversations
+                      ? "memory.field.stats"
+                      : "memory.field.rememberedCount",
+                  {
+                    count: view.count,
+                    conversations: view.conversations,
+                    insights: view.count === 1 ? "insight" : "insights",
+                    chats: view.conversations === 1 ? "conversation" : "conversations"
+                  }
+                )}
               </span>
+              {!!view.agents.length && (
+                <span>
+                  {t("memory.field.source")}
+                  {view.agents.map((a) => (
+                    <Agent key={a} id={a} />
+                  ))}
+                </span>
+              )}
+            </div>
+            {!!directories.length && (
+              <button type="button" className="wm-link" aria-expanded={dirs} onClick={() => showDirs(!dirs)}>
+                <Folder size={15} />
+                {t("memory.field.folders")}
+                <small>{directories.length}</small>
+                <ChevronDown size={13} />
+              </button>
             )}
           </div>
-          {computer
-            ? directories[0]?.unit && (
-                <button type="button" className="wm-link" onClick={() => setProfile(directories[0]!.unit!)}>
-                  {t("memory.field.viewProfile")}
-                </button>
-              )
-            : !!directories.length && (
-                <button
-                  type="button"
-                  className="wm-link"
-                  aria-expanded={dirs}
-                  onClick={() => showDirs(!dirs)}
-                >
-                  <Folder size={15} />
-                  {t("memory.field.folders")}
-                  <small>{directories.length}</small>
-                  <ChevronDown size={13} />
-                </button>
-              )}
-        </div>
-        {dirs && !computer && <Folders rows={directories} profile={setProfile} />}
-      </section>
+          {dirs && <Folders rows={directories} actions={actions} />}
+        </section>
+      )}
       {book.refs.length ? (
         <div className="wm-workspace">
           <FieldReader
@@ -578,6 +656,7 @@ function ProjectBook({
             id={id}
             cards={cards}
             busy={!active}
+            computer={computer}
             flash={flash}
             select={(nextId) => {
               highlight(0);
@@ -594,6 +673,7 @@ function ProjectBook({
       {profile && (
         <ProfileDrawer
           read={read}
+          directories={directories}
           unit={profile}
           scope={scope}
           close={() => setProfile("")}
@@ -612,7 +692,7 @@ function ProjectBook({
       {remove && (
         <DeleteInsight
           card={remove}
-          last={!computer && book.refs.length === 1}
+          last={!computer && book.refs.length === 1 ? name : undefined}
           close={() => setRemoval(undefined)}
           remove={async () => {
             const result = await read({ op: "delete", scope, ref: itemRef(remove) });

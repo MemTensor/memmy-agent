@@ -1242,7 +1242,11 @@ const fieldDirectory = z.object({
   path: z.string(),
   accessible: z.boolean(),
   unit: fieldKey.optional(),
-  hasProfile: z.boolean()
+  hasProfile: z.boolean(),
+  canGenerate: z.boolean().optional(),
+  generating: z.boolean().optional(),
+  revision: z.number().int().nonnegative().optional(),
+  deviceSummary: z.string().optional()
 });
 const fieldEvidence = z.object({
   id: fieldKey,

@@ -76,6 +76,21 @@ export class ProjectEnvironmentService {
     });
   }
 
+  // Listing a folder and accepting a manual request use the same eligibility check.
+  // A clear invalidates jobs from earlier revisions, even if they are still queued.
+  canRequestL3UnitProfile(unitKey: string, state: ReturnType<typeof profileState>): boolean {
+    if (!this.deps.llm.isConfigured() || ["queued", "sent", "received", "unknown"].includes(state.state ?? ""))
+      return false;
+    return !this.deps.repos.db
+      .prepare(
+        `SELECT 1 FROM evolution_jobs WHERE job_type='project_environment_profile'
+         AND status IN ('queued','leased','failed') AND json_extract(payload_json,'$.mode')=?
+         AND json_extract(payload_json,'$.unitKey')=?
+         AND coalesce(json_extract(payload_json,'$.revision'),0)=? LIMIT 1`
+      )
+      .get(L3_FIELD_MODE, unitKey, state.revision);
+  }
+
   /**
    * New L3: queue a profile scan of one checkout of a project unit. At most one
    * such job is pending per unit, and a unit scanned in the last ten minutes is
@@ -91,7 +106,7 @@ export class ProjectEnvironmentService {
     const at = input.at ?? nowIso();
     const { repos } = this.deps;
     const state = profileState(repos, input.unitKey);
-    if (input.manual && (state.revision !== input.manual.revision || !this.deps.llm.isConfigured())) return false;
+    if (input.manual && (state.revision !== input.manual.revision || !this.canRequestL3UnitProfile(input.unitKey, state))) return false;
     if (state.state === "sent" || state.state === "unknown") return false;
     const recent = repos.db
       .prepare(
@@ -104,17 +119,6 @@ export class ProjectEnvironmentService {
       )
       .get(L3_FIELD_MODE, input.unitKey, new Date(Date.parse(at) - L3_UNIT_PROFILE_INTERVAL_MS).toISOString());
     if (recent && !input.manual) return false;
-    if (
-      input.manual &&
-      repos.db
-        .prepare(
-          `SELECT 1 FROM evolution_jobs WHERE job_type='project_environment_profile'
-      AND status IN ('queued','leased','failed') AND json_extract(payload_json,'$.unitKey')=?
-      AND coalesce(json_extract(payload_json,'$.revision'),0)=? LIMIT 1`
-        )
-        .get(input.unitKey, state.revision)
-    )
-      return false;
     const scanId = newId("l3scan");
     // The immutable dedupe index never frees a key, so each request carries its own scan id.
     const dedupeKey = ["project_environment_profile", L3_FIELD_MODE, input.unitKey, scanId].join(":");

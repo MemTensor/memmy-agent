@@ -75,6 +75,7 @@ export function FieldReader(props: {
   id: string;
   cards: FieldCard[];
   busy: boolean;
+  computer?: boolean;
   flash: number;
   select: (id: string) => void;
   remove: (card: FieldCard) => void;
@@ -84,7 +85,7 @@ export function FieldReader(props: {
   const { t, language } = useTranslation(),
     english = language === "en-US";
   const { width, setWidth, folded, fold, summaries, showSummaries } = props.layout;
-  const [raw, showRaw] = useState(false);
+  const [expanded, setExpanded] = useState<Set<string>>(() => new Set());
   const list = useRef<HTMLDivElement>(null),
     pane = useRef<HTMLElement>(null),
     board = useRef<HTMLDivElement>(null);
@@ -99,12 +100,16 @@ export function FieldReader(props: {
     setWidth(Math.max(25, 26000 / size, Math.min(56, 100 - 32000 / size, value)));
   };
   const flashed = useRef(0);
+  const listScroll = useRef(0);
+  useLayoutEffect(() => {
+    if (!folded && list.current) list.current.scrollTop = listScroll.current;
+  }, [folded]);
   const drag = useRef<{ x: number; start: number } | null>(null);
   useLayoutEffect(() => {
     if (pane.current) pane.current.scrollTop = 0;
-    showRaw(false);
   }, [props.id]);
   useLayoutEffect(() => {
+    listScroll.current = 0;
     if (list.current) list.current.scrollTop = 0;
   }, [page, active?.kind]);
   useEffect(() => {
@@ -125,7 +130,7 @@ export function FieldReader(props: {
   const tabs = (
     [
       ["project_constraint", t("memory.field.agreements")],
-      ["env_fact", t("memory.field.discoveries")]
+      ["env_fact", t(props.computer ? "memory.field.deviceNotes" : "memory.field.discoveries")]
     ] as const
   ).map(([kind, label]) => {
     const subset = props.refs.filter((r) => r.kind === kind);
@@ -143,17 +148,34 @@ export function FieldReader(props: {
       </button>
     ) : null;
   });
+  const hasOriginal = !!card?.values && card.raw !== card.values[english ? 3 : 1];
+  const raw = hasOriginal && expanded.has(props.id);
   const toggleRaw = async () => {
-    if (raw) showRaw(false);
-    else if (card && (await props.recheck(card)) && pane.current?.dataset.item === card.id) showRaw(true);
+    if (!card || (!raw && !(await props.recheck(card))) || pane.current?.dataset.item !== card.id) return;
+    setExpanded((old) => {
+      const next = new Set(old);
+      if (raw) next.delete(card.id);
+      else next.add(card.id);
+      return next;
+    });
   };
   const formatter = new Intl.DateTimeFormat(english ? "en-US" : "zh-CN", {
     month: "short",
     day: "numeric",
     hour: "2-digit",
     minute: "2-digit",
+    hourCycle: "h23",
     timeZone: userTimeZone()
   });
+  function timestamp(value: string) {
+    const date = new Date(value);
+    if (!Number.isFinite(date.getTime())) return value;
+    const { month, day, hour, minute } = Object.fromEntries(
+      formatter.formatToParts(date).map(({ type, value }) => [type, value])
+    );
+    const calendar = english ? month + " " + day : month + " 月 " + day + " 日";
+    return calendar + " " + hour + ":" + minute;
+  }
   return (
     <div
       ref={board}
@@ -162,7 +184,9 @@ export function FieldReader(props: {
       aria-busy={props.busy}
     >
       <aside className="wm-index" hidden={folded}>
-        <div className="wm-tabs">{tabs}</div>
+        <div className="wm-tabs" lang={language}>
+          {tabs}
+        </div>
         <div className="wm-list" ref={list}>
           {group.slice(page * 10, page * 10 + 10).map((r) => {
             const entry = props.cards.find((c) => c.id === r.id);
@@ -207,10 +231,12 @@ export function FieldReader(props: {
             onPointerDown={(e) => {
               if (e.button !== 0) return;
               e.preventDefault();
-              drag.current = { x: e.clientX, start: list.current!.clientWidth };
+              drag.current = { x: e.clientX, start: e.currentTarget.parentElement!.offsetWidth };
+              e.currentTarget.classList.add("wm-moving");
               e.currentTarget.setPointerCapture(e.pointerId);
             }}
-            onLostPointerCapture={() => {
+            onLostPointerCapture={(e) => {
+              e.currentTarget.classList.remove("wm-moving");
               drag.current = null;
             }}
             onPointerMove={(e) => {
@@ -233,11 +259,14 @@ export function FieldReader(props: {
                     tone="wm-fold"
                     label={folded ? t("memory.field.expandList") : t("memory.field.collapseList")}
                     expanded={!folded}
-                    onClick={() => fold(!folded)}
+                    onClick={() => {
+                      if (!folded) listScroll.current = list.current?.scrollTop ?? 0;
+                      fold(!folded);
+                    }}
                   >
                     <ReaderIcon name="list" />
                   </IconButton>
-                  {card.values && (
+                  {hasOriginal && (
                     <IconButton
                       tone="wm-original"
                       label={raw ? t("memory.field.hideOriginal") : t("memory.field.showOriginal")}
@@ -276,12 +305,9 @@ export function FieldReader(props: {
                       <p>{source.summary}</p>
                       <footer>
                         <span>
-                          <time>
-                            {Number.isNaN(Date.parse(source.at))
-                              ? source.at
-                              : formatter.format(new Date(source.at))}
-                          </time>{" "}
-                          · <Agent id={source.agent} />
+                          <time dateTime={source.at}>{timestamp(source.at)}</time>
+                          <span>·</span>
+                          <Agent id={source.agent} />
                         </span>
                         <span className="wm-links">
                           <button

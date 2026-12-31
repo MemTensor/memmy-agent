@@ -24,7 +24,7 @@ interface PanelDeps {
   repos: Repositories;
   machine: string;
   tasks: Pick<PanelReadModel, "skillTaskConversation">;
-  projects: Pick<ProjectEnvironmentService, "requestL3UnitProfile">;
+  projects: Pick<ProjectEnvironmentService, "requestL3UnitProfile" | "canRequestL3UnitProfile">;
   probe: (unit: string) => Promise<void>;
   enabled: () => boolean;
 }
@@ -245,7 +245,17 @@ export class FieldPanel {
     const directories = await this.directories(owner, view);
     const current = this.scopes(scope)[0];
     if (!current || JSON.stringify(current.view.roots) !== JSON.stringify(view.roots)) return unavailable();
-    if (input.op === "open") return { current: current.view, refs: current.refs, directories };
+    if (input.op === "open") {
+      for (const row of directories) {
+        if (!row.unit) continue;
+        const status = profileState(this.repos, row.unit);
+        row.revision = status.revision;
+        row.generating = ["queued", "sent", "received"].includes(status.state ?? "");
+        row.canGenerate = row.accessible && this.deps.enabled() &&
+          (view.kind === "machine" || this.deps.projects.canRequestL3UnitProfile(row.unit, status));
+      }
+      return { current: current.view, refs: current.refs, directories };
+    }
     const directory = directories.find((d) => d.unit === input.unit);
     const unit = this.repos.l3Field.getUnit(input.unit);
     if (!directory || !unit || unit.userId !== owner || unit.machineId !== this.machine) return unavailable();

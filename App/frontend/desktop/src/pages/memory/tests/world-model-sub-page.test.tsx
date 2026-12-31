@@ -2,7 +2,13 @@
 import { act } from "react";
 import { createRoot } from "react-dom/client";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
-import type { FieldPanelInput, FieldPanelOutput, FieldRef, FieldView } from "@memmy/local-api-contracts";
+import type {
+  FieldDirectory,
+  FieldPanelInput,
+  FieldPanelOutput,
+  FieldRef,
+  FieldView
+} from "@memmy/local-api-contracts";
 import { I18nProvider } from "../../../i18n/i18n-provider.js";
 import { AppStateProvider } from "../../../state/app-state.js";
 import { WorldModelSubPage } from "../world-model-sub-page.js";
@@ -39,8 +45,14 @@ function setup() {
     ]
   };
   const calls: FieldPanelInput[] = [];
+  const folders: FieldDirectory[] = [
+    { path: "/work/main", accessible: false, hasProfile: true, unit: "unit" }
+  ];
+  const override = vi.fn<(input: FieldPanelInput) => FieldPanelOutput | undefined>();
   const panelFields = async (input: FieldPanelInput): Promise<FieldPanelOutput> => {
     calls.push(input);
+    const response = override(input);
+    if (response) return response;
     switch (input.op) {
       case "catalog":
         return { ...catalog };
@@ -48,7 +60,18 @@ function setup() {
         return {
           current: { ...catalog.projects!.find((p) => p.id === input.scope)!, count: refs.length },
           refs,
-          directories: [{ path: "/work/main", accessible: false, hasProfile: true, unit: "unit" }]
+          directories:
+            input.scope === "pc"
+              ? [
+                  {
+                    path: "",
+                    accessible: true,
+                    hasProfile: true,
+                    unit: "pc",
+                    deviceSummary: "macOS · arm64 · zsh"
+                  }
+                ]
+              : folders.slice()
         };
       case "page":
         return {
@@ -147,6 +170,8 @@ function setup() {
       refs = next;
     },
     calls,
+    folders,
+    override,
     render,
     click,
     get,
@@ -194,6 +219,8 @@ describe("project reader", () => {
       "同一句话，不同项目"
     );
     expect(x.container.querySelectorAll(".wm-example li")).toHaveLength(6);
+    expect(x.container.querySelector(".wm-example")?.textContent).toContain("桌面客户端");
+    expect(x.container.querySelector(".wm-example")?.textContent).toContain("插件项目");
     expect(localStorage.getItem("memmy.fields.v1.local.test.guide")).toBeNull();
     await x.click("知道了");
     expect(x.container.querySelector(".wm-guide-banner")?.textContent).toContain(
@@ -296,6 +323,9 @@ describe("project reader", () => {
         input.dispatchEvent(new Event("input", { bubbles: true }));
       });
     expect(x.container.querySelectorAll(".wm-result")).toHaveLength(8);
+    expect(
+      Array.from(x.container.querySelectorAll(".wm-agents .wm-agent"), (el) => el.textContent?.trim())
+    ).toEqual(["Codex", "Cursor"]);
     expect(x.container.querySelector(".wm-result[aria-pressed=true] .wm-selected svg")).toBeTruthy();
     await x.click("Cursor");
     expect(x.container.querySelector(".wm-picker .wm-pages")?.textContent).toContain("共 9 条");
@@ -391,6 +421,230 @@ describe("project reader", () => {
     await x.esc();
     await x.click("下一个项目");
     expect(x.calls.at(-2)).toMatchObject({ op: "open", scope: "past" });
+  });
+  it("distinguishes a saved profile, an eligible generation and unavailable folders without blank drawers", async () => {
+    vi.useFakeTimers();
+    x.folders.push(
+      {
+        path: "/work/docs",
+        unit: "docs",
+        accessible: true,
+        hasProfile: false,
+        canGenerate: true,
+        revision: 7
+      },
+      {
+        path: "/work/no-model",
+        unit: "none",
+        accessible: true,
+        hasProfile: false,
+        canGenerate: false,
+        revision: 0
+      },
+      { path: "/work/unknown", accessible: true, hasProfile: false }
+    );
+    x.override.mockImplementation((input) => {
+      if (input.op !== "refresh") return;
+      x.folders[1] = { ...x.folders[1]!, generating: true, canGenerate: false };
+      return { ok: true };
+    });
+    await x.render();
+    await x.esc();
+    await x.click("关联目录");
+    expect(x.container.querySelectorAll(".wm-folder-info > svg")).toHaveLength(4);
+    expect(x.container.querySelector(".wm-folder-actions :is(img,svg)")).toBeNull();
+    expect(x.container.querySelectorAll(".wm-empty-profile")).toHaveLength(2);
+    expect(x.get("暂无环境画像")).toBeUndefined();
+    await x.click("生成环境画像");
+    expect(x.calls.filter((c) => c.op === "refresh")).toEqual([
+      { op: "refresh", unit: "docs", scope: "main", revision: 7 }
+    ]);
+    expect(x.container.querySelector<HTMLButtonElement>(".wm-generate button")?.disabled).toBe(true);
+    expect(x.container.querySelector('[role="dialog"]')).toBeNull();
+    x.folders[1] = { ...x.folders[1]!, generating: false, hasProfile: true, revision: 8 };
+    await act(async () => vi.advanceTimersByTimeAsync(2000));
+    expect(x.container.querySelectorAll('.wm-folder-actions [aria-haspopup="dialog"]')).toHaveLength(2);
+    expect(x.calls.some((c) => c.op === "profile")).toBe(false);
+    await x.render("en-US");
+    expect(x.container.textContent).toContain("No profile yet");
+  });
+  it("keeps failed manual requests inline and never retries them on a timer", async () => {
+    vi.useFakeTimers();
+    x.folders[0] = {
+      path: "/work/repo",
+      accessible: true,
+      unit: "repo",
+      hasProfile: false,
+      canGenerate: true,
+      revision: 0
+    };
+    x.override.mockImplementation((input) => (input.op === "refresh" ? { ok: false } : undefined));
+    await x.render("en-US");
+    await x.esc();
+    await x.click("Folders");
+    await x.click("Generate profile");
+    expect(x.container.querySelector(".wm-generate [role=alert]")).toBeTruthy();
+    await act(async () => vi.advanceTimersByTimeAsync(20000));
+    expect(x.calls.filter((c) => c.op === "refresh")).toHaveLength(1);
+    expect(x.get("Generate profile")?.disabled).toBe(false);
+  });
+  it("navigates real Markdown headings, switches folders and confirms the shared profile revision", async () => {
+    x.folders.push({
+      path: "/work/docs",
+      unit: "docs",
+      accessible: true,
+      hasProfile: true,
+      canGenerate: true,
+      revision: 5
+    });
+    const doc = "### Intro\n\nText\n\n## Run\n\n```\n# sample\n```\n\n## Setup\n\nA\n\n### Files\n\nLast";
+    x.override.mockImplementation((input) => {
+      if (input.op === "clear") {
+        x.folders[1] = { ...x.folders[1]!, hasProfile: false, revision: 6 };
+        return { ok: true };
+      }
+      if (input.op === "profile" && input.unit === "docs")
+        return {
+          profile: {
+            unit: "docs",
+            path: "/work/docs",
+            accessible: true,
+            text: x.folders[1]!.hasProfile ? doc : undefined,
+            revision: x.folders[1]!.revision!,
+            shared: ["Main", "Other"]
+          }
+        };
+    });
+    await x.render();
+    await x.esc();
+    await x.click("关联目录");
+    const trigger = x.get("查看环境画像");
+    await x.click("查看环境画像");
+    expect(x.get("跳转到章节")).toBeUndefined();
+    await x.click("docs");
+    expect(x.container.querySelector(".wm-profile-path")?.textContent).toBe("/work/docs");
+    expect(x.container.textContent).not.toContain("Saved profile");
+    await x.click("跳转到章节");
+    expect(x.container.querySelectorAll(".wm-outline button")).toHaveLength(4);
+    await act(async () => {
+      document.activeElement!.dispatchEvent(new KeyboardEvent("keydown", { key: "End", bubbles: true }));
+    });
+    expect(document.activeElement?.textContent).toBe("Files");
+    await x.click("Files");
+    expect(x.container.querySelector(".wm-landed")?.textContent).toBe("Files");
+    expect(document.activeElement).toBe(x.get("跳转到章节"));
+    await x.click("跳转到章节");
+    await x.esc();
+    expect(x.container.querySelector(".wm-outline")).toBeNull();
+    await x.click("清除画像");
+    expect(x.container.querySelector('[role="alertdialog"]')?.textContent).toContain("Other");
+    await x.esc();
+    expect(document.activeElement).toBe(x.get("清除画像"));
+    expect(x.calls.some((c) => c.op === "clear")).toBe(false);
+    await x.click("清除画像");
+    await act(async () => x.container.querySelector<HTMLButtonElement>(".wm-confirm .wm-danger")!.click());
+    expect(x.calls.filter((c) => c.op === "clear")).toEqual([
+      { op: "clear", scope: "main", unit: "docs", revision: 5 }
+    ]);
+    expect(x.container.textContent).toContain("已清除环境画像");
+    await x.esc();
+    expect(document.activeElement).toBe(trigger);
+    expect(x.get("生成环境画像")).toBeDefined();
+  });
+  it("reports an accepted generation with no output and unlocks manual generation", async () => {
+    vi.useFakeTimers();
+    x.folders[0] = {
+      path: "/work/docs",
+      unit: "docs",
+      accessible: true,
+      hasProfile: false,
+      canGenerate: true,
+      revision: 2
+    };
+    x.override.mockImplementation((input) => {
+      if (input.op === "refresh") {
+        x.folders[0] = { ...x.folders[0]!, generating: true, canGenerate: false };
+        return { ok: true };
+      }
+    });
+    await x.render();
+    await x.esc();
+    await x.click("关联目录");
+    await x.click("生成环境画像");
+    expect(x.get("正在生成")?.disabled).toBe(true);
+    x.folders[0] = { ...x.folders[0]!, canGenerate: true, generating: false, revision: 3 };
+    await act(async () => vi.advanceTimersByTimeAsync(2000));
+    expect(x.container.querySelector(".wm-generate [role=alert]")).toBeTruthy();
+    expect(x.get("生成环境画像")?.disabled).toBe(false);
+    expect(x.calls.filter((c) => c.op === "refresh")).toHaveLength(1);
+  });
+  it("allows returning when the computer profile cannot be loaded", async () => {
+    x.override.mockImplementation((input) => {
+      if (input.op === "open" && input.scope === "pc") throw Error("unavailable");
+    });
+    await x.render();
+    await x.esc();
+    await x.click("标题 card2");
+    await x.click("这台电脑");
+    expect(x.container.querySelector(".wm-message[role=alert]")).toBeTruthy();
+    await x.click("返回「Main」");
+    expect(x.container.querySelector("article h2")?.textContent).toBe("标题 card2");
+  });
+  it("preserves the old profile if a refresh is rejected", async () => {
+    x.folders[0] = { ...x.folders[0]!, accessible: true, canGenerate: true };
+    x.override.mockImplementation((input) => {
+      if (input.op === "profile")
+        return {
+          profile: {
+            unit: "unit",
+            path: "/work/main",
+            accessible: true,
+            text: "Previous text",
+            revision: 8,
+            shared: []
+          }
+        };
+      if (input.op === "refresh") return { ok: false };
+    });
+    await x.render();
+    await x.esc();
+    await x.click("关联目录");
+    await x.click("查看环境画像");
+    await x.click("重新生成");
+    expect(x.container.querySelector(".wm-profile-body")?.textContent).toContain("Previous text");
+    expect(x.container.querySelector(".wm-profile-footer .wm-warning")).toBeTruthy();
+    expect(x.get("重新生成")?.disabled).toBe(false);
+  });
+  it("returns from the computer to the same project, scroll position, article and keyboard target", async () => {
+    await x.render();
+    await x.esc();
+    await x.click("关联目录");
+    await x.click("标题 card4");
+    await x.click("展开认知原文");
+    await x.click("对话摘要");
+    const list = x.container.querySelector<HTMLElement>(".wm-list")!;
+    list.scrollTop = 48;
+    await x.click("这台电脑");
+    expect(x.container.querySelector(".wm-device p")?.textContent).toBe("macOS · arm64 · zsh");
+    await x.click("返回「Main」");
+    expect(document.activeElement).toBe(x.get("这台电脑"));
+    expect(x.container.querySelector(".wm-list")?.scrollTop).toBe(48);
+    expect(x.container.querySelector(".wm-raw")?.textContent).toContain("正文 card4");
+    expect(x.get("对话摘要")?.getAttribute("aria-expanded")).toBe("false");
+    expect(x.get("关联目录")?.getAttribute("aria-expanded")).toBe("true");
+  });
+  it("names the project when deleting the last insight and does nothing on Escape", async () => {
+    x.change(x.refs.slice(0, 1));
+    await x.render();
+    await x.esc();
+    await x.click("删除这条认知");
+    expect(x.container.querySelector('[role="alertdialog"]')?.textContent).toContain(
+      "「Main」的最后一条认知"
+    );
+    expect(x.container.querySelectorAll(".wm-confirm button")).toHaveLength(2);
+    await x.esc();
+    expect(x.calls.some((c) => c.op === "delete")).toBe(false);
+    expect(document.activeElement).toBe(x.get("删除这条认知"));
   });
   it("opens a fresh snapshot on re-entry and omits arrows for a single project", async () => {
     x.catalog.projects = [project];
