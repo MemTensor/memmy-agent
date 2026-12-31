@@ -246,11 +246,13 @@ try {
       if ([IO.File]::Exists($script:resultPath)) {
         try { $result = [IO.File]::ReadAllText($script:resultPath) } catch { }
       }
-      if ($result -eq 'failed' -or ($result -ne 'ready' -and $readyWait.Elapsed.TotalSeconds -ge 120)) {
+      if ($result -eq 'failed') {
         Show-MemmyUpdateFailure
         return
       }
-      $done = $result -eq 'ready'
+      # A slow main window can still be loading behind the startup splash.
+      # The deadline only bounds the lifetime of this hidden observer.
+      $done = $result -eq 'ready' -or $readyWait.Elapsed.TotalSeconds -ge 120
     }
     if ($done) {
       $timer.Stop()

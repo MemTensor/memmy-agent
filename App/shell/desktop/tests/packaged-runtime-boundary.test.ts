@@ -1132,6 +1132,10 @@ describe("desktop packaged runtime boundaries", () => {
     expect(prompt).toContain("ManualReset, '" + event + "'");
     expect(prompt).toContain("if ($failure.WaitOne(0))");
     expect(prompt).toContain("Show-MemmyUpdateFailure");
+    expect(main).toMatch(/if \(\$handoffAccepted -and \$installExit -notin @\(0, 1602\)\) \{\s*Send-MemmyUpdateFailure/);
+    expect(main).toMatch(/if \(-not \$started\) \{[^}]*Send-MemmyUpdateFailure/);
+    expect(prompt).toContain("if ($result -eq 'failed') {");
+    expect(prompt).toContain("$done = $result -eq 'ready' -or $readyWait.Elapsed.TotalSeconds -ge 120");
     expect(prompt).toContain("Quit and reopen Memmy");
     expect(prompt).not.toContain("MemMate");
   });
@@ -1520,7 +1524,12 @@ describe("desktop packaged runtime boundaries", () => {
     expect(mainSource).toContain("function shouldQuitForManualUpdateInstall");
     expect(mainSource).toContain("function scheduleQuitForManualUpdateInstall");
     expect(mainSource).toContain("if (shouldInstallWindowsUpdateInBackground(safeFilePath))");
-    expect(mainSource).toContain("const result = await installWindowsUpdateInBackground(safeFilePath)");
+    expect(mainSource).toContain('...(options.startInstallWindow ? ["-ShowProgressWindow"] : [])');
+    const startPrompt = mainSource.indexOf("if ($ShowProgressWindow -and $OpenAfterInstall -eq '1')");
+    expect(startPrompt).toBeGreaterThan(mainSource.indexOf("$handoffAccepted = $true"));
+    expect(startPrompt).toBeLessThan(mainSource.indexOf("function Get-MemmyUpdateAppProcesses"));
+    expect(mainSource.slice(startPrompt, mainSource.indexOf("function Get-MemmyUpdateAppProcesses")))
+      .toContain("update prompt unavailable:");
     expect(mainSource).toContain("UPDATE_INSTALL_QUIT_DELAY_MS");
     expect(mainSource).toContain("UPDATE_INSTALL_FORCE_EXIT_DELAY_MS");
     expect(mainSource).toContain("WINDOWS_UPDATE_INSTALL_FORCE_EXIT_DELAY_MS");
