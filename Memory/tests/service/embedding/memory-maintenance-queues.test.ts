@@ -5,7 +5,7 @@ import { embeddingTextForMemory } from "../../../src/service/embedding/embedding
 import { l2VectorCacheKey } from "../../../src/service/embedding/l2-vector-cache.js";
 import { createEmbedder } from "../../../src/model/embedder.js";
 import { Repositories } from "../../../src/storage/repositories.js";
-import { accountRuntimeConfig, createMemoryServiceFixture } from "../../fixtures/memory-service-fixture.js";
+import { accountRuntimeConfig, byokRuntimeConfig, createMemoryServiceFixture } from "../../fixtures/memory-service-fixture.js";
 
 const fixture = createMemoryServiceFixture();
 afterEach(async () => {
@@ -14,7 +14,7 @@ afterEach(async () => {
   await fixture.cleanup();
 });
 
-function setup(layer: "L1" | "L2" | "L3" = "L3") {
+function setup(layer: "L1" | "L2" | "L3" = "L3", text = "Check the diff") {
   vi.useFakeTimers({ toFake: ["Date"] });
   const config = accountRuntimeConfig();
   config.embedding = { ...config.embedding, extraBody: { dimensions: 2 }, cache: false };
@@ -23,8 +23,8 @@ function setup(layer: "L1" | "L2" | "L3" = "L3") {
   const repos = new Repositories(first.db.db);
   const at = new Date().toISOString();
   const internal = {
-    L1: { memory_kind: "work_memory", work_topic: "Review", requirement: "Check the diff", reason: "Safety" },
-    L2: { memory_kind: "policy", policy: { title: "Review", trigger: "PR", procedure: "Check the diff",
+    L1: { memory_kind: "work_memory", work_topic: "Review", requirement: text, reason: "Safety" },
+    L2: { memory_kind: "policy", policy: { title: "Review", trigger: "PR", procedure: text,
       verification: "Tests", boundary: "Scoped" } },
     L3: { memory_kind: "world_model", world_model: { title: "Review", domain_key: "engineering|database",
       domain_tags: ["sqlite"], summary: "Check the diff", body: "Database changes",
@@ -117,6 +117,99 @@ describe.each(["L1", "L2", "L3"] as const)("%s embedding maintenance", layer => 
     await drain(restarted);
     expect(calls.map(c => c.time)).toEqual([0, 30, 150]);
   });
+});
+
+describe.each(["L1", "L2"] as const)("%s recovery after a local input rejection", layer => {
+  it.each(["maxInputBytes", "maxInputTokens"] as const)("requires a sufficient %s before repair", async limit => {
+    const { service, config, queue, repos, drain, calls, id, reopen } = setup(layer);
+    config.embedding[limit] = 1;
+    const job = queue()!;
+    await drain();
+    const rejected = repos.runtime.getJob(job.id);
+    expect(rejected).toMatchObject({ status: "dead_letter", blockedReason: "input_limit",
+      payload: { retrievalModelKey: expect.any(String), retrievalSourceHash: expect.any(String), retrievalVersion: 1 } });
+    expect(JSON.stringify(rejected?.payload)).not.toMatch(/cloud-uuid|Check the diff/);
+    config.embedding.apiKey = "rotated";
+    expect(await service.rebuildEmbeddings("repair")).toMatchObject({ failed: 1 });
+    config.embedding[limit] = 2;
+    expect(await service.rebuildEmbeddings("rebuild")).toMatchObject({ failed: 1 });
+    expect(repos.runtime.listEmbeddingRetries()).toHaveLength(0);
+    expect(calls).toEqual([]);
+
+    config.embedding[limit] = 512;
+    const restarted = await reopen();
+    restarted.reconcileWorkerStartup();
+    const run = await restarted.rebuildEmbeddings("repair");
+    await drain(restarted);
+    expect(await restarted.embeddingMaintenanceProgress(run.runId)).toMatchObject({
+      done: true, updated: 1, failed: 0, statsAfter: { ready: 1 }
+    });
+    expect(restarted["repos"].memories.hasVector(id, layer === "L1" ? "vec_summary" : "vec")).toBe(true);
+    await restarted.rebuildEmbeddings("repair");
+    await drain(restarted);
+    expect(calls).toHaveLength(1);
+  });
+
+  it.each(["main", "repair"])("uses the new model's input rules after %s was blocked", async source => {
+    const { service, config, queue, drain, calls, reopen, reply } = setup(layer, "Verify the source and output. ".repeat(420));
+    if (source === "main") queue();
+    else await service.rebuildEmbeddings("repair");
+    await drain();
+    expect(calls).toEqual([]);
+    const chunks = source === "repair";
+    config.embedding = { ...byokRuntimeConfig().embedding, model: chunks ? "custom" : "text-embedding-3-large",
+      cache: false, extraBody: { dimensions: 2 } };
+    // The custom provider's existing planner fits both pieces into one HTTP batch.
+    reply.mockImplementation(async () => Response.json({ data: calls.map(() => ({ embedding: [0.3, 0.4] })) }));
+    const restarted = await reopen();
+    const run = await restarted.rebuildEmbeddings("rebuild");
+    await drain(restarted);
+    expect(await restarted.embeddingMaintenanceProgress(run.runId)).toMatchObject({
+      done: true, updated: 1, failed: 0, statsAfter: { ready: 1 }
+    });
+    expect(reply).toHaveBeenCalledOnce();
+    expect(calls).toHaveLength(chunks ? 2 : 1);
+    expect(Buffer.byteLength(calls.map(call => call.text).join(""))).toBeGreaterThan(12_000);
+  });
+
+  it.each(["remote limit", "uncertain"])("keeps a sent %s protected after a local budget change", async reason => {
+    const { config, queue, drain, calls, reopen, reply } = setup(layer);
+    reply.mockImplementationOnce(reason === "uncertain" ? uncertain
+      : async () => Response.json({ code: "CONTEXT_LENGTH_EXCEEDED" }, { status: 400 }));
+    queue();
+    await drain();
+    config.embedding.maxInputBytes = 8_000;
+    const restarted = await reopen();
+    await restarted.rebuildEmbeddings("repair");
+    await drain(restarted);
+    expect(calls).toHaveLength(1);
+  });
+});
+
+it("does not let a newer local rejection hide an earlier provider rejection on return to A", async () => {
+  const { service, config, queue, drain, calls, reply, repos } = setup("L2");
+  const original = { ...config.embedding };
+  reply.mockImplementationOnce(async () => Response.json({ code: "CONTEXT_LENGTH_EXCEEDED" }, { status: 400 }));
+  queue();
+  await drain();
+  Object.assign(config.embedding, { model: "B", maxInputBytes: 1 });
+  const blocked = queue()!;
+  await drain();
+  expect(repos.runtime.getJob(blocked.id)?.blockedReason).toBe("input_limit");
+  Object.assign(config.embedding, original, { maxInputBytes: 512 });
+  expect(await service.rebuildEmbeddings("repair")).toMatchObject({ failed: 1 });
+  await drain();
+  expect(calls).toHaveLength(1);
+});
+
+it("does not assume a legacy input_limit without a model or local origin was unsent", async () => {
+  const { service, config, queue, repos, drain, calls } = setup("L1");
+  const job = queue()!;
+  repos.db.prepare("UPDATE evolution_jobs SET status='dead_letter', blocked_reason='input_limit' WHERE id=?").run(job.id);
+  config.embedding.model = "another-model";
+  expect(await service.rebuildEmbeddings("repair")).toMatchObject({ failed: 1 });
+  await drain();
+  expect(calls).toEqual([]);
 });
 
 it.each(["pending", "in flight", "uncertain"])("respects a %s repair before L3 startup", async phase => {

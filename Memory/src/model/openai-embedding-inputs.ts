@@ -1,3 +1,4 @@
+import type { EmbeddingConfig } from "../config/index.js";
 import { ModelInputLimitError } from "./http.js";
 import { get_encoding } from "tiktoken";
 
@@ -26,6 +27,19 @@ export interface OpenAiEmbeddingPlan {
 
 let openAiEncoder: ReturnType<typeof get_encoding> | undefined;
 let opaqueModelEncoder: ReturnType<typeof get_encoding> | undefined;
+
+// Dispatch and recovery must agree on whether the provider can split an input.
+// Only pass these non-secret fields to the startup maintenance thread.
+export function embeddingInputPolicy(config: EmbeddingConfig) {
+  const { provider, model, maxInputTokens, maxInputBytes } = config;
+  return { provider, model, maxInputTokens, maxInputBytes,
+    rejectOversizedInput: config.actualModelContext?.source === "account" || config.sourceProvider === "memmy_account" };
+}
+
+export function planEmbeddingInputs(texts: string[], policy: ReturnType<typeof embeddingInputPolicy>) {
+  if (policy.provider !== "openai_compatible") return null;
+  return planOpenAiEmbeddingInputs(texts, policy.model, policy.maxInputTokens, policy.maxInputBytes, policy.rejectOversizedInput);
+}
 
 export function planOpenAiEmbeddingInputs(
   texts: string[],

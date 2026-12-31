@@ -5237,12 +5237,15 @@ export class RuntimeRepository {
   retrievalEmbeddingOutcome(input: {
     target: string; user: string; hash: string; generation?: string; excludeId?: string;
     modelKey?: string; requestKey?: string; dimension?: number; version?: number;
-    legacyContentHash?: string | null; legacyUnboundSince?: string;
+    legacyContentHash?: string | null; legacyUnboundSince?: string; skipLocalLimits?: boolean;
   }) {
     // Older ordinary jobs can lack both hashes. Preserve an explicit dispatch
     // or block only for jobs created since this revision was saved. Skill
     // jobs still require an exact hash and external generation.
-    return cachedStatement(this.db, `SELECT id, status, blocked_reason, updated_at FROM evolution_jobs
+    return cachedStatement(this.db, `SELECT id, status, blocked_reason, updated_at,
+        CASE WHEN blocked_reason='input_limit' AND json_extract(payload_json,'$.retrievalLocalLimit')=1
+          THEN json_extract(payload_json,'$.retrievalModelKey') END AS local_limit_key
+      FROM evolution_jobs
       WHERE target_memory_id=@target AND job_type='embedding' AND user_id=@user
         AND id IS NOT @excludeId AND blocked_reason IS NOT 'skill_covered'
         AND (json_extract(payload_json,'$.retrievalSourceHash')=@hash OR
@@ -5253,16 +5256,18 @@ export class RuntimeRepository {
                 OR last_error='CREDIT_BALANCE_RESERVED')))))
         AND json_extract(payload_json,'$.externalSkillGeneration') IS @generation
         AND (json_extract(payload_json,'$.retrievalVersion') IS NULL OR json_extract(payload_json,'$.retrievalVersion')=@version)
-        AND (json_extract(payload_json,'$.retrievalDimension') IS NULL OR json_extract(payload_json,'$.retrievalDimension')=@dimension)
-        AND (json_extract(payload_json,'$.retrievalModelKey') IS NULL OR
-             json_extract(payload_json,'$.retrievalModelKey') IS @modelKey OR
-             (blocked_reason IS NOT 'input_limit' AND json_extract(payload_json,'$.retrievalRequestKey')=@requestKey))
+        AND CASE WHEN local_limit_key IS NOT NULL THEN @checkLocalLimits ELSE
+          (json_extract(payload_json,'$.retrievalDimension') IS NULL OR json_extract(payload_json,'$.retrievalDimension')=@dimension)
+          AND (json_extract(payload_json,'$.retrievalModelKey') IS NULL OR
+               json_extract(payload_json,'$.retrievalModelKey') IS @modelKey OR
+               json_extract(payload_json,'$.retrievalRequestKey')=@requestKey)
+        END
       ORDER BY rowid DESC LIMIT 1`).get({
         target: input.target, user: input.user, hash: input.hash, generation: input.generation ?? null,
         excludeId: input.excludeId ?? null, modelKey: input.modelKey ?? null, requestKey: input.requestKey ?? null,
-        dimension: input.dimension ?? null, version: input.version ?? null,
+        dimension: input.dimension ?? null, version: input.version ?? null, checkLocalLimits: input.skipLocalLimits ? 0 : 1,
         legacyContentHash: input.legacyContentHash || null, legacyUnboundSince: input.legacyUnboundSince ?? null
-      }) as { id: string; status: JobStatus; blocked_reason: string | null; updated_at: string } | undefined;
+      }) as { id: string; status: JobStatus; blocked_reason: string | null; updated_at: string; local_limit_key: string | null } | undefined;
   }
 
   // The newest job of a type for a memory, whatever its status; rebuilt jobs
@@ -5842,7 +5847,8 @@ export class RuntimeRepository {
     at = nowIso(),
     forceDeadLetter = false,
     claim?: EvolutionJobRecord,
-    options: { availableAt?: string | null; blockedReason?: string | null; countFailure?: boolean } = {}
+    options: { availableAt?: string | null; blockedReason?: string | null; countFailure?: boolean;
+      localInputBinding?: Record<string, unknown> } = {}
   ): EvolutionJobRecord | undefined {
     const where = this.jobClaimWhere(claim, at);
     return this.db.transaction(() => {
@@ -5863,11 +5869,13 @@ export class RuntimeRepository {
                failure_count = ?, attempts = MAX(0, attempts - ?),
                available_at = ?, blocked_reason = ?,
                last_error = ?,
+               ${options.localInputBinding ? "payload_json = json_patch(payload_json, ?)," : ""}
                updated_at = ?
            WHERE id = ? AND ${where.sql}`
         )
         .run(status, failures, options.countFailure === false ? 1 : 0,
-          options.availableAt ?? null, options.blockedReason ?? null, error, at, id, ...where.params);
+          options.availableAt ?? null, options.blockedReason ?? null, error,
+          ...(options.localInputBinding ? [toJson(options.localInputBinding)] : []), at, id, ...where.params);
       if (status === "dead_letter" && row.job_type === "l3_world_model_update") {
         const payload = parseJson<Record<string, unknown>>(row.payload_json, {});
         const batchId = typeof payload.batchId === "string" ? payload.batchId : undefined;

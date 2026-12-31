@@ -12,6 +12,7 @@ import { finishStartupSteps, type StartupSteps } from "./startup-reconciliation.
 import { WINDOWS_CRT_SHA256 } from "../../runtime-build.js";
 import { isImportedSkill } from "../../storage/imported-skill.js";
 import { ModelHttpError, ModelInputLimitError } from "../../model/http.js";
+import { EmbeddingInputLimitError } from "../../model/openai-embedding-inputs.js";
 /**
  * Worker scheduling and execution domain.
  *
@@ -1411,6 +1412,9 @@ export class WorkerRunner {
       forceDeadLetter,
       job,
       { availableAt, blockedReason: block ?? (configurationBlocked ? "configuration" : null),
+        // Local planning failed before the dispatch hook could bind this job.
+        localInputBinding: request && error instanceof EmbeddingInputLimitError
+          ? { ...request.pendingBinding, retrievalLocalLimit: true } : undefined,
         countFailure: !configurationBlocked && !interruptedAccountCall }
     );
     const failedJob = request ? this.deps.repos.transaction(() => {
@@ -1903,7 +1907,7 @@ export class WorkerRunner {
           blockedReason: block,
           skillKey: destination,
           recoveryKey: block === "credit_risk" ? retrievalEmbeddingScope(this.deps.embedder.config).owner
-            : error instanceof ModelInputLimitError ? retrievalEmbeddingScope(this.deps.embedder.config).modelKey : undefined,
+            : error instanceof EmbeddingInputLimitError ? retrievalEmbeddingScope(this.deps.embedder.config).modelKey : undefined,
           error: message,
           now: this.nowMs()
         })

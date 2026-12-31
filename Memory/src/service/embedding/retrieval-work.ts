@@ -6,7 +6,7 @@ import { retrievalDocumentSourceHash } from "../../algorithm/plugin-algorithms.j
 import type { EmbeddingConfig } from "../../config/index.js";
 import { creditFailure } from "../../model/credit-failure.js";
 import { accountKey } from "../../model/account-gate.js";
-import { EmbeddingInputLimitError, planOpenAiEmbeddingInputs } from "../../model/openai-embedding-inputs.js";
+import { EmbeddingInputLimitError, embeddingInputPolicy, planEmbeddingInputs } from "../../model/openai-embedding-inputs.js";
 import type { EmbeddingRetryRecord, EmbeddingRetryVectorField, EvolutionJobRecord, Repositories } from "../../storage/repositories.js";
 import type { MemoryRow } from "../../types.js";
 import { stableHash } from "../../utils/id.js";
@@ -25,11 +25,21 @@ export function retrievalEmbeddingScope(config: EmbeddingConfig) {
   const requested = config.extraBody?.dimensions;
   const dimension = config.provider !== "local" && typeof requested === "number" &&
     Number.isSafeInteger(requested) && requested > 0 ? requested : 0;
-  return { owner, modelKey, requestKey: stableHash(identity), dimension,
-    model: config.model, maxInputTokens: config.maxInputTokens, maxInputBytes: config.maxInputBytes };
+  return { owner, modelKey, requestKey: stableHash(identity), dimension, ...embeddingInputPolicy(config) };
 }
 
 export type RetrievalEmbeddingScope = ReturnType<typeof retrievalEmbeddingScope>;
+
+function acceptsRejectedInput(scope: RetrievalEmbeddingScope, text: string | undefined): boolean {
+  if (text === undefined) return false;
+  try {
+    planEmbeddingInputs([text || "(empty)"], scope);
+    return true;
+  } catch (error) {
+    if (!(error instanceof EmbeddingInputLimitError)) throw error;
+    return false;
+  }
+}
 
 /** Only a proven rejection is recoverable. Missing provenance, uncertain
  * dispatches and exhausted attempts stay closed even after another success. */
@@ -45,14 +55,7 @@ export function embeddingRecoveryKey(
     const recovery = runtime.getKv(key)?.value as { recoveredAt?: number } | undefined;
     return (recovery?.recoveredAt ?? 0) > retry.updatedAt ? key : undefined;
   }
-  if (key === scope.modelKey) return;
-  try {
-    planOpenAiEmbeddingInputs([retry.sourceText || "(empty)"], scope.model, scope.maxInputTokens, scope.maxInputBytes, true);
-    return key;
-  } catch (error) {
-    if (!(error instanceof EmbeddingInputLimitError)) throw error;
-    return;
-  }
+  if (key !== scope.modelKey && acceptsRejectedInput(scope, retry.sourceText)) return key;
 }
 
 // A main embedding job owns exactly one channel: L1 summary/document or
@@ -87,13 +90,19 @@ function retainedRetrievalJob(
   runtime: Repositories["runtime"], memory: MemoryRow, scope?: RetrievalEmbeddingScope,
   sourceHash = vectorSourceHash(memory), generation = externalSkillGeneration(memory), excludeId?: string
 ) {
-  const previous = runtime.retrievalEmbeddingOutcome({
+  const lookup = {
     target: memory.id, user: memory.userId, hash: sourceHash, generation, excludeId,
     modelKey: scope?.modelKey, requestKey: scope?.requestKey, dimension: scope?.dimension,
     version: vectorVersion(memory),
     legacyContentHash: generation || memory.memoryLayer !== "Skill" ? memory.contentHash : undefined,
     legacyUnboundSince: memory.memoryLayer === "Skill" ? undefined : memory.updatedAt
-  });
+  };
+  let previous = runtime.retrievalEmbeddingOutcome(lookup);
+  if (previous?.local_limit_key && scope && previous.local_limit_key !== scope.modelKey &&
+      acceptsRejectedInput(scope, primaryEmbeddingText(memory))) {
+    // A more recent local rejection on B must not hide an earlier paid outcome on A.
+    previous = runtime.retrievalEmbeddingOutcome({ ...lookup, skipLocalLimits: true });
+  }
   if (!previous || previous.status === "succeeded") return;
   // Import processing can explicitly reopen a failed L1 stage after a
   // transient outage. Only that recovery job may pass its own old failure.

@@ -10,7 +10,7 @@ import { interactiveModelSignal } from "./request-scope.js";
 import { bearer, postJsonWithRetry, trimTrailingSlash } from "./http.js";
 import {
   aggregateOpenAiEmbeddingVectors,
-  EmbeddingInputLimitError, planOpenAiEmbeddingInputs
+  EmbeddingInputLimitError, embeddingInputPolicy, planEmbeddingInputs
 } from "./openai-embedding-inputs.js";
 import {
   HttpByokTokenUsageRecorder,
@@ -240,10 +240,7 @@ class HttpEmbedder implements Embedder {
     if (!this.config.apiKey && !this.config.endpoint) {
       throw new Error(`${provider} embedding provider requires apiKey or endpoint`);
     }
-    const plan = provider === "openai_compatible"
-      ? planOpenAiEmbeddingInputs(texts, this.config.model, this.config.maxInputTokens, this.config.maxInputBytes,
-        this.config.actualModelContext?.source === "account" || this.config.sourceProvider === "memmy_account")
-      : null;
+    const plan = planEmbeddingInputs(texts, embeddingInputPolicy(this.config));
     if (!plan) return this.requestOpenAiShape(texts, provider, url, role);
 
     const chunkVectors: number[][] = [];
