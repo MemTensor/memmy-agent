@@ -356,6 +356,7 @@ describe("project reader", () => {
     expect(x.container.querySelectorAll(".wm-list button")).toHaveLength(10);
     await x.click("标题 card4");
     await x.click("展开认知原文");
+    expect(x.container.querySelector(".wm-reader time")?.textContent).toMatch(/^\d{1,2} 月 \d{1,2} 日 \d{2}:\d{2}$/);
     await x.click("对话摘要");
     expect(x.container.textContent).toContain("正文 card4");
     expect(x.container.textContent).not.toContain("summary");
@@ -364,6 +365,8 @@ describe("project reader", () => {
     await x.click("展开认知列表");
     await x.render("en-US");
     expect(x.container.querySelector(".wm-focus h2")?.textContent).toBe("Title card4");
+    await x.click("Conversation summaries");
+    expect(x.container.querySelector(".wm-reader time")?.textContent).toMatch(/^[A-Z][a-z]{2} \d{1,2} \d{2}:\d{2}$/);
     expect(x.calls.filter((r) => r.op === "open")).toHaveLength(1);
     await x.click("Next page");
     expect(x.container.querySelector(".wm-focus h2")?.textContent).toBe("Original insight");

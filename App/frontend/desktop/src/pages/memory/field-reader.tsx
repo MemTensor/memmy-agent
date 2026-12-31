@@ -173,8 +173,8 @@ export function FieldReader(props: {
     const { month, day, hour, minute } = Object.fromEntries(
       formatter.formatToParts(date).map(({ type, value }) => [type, value])
     );
-    const calendar = english ? month + " " + day : month + " 月 " + day + " 日";
-    return calendar + " " + hour + ":" + minute;
+    if (!month || !day || !hour || !minute) return formatter.format(date);
+    return t("memory.field.summaryTime", { month, day, time: `${hour}:${minute}` });
   }
   return (
     <div
