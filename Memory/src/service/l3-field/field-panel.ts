@@ -118,7 +118,7 @@ export class FieldPanel {
             .all(row.id) as { agent: string }[])
             agents.add(source.agent);
         const result = db
-          .prepare("SELECT result,evidence FROM field_request WHERE target=? AND version=? AND state='done'")
+          .prepare("SELECT result,evidence FROM field_request WHERE target=? AND version=? AND op='intro' AND result IS NOT NULL")
           .get(row.id, INTRO_VERSION) as { result: string; evidence: string } | undefined;
         const view: FieldView = {
           id: row.id,

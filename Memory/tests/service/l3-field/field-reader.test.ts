@@ -661,6 +661,65 @@ describe("field presentation work", () => {
     expect(enqueueFieldWork(x.repos, now + 599999)).toBeUndefined();
     expect(enqueueFieldWork(x.repos, now + 600000)).toBeTruthy();
   });
+  const brief = { zh: "你在这里维护项目文档。", en: "You maintain project docs here." };
+  it.each(["zh", "en"] as const)("publishes the valid %s intro before repairing only the missing language", async (kept) => {
+    x.item();
+    x.scan();
+    const scope = (await x.catalog())[0]!.id;
+    const missing = kept === "zh" ? "en" : "zh";
+    const first = { [kept]: brief[kept] };
+    x.complete.mockResolvedValueOnce(JSON.stringify({ ...first, [missing]: "" }))
+      .mockResolvedValueOnce(JSON.stringify({ [missing]: brief[missing] }));
+    planIntro(x.repos, scope, x.unit.userId, now);
+    await run(enqueue());
+    expect((await x.catalog())[0]?.intro).toEqual(first);
+    x.scan();
+    planIntro(x.repos, scope, x.unit.userId, now + 1000);
+    const repair = enqueue();
+    expect((await x.catalog())[0]?.intro).toEqual(first);
+    await run(repair);
+    await run(repair);
+    expect(x.complete.mock.calls[1]![1]?.jsonSchema).toMatchObject({ required: [missing], additionalProperties: false });
+    expect((await x.catalog())[0]?.intro).toEqual(brief);
+    planIntro(x.repos, scope, x.unit.userId, now + 96 * 3600000);
+    expect(enqueueFieldWork(x.repos, now + 100 * 3600000)).toBeUndefined();
+    expect(x.complete).toHaveBeenCalledTimes(2);
+  });
+  it.each(["broken", "overwrite", "timeout", "conflict"])("keeps one language after a %s intro repair", async (mode) => {
+    x.item();
+    x.scan();
+    const scope = (await x.catalog())[0]!.id;
+    const saved = { zh: brief.zh };
+    x.complete.mockResolvedValueOnce(JSON.stringify({ ...saved, en: "未翻译" })).mockImplementationOnce(async () => {
+      checkModelSend(true);
+      if (mode === "timeout") throw new Error("timeout");
+      if (mode === "overwrite") return JSON.stringify({ zh: "替换原文", en: brief.en });
+      if (mode === "conflict") return JSON.stringify({ en: "You maintain 5 documents." });
+      return "{}";
+    });
+    planIntro(x.repos, scope, x.unit.userId, now);
+    await run(enqueue());
+    await run(enqueue());
+    expect((await x.catalog())[0]?.intro).toEqual(saved);
+    expect(x.complete).toHaveBeenCalledTimes(2);
+    planIntro(x.repos, scope, x.unit.userId, now + 96 * 3600000);
+    expect(enqueueFieldWork(x.repos, now + 100 * 3600000)).toBeUndefined();
+    x.repos.db.prepare("UPDATE raw_turns SET redacted_at=?").run(at);
+    expect((await x.catalog())[0]?.intro).toBeUndefined();
+  });
+  it.each([{ zh: "", en: "" }, { zh: "维护 3 个文档", en: "Maintain 5 files" }])(
+    "does not guess which language to keep for an empty or inconsistent intro", async (response) => {
+      x.item();
+      x.scan();
+      const scope = (await x.catalog())[0]!.id;
+      x.complete.mockResolvedValueOnce(JSON.stringify(response));
+      planIntro(x.repos, scope, x.unit.userId, now);
+      await run(enqueue());
+      expect((await x.catalog())[0]?.intro).toBeUndefined();
+      planIntro(x.repos, scope, x.unit.userId, now + 96 * 3600000);
+      expect(enqueueFieldWork(x.repos, now + 100 * 3600000)).toBeUndefined();
+    }
+  );
   it("coalesces changed input while the first introduction is still pending", async () => {
     x.item();
     x.scan();

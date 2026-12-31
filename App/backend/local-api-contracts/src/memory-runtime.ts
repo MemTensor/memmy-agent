@@ -1303,7 +1303,8 @@ const fieldScope = z.object({
   count: z.number(),
   conversations: z.number(),
   latest: z.string(),
-  intro: z.object({ zh: z.string(), en: z.string() }).optional()
+  intro: z.object({ zh: z.string().min(1).optional(), en: z.string().min(1).optional() })
+    .refine((value) => !!(value.zh || value.en)).optional()
 });
 const fieldDirectory = z.object({
   path: z.string(),

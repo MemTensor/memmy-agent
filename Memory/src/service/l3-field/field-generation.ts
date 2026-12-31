@@ -12,6 +12,8 @@ import {
   INTRO_VERSION,
   CARD_PROMPT,
   INTRO_PROMPT,
+  introRepairPrompt,
+  type Intro,
   REPAIR_VERSION,
   repairPrompt,
   protectFact,
@@ -148,17 +150,24 @@ export function planCards(repos: Repositories, now: number, flush = false) {
   ).run();
 }
 
+// Publication is independent of the repair job. Withdraw both languages
+// together when their source goes away, without renewing an uncertain call.
+function withdrawIntro(db: Repositories["db"], scope: string, keep = "") {
+  db.prepare(`UPDATE field_request SET result=NULL, job=NULL,
+    state=CASE WHEN state IN ('unknown','failed') THEN state WHEN state='sent' THEN 'unknown' ELSE 'expired' END
+    WHERE target=? AND op='intro' AND result IS NOT NULL AND fingerprint<>?`).run(scope, keep);
+}
+
 export function planIntro(repos: Repositories, scope: string, owner: string, now: number) {
   const { db } = repos;
   const history = db
     .prepare("SELECT * FROM field_request WHERE target=? AND op='intro' ORDER BY changed_ms DESC")
     .all(scope) as Work[];
-  const current = history.find((row) => row.state === "done");
+  const current = history.find((row) => row.result !== null);
   const input = introduction(repos, scope);
   const fingerprint = stableHash([INTRO_VERSION, input]);
   const valid = current && liveIntro(repos, scope, JSON.parse(current.evidence!));
-  if (current && !valid)
-    db.prepare("UPDATE field_request SET state='expired', result=NULL WHERE target=? AND state='done'").run(scope);
+  if (current && !valid) withdrawIntro(db, scope);
   const pending = history.find((r) => r.state === "pending" || r.state === "queued");
   if (pending && pending.fingerprint !== fingerprint)
     db.prepare("DELETE FROM field_request WHERE target=? AND attempts=0 AND fingerprint=?").run(
@@ -342,15 +351,17 @@ export async function generateFieldWork(
   const keys = Object.keys(inputs);
   // Repairs are queued one item at a time. The persisted pair is local only,
   // including after worker restarts and credit-checkpoint replays.
-  const previous: { values: Card; form: string } | undefined =
-    repair && accepted[0]!.result ? JSON.parse(accepted[0]!.result) : undefined;
+  const saved = repair && accepted[0]!.result ? JSON.parse(accepted[0]!.result) : undefined;
+  const previous: { values: Card; form: string } | undefined = intro ? undefined : saved;
+  const savedIntro: Intro | undefined = intro ? saved : undefined;
+  const missing = savedIntro ? (savedIntro.zh ? "en" : "zh") : undefined;
   const language = missingLanguage(previous?.values);
   const messages = [
     {
       role: "system" as const,
-      content: intro ? INTRO_PROMPT : repair ? repairPrompt(language) : CARD_PROMPT
+      content: missing ? introRepairPrompt(missing) : intro ? INTRO_PROMPT : repair ? repairPrompt(language) : CARD_PROMPT
     },
-    { role: "user" as const, content: JSON.stringify(intro ?? inputs) }
+    { role: "user" as const, content: JSON.stringify(savedIntro ? { ...intro, accepted: savedIntro } : intro ?? inputs) }
   ];
   const valid = () =>
     enabled() &&
@@ -388,7 +399,12 @@ export async function generateFieldWork(
           timeoutMs: 60000,
           jsonMode: true,
           maxTokens: intro ? 450 : 3000,
-          jsonSchema: intro ? undefined : cardSchema(keys, language),
+          jsonSchema: missing ? {
+            type: "object",
+            additionalProperties: false,
+            required: [missing],
+            properties: { [missing]: { type: "string" } }
+          } : intro ? undefined : cardSchema(keys, language),
           onInputPrepared: (actual) => {
             if (actual.some((v, i) => v.content !== messages[i]?.content)) throw new Error("Field input too long");
           }
@@ -427,12 +443,11 @@ export async function generateFieldWork(
           continue;
         }
         if (intro) {
-          const brief = checkIntro(raw);
-          if (brief)
-            db.prepare("UPDATE field_request SET result=NULL,state='expired' WHERE target=? AND state='done'").run(
-              row.target
-            );
-          update(row, brief ? "done" : "failed", brief);
+          const brief = checkIntro(raw, savedIntro);
+          if (brief) withdrawIntro(db, row.target, row.fingerprint);
+          const partial = brief && (!brief.zh || !brief.en);
+          const needsRepair = partial && !repair && row.attempts === 0;
+          update(row, needsRepair ? "repair" : brief ? "done" : "failed", brief);
           continue;
         }
         const key = keys[i]!;

@@ -74,7 +74,9 @@ export function WorldModelSubPage(props: WorldModelSubPageProps) {
 }
 
 function FieldPanel({ client, openRequest, readerId = "local" }: WorldModelSubPageProps) {
-  const { t } = useTranslation();
+  const { t, language } = useTranslation();
+  const catalogLanguage = useRef<"zh" | "en">("zh");
+  catalogLanguage.current = language === "en-US" ? "en" : "zh";
   const visible = usePanelVisible();
   const layout = useReaderLayout();
   const deviceLayout = useReaderLayout();
@@ -156,7 +158,7 @@ function FieldPanel({ client, openRequest, readerId = "local" }: WorldModelSubPa
         const list = data.projects?.filter((p) => p.kind !== "machine") ?? [];
         const current =
           list.find((p) => p.id === preference(key + ".last")) ??
-          list.find((p) => !p.historical && p.intro) ??
+          list.find((p) => !p.historical && p.intro?.[catalogLanguage.current]) ??
           list.find((p) => !p.historical) ??
           list[0];
         setLast(current?.id ?? "");
@@ -567,6 +569,7 @@ function ProjectBook({
     );
   const { view, directories } = book,
     computer = view.kind === "machine";
+  const intro = view.intro?.[english ? "en" : "zh"];
   const name = computer ? t("memory.field.computer") : view.name;
   const actions = { read, scope, profile: setProfile, changed };
   return (
@@ -614,7 +617,7 @@ function ProjectBook({
               {next && <Arrow next label={t("memory.field.nextProject")} disabled={false} onClick={next} />}
             </nav>
           </header>
-          {view.intro && <p>{english ? view.intro.en : view.intro.zh}</p>}
+          {intro && <p>{intro}</p>}
           <div className="wm-row wm-meta">
             <div>
               <span>

@@ -533,6 +533,21 @@ describe("project reader", () => {
     await x.esc();
     expect(document.activeElement).toBe(x.get("查看相关记忆"));
   });
+  it.each(["zh", "en"] as const)("shows a %s-only introduction only in its language", async (side) => {
+    const text = side === "zh" ? "整理项目文档。" : "Organize project documents.";
+    x.catalog.projects![0]!.intro = side === "zh" ? { zh: text } : { en: text };
+    const available = side === "zh" ? "zh-CN" : "en-US";
+    const paragraph = () => x.container.querySelector(".wm-project > p");
+    await x.render(available);
+    await x.esc();
+    expect(paragraph()?.textContent).toBe(text);
+    const reads = x.calls.length;
+    await x.render(available === "en-US" ? "zh-CN" : "en-US");
+    expect(paragraph()).toBeNull();
+    await x.render(available);
+    expect(paragraph()?.textContent).toBe(text);
+    expect(x.calls).toHaveLength(reads);
+  });
   it("renders a verified offline profile, a searchable list and the past project badge", async () => {
     await x.render();
     await x.esc();
