@@ -1,3 +1,4 @@
+import { officeInstructions } from "../../integrations/office/runtime.js";
 import { getWorkspaceStatePath } from "../../config/paths.js";
 import fs from "node:fs";
 import os from "node:os";
@@ -176,10 +177,13 @@ export class ContextBuilder {
     sessionKey: string | null = null,
     unifiedSession = false,
     sessionWorkspace = this.workspace,
+    snapshot = this.skills.snapshot(),
   ): SystemPromptSection[] {
     const sections: SystemPromptSection[] = [];
     const identity = this.systemPrompt || this.getIdentity(channel, sessionWorkspace);
     if (identity) sections.push({ id: "identity", content: identity });
+    const office = officeInstructions();
+    if (office) sections.push({ id: "office-integrations", content: office });
     const languageSection = responseLanguageSection(normalizeAgentResponseLanguage(responseLanguage));
     if (languageSection) sections.push(languageSection);
     const bootstrap = this.loadBootstrapFiles();
@@ -199,12 +203,12 @@ export class ContextBuilder {
         sections.push({ id: "memory", content: `# Memory\n\n${memory}` });
       }
     }
-    const alwaysSkills = this.skills.getAlwaysSkills();
+    const alwaysSkills = this.skills.getAlwaysSkills(snapshot);
     if (alwaysSkills.length) {
-      const content = this.skills.loadSkillsForContext(alwaysSkills);
+      const content = this.skills.loadSkillsForContext(alwaysSkills, snapshot);
       if (content) sections.push({ id: "active-skills", content: `# Active Skills\n\n${content}` });
     }
-    const skillsSummary = this.skills.buildSkillsSummary(new Set(alwaysSkills));
+    const skillsSummary = this.skills.buildSkillsSummary(new Set(alwaysSkills), snapshot);
     if (skillsSummary) sections.push({ id: "skills-summary", content: renderTemplate("agent/skills-section.md", { skillsSummary }) });
     if (this.fileMemoryEnabled) {
       const entries = this.memory.readRecentHistoryForPrompt(
@@ -238,6 +242,7 @@ export class ContextBuilder {
     sessionKey: string | null = null,
     unifiedSession = false,
     sessionWorkspace = this.workspace,
+    snapshot = this.skills.snapshot(),
   ): string {
     const sections = this.buildSystemPromptSections(
       channel,
@@ -246,13 +251,14 @@ export class ContextBuilder {
       sessionKey,
       unifiedSession,
       sessionWorkspace,
+      snapshot,
     );
-    const alwaysSkills = new Set(this.skills.getAlwaysSkills());
-    const availableSkills = new Set(this.skills.listSkills(true).map((entry) => entry.name));
+    const alwaysSkills = new Set(this.skills.getAlwaysSkills(snapshot));
+    const availableSkills = new Set(this.skills.listSkills(true, snapshot).map((entry) => entry.name));
     const requestedSkills = (skillNames ?? []).filter((name) =>
       availableSkills.has(name) && !alwaysSkills.has(name)
     );
-    const requestedSkillContent = this.skills.loadSkillsForContext(requestedSkills);
+    const requestedSkillContent = this.skills.loadSkillsForContext(requestedSkills, snapshot);
     if (requestedSkillContent) {
       const summaryIndex = sections.findIndex((section) => section.id === "skills-summary");
       sections.splice(summaryIndex < 0 ? sections.length : summaryIndex, 0, {
@@ -391,7 +397,8 @@ export class ContextBuilder {
       ? sessionMetadata.webui_language ?? sessionMetadata.webuiLanguage ?? null
       : null;
     const effectiveResponseLanguage = responseLanguage ?? sessionResponseLanguage;
-    const effectiveSkillNames = skillNames ?? this.skills.findExplicitSkillNames(currentMessage ?? "");
+    const snapshot = this.skills.snapshot();
+    const effectiveSkillNames = skillNames ?? this.skills.findExplicitSkillNames(currentMessage ?? "", snapshot);
     const runtime = ContextBuilder.buildRuntimeContext(channel, chatId ?? null, this.timezone, {
       senderId,
       supplementalLines: runtimeLines,
@@ -410,6 +417,7 @@ export class ContextBuilder {
           sessionKey,
           unifiedSession,
           sessionWorkspace,
+          snapshot,
         ),
       },
       ...history,

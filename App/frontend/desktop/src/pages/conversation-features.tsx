@@ -14,6 +14,7 @@ import { PLUGIN_CHANGE_EVENT } from "../lib/plugin-change-event.js";
 import { answeredUnresolvedPluginInteraction, pendingPluginInteraction, pluginInteractionCompletedLabel, pluginInteractionWaitingLabel } from "../app/plugin-interaction-waiting-label.js";
 import { pendingAgentQuestion } from "./agent-question-card.js";
 import { PluginCapabilityHost, RecordingBarPortalContext, selectVisiblePluginCalls, isActiveLegalWorkflowCard } from "./plugin-capability-host.js";
+import { PluginConversationRecording } from "./plugin-conversation-recording.js";
 import { PluginArtifactPreviewPanel } from "./plugin-artifact-preview-panel.js";
 import { canUseAccountRecording, useRecordingEntry, RecordingEntryCard, type RecordingArchiveEntry } from "./recording-entry.js";
 import { localizeSlashCommands, type SlashCommandPaletteItem } from "./agent-command-palette.js";
@@ -65,7 +66,7 @@ export function useConversationFeatures(options: {
   /** Stages files that already have a gateway/workspace path without uploading them again. */
   onStageExistingFiles?(files: UploadedAgentMedia[]): Promise<unknown>;
   onOpenArtifact?(artifact: PluginArtifactRef): boolean;
-  onSend(text: string, files?: UploadedAgentMedia[]): Promise<boolean>;
+  onSend(text: string, files?: UploadedAgentMedia[], clientRequestId?: string, automatic?: boolean): Promise<boolean>;
   onOpenRecording(): void;
   onEnsureConversation?(title: string): Promise<string | null>;
 }) {
@@ -205,7 +206,7 @@ export function useConversationFeatures(options: {
       }
     }, recordingAuthenticated);
 
-  const capabilityLabels = useMemo(() => buildPluginCapabilityLabels(plugins), [plugins]);
+  const capabilityLabels = useMemo(() => buildPluginCapabilityLabels(plugins, language), [plugins, language]);
   const targets = useMemo(() => plugins.filter((plugin) => plugin.state === "active" && plugin.eligibility?.canUse !== false)
     .flatMap((plugin) => (plugin.manifest.commands ?? [])
       // Older installed packages still map this shortcut to session-start.
@@ -219,8 +220,12 @@ export function useConversationFeatures(options: {
     !isLegalButtonOnlyCommand(plugin, command)), [targets]);
   const commandItems: SlashCommandPaletteItem[] = localizeSlashCommands(slashTargets.map(({ command }) => ({
     command: command.command, title: command.name, description: command.description ?? "",
-    icon: command.icon ?? "activity", argHint: command.argHint ?? "", synthetic: true
+    icon: command.icon ?? "activity", argHint: command.argHint ?? "", synthetic: true, group: "plugin" as const,
+    // A sent message names the skill this command starts; it shows as the command.
+    ...(command.agentSkillId ? { skillName: command.agentSkillId } : {})
   })), language, t);
+  // A skill a plugin command starts is offered through that command only.
+  const commandSkillIds = useMemo(() => targets.flatMap(({ command }) => command.agentSkillId ? [command.agentSkillId] : []), [targets]);
 
   const legalFlowCardOpen = prepared.some((call) => isActiveLegalWorkflowCard(call)
     && !ui?.hiddenCallIds.has(call.callId) && !ui?.dismissedCallIds.has(call.callId));
@@ -238,7 +243,7 @@ export function useConversationFeatures(options: {
   const toggleCompactRecording = () => {
     setError(null);
     if (legalQuestionOwnsComposer) return;
-    if (!recordingAuthenticated) { dispatch(appActions.navigate("/welcome")); return; }
+    if (!recordingAuthenticated) { options.onOpenRecording(); return; }
     recording.toggleCompact();
   };
   const invoke = async (plugin: InstalledPlugin, command: PluginCommandContribution, args = "") => {
@@ -311,7 +316,13 @@ export function useConversationFeatures(options: {
     {recording.compactOpen && !legalQuestionOwnsComposer ? <RecordingEntryCard session={recording.compactSession}
       onStart={() => { openRecording(); recording.session.start(); }}
       disabled={!clients?.asr || recording.compactBlocked} onClose={recording.closeCompact} /> : null}
-    {error?.conversationId === conversationId ? <div role="alert" className="text-sm text-red-600">{error.message}</div> : null}</>;
+    {error?.conversationId === conversationId ? <div role="alert" className="text-sm text-red-600">{error.message}</div> : null}
+    <PluginConversationRecording client={clients?.plugins} agentClient={clients?.memmyAgent} config={clients?.runtimeConfig}
+      plugins={plugins} conversationId={conversationId} agentBusy={activeTurnId !== null}
+      autoDeliveryReady={state.navigation.currentPath === '/main'
+        && Boolean(state.agent.currentChatId)
+        && state.agent.currentChatId!.replace(/^websocket:/, '') === conversationId.replace(/^websocket:/, '')}
+      onPrompt={(text, clientRequestId) => options.onSend(text, [], clientRequestId, true)} /></>;
   // Microphone owners stay mounted while navigation only moves/hides their control bar.
   const recorderGroups = new Map<string, PluginUiCall[]>();
   for (const call of ui?.calls ?? []) {
@@ -382,7 +393,7 @@ export function useConversationFeatures(options: {
     sidePanel: content ? <div className={`conversation-feature-sidepanel${sidePanelOverlay ? " conversation-feature-sidepanel--overlay" : ""}`}
       style={{ width: sidePanelOverlay ? "100%" : featurePanelWidth }}>{content}</div> : null,
     sidePanelWidth: content ? sidePanelOverlay ? 0 : featurePanelWidth : null,
-    agentPrompt: (text: string) => buildAgentRoutedPluginPrompt(text, slashTargets), recordingAuthenticated, runCommand, commandItems,
+    agentPrompt: (text: string) => buildAgentRoutedPluginPrompt(text, slashTargets), recordingAuthenticated, runCommand, commandItems, commandSkillIds,
     waiting: Boolean(pending), pendingAgentTurnId: pending?.call.origin === "agent" ? pending.call.turnId : null,
     signIn: () => dispatch(appActions.navigate("/welcome")) };
 }

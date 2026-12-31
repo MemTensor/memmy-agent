@@ -14,7 +14,10 @@ export type AppRoutePath =
   | "/api-key-optional"
   | "/onboarding"
   | "/main"
+  | "/scheduled-tasks"
+  | "/im-assistant"
   | "/pet"
+  | "/plugins"
   | "/tools"
   | "/memory"
   | "/knowledge"
@@ -73,7 +76,10 @@ export const routeTable: Record<AppRoutePath, AppRouteDefinition> = {
   "/api-key-optional": { path: "/api-key-optional", navKey: "nav.apiKeyOptional", requiresBootstrap: true },
   "/onboarding": { path: "/onboarding", navKey: "nav.onboarding", requiresBootstrap: true },
   "/main": { path: "/main", navKey: "nav.chat", requiresBootstrap: true },
+  "/im-assistant": { path: "/im-assistant", navKey: "nav.imAssistant", requiresBootstrap: true },
+  "/scheduled-tasks": { path: "/scheduled-tasks", navKey: "home.skillMenu.cronTitle", requiresBootstrap: true },
   "/pet": { path: "/pet", navKey: "nav.pet", requiresBootstrap: true },
+  "/plugins": { path: "/plugins", navKey: "nav.plugins", requiresBootstrap: true },
   "/tools": { path: "/tools", navKey: "nav.tools", requiresBootstrap: true },
   "/memory": { path: "/memory", navKey: "nav.memory", requiresBootstrap: true },
   "/knowledge": { path: "/knowledge", navKey: "nav.knowledge", requiresBootstrap: true },
@@ -767,7 +773,7 @@ export function resolveSettingsExitRoute(history: readonly AppRoutePath[]): AppR
 }
 
 function isRestorableRoute(path: AppRoutePath): boolean {
-  return path === "/main" || path === "/pet" || path === "/tools" || path === "/memory" || path === "/memory-sources" || SETTINGS_ROUTES.has(path);
+  return path === "/main" || path === "/pet" || path === "/tools" || path === "/plugins" || path === "/memory" || path === "/memory-sources" || SETTINGS_ROUTES.has(path);
 }
 
 function isPostOnboardingRoute(path: AppRoutePath): boolean {

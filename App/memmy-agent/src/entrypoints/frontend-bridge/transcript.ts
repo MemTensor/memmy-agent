@@ -27,6 +27,8 @@ export interface ReplayTranscriptOptions {
   augmentAssistantText?: AugmentAssistantText | null;
   sessionMessages?: Dict[] | null;
   surface?: "gui" | "tui";
+  /** undefined: offline replay; null: idle; otherwise the live runtime turn. */
+  runningTurn?: { turnId: string | null } | null;
 }
 
 export interface BuildWebuiThreadResponseOptions extends ReplayTranscriptOptions {}
@@ -355,6 +357,10 @@ function formatToolCallTrace(call: any): string | null {
   if (typeof args === "string" && args.trim()) return `${name}(${args})`;
   if (isDict(args)) return `${name}(${jsonWithCompactSpacing(args)})`;
   return `${name}()`;
+}
+
+export function hasTranscriptProgress(text: string, toolEvents: unknown, agentUi: unknown): boolean {
+  return !!text.trim() || (Array.isArray(toolEvents) && toolEvents.length > 0) || agentUi != null;
 }
 
 export function toolTraceLinesFromEvents(events: any): string[] {
@@ -1435,15 +1441,17 @@ export function replayTranscriptToUiMessages(lines: Dict[], options: ReplayTrans
         continue;
       }
       if (kind === "tool_hint" || kind === "progress") {
-        detachOpenAnswerBeforeActivity();
         const structuredEvents = normalizeToolEvents(rec.tool_events);
-        const structured = toolTraceLinesFromEvents(rec.tool_events);
-        const text = rec.text;
-        if (!structuredEvents.length && typeof text === "string" && isLikelyNarrativeProgressText(text)) {
+        const text = typeof rec.text === "string" ? rec.text : "";
+        // Older mirrors recorded empty settlement callbacks between stream_end and the final answer.
+        if (!hasTranscriptProgress(text, structuredEvents, rec.agent_ui)) continue;
+        detachOpenAnswerBeforeActivity();
+        if (!structuredEvents.length && isLikelyNarrativeProgressText(text)) {
           absorbComplete({ content: text }, rec, idx);
           continue;
         }
-        const traceLines = structured.length ? structured : (typeof text === "string" && text ? [text] : []);
+        const structured = toolTraceLinesFromEvents(structuredEvents);
+        const traceLines = structured.length ? structured : (text ? [text] : []);
         if (!traceLines.length) continue;
         const relatedFileEditIndex = structuredEvents.length ? findFileEditTraceIndexForToolEvents(structuredEvents) : null;
         const relatedFileEdit = relatedFileEditIndex !== null ? messages[relatedFileEditIndex] : null;
@@ -1602,9 +1610,22 @@ export function replayTranscriptToUiMessages(lines: Dict[], options: ReplayTrans
       out = { ...out, content: augmentAssistantText(out.content) };
     }
     const belongsToOpenIdentifiedTurn = typeof out.turnId === "string"
-      && !closedReplayTurnIds.has(out.turnId);
+      && !closedReplayTurnIds.has(out.turnId)
+      && (options.runningTurn === undefined || (options.runningTurn !== null
+        && (!options.runningTurn.turnId || options.runningTurn.turnId === out.turnId)));
     if (out.kind !== "context_compaction" && !belongsToOpenIdentifiedTurn) delete out.isStreaming;
     if (!belongsToOpenIdentifiedTurn) delete out.reasoningStreaming;
+    if (options.runningTurn !== undefined && !belongsToOpenIdentifiedTurn) {
+      if (Array.isArray(out.toolEvents)) out.toolEvents = out.toolEvents.map((event: Dict) =>
+        event.phase === "end" || event.phase === "error" ? event
+          : { ...event, phase: "error", error: "Execution interrupted; outcome unknown." });
+      if (Array.isArray(out.fileEdits)) out.fileEdits = out.fileEdits.map((edit: Dict) =>
+        edit.status === "done" || edit.status === "error" ? edit
+          : { ...edit, phase: "error", status: "error", error: "Execution interrupted; outcome unknown." });
+    }
+    if (options.runningTurn !== undefined && !belongsToOpenIdentifiedTurn && out.compactionStatus === "running") {
+      out = { ...out, isStreaming: false, compactionStatus: "error", content: "会话压缩已中断" };
+    }
     const card = isDict(out.agent_ui) && isDict(out.agent_ui.questionCard) ? out.agent_ui.questionCard : null;
     if (card && !out.questionResponse && (
       (typeof out.turnId === "string" && closedReplayTurnIds.has(out.turnId))
@@ -1776,6 +1797,10 @@ export function buildWebuiThreadResponse(sessionKey: string, messagesOrOptions: 
     schemaVersion: WEBUI_TRANSCRIPT_SCHEMA_VERSION,
     sessionKey,
     ...turnState,
+    ...(options.runningTurn !== undefined
+      ? { last_turn_interrupted: turnState.last_turn_closed === false && options.runningTurn === null
+        && lines.some((line) => line.event === "user") }
+      : {}),
     ...lastTranscriptGoalOutcome(lines, lastTurnId),
     messages: surface === "gui"
       ? orderQueueSteerUsersBeforeFinalAnswers(messages, options.sessionMessages)

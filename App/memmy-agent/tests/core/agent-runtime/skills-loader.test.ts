@@ -62,7 +62,7 @@ afterEach(() => {
 
 describe("SkillsLoader listSkills", () => {
   it("discovers the single-file builtin ui-craft skill with browser visual QA", () => {
-    const loader = new SkillsLoader(tmpDir());
+    const loader = new SkillsLoader(tmpDir(), null, null, { includeAgents: false });
     const entry = loader.listSkills(false).find((skill) => skill.name === "ui-craft");
     const content = loader.loadSkill("ui-craft");
 
@@ -84,7 +84,7 @@ describe("SkillsLoader listSkills", () => {
   });
 
   it("ships memmy-project as a builtin skill so Memmy's own agent can find shared tasks", () => {
-    const loader = new SkillsLoader(tmpDir());
+    const loader = new SkillsLoader(tmpDir(), null, null, { includeAgents: false });
     const entry = loader.listSkills(false).find((skill) => skill.name === "memmy-project");
     const content = loader.loadSkill("memmy-project");
     const summary = loader.buildSkillsSummary();
@@ -100,7 +100,7 @@ describe("SkillsLoader listSkills", () => {
 
   it("keeps the product memory skill removed while preserving user skills named memory", () => {
     const workspace = tmpDir();
-    const loader = new SkillsLoader(workspace);
+    const loader = new SkillsLoader(workspace, null, null, { includeAgents: false });
 
     expect(loader.listSkills(false).map((entry) => entry.name)).not.toContain(
       "memory",
@@ -109,7 +109,7 @@ describe("SkillsLoader listSkills", () => {
     const userSkill = writeSkill(path.join(workspace, "skills"), "memory", {
       body: "# User Memory Helper",
     });
-    const userLoader = new SkillsLoader(workspace);
+    const userLoader = new SkillsLoader(workspace, null, null, { includeAgents: false });
 
     expect(userLoader.listSkills(false)).toEqual(
       expect.arrayContaining([
@@ -121,7 +121,7 @@ describe("SkillsLoader listSkills", () => {
 
   it("removes the builtin my skill while preserving a workspace skill with the same name", () => {
     const workspace = tmpDir();
-    const builtinOnly = new SkillsLoader(workspace);
+    const builtinOnly = new SkillsLoader(workspace, null, null, { includeAgents: false });
 
     expect(builtinOnly.listSkills(false).map((entry) => entry.name)).not.toContain(
       "my",
@@ -132,7 +132,7 @@ describe("SkillsLoader listSkills", () => {
     const userSkill = writeSkill(path.join(workspace, "skills"), "my", {
       body: "# User My Helper",
     });
-    const workspaceLoader = new SkillsLoader(workspace);
+    const workspaceLoader = new SkillsLoader(workspace, null, null, { includeAgents: false });
 
     expect(workspaceLoader.listSkills(false)).toEqual(
       expect.arrayContaining([
@@ -443,6 +443,69 @@ describe("SkillsLoader manual-only skills", () => {
 
     expect(loader.findExplicitSkillNames("ordinary startup")).toEqual([]);
     expect(loader.findExplicitSkillNames("run $button-guide now")).toEqual(["button-guide"]);
+  });
+});
+
+describe("SkillsLoader user-invocable skills", () => {
+  function writeRaw(base: string, name: string, frontmatter: string[], body: string): void {
+    fs.mkdirSync(path.join(base, name), { recursive: true });
+    fs.writeFileSync(path.join(base, name, "SKILL.md"), ["---", ...frontmatter, "---", "", body].join("\n"), "utf8");
+  }
+
+  it("discovers shared .agents skills for both the menu and explicit execution", () => {
+    const { root, workspace, builtin } = makeWorkspace();
+    const agents = path.join(root, ".agents", "skills");
+    writeRaw(agents, "dingtalk-shared", [
+      "name: dingtalk-shared",
+      "description: Use when the user asks for DWS or DingTalk operations."
+    ], "# 钉钉操作\n\nUse the local dws command.");
+    writeRaw(builtin, "dingtalk-shared", ["name: dingtalk-shared", "description: Old builtin."], "# Builtin");
+    const loader = new SkillsLoader(workspace, builtin, null, { agentsSkillsRoot: agents, includePlugins: false });
+
+    expect(loader.listSkills(false).find((entry) => entry.name === "dingtalk-shared"))
+      .toEqual({ name: "dingtalk-shared", path: path.join(agents, "dingtalk-shared", "SKILL.md"), source: "agents" });
+    expect(loader.listUserInvocableSkills()).toContainEqual({
+      name: "dingtalk-shared", title: "钉钉操作",
+      description: "Use when the user asks for DWS or DingTalk operations.", source: "agents"
+    });
+    expect(loader.findExplicitSkillNames("$dingtalk-shared")).toEqual(["dingtalk-shared"]);
+    expect(loader.loadSkillsForContext(["dingtalk-shared"])).toContain("Use the local dws command.");
+  });
+
+  it("offers readable titles and leaves out agent-only and manual-only skills", () => {
+    const { workspace, builtin } = makeWorkspace();
+    const skills = path.join(workspace, "skills");
+    writeRaw(skills, "weekly-report", ["name: weekly-report", "description: 把本周工作整理成周报。"], "# 整理周报\n\nSteps.");
+    writeRaw(skills, "named", [
+      "name: named",
+      "description: Long trigger text written for the model.",
+      `metadata: ${JSON.stringify({ memmy: { displayName: "导出报表", shortDescription: "把表格导出成 PDF。" } })}`,
+    ], "# Named Skill");
+    writeRaw(skills, "plain", ["name: plain", "description: |\n  Multi\n  line text"], "No heading here.");
+    writeRaw(skills, "agent-guide", ["name: agent-guide", "description: Agent only.", `metadata: ${JSON.stringify({ memmy: { userInvocable: false } })}`], "# Guide");
+    writeRaw(skills, "claude-style", ["name: claude-style", "description: Hidden.", "user-invocable: false"], "# Hidden");
+    writeRaw(builtin, "button-guide", ["name: button-guide", "description: Button only.", `metadata: ${JSON.stringify({ memmy: { manualOnly: true } })}`], "# Button");
+    writeRaw(skills, "Bad_Name", ["name: Bad_Name", "description: Unreachable by $name."], "# Bad");
+    writeRaw(skills, "needs-bin", ["name: needs-bin", "description: Missing binary.", `metadata: ${JSON.stringify({ memmy: { requires: { bins: ["memmy-test-nonexistent-bin-xyz"] } } })}`], "# Needs");
+
+    const loader = new SkillsLoader(workspace, builtin, null, { includePlugins: false });
+
+    expect(loader.listUserInvocableSkills()).toEqual([
+      { name: "named", title: "导出报表", description: "把表格导出成 PDF。", source: "workspace" },
+      { name: "plain", title: "plain", description: "Multi line text", source: "workspace" },
+      { name: "weekly-report", title: "整理周报", description: "把本周工作整理成周报。", source: "workspace" },
+    ]);
+  });
+
+  it("keeps the agent-only builtin skills out of the composer menu", () => {
+    const { workspace } = makeWorkspace();
+    const names = new SkillsLoader(workspace, null, null, { includePlugins: false })
+      .listUserInvocableSkills().map((skill) => skill.name);
+
+    expect(names).toEqual(expect.arrayContaining(["cron", "skill-creator", "weather"]));
+    for (const hidden of ["agent-memory-onboarding", "computer-use", "tmux", "update-setup"]) {
+      expect(names).not.toContain(hidden);
+    }
   });
 });
 

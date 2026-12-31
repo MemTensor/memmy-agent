@@ -121,8 +121,7 @@ describe("model config tester", () => {
 
   it.each([
     ["openai-embeddings", "embedding"], ["openai-images", "image"],
-    ["openai-chat-completions", "asr"], ["openai-chat-completions", "image"],
-    ["openai-responses", "chat"]
+    ["openai-chat-completions", "asr"], ["openai-chat-completions", "image"]
   ] as const)("preserves GET model listing for %s / %s", async (protocol, capability) => {
     const fetch = vi.fn(async () => json({ data: [{ id: "another-model" }] }));
     const result = await createHttpModelConfigTester({ fetch }).test(input({ protocol, capability }));
@@ -130,6 +129,21 @@ describe("model config tester", () => {
     const [url, init] = (fetch.mock.calls as unknown as [string, RequestInit][])[0]!;
     expect(url).toBe("https://endpoint.example/plan/v3/models");
     expect(init.method).toBe("GET"); expect(init.body).toBeUndefined();
+  });
+
+  it("tests Responses chat against the selected model and rejects a model list as a reply", async () => {
+    const fetch = vi.fn()
+      .mockResolvedValueOnce(json({ status: "completed", output: [{ type: "message", content: [{ type: "output_text", text: "OK" }] }] }))
+      .mockResolvedValueOnce(json({ data: [{ id: "another-model" }] }));
+    const tester = createHttpModelConfigTester({ fetch });
+    const config = input({ protocol: "openai-responses", capability: "chat" });
+    expect((await tester.test(config)).ok).toBe(true);
+    expect((await tester.test(config)).ok).toBe(false);
+    for (const [url, init] of fetch.mock.calls) {
+      expect(url).toBe("https://endpoint.example/plan/v3/responses");
+      expect(init.method).toBe("POST");
+      expect(JSON.parse(init.body)).toMatchObject({ model: config.modelId, input: [{ role: "user" }], store: false });
+    }
   });
 
   it("preserves the Gemini list protocol and model name matching", async () => {

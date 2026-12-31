@@ -1,7 +1,7 @@
 import { describe, expect, it, vi } from "vitest";
 import { MessageBus } from "../../../src/core/runtime-messages/index.js";
 import { ChannelManager } from "../../../src/integrations/channels/manager.js";
-import { WebSocketChannel } from "../../../src/integrations/channels/websocket.js";
+import { WebSocketChannel } from "../../../src/integrations/channels/providers/websocket/channel.js";
 
 describe("ChannelManager Stop routing", () => {
   it("passes the current-turn Stop callback through to WebSocket channels", () => {

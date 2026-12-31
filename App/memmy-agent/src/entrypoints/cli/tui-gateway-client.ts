@@ -9,7 +9,7 @@ import {
 import type { Config } from "../../config/schema.js";
 import { parseTurnSource, type TurnSource } from "../../core/runtime-messages/events.js";
 import { toGuiChatId } from "../frontend-bridge/gui-session-projection.js";
-import { WebSocketConfig } from "../../integrations/channels/websocket.js";
+import { WebSocketConfig } from "../../integrations/channels/providers/websocket/channel.js";
 
 export type TuiGatewayConnectionStatus =
   | "connecting"

@@ -6,7 +6,7 @@ import {
   shellSensitiveReason,
   splitCommand
 } from "../src/assist-request/safety.js";
-import { AssistRunRecorder, isAssistSkipped } from "../src/integrations/channels/webui-assist-run.js";
+import { AssistRunRecorder, isAssistSkipped } from "../src/integrations/channels/providers/websocket/assist-run.js";
 
 const SYSTEM = "最后另起一段，以「结果：」开头。";
 

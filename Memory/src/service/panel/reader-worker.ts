@@ -1,3 +1,4 @@
+import { timedReaderWork } from "./skill-timing.js";
 import { isSqliteBusy } from "./write-coordinator.js";
 import { openPanelCache } from "../../storage/panel-cache-db.js";
 import { sourceVersion } from "../../storage/source-changes.js";
@@ -61,7 +62,8 @@ async function statistics(method: "stats" | "overviewStats", input: Parameters<P
     : model.panelStatistics(input, rows,true);
   return { safety, data };
 }
-parentPort!.on("message", async ({ id, method, args, stop }) => {
+parentPort!.on("message", async ({ id, method, args, stop, timed }) => {
+  const stages = timed ? {} : undefined;
   if (stop) { stopping=true;if(!running)closeWorker();return; }
   running = true;
   try {
@@ -80,7 +82,9 @@ parentPort!.on("message", async ({ id, method, args, stop }) => {
     }
     if(method==="cacheClear")clearLegacyStatistics(workerData.path);
     const target=sourceVersion(db.db).seq;
-    await prepare(partsFor(method,args),target);
+    const skillPage = (method === "members" || method === "items" || method === "page") &&
+      (args[method === "page" ? 1 : 0] as { layer?: string } | undefined)?.layer === "Skill";
+    if (!skillPage) await prepare(partsFor(method,args),target);
     if(method==="logDetail") {
       while(await writeBatch(()=>fillPanelCacheBatch(db.db,"logs",128,[args[0]])))await setImmediate();
       while(await writeBatch(()=>fillPanelCacheBatch(db.db,"visibility",128)))await setImmediate();
@@ -90,7 +94,7 @@ parentPort!.on("message", async ({ id, method, args, stop }) => {
     if(panelSafetyToken(db.db)!==initialSafety)throw new MemoryServiceError("conflict","Panel visibility changed during preparation");
     const result = method === "stats" || method === "overviewStats"
       ? await statistics(method, args[0])
-      : (() => {
+      : timedReaderWork(stages, () => {
         const safety = panelSafetyToken(db.db);
         switch (method) {
           case "cacheClear":
@@ -122,16 +126,16 @@ parentPort!.on("message", async ({ id, method, args, stop }) => {
           default:
             throw new Error("Unsupported panel reader operation");
         }
-      })();
+      });
     if (db.db.inTransaction)
       db.db.exec("COMMIT");
-    parentPort!.postMessage({ id, result:{...result,bytes:Buffer.byteLength(JSON.stringify(result.data) ?? "")} });
+    parentPort!.postMessage({ id, stages, result:{...result,bytes:Buffer.byteLength(JSON.stringify(result.data) ?? "")} });
   }
   catch (error) {
     if (db.db.inTransaction)
       db.db.exec("ROLLBACK");
     parentPort!.postMessage({
-      id,
+      id, stages,
       error: {
         message: error instanceof Error ? error.message : String(error),
         code: error instanceof MemoryServiceError ? error.code : "internal"

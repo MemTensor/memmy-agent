@@ -481,7 +481,7 @@ function TaskDetailDrawer(props: { task: MemoryTask; onClose: () => void; onDele
   );
 }
 
-function TaskChatLog(props: { messages: TaskChatMessage[] }) {
+export function TaskChatLog(props: { messages: TaskChatMessage[] }) {
   return (
     <div className="memory-task-chat">
       {props.messages.map((message) => (
@@ -553,7 +553,7 @@ function TaskToolPayload(props: { label: string; value: string; open?: boolean }
   );
 }
 
-function MemoryMetric(props: { label: string; value: string }) {
+export function MemoryMetric(props: { label: string; value: string }) {
   return (
     <div className="memory-detail-metric">
       <div className="memory-detail-metric__label">{props.label}</div>
@@ -562,7 +562,7 @@ function MemoryMetric(props: { label: string; value: string }) {
   );
 }
 
-function taskFromPanelItem(item: PanelTaskItem | PanelTaskSummary, t: Translate): MemoryTask {
+export function taskFromPanelItem(item: PanelTaskItem | PanelTaskSummary, t: Translate): MemoryTask {
   const summaryOnly = !("turns" in item);
   const episode = item.episode;
   const turns: TaskTurn[] = ("turns" in item ? item.turns : []).map((turn) => ({
@@ -785,7 +785,7 @@ function timeToMillis(value: string | number | undefined): number | undefined {
   return undefined;
 }
 
-function taskStatusLabel(status: TaskStatus, t: Translate): string {
+export function taskStatusLabel(status: TaskStatus, t: Translate): string {
   const keyByStatus: Record<string, MessageKey> = {
     active: "memory.tasks.status.active",
     completed: "memory.tasks.status.completed",

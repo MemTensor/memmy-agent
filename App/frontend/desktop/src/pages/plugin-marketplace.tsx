@@ -1,19 +1,20 @@
 import { notifyPluginChange, PLUGIN_CHANGE_EVENT } from "../lib/plugin-change-event.js";
 import { useCallback, useEffect, useRef, useState } from "react";
-import { isNewerPluginVersion, type InstalledPlugin, type PluginCatalogEntry } from "@memmy/local-api-contracts";
+import { isNewerPluginVersion, type InstalledPlugin, type PluginCatalogEntry, type PluginManifest } from "@memmy/local-api-contracts";
+import { TEACH_MODE_PLUGIN_ID } from "../lib/teach-mode-plugin.js";
 import { useApiClients } from "../app/providers.js";
 import { useTranslation } from "../i18n/use-translation.js";
 import { agentActions, appActions } from "../state/app-actions.js";
 import { agentChatScopeKey } from "../state/agent-composer-state.js";
 import { useAppState } from "../state/app-state.js";
 import {
-  addPluginCommandToDraft,
+  declaredPluginIcon,
   PluginMarketplaceSection,
-  pluginComposerCommand,
+  pluginUseDraft,
   type MarketplacePlugin
 } from "./plugin-marketplace-section.js";
 import { writeSettingsTabHash } from "./settings-nav.js";
-import { resolveLanguage } from "../i18n/messages.js";
+import { messageCatalogs, resolveLanguage } from "../i18n/messages.js";
 import { officialPluginCatalog } from "./official-plugin-catalog.js";
 
 /** Live marketplace: installed state is always read back from the plugin host. */
@@ -146,8 +147,8 @@ export function PluginMarketplace({ showHeader = true, showToolbar = true, filte
     return () => { disposed = true; window.clearInterval(timer); };
   }, [clients, busyId, hasHostTransition]);
 
-  async function mutate(plugin: MarketplacePlugin, operation: () => Promise<unknown>,
-    matches: (plugins: InstalledPlugin[]) => boolean) {
+  async function mutate(plugin: MarketplacePlugin, kind: "install" | "update" | "enable" | "uninstall",
+    operation: () => Promise<unknown>, matches: (plugins: InstalledPlugin[]) => boolean) {
     if (!clients || loading || busy.current || error) return;
     busy.current = true;
     setBusyId(plugin.id);
@@ -177,7 +178,7 @@ export function PluginMarketplace({ showHeader = true, showToolbar = true, filte
       const refreshed = refresh();
       if (!outcome.fromHost) await refreshed;
       if (failed) {
-        setActionError(t("plugins.ui.couldNotCompleteTheActionForPleaseTry", { name: plugin.name }));
+        setActionError(t(actionFailureKey(kind), { name: plugin.name }));
         setActionErrorPluginId(plugin.id);
       }
     } finally {
@@ -194,11 +195,33 @@ export function PluginMarketplace({ showHeader = true, showToolbar = true, filte
     await clients!.plugins.enable(plugin.id);
   }
 
+  /** A user-requested update check reads fresh metadata and never installs a release. */
+  async function checkUpdate(plugin: MarketplacePlugin): Promise<{ version?: string; updateAvailable: boolean }> {
+    if (!clients) throw new Error("Plugin service is unavailable");
+    // Refresh grants before reading the catalog so private plugins are checked
+    // against the current account, just as they are during a regular refresh.
+    await clients.account?.getSession?.();
+    const [entries, records] = await Promise.all([clients.plugins.catalog(), clients.plugins.list()]);
+    // An older background refresh must not replace this explicit check's result.
+    generation.current += 1;
+    setLoading(false);
+    setCatalog(entries);
+    setInstalled(records);
+    setCatalogError(null);
+    setError(null);
+    const release = entries.find((entry) => entry.manifest.id === plugin.id
+      && entry.eligibility.visible && entry.eligibility.canInstall);
+    const installedPlugin = records.find((record) => record.id === plugin.id);
+    return {
+      ...(release && installedPlugin ? { version: release.manifest.version } : {}),
+      updateAvailable: Boolean(release && installedPlugin
+        && isNewerPluginVersion(release.manifest.version, installedPlugin.version))
+    };
+  }
+
   const plugins = marketplacePlugins(catalog, installed, language);
 
-  return <>
-    {modelError && <p role="alert" className="mb-4 text-sm text-text-ink/60">{modelError}</p>}
-    <PluginMarketplaceSection
+  return <PluginMarketplaceSection
     showHeader={showHeader}
     showToolbar={showToolbar}
     showFilter={showHeader}
@@ -209,24 +232,27 @@ export function PluginMarketplace({ showHeader = true, showToolbar = true, filte
     onInstalledCountChange={onInstalledCountChange}
     plugins={plugins}
     loading={loading}
-    error={error ?? catalogError}
+    error={error}
+    notices={[catalogError, modelError].filter((notice): notice is string => Boolean(notice))}
     actionError={actionError}
     actionErrorPluginId={actionErrorPluginId}
+    onActionErrorDismiss={() => { setActionError(null); setActionErrorPluginId(null); }}
     busyId={busyId}
     actionsDisabled={!clients || Boolean(error)}
     officialModelReady={officialModelReady}
     signedIn={Boolean(state.account.userId)}
     onRefresh={() => void refresh()}
+    onCheckUpdate={checkUpdate}
     onInstall={(plugin) => {
       if (!plugin.installable) return;
-      void mutate(plugin, async () => {
+      void mutate(plugin, "install", async () => {
         const installedPlugin = await clients!.plugins.install(plugin.id, plugin.version);
         await activateOfficialPlugin(installedPlugin);
       }, records => records.some(record => record.id === plugin.id && record.state === "active" && record.version === plugin.version));
     }}
     onUpdate={(plugin) => {
       if (!plugin.installable || !plugin.installed || !plugin.version || !isNewerPluginVersion(plugin.version, plugin.installed.version)) return;
-      void mutate(plugin, async () => {
+      void mutate(plugin, "update", async () => {
         const updated = await clients!.plugins.update(plugin.id, plugin.version!);
         if (updated.state === "pending_approval") {
           await clients!.plugins.approvePermissions(updated.id, updated.manifest.permissions);
@@ -238,26 +264,17 @@ export function PluginMarketplace({ showHeader = true, showToolbar = true, filte
     onEnable={(plugin) => {
       const installedPlugin = plugin.installed;
       if (!installedPlugin) return;
-      void mutate(plugin, () => activateOfficialPlugin(installedPlugin),
+      void mutate(plugin, "enable", () => activateOfficialPlugin(installedPlugin),
         records => records.some(record => record.id === plugin.id && record.state === "active"));
     }}
-    onUninstall={(plugin) => void mutate(plugin, () => clients!.plugins.uninstall(plugin.id),
+    onUninstall={(plugin) => void mutate(plugin, "uninstall", () => clients!.plugins.uninstall(plugin.id),
       records => !records.some(record => record.id === plugin.id))}
     onAddToChat={(plugin) => {
       const scopeKey = agentChatScopeKey(state.agent.currentChatId, state.agent.newChatRequestId);
-      if (plugin.id === "office") {
-        dispatch(agentActions.composerDraftUpdated(
-          scopeKey, t("plugins.ui.officeTryItPrompt")
-        ));
-      } else {
-        const command = pluginComposerCommand(plugin);
-        if (command) {
-          dispatch(agentActions.composerDraftUpdated(
-            scopeKey,
-            addPluginCommandToDraft(command, state.agent.composerDraftsByScope[scopeKey] ?? "")
-          ));
-        }
-      }
+      dispatch(agentActions.composerDraftUpdated(
+        scopeKey,
+        pluginUseDraft(plugin, state.agent.composerDraftsByScope[scopeKey] ?? "", t)
+      ));
       dispatch(appActions.navigate("/main"));
     }}
     onConfigureModel={() => {
@@ -265,8 +282,16 @@ export function PluginMarketplace({ showHeader = true, showToolbar = true, filte
       dispatch(appActions.navigate("/settings"));
     }}
     onSignIn={() => dispatch(appActions.navigate("/welcome"))}
-    />
-  </>;
+    />;
+}
+
+/** Failure copy names the operation the user just started; a retry install reads as an installation. */
+function actionFailureKey(kind: "install" | "update" | "enable" | "uninstall") {
+  switch (kind) {
+    case "update": return "plugins.ui.actionFailed.update" as const;
+    case "uninstall": return "plugins.ui.actionFailed.uninstall" as const;
+    default: return "plugins.ui.actionFailed.install" as const;
+  }
 }
 
 /** Merge the remote catalog with Host state, including plugins missing from that catalog. */
@@ -278,8 +303,9 @@ export function marketplacePlugins(catalog: PluginCatalogEntry[] | null, install
     const local = installedById.get(entry.manifest.id);
     return {
       id: entry.manifest.id, name: entry.manifest.name, eligibility: entry.eligibility,
-      description: entry.manifest.capabilities[0]?.description ?? "",
+      description: pluginDescription(entry.manifest),
       category: pluginCategory(entry.manifest.id), version: entry.manifest.version,
+      icon: declaredPluginIcon(entry.manifest),
       requiresLogin: entry.eligibility.reason === "login_required" || entry.manifest.rules?.requiresLogin,
       requiresOfficialModel: entry.manifest.rules?.recommendsOfficialModel,
       installable: entry.eligibility.canInstall,
@@ -290,24 +316,47 @@ export function marketplacePlugins(catalog: PluginCatalogEntry[] | null, install
     if (listed.has(local.id) || local.eligibility?.visible === false) continue;
     plugins.push({
       id: local.id, name: local.manifest.name,
-      description: local.manifest.capabilities[0]?.description ?? "",
+      description: pluginDescription(local.manifest),
       category: pluginCategory(local.id), version: local.version,
+      icon: declaredPluginIcon(local.manifest),
       requiresLogin: local.manifest.rules?.requiresLogin,
       requiresOfficialModel: local.manifest.rules?.recommendsOfficialModel,
       // The installed version is usable; a new release needs a registry entry.
       installable: false, eligibility: local.eligibility, installed: local
     });
   }
-  if (resolveLanguage(language) !== "zh-CN") return plugins;
   // Registry manifests describe runtime tools in English. Use the official UI
   // copy for these plugins, including when only the installed record is available.
-  const localized = new Map(officialPluginCatalog({ language, installed: [] })
-    .filter((plugin) => plugin.id === "literature-review" || plugin.id === "office")
-    .map((plugin) => [plugin.id, plugin]));
+  const localized = resolveLanguage(language) === "zh-CN"
+    ? new Map(officialPluginCatalog({ language, installed: [] })
+      .filter((plugin) => plugin.id === "literature-review" || plugin.id === "office")
+      .map((plugin) => [plugin.id, plugin]))
+    : new Map<string, MarketplacePlugin>();
+  // Teach Mode ships a Chinese runtime manifest, so its marketplace copy follows
+  // the interface language instead of the packaged description.
+  const officialCopy = new Map<string, string>([
+    [TEACH_MODE_PLUGIN_ID, messageCatalogs[resolveLanguage(language)]
+      ["plugins.catalog.recordWhatYouDemonstrateAndTurnItIntoAReusableSkill"]]
+  ]);
   return plugins.map((plugin) => {
     const presentation = localized.get(plugin.id);
-    return presentation ? { ...plugin, name: presentation.name, description: presentation.description } : plugin;
+    if (presentation) return { ...plugin, name: presentation.name, description: presentation.description };
+    const copy = officialCopy.get(plugin.id);
+    return copy ? { ...plugin, description: copy } : plugin;
   });
+}
+
+/**
+ * Marketplace summary for a plugin. The plugin-declared description is the
+ * product explanation the card and detail should show; capability descriptions
+ * only describe one runtime tool and can be an interface-internal entry, so they
+ * are the fallback for plugins that never declared a description.
+ */
+function pluginDescription(manifest: PluginManifest): string {
+  const declared = manifest.description?.trim();
+  if (declared) return declared;
+  const agentVisible = manifest.capabilities.find((capability) => capability.agentVisible !== false);
+  return agentVisible?.description ?? manifest.capabilities[0]?.description ?? "";
 }
 
 function pluginCategory(pluginId: string): MarketplacePlugin["category"] {

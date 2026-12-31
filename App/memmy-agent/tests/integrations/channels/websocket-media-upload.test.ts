@@ -4,7 +4,7 @@ import path from "node:path";
 import { afterEach, describe, expect, it } from "vitest";
 import { getMediaDir } from "../../../src/config/paths.js";
 import { MessageBus } from "../../../src/core/runtime-messages/index.js";
-import { WebSocketChannel } from "../../../src/integrations/channels/websocket.js";
+import { WebSocketChannel } from "../../../src/integrations/channels/providers/websocket/channel.js";
 
 const roots: string[] = [];
 const oldDataDir = process.env.MEMMY_AGENT_DATA_DIR;

@@ -47,9 +47,28 @@ export interface AgentSkillInventory {
 export interface AgentSkillInventoryOptions {
   /** Called between filesystem steps so a scan can pause or abort. */
   checkpoint?: () => Promise<void>;
+  onItem?: (item: AgentSkillInventoryItem) => void;
 }
 
-const EXCLUDED_ENTRY_NAMES = new Set(["memmy-memory", "node_modules", ".git"]);
+const EXCLUDED_ENTRY_NAMES = new Set(["node_modules", ".git"]);
+export const connectionSkills = { memory: "memmy-memory", resume: "memmy-resume", project: "memmy-project" } as const;
+const connectionMarker = "# memmy-managed: agent-connection/v1";
+export function connectionHeader(name: string): string {
+  return 'name: ' + name + '\n' + connectionMarker;
+}
+
+/** Match the writer's marker or a legacy installation with our actual template. */
+export function isConnectionSkill(location: string, body: string): boolean {
+  const parts = location.replaceAll("\\", "/").split("/");
+  if (parts.at(-1)?.toLowerCase() === "skill.md") parts.pop();
+  const folder = parts.at(-1) ?? "";
+  if (body.startsWith("---") && body.split(/\r?\n---/u, 1)[0]?.split(/\r?\n/u).includes(connectionMarker)) return true;
+  if (Object.values(connectionSkills).some(id => folder.startsWith("." + id + ".") && folder.endsWith(".tmp"))) return true;
+  if (folder === connectionSkills.memory) return /^# Memmy Memory(?: CLI Skill)?\s*$/mu.test(body)
+    || body.includes("Use shared Memmy memory when prior context may be relevant.");
+  if (folder === connectionSkills.resume) return body.includes("# Memmy Resume") && body.includes("memmy-memory search");
+  return folder === connectionSkills.project && body.includes("# Memmy 协作项目") && body.includes("memmy-project");
+}
 const MAX_DIRECTORY_DEPTH = 2;
 
 export interface SkillFrontmatter {
@@ -68,9 +87,10 @@ export interface SkillFrontmatter {
 export function parseSkillFrontmatter(content: string): SkillFrontmatter {
   const text = content.replace(/^\uFEFF/, "");
   if (!text.startsWith("---")) return { data: {} };
-  const end = text.search(/\r?\n---[ \t]*(?:\r?\n|$)/);
+  // Slice after LF at both delimiters so a CRLF line ending stays intact.
+  const end = text.search(/\n---[ \t]*(?:\r?\n|$)/);
   if (end < 0) return { data: {}, error: "frontmatter is not closed" };
-  const firstLineEnd = text.search(/\r?\n/);
+  const firstLineEnd = text.indexOf("\n");
   const block = text.slice(firstLineEnd + 1, end + 1);
   let data: Record<string, unknown> = {};
   let error: string | undefined;
@@ -143,15 +163,19 @@ export async function readAgentSkillInventory(
   const items: AgentSkillInventoryItem[] = [];
   for (const filePath of files) {
     await checkpoint();
+    let item: AgentSkillInventoryItem;
     try {
-      const item = await readSkillItem(skillsRoot, filePath);
+      item = await readSkillItem(skillsRoot, filePath);
+      if (isConnectionSkill(item.sourceSkillPath, item.content)) continue;
       items.push(item);
       if (item.frontmatterError) errors.push({ path: filePath, reason: item.frontmatterError });
       if (item.policyError) errors.push({ path: join(dirname(filePath), "agents", "openai.yaml"), reason: item.policyError });
     } catch (error) {
       complete = false;
       errors.push({ path: filePath, reason: errorReason(error) });
+      continue;
     }
+    options.onItem?.(item);
   }
   return { complete, items, errors };
 }

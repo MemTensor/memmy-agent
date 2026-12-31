@@ -73,6 +73,10 @@ describe("AgentRunner governance", () => {
       { role: "system", content: "system" },
       { role: "user", content: `old ${"context ".repeat(3000)}` },
       { role: "assistant", content: "old answer" },
+      ...["old", "recent", "last"].flatMap(id => [
+        { role: "assistant", content: "", tool_calls: [{ id, type: "function", function: { name: "exec", arguments: "{}" } }] },
+        { role: "tool", tool_call_id: id, content: "observation ".repeat(100) },
+      ]),
       { role: "user", content: "latest request" },
     ];
 
@@ -83,6 +87,8 @@ describe("AgentRunner governance", () => {
 
     expect(CONTEXT_SAFETY_BUFFER_TOKENS).toBe(4_096);
     expect(trimmed.length).toBeLessThan(messages.length);
+    expect(trimmed).toContainEqual(messages[1]);
+    expect(trimmed.some(message => message.tool_call_id === "old")).toBe(false);
     expect(trimmed.at(-1)?.content).toBe("latest request");
   });
 
@@ -356,7 +362,7 @@ describe("AgentRunner governance", () => {
     expect(AgentRunner.microcompact(messageResults)).toBe(messageResults);
   });
 
-  it("recovers the nearest user message when snipping would start at assistant or tool history", () => {
+  it("preserves both recent exchanges and existing conversation messages when nothing can be omitted", () => {
     const provider = new CaptureProvider();
     provider.estimate = 500;
     const runner = new AgentRunner(provider);
@@ -382,9 +388,7 @@ describe("AgentRunner governance", () => {
       runSpec(messages, { contextWindowTokens: 2000, contextBlockLimit: 128 }),
       messages,
     );
-    const nonSystem = trimmed.filter((message) => message.role !== "system");
-
-    expect(nonSystem[0].role).toBe("user");
+    expect(trimmed).toEqual(messages);
   });
 
   it("returns a valid list when snipping history with no user message", () => {

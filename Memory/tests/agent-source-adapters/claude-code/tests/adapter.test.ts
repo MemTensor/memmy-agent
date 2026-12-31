@@ -1,7 +1,7 @@
 /** Adapter tests. */
-import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import { appendFileSync, chmodSync, copyFileSync, mkdirSync, unlinkSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
-import { join } from "node:path";
+import { dirname, join } from "node:path";
 import { afterEach, describe, expect, it } from "vitest";
 import { sourceTurnFailureReason, sourceTurnFromMessages } from "@memmy/agent-source-core";
 import { createClaudeCodeSourceAdapter } from "../../../../src/agent-source/adapters/claude-code/index.js";
@@ -80,6 +80,40 @@ describe("claude code source adapter", () => {
     expect(messages.every((message) => message.rawMeta.sourceTurnState === "complete")).toBe(true);
     expect(phases).toEqual(expect.arrayContaining(["discover", "read", "redact", "emit", "done"]));
   });
+
+  it("continues after discovery loses a file and keeps the next session title", async () => {
+    const { projectsRoot, sessionFilePath } = createFixture();
+    const missing = join(dirname(sessionFilePath), "0-missing.jsonl");
+    copyFileSync(sessionFilePath, missing);
+    appendFileSync(sessionFilePath, '\n{"type":"custom-title","customTitle":"Saved title"}\n');
+    const messages = await collect(createClaudeCodeSourceAdapter({ projectsRoot }).scan({
+      onProgress(progress) {
+        if (progress.phase === "read" && progress.message === missing) unlinkSync(missing);
+      }
+    }));
+    expect(messages).toHaveLength(4);
+    expect(messages.every(message => message.sessionTitle === "Saved title")).toBe(true);
+  });
+
+  it.skipIf(process.platform === "win32" || process.getuid?.() === 0)(
+    "skips a denied session but propagates loss of root access", async () => {
+      const { projectsRoot, sessionFilePath } = createFixture();
+      const denied = join(dirname(sessionFilePath), "0-denied.jsonl");
+      copyFileSync(sessionFilePath, denied);
+      const adapter = createClaudeCodeSourceAdapter({ projectsRoot });
+      try {
+        chmodSync(denied, 0o000);
+        expect(await collect(adapter.scan({}))).toHaveLength(4);
+        await expect(collect(adapter.scan({
+          onProgress(progress) {
+            if (progress.phase === "read") chmodSync(projectsRoot, 0o000);
+          }
+        }))).rejects.toMatchObject({ code: "EACCES", path: projectsRoot });
+      } finally {
+        chmodSync(projectsRoot, 0o700);
+      }
+    }
+  );
 
   it("treats a missing projects directory as an empty history", async () => {
     const projectsRoot = join(tmpdir(), `memmy-missing-claude-${crypto.randomUUID()}`);

@@ -27,11 +27,14 @@ export interface AgentModelSelectorProps {
    * mode default (remembered for new chats after restart). The per-chat selection is
    * still tracked separately in Agent state.
    */
+  onOpenModelSettings?: () => void;
   onDefaultModelSelected?: (candidateId: string) => void;
   /** When set, the selector stays on the official model and cannot be opened. */
   locked?: boolean;
   lockReason?: string;
   forcedPresetId?: string | null;
+  /** Opens the model list when this number changes, e.g. from the slash menu. */
+  openSignal?: number;
 }
 
 /** Per-chat catalog preset picker. Selection lives in Agent state, never browser storage. */
@@ -94,7 +97,7 @@ export function AgentModelSelector(props: AgentModelSelectorProps) {
   }
 
   function selectModel(candidateId: string) {
-    dispatch(agentActions.pendingModelPresetUpdated(props.scopeKey, candidateId));
+    if (props.forcedPresetId === undefined) dispatch(agentActions.pendingModelPresetUpdated(props.scopeKey, candidateId));
     props.onDefaultModelSelected?.(candidateId);
   }
 
@@ -123,6 +126,7 @@ export function AgentModelSelector(props: AgentModelSelectorProps) {
           : t("home.modelSelector.empty")}
         options={options}
         onValueChange={selectModel}
+        openSignal={props.openSignal}
         disabled={props.disabled || locked}
         title={locked ? lockReason : undefined}
         className="select-control--compact select-control--subtle agent-model-selector__control"
@@ -144,6 +148,7 @@ export function AgentModelSelector(props: AgentModelSelectorProps) {
               className="agent-model-selector__configure"
               onClick={() => {
                 close();
+                props.onOpenModelSettings?.();
                 openCustomModelSettings();
               }}
             >

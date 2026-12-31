@@ -128,7 +128,13 @@ export class L3UnitUpdatePipeline {
     for (const trace of traces) {
       if (!batch.l1MemoryIds.includes(trace.l1MemoryId) || l1ByRawTurn.has(trace.rawTurnId)) continue;
       const memory = repos.memories.get(trace.l1MemoryId);
-      if (memory && !memory.deletedAt && memory.status !== "deleted") l1ByRawTurn.set(trace.rawTurnId, memory.id);
+      if (!memory || memory.deletedAt || memory.status === "deleted") continue;
+      // Never fall back to a failed capture's raw placeholder as an L1 summary.
+      const decision = memory.properties.internal_info.capture_decision;
+      const processing = repos.processing.get(memory.id);
+      if ((decision && typeof decision === "object" && "status" in decision && decision.status === "failed")
+        || (processing?.stage === "summary" && processing.state === "failed")) continue;
+      l1ByRawTurn.set(trace.rawTurnId, memory.id);
     }
 
     const fragments: EvidenceFragment[] = [];

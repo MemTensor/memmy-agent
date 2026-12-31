@@ -1,0 +1,29 @@
+.loading-placeholder {
+  width: 100%;
+  padding: 8px 0;
+}
+
+.loading-placeholder__rows { display: grid; gap: 12px; }
+
+.loading-placeholder__row {
+  display: grid;
+  align-content: center;
+  gap: 12px;
+  min-height: 88px;
+  padding: 20px 22px;
+  border: 1px solid var(--border-content-panel);
+  border-radius: var(--radius-card-lg, 16px);
+  background: var(--color-background-paper);
+}
+
+.loading-placeholder__row span {
+  display: block;
+  width: min(82%, 520px);
+  height: 10px;
+  border-radius: 5px;
+  background: color-mix(in srgb, var(--color-text-ink) 5%, transparent);
+}
+
+.loading-placeholder__row span:first-child { width: min(42%, 240px); height: 14px; }
+.loading-placeholder--compact { padding: 0; }
+.loading-placeholder--compact .loading-placeholder__row { min-height: 62px; padding: 14px 16px; gap: 10px; }

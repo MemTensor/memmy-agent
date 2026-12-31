@@ -4,6 +4,7 @@ import { fileURLToPath } from "node:url";
 import { isAbsolute } from "node:path";
 import { z } from "zod";
 import { readRuntimeConfig, resolveDefaultRuntimeConfigPath } from "../model/token-usage.js";
+import { interactiveModelSignal, interactiveWorkBudget } from "../model/request-scope.js";
 import { countSummaryTokens, truncateSummaryTextMiddle } from "../model/llm.js";
 import type { InjectedContext, JointRecallCandidate, JointRecallRanking, MemoryAddRequest, MemorySearchRequest, ProjectRecallReference, RecallHit, SessionOpenRequest, TurnStartRequest, TurnCompleteRequest, SourceTurnIdentity, RequestEnvelope } from "../types.js";
 import { createMemoryLogger } from "../logging/logger.js";
@@ -35,9 +36,11 @@ export class DesktopProjectMemory {
       return {};
     }
     try {
+      const request = interactiveModelSignal();
+      const timeout = AbortSignal.timeout(3500);
       const res = await fetch(new URL("/api/project-memory/" + path, runtime.baseUrl), {
         method: "POST", headers: { "x-memmy-local-token": runtime.localToken, "content-type": "application/json" },
-        body: JSON.stringify(body), signal: AbortSignal.timeout(3500)
+        body: JSON.stringify(body), signal: request ? AbortSignal.any([request, timeout]) : timeout
       });
       if (required && !res.ok) {
         if (res.status === 404 || res.status === 403) throw new MemoryServiceError("not_found", "Project memory unavailable");
@@ -237,6 +240,13 @@ export class EvaluationProjectMemoryWriter {
   }
 }
 
+// Leave time to record the selection and return it before the caller disconnects.
+function projectWorkBudgetMs(limitMs: number) {
+  const responseReserveMs = 250;
+  const { signal, deadlineAt } = interactiveWorkBudget(limitMs + responseReserveMs);
+  return signal ? Math.max(0, deadlineAt - Date.now() - responseReserveMs) : limitMs;
+}
+
 // When the gateway has usable evidence, a slow local retriever must not consume the host's whole recall budget.
 export async function awaitLocalRecall<T>(local: Promise<T>, cloud: Promise<Row> | undefined) {
   if (!cloud) return { local: await local, found: undefined };
@@ -248,8 +258,10 @@ export async function awaitLocalRecall<T>(local: Promise<T>, cloud: Promise<Row>
   }));
   let timer: ReturnType<typeof setTimeout> | undefined;
   // Both searches are in flight. Measure the local deadline from the start of their joint wait.
+  const availableMs = projectWorkBudgetMs(10_000 + PROJECT_RANK_WINDOW_MS);
+  const localMs = availableMs - Math.min(PROJECT_RANK_WINDOW_MS, availableMs / 2);
   const deadline = new Promise<{ error: Error }>(resolve => {
-    timer = setTimeout(() => resolve({ error: new Error("local_timeout") }), 10_000);
+    timer = setTimeout(() => resolve({ error: new Error("local_timeout") }), localMs);
   });
   const localWithinDeadline = Promise.race([settled, deadline]);
   try {
@@ -790,10 +802,11 @@ async function rankEvidence(
   }));
   let timer: ReturnType<typeof setTimeout> | undefined;
   // The model's request timeout starts after admission. Bound the queue wait too.
+  const rankMs = projectWorkBudgetMs(PROJECT_RANK_WINDOW_MS);
   const deadline = new Promise<undefined>(resolve => {
-    timer = setTimeout(() => resolve(undefined), PROJECT_RANK_WINDOW_MS);
+    timer = setTimeout(() => resolve(undefined), rankMs);
   });
-  const ranking = Promise.resolve().then(() => rank(rows.map(row => row.description)));
+  const ranking = rankMs > 0 ? Promise.resolve().then(() => rank(rows.map(row => row.description))) : undefined;
   const result = await Promise.race([ranking, deadline]).finally(() => clearTimeout(timer));
   if (!result) {
     return { indices: candidates.map((_, i) => i), status: ["llm_filter:joint_timeout_fallback"], excerpts };

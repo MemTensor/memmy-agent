@@ -1,6 +1,8 @@
 #!/usr/bin/env node
 
 import { mkdir, readFile, writeFile } from "node:fs/promises";
+import { createHash } from "node:crypto";
+import { CRT_FILES, CRT_SHA256, ORT_DIR } from "./windows-crt.mjs";
 import { memoryRuntimeBuildIdentity } from "../shared/memory-runtime-build-identity.mjs";
 import { dirname, resolve } from "node:path";
 
@@ -22,8 +24,12 @@ const runtimePackage = {
   type: "module",
   dependencies,
 };
+// A changed native payload must also replace a running same-version Memory service.
+const identity = await memoryRuntimeBuildIdentity(resolve(dirname(sourcePackagePath), ".."));
 const runtimeMetadata = {
-  ...await memoryRuntimeBuildIdentity(resolve(dirname(sourcePackagePath), "..")),
+  ...identity,
+  windowsCrtSha256: CRT_SHA256,
+  buildId: createHash("sha256").update(JSON.stringify([identity.buildId, CRT_SHA256, ORT_DIR, CRT_FILES])).digest("hex"),
   version: sourcePackage.version,
   protocolVersion: 1,
   target: "windows-x64",

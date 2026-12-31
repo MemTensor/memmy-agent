@@ -955,8 +955,13 @@ describe.runIf(process.platform === "win32")("Windows data migration helper", ()
       phase: "prepared-for-retry"
     });
 
+    const helperLock = join(fixture.targetUserDataPath, "prepared-required-update.json.lock");
+    const request = join(helperLock, "reopen-requested");
+    await mkdir(helperLock, { recursive: true });
+    await writeFile(request, "helper-owner", "utf8");
     const completed = runMigration("Complete", fixture);
     expect(completed.status, completed.stderr || completed.stdout).toBe(0);
+    expect(await readFile(request, "utf8")).toBe("helper-owner");
     expect(JSON.parse(await readFile(fixture.statePath, "utf8"))).toMatchObject({
       phase: "awaiting-app-verification"
     });

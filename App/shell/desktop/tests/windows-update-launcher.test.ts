@@ -1,10 +1,10 @@
-import { spawnSync, type ChildProcess } from "node:child_process";
+import { spawn, spawnSync, type ChildProcess } from "node:child_process";
 import { EventEmitter } from "node:events";
 import { mkdir, mkdtemp, readFile, realpath, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { setTimeout as delay } from "node:timers/promises";
-import { describe, expect, it, vi } from "vitest";
+import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { createWindowsUpdateLauncherFile, waitForWindowsUpdateLauncher } from "../src/main/windows-update-launcher.js";
 
 describe("Windows update launcher", () => {
@@ -83,7 +83,11 @@ describe("Windows update launcher", () => {
         await mkdir(chineseRoot, { recursive: true });
         await writeFile(
           helperPath,
-          'param([string]$Marker)\n[System.IO.File]::WriteAllBytes($Marker, [System.Text.Encoding]::UTF8.GetBytes($PSCommandPath))\n',
+          [
+            'param([string]$Marker)',
+            '[System.IO.File]::WriteAllBytes("$Marker.tmp", [System.Text.Encoding]::UTF8.GetBytes($PSCommandPath))',
+            '[System.IO.File]::Move("$Marker.tmp", $Marker)'
+          ].join("\n"),
           "utf8"
         );
         await writeFile(launcherPath, createWindowsUpdateLauncherFile([
@@ -99,23 +103,17 @@ describe("Windows update launcher", () => {
         ]));
 
         const powerShellPath = join(process.env.SystemRoot ?? "C:\\Windows", "System32", "WindowsPowerShell", "v1.0", "powershell.exe");
-        const result = spawnSync(powerShellPath, [
+        const child = spawn(powerShellPath, [
           "-NoProfile",
           "-ExecutionPolicy",
           "Bypass",
+          "-WindowStyle",
+          "Hidden",
           "-File",
           launcherPath
-        ], { encoding: "utf8" });
-        expect(result.error).toBeUndefined();
-        expect(result.status).toBe(0);
-
-        let markerContent: string | undefined;
-        for (let attempt = 0; attempt < 100; attempt += 1) {
-          markerContent = await readFile(markerPath, "utf8").catch(() => undefined);
-          if (markerContent) break;
-          await delay(50);
-        }
-        expect(markerContent).toBe(helperPath);
+        ], { detached: false, stdio: "ignore", windowsHide: true });
+        await waitForWindowsUpdateLauncher(child, markerPath);
+        expect(await readFile(markerPath, "utf8")).toBe(helperPath);
       } finally {
         await rm(root, { recursive: true, force: true });
       }
@@ -172,12 +170,26 @@ describe("Windows update launcher", () => {
 });
 
 describe("Windows update launcher acknowledgement", () => {
+  let root: string;
+  let readyPath: string;
+
+  beforeEach(async () => {
+    root = await mkdtemp(join(tmpdir(), "memmy-launcher-ready-"));
+    readyPath = join(root, "current.ready");
+  });
+
+  afterEach(async () => {
+    vi.useRealTimers();
+    await rm(root, { recursive: true, force: true });
+  });
+
   function launcher() {
     const child = Object.assign(new EventEmitter(), { kill: vi.fn(() => true) });
-    return { child, result: waitForWindowsUpdateLauncher(child as unknown as ChildProcess) };
+    return { child, result: waitForWindowsUpdateLauncher(child as unknown as ChildProcess, readyPath) };
   }
 
-  it("waits for a successful launcher exit and removes its event listeners", async () => {
+  it("waits for a successful launcher exit even when its helper is already ready", async () => {
+    await writeFile(readyPath, "");
     const { child, result } = launcher();
     const completed = vi.fn();
     void result.then(completed);
@@ -190,7 +202,38 @@ describe("Windows update launcher acknowledgement", () => {
     expect(child.kill).not.toHaveBeenCalled();
   });
 
+  it("waits for the current helper when its launcher exits before it is ready", async () => {
+    vi.useFakeTimers();
+    await writeFile(join(root, "previous.ready"), "");
+    const { child, result } = launcher();
+    const completed = vi.fn();
+    void result.then(completed);
+    child.emit("close", 0, null);
+    await vi.advanceTimersByTimeAsync(500);
+    expect(completed).not.toHaveBeenCalled();
+
+    await writeFile(readyPath, "");
+    await vi.advanceTimersByTimeAsync(100);
+    await expect(result).resolves.toBeUndefined();
+    expect(child.kill).not.toHaveBeenCalled();
+    expect(vi.getTimerCount()).toBe(0);
+  });
+
+  it("rejects a zero exit without a helper acknowledgement", async () => {
+    vi.useFakeTimers();
+    const { child, result } = launcher();
+    const failure = expect(result).rejects.toThrow("helper timed out before acknowledging");
+    child.emit("close", 0, null);
+    await vi.advanceTimersByTimeAsync(10_000);
+    await failure;
+    expect(child.listenerCount("close")).toBe(0);
+    expect(child.listenerCount("error")).toBe(0);
+    expect(child.kill).not.toHaveBeenCalled();
+    expect(vi.getTimerCount()).toBe(0);
+  });
+
   it.each([[1, null], [null, "SIGTERM"]] as const)("rejects a failed launcher exit (%s, %s)", async (code, signal) => {
+    await writeFile(readyPath, "");
     const { child, result } = launcher();
     child.emit("close", code, signal);
     await expect(result).rejects.toThrow("Windows update launcher exited");
@@ -207,17 +250,13 @@ describe("Windows update launcher acknowledgement", () => {
 
   it("rejects a stalled launcher and terminates it at the deadline", async () => {
     vi.useFakeTimers();
-    try {
-      const { child, result } = launcher();
-      const failure = expect(result).rejects.toThrow("timed out");
-      await vi.advanceTimersByTimeAsync(10_000);
-      await failure;
-      expect(child.kill).toHaveBeenCalledOnce();
-      expect(child.listenerCount("close")).toBe(0);
-      expect(child.listenerCount("error")).toBe(0);
-    } finally {
-      vi.useRealTimers();
-    }
+    const { child, result } = launcher();
+    const failure = expect(result).rejects.toThrow("launcher timed out");
+    await vi.advanceTimersByTimeAsync(10_000);
+    await failure;
+    expect(child.kill).toHaveBeenCalledOnce();
+    expect(child.listenerCount("close")).toBe(0);
+    expect(child.listenerCount("error")).toBe(0);
   });
 });
 

@@ -1,6 +1,6 @@
 import path from "node:path";
 import { describe, expect, it } from "vitest";
-import { normalizeLocalPath, pathIsInside } from "../../../src/integrations/channels/websocket.js";
+import { normalizeLocalPath, pathIsInside } from "../../../src/integrations/channels/providers/websocket/channel.js";
 
 describe("windows artifact paths", () => {
   it("treats extended-length paths as the same file as the drive path", () => {

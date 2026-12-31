@@ -3,7 +3,6 @@ import {
   TokenUsageDtoSchema,
   type AppBootstrapResponse,
   type AppSettingsDto,
-  type HealthStatus,
   type LegalAgreementUrls,
   type LotteryStatus,
   type OnboardingStateDto,
@@ -33,13 +32,38 @@ export interface CreateBootstrapServiceOptions {
 }
 
 export function createBootstrapService(options: CreateBootstrapServiceOptions): BootstrapService {
+  // Share only in-flight checks. Each bootstrap takes a snapshot when its own data is ready.
+  type HealthCheck = { status: AppBootstrapResponse["health"]["memory"] };
+  const pending = new Map<string | undefined, HealthCheck>();
+  function checkMemory(userId?: string): HealthCheck {
+    const current = pending.get(userId);
+    if (current) return current;
+    const check: HealthCheck = { status: "checking" };
+    pending.set(userId, check);
+    const started = Date.now();
+    void (async () => {
+      try {
+        const { timeZone } = options;
+        const health = await options.memoryClient.health(userId ? { userId, ...(timeZone ? { timeZone } : {}) } : undefined);
+        check.status = health.ok ? "ok" : "unavailable";
+      } catch (error) {
+        check.status = "unavailable";
+        const timeout = error instanceof Error && /timeout|timed out/i.test(error.message);
+        console.warn("[bootstrap] Memory health check failed", { elapsedMs: Date.now() - started, timeout });
+      } finally {
+        pending.delete(userId);
+      }
+    })();
+    return check;
+  }
+
   return {
     async getBootstrap() {
       const bootstrap = options.appStateStore.repositories.bootstrap;
       const appSettings = bootstrap.getAppSettings();
       const onboarding = await reconcileImprovementProgram(options, appSettings, bootstrap.getOnboardingState());
-      const [memoryHealth, cloudHealth, tokenUsage, legal, promotions, lotteryStatus, desktopContent] = await Promise.all([
-        getMemoryHealth(options.memoryClient, options.getMemoryUserId?.(), options.timeZone),
+      const memoryHealth = checkMemory(options.getMemoryUserId?.());
+      const [cloudHealth, tokenUsage, legal, promotions, lotteryStatus, desktopContent] = await Promise.all([
         getCloudHealth(options.cloudClient),
         refreshTokenUsage(options),
         getLegalUrls(options.cloudClient),
@@ -69,7 +93,7 @@ export function createBootstrapService(options: CreateBootstrapServiceOptions): 
         tokenUsage: tokenUsage ?? createTokenUsagePlaceholder(promotions.agentChatTokenTotal),
         health: {
           localApi: "ok",
-          memory: memoryHealth,
+          memory: memoryHealth.status,
           cloud: cloudHealth.status
         },
         ...(legal ? { legal } : {}),
@@ -184,15 +208,6 @@ async function getLotteryStatus(cloudClient: CloudClient): Promise<LotteryStatus
     return await cloudClient.getLotteryStatus();
   } catch {
     return undefined;
-  }
-}
-
-async function getMemoryHealth(memoryClient: MemoryClient, userId?: string, timeZone?: string): Promise<HealthStatus> {
-  try {
-    const health = await memoryClient.health(userId ? { userId, ...(timeZone ? {timeZone} : {}) } : undefined);
-    return health.ok ? "ok" : "unavailable";
-  } catch (error) {
-    return "unavailable";
   }
 }
 

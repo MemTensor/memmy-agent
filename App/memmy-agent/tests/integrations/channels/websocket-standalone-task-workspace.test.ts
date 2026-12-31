@@ -4,7 +4,7 @@ import path from "node:path";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { MessageBus } from "../../../src/core/runtime-messages/index.js";
 import { SessionManager } from "../../../src/core/session/manager.js";
-import { WebSocketChannel } from "../../../src/integrations/channels/websocket.js";
+import { WebSocketChannel } from "../../../src/integrations/channels/providers/websocket/channel.js";
 
 const TASK_FOLDER_NAME = /^\d{4}-\d{2}-\d{2}-\d{2}-\d{2}-\d{2}(-\d+)?$/;
 const oldDataDir = process.env.MEMMY_AGENT_DATA_DIR;

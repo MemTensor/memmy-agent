@@ -53,6 +53,12 @@ vi.mock("../infrastructure/memmy-config/index.js", async (importOriginal) => {
   };
 });
 
+// Local API fixtures own their Cloud and Memory clients; keep plugin discovery local too.
+vi.mock("../adapters/outbound/plugin-registry/index.js", async (importOriginal) => {
+  const actual = await importOriginal<typeof import("../adapters/outbound/plugin-registry/index.js")>();
+  return { ...actual, createHttpPluginRegistry: () => actual.createInMemoryPluginRegistry([]) };
+});
+
 let tempDir: string | undefined;
 let backend: LocalBackend | undefined;
 let integrationServer: ReturnType<typeof createServer> | undefined;
@@ -96,7 +102,8 @@ function prepareMcpBridgeLock(serverName: "composio" | "plugins", failures = 1) 
   const staleBridge = { type: "streamableHttp", url: "http://127.0.0.1:1/old-bridge", headers: { "x-memmy-mcp-token": "old-token" } };
   writeFileSync(memmyConfigPath, YAML.stringify({
     memmyMemory: { domain: "keep" },
-    tools: { mcpServers: { legacyCustom, composio: staleBridge, plugins: staleBridge } }
+    tools: { mcpServers: { legacyCustom, composio: staleBridge, plugins: staleBridge,
+      memmy_personal: { type: "streamableHttp", url: "http://127.0.0.1:9001/mcp/personal", headers: { "x-memmy-mcp-token": "old-token" } } } }
   }), "utf8");
   let remaining = failures;
   mcpBridgeWrites.beforePatch = (name) => {
@@ -496,7 +503,7 @@ describe("local api", () => {
     backend = await createLocalBackend(fixture.options);
     expect(fixture.reload).not.toHaveBeenCalled();
     expect(fixture.timers.scheduled).toHaveLength(1);
-    fixture.timers.scheduled[0].run();
+    fixture.timers.scheduled[0]!.run();
 
     await vi.waitFor(() => expect(fixture.reload).toHaveBeenCalledOnce());
     const config = YAML.parse(readFileSync(fixture.memmyConfigPath, "utf8"));
@@ -507,6 +514,7 @@ describe("local api", () => {
     expect(servers.composio.headers["x-memmy-mcp-token"]).toMatch(/^mmt_/);
     expect(servers.composio.headers["x-memmy-mcp-token"]).not.toBe("old-token");
     expect(servers.plugins.headers).toEqual(servers.composio.headers);
+    expect(servers.memmy_personal).toBeUndefined();
     expect(fixture.reloadSnapshots).toEqual([config]);
     expect(mcpBridgeWrites.events.slice(-3)).toEqual(["written:composio", "written:plugins", "reload"]);
     expect(fixture.timers.scheduled).toHaveLength(1);
@@ -517,7 +525,7 @@ describe("local api", () => {
     const warn = vi.spyOn(console, "warn").mockImplementation(() => undefined);
     backend = await createLocalBackend(fixture.options);
     expect(fixture.timers.scheduled).toHaveLength(1);
-    fixture.timers.scheduled[0].run();
+    fixture.timers.scheduled[0]!.run();
 
     await vi.waitFor(() => expect(warn).toHaveBeenCalledWith(
       expect.stringContaining("MCP bridge config retry failed after backend startup")
@@ -531,7 +539,7 @@ describe("local api", () => {
   it("retries current bridge configuration without reloading an Agent that the caller will start", async () => {
     const fixture = prepareMcpBridgeLock("plugins");
     backend = await createLocalBackend({ ...fixture.options, skipAgentMcpReload: true });
-    fixture.timers.scheduled[0].run();
+    fixture.timers.scheduled[0]!.run();
 
     await vi.waitFor(() => expect(mcpBridgeWrites.events.slice(-2)).toEqual(["written:composio", "written:plugins"]));
     const config = YAML.parse(readFileSync(fixture.memmyConfigPath, "utf8"));
@@ -542,7 +550,7 @@ describe("local api", () => {
   it("cancels the pending bridge retry when Backend closes, including an already queued callback", async () => {
     const fixture = prepareMcpBridgeLock("plugins");
     backend = await createLocalBackend(fixture.options);
-    const retry = fixture.timers.scheduled[0];
+    const retry = fixture.timers.scheduled[0]!;
     await backend.close();
     backend = undefined;
     expect(fixture.timers.clear).toHaveBeenCalledWith(retry.handle);
@@ -562,7 +570,7 @@ describe("local api", () => {
       runtimeConfigPath: join(notDirectory, "runtime.json")
     })).rejects.toThrow(/EEXIST|ENOTDIR/);
 
-    const retry = fixture.timers.scheduled[0];
+    const retry = fixture.timers.scheduled[0]!;
     expect(fixture.timers.clear).toHaveBeenCalledWith(retry.handle);
     const calls = [...mcpBridgeWrites.calls];
     retry.run();
@@ -581,7 +589,7 @@ describe("local api", () => {
     mcpBridgeWrites.beforePatch = async () => { markStarted(); await heldWrite; };
 
     try {
-      fixture.timers.scheduled[0].run();
+      fixture.timers.scheduled[0]!.run();
       await started;
       await backend.close();
       backend = undefined;
@@ -605,7 +613,7 @@ describe("local api", () => {
     mcpBridgeWrites.afterCommitGuard = async () => { markCommitting(); await heldCommit; };
 
     try {
-      fixture.timers.scheduled[0].run();
+      fixture.timers.scheduled[0]!.run();
       await committing;
       let closed = false;
       const closing = backend.close().then(() => { closed = true; });
@@ -1095,6 +1103,7 @@ describe("local api", () => {
     backend = await createTempBackend({
       memoryClient: createMockMemoryClient({
         health: {
+          ...await createMockMemoryClient().health(),
           ok: false,
           version: "test-0.0.0",
           uptimeMs: 0,
@@ -1804,7 +1813,7 @@ function createRecordingCloudClient() {
 
     async deleteIntegrationConnection(input: { machineComposioToken?: string; id: string }): Promise<{ ok: true }> {
       calls.push(`deleteIntegrationConnection:${input.machineComposioToken ?? "no-machine-token"}:${input.id}`);
-      return { ok: true };
+      return { ok: true as const };
     }
   };
 }

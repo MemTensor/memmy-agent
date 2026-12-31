@@ -1,5 +1,5 @@
 /** Src module. */
-import { RuntimeConfigSchema, type AccountChannel, type AppSettingsDto, type LastLaunchMode, type RuntimeConfig } from "@memmy/local-api-contracts";
+import { RuntimeConfigSchema, type PersonalToolConfig, type AccountChannel, type AppSettingsDto, type LastLaunchMode, type RuntimeConfig } from "@memmy/local-api-contracts";
 import { randomBytes } from "node:crypto";
 import { readFileSync } from "node:fs";
 import { join } from "node:path";
@@ -13,6 +13,7 @@ import { createAppStateStore } from "./infrastructure/app-state-store/index.js";
 import { createHttpCloudClient, type CloudClient } from "./adapters/outbound/cloud-client/index.js";
 import {
   createHttpMemoryClient,
+  type CreateHttpMemoryClientOptions,
   type MemoryClient,
   type MemoryLayerConfig
 } from "./adapters/outbound/memory-client/index.js";
@@ -28,7 +29,7 @@ import {
   ensureMemoryScanPreferences
 } from "./infrastructure/memmy-config/agent-access.js";
 import { createPermissionManager } from "./permission/index.js";
-import { createLocalApiServer } from "./adapters/inbound/local-api/server.js";
+import { createLocalApiServer, type CreateLocalApiServerOptions } from "./adapters/inbound/local-api/server.js";
 import { createBackendServices, createCatalogAgentTaskModelResolver, type BootstrapScenario } from "./services/index.js";
 import { migrateLegacyCollabInstructions } from "./services/collab-instructions-service.js";
 import { createCollabCloudRequest, createCollabService } from "./services/collab-service.js";
@@ -85,11 +86,16 @@ const MCP_BRIDGE_CONFIG_RETRY_DELAY_MS = 5_000;
 const COLLAB_SYNC_INTERVAL_MS = 60_000;
 
 export interface CreateLocalBackendOptions {
+  /** Agent gateway readiness for plugin Host lifecycle recovery. */
+  agentGatewayReady?: Promise<void>;
+  personalToolsChanged?: () => Promise<void>;
   databasePath: string;
   localToken?: string;
   bootstrapScenario?: BootstrapScenario;
   heartbeatIntervalMs?: number;
   memoryClient?: MemoryClient;
+  onSkillPageTiming?: CreateLocalApiServerOptions["onSkillPageTiming"];
+  onMemoryReadInterrupted?: CreateHttpMemoryClientOptions["onReadInterrupted"];
   cloudClient?: CloudClient;
   agentAdapterRegistry?: AgentAdapterRegistry;
   agentAdapterPluginDirectories?: string[];
@@ -115,6 +121,7 @@ export interface CreateLocalBackendOptions {
 
 export interface LocalBackend {
   runtimeConfig: RuntimeConfig;
+  getPersonalToolConfigs(): PersonalToolConfig[];
   /** Reads get app settings. */
   getAppSettings(): AppSettingsDto;
   /** Handles record launch mode. */
@@ -134,6 +141,7 @@ export async function createLocalBackend(options: CreateLocalBackendOptions): Pr
   /** The member-assist poller, stopped together with the backend. */
   let collabAssistTimer: (() => void) | undefined;
   let pluginService: PluginService | null = null;
+  let pluginLifecycle: import("./services/index.js").BackendServices["pluginLifecycle"];
   let mcpBridgeRetryTimer: ReturnType<typeof setTimeout> | undefined;
   let mcpBridgeClosed = false;
   let committingMcpBridgeWrite: Promise<void> | undefined;
@@ -177,7 +185,7 @@ export async function createLocalBackend(options: CreateLocalBackendOptions): Pr
       appStateStore,
       runtimeToken: options.localToken
     });
-    const memoryClient = options.memoryClient ?? createDefaultMemoryClient(process.env, memmyConfigPath);
+    const memoryClient = options.memoryClient ?? createDefaultMemoryClient(process.env, memmyConfigPath, options.onMemoryReadInterrupted);
     const memmyConfigWriter = createMemmyConfigWriter({
       configPath: memmyConfigPath,
       accountChannel: options.accountChannel
@@ -227,6 +235,8 @@ export async function createLocalBackend(options: CreateLocalBackendOptions): Pr
       scanPreferencesStore,
       accountChannel: options.accountChannel,
       memmyAgentAdminClient: options.memmyAgentAdminClient,
+      agentGatewayReady: options.agentGatewayReady,
+      personalToolsChanged: options.personalToolsChanged,
       memmyAgentAdminBootstrapSecret: await readAgentGatewayBootstrapSecret(memmyConfigPath),
       pluginRegistry: configuredPluginRegistry(process.env, bundledCatalog?.registry, (): Record<string, string> => {
         const cloudUuid = appStateStore.repositories.accountSession.getCloudUuid();
@@ -235,6 +245,8 @@ export async function createLocalBackend(options: CreateLocalBackendOptions): Pr
       trustedBundledPluginRoots: bundledCatalog ? [bundledCatalog.trustedArtifactRoot] : undefined
     });
     pluginService = services.plugins;
+    pluginLifecycle = services.pluginLifecycle;
+    await pluginLifecycle?.start();
     if (bundledCatalog) {
       const failures = await suppressBundledPlugins({
         plugins: services.plugins,
@@ -509,6 +521,8 @@ export async function createLocalBackend(options: CreateLocalBackendOptions): Pr
       composioMcpToken,
       timeZone: configuredTimeZone,
       heartbeatIntervalMs: options.heartbeatIntervalMs,
+      onSkillPageTiming: options.onSkillPageTiming,
+      personalToolsChanged: options.personalToolsChanged,
       pluginCapabilitiesChanged: () => reloadAgentMcp(options.memmyAgentAdminClient)
     });
     await server.listen({ host: "127.0.0.1", port: 0 });
@@ -601,8 +615,10 @@ export async function createLocalBackend(options: CreateLocalBackendOptions): Pr
       });
     const boundServer = server;
     const boundPluginService = services.plugins;
+    pluginLifecycle?.startUpdates();
     return {
       runtimeConfig,
+      getPersonalToolConfigs: services.personalTools.forAgent,
       getAppSettings() {
         return appStateStore.repositories.bootstrap.getAppSettings();
       },
@@ -616,7 +632,8 @@ export async function createLocalBackend(options: CreateLocalBackendOptions): Pr
         try {
           await boundServer.close();
         } finally {
-          await boundPluginService.shutdown();
+          if (pluginLifecycle) await pluginLifecycle.close();
+          else await boundPluginService.shutdown();
           appStateStore.close();
         }
       }
@@ -626,7 +643,8 @@ export async function createLocalBackend(options: CreateLocalBackendOptions): Pr
     collabAssistTimer?.();
     await stopMcpBridgeWrites();
     await server?.close().catch(() => undefined);
-    await pluginService?.shutdown();
+    if (pluginLifecycle) await pluginLifecycle.close();
+    else await pluginService?.shutdown();
     appStateStore.close();
     throw error;
   }
@@ -638,7 +656,16 @@ function configuredPluginRegistry(
   authHeaders?: () => Record<string, string>
 ): PluginRegistry | undefined {
   const baseUrl = resolvePluginRegistryBaseUrl(env);
-  const remoteRegistry = baseUrl ? createHttpPluginRegistry({ baseUrl, authHeaders }) : undefined;
+  const officialOrigin = new URL(resolveCloudClientConfig(env).baseUrl).origin;
+  const explicit = env.MEMMY_PLUGIN_REGISTRY_URL?.trim();
+  let trustedNativeOrigin = officialOrigin;
+  if (explicit && env.MEMMY_TRUST_LOCAL_PLUGIN_REGISTRY === "1") {
+    const local = new URL(explicit);
+    if (local.protocol === "http:" && ["127.0.0.1", "localhost", "[::1]"].includes(local.hostname)) {
+      trustedNativeOrigin = local.origin;
+    }
+  }
+  const remoteRegistry = baseUrl ? createHttpPluginRegistry({ baseUrl, authHeaders, trustedNativeOrigin }) : undefined;
   // Explicit remote distribution must never fall back to a locally bundled package.
   if (env.MEMMY_PLUGIN_REGISTRY_URL?.trim()) return remoteRegistry;
   return bundledRegistry ? createCompositePluginRegistry(bundledRegistry, remoteRegistry) : remoteRegistry;
@@ -723,10 +750,15 @@ export function readMemoryLayerConfig(env: NodeJS.ProcessEnv, configPath = env.M
  * Memory is a process boundary: Desktop always talks to it over HTTP and never
  * reads the service-owned SQLite database.
  */
-function createDefaultMemoryClient(env: NodeJS.ProcessEnv, configPath: string): MemoryClient {
+function createDefaultMemoryClient(
+  env: NodeJS.ProcessEnv,
+  configPath: string,
+  onReadInterrupted?: CreateHttpMemoryClientOptions["onReadInterrupted"]
+): MemoryClient {
   const memoryLayerConfig = readMemoryLayerConfig(env, configPath);
   if (memoryLayerConfig) {
     return createHttpMemoryClient(memoryLayerConfig, {
+      onReadInterrupted,
       resolveToken: () => {
         const current = readMemoryLayerConfig(env, configPath);
         return current && sameHttpOrigin(memoryLayerConfig.baseUrl, current.baseUrl) ? current.token : undefined;

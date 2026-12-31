@@ -1,4 +1,4 @@
-import { Tool, type JsonSchema } from "../core/agent-runtime/tools/base.js";
+import { Tool, type JsonSchema, type ToolExecutionContext } from "../core/agent-runtime/tools/base.js";
 import { isStructuredProjectMemoryId } from "@memmy/local-api-contracts";
 import { RequestContext, RequestContextStore } from "../core/agent-runtime/tools/context.js";
 import {
@@ -27,7 +27,7 @@ type ToolSpec = {
   description: string;
   parameters: JsonSchema;
   readOnly?: boolean;
-  execute: (client: MemmyMemoryClient, body: JsonRecord, runtime: MemmyMemoryToolRuntime, sessionKey: string | null) => Promise<any>;
+  execute: (client: MemmyMemoryClient, body: JsonRecord, runtime: MemmyMemoryToolRuntime, sessionKey: string | null, signal?: AbortSignal) => Promise<any>;
 };
 
 function objectSchema(properties: JsonRecord, required: string[] = []): JsonSchema {
@@ -47,10 +47,10 @@ export const MEMOS_MEMORY_TOOL_SPECS: ToolSpec[] = [
     description: "Search local memory and the projects bound to this session for the current task.",
     parameters: objectSchema(searchShape, ["query"]),
     readOnly: true,
-    execute: async (client, params, runtime, sessionKey) => {
+    execute: async (client, params, runtime, sessionKey, signal) => {
       const body = withSearchRuntimeDefaults(params, runtime, sessionKey);
       if (body.sessionId !== runtime.currentSessionId(sessionKey)) delete body.turnId;
-      return client.search(body);
+      return client.search(body, { signal });
     },
   },
   {
@@ -127,7 +127,7 @@ export class MemmyMemoryTool extends Tool {
     this.requestContext.set(ctx);
   }
 
-  async execute(params: JsonRecord = {}): Promise<string> {
+  async execute(params: JsonRecord = {}, execution?: ToolExecutionContext): Promise<string> {
     const sessionKey = this.requestContext.get()?.sessionKey ?? null;
     const turnId = this.runtime.currentTurnId(sessionKey) ?? "unscoped";
     const currentUserRequest = this.runtime.currentUserText(sessionKey)
@@ -137,10 +137,11 @@ export class MemmyMemoryTool extends Tool {
       context.entrypoint === MEMORY_ANALYTICS_ENTRYPOINTS.desktop
         ? MEMORY_ANALYTICS_ENTRYPOINTS.desktop
         : MEMORY_ANALYTICS_ENTRYPOINTS.cli;
+    const invoke = () => this.spec.execute(this.client, params, this.runtime, sessionKey, execution?.abortSignal ?? undefined);
     const op = toolAnalyticsOp(this.spec.name, entrypoint);
     if (!op) {
       try {
-        const result = await this.spec.execute(this.client, params, this.runtime, sessionKey);
+        const result = await invoke();
         return formatMemmyToolResult(this.spec.name, result, currentUserRequest, turnId);
       } catch (error) {
         return `Error: ${error instanceof Error ? error.message : String(error)}`;
@@ -151,7 +152,7 @@ export class MemmyMemoryTool extends Tool {
     this.runtime.trackMemoryAnalytics?.(op.started, base);
     const startedAt = Date.now();
     try {
-      const result = await this.spec.execute(this.client, params, this.runtime, sessionKey);
+      const result = await invoke();
       this.runtime.trackMemoryAnalytics?.(op.succeeded, {
         ...base,
         duration_ms: elapsedMs(startedAt),

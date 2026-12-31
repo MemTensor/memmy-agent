@@ -48,13 +48,19 @@ describe("build runtime assets", () => {
       write("src/skills/computer-history/SKILL.md", "retained history");
       write("src/skills/skill-creator/SKILL.md", "retained skill creator");
       write("src/templates/agent/example.md", "retained template");
-      write("src/tools/computer-history/mac/human-recorder.swift", "retained helper");
+      write("src/tools/computer-history/mac/main.swift", "standalone entrypoint");
+      write("dist/tools/computer-history/mac/human-recorder.swift", "stale recorder");
       write("src/tools/computer-history/win/win11-observer.ps1", "retained Windows helper");
       write("src/tools/computer-history/win/app-icon.ps1", "retained Windows icon helper");
       write("dist/extra-dependencies/office-rendering/linux-x64/bin/soffice", "stale renderer");
       write("dist/extra-dependencies/docx-rendering/bin/soffice", "stale legacy renderer");
 
       copyAssets(fixture);
+
+      const mac = path.join(fixture, "dist/tools/computer-history/mac");
+      const shared = path.resolve(packageRoot, "../native-computer-use/apps/OpenComputerUse/Sources/MemmyComputerHistoryKit/HistoryRecorder.swift");
+      expect(fs.readFileSync(path.join(mac, "human-recorder.swift")).equals(fs.readFileSync(shared))).toBe(true);
+      expect(fs.readFileSync(path.join(mac, "main.swift"), "utf8")).toBe("standalone entrypoint");
 
       for (const skill of ["docx", "pdf", "pptx", "xlsx"]) {
         expect(fs.existsSync(path.join(fixture, "dist/skills", skill))).toBe(false);
@@ -68,7 +74,7 @@ describe("build runtime assets", () => {
       }
       for (const retained of [
         "skills/computer-history/SKILL.md", "skills/skill-creator/SKILL.md",
-        "templates/agent/example.md", "tools/computer-history/mac/human-recorder.swift",
+        "templates/agent/example.md",
         "tools/computer-history/win/win11-observer.ps1",
         "tools/computer-history/win/app-icon.ps1",
       ]) expect(fs.existsSync(path.join(fixture, "dist", retained))).toBe(true);
@@ -88,11 +94,27 @@ describe("build runtime assets", () => {
       "dist/core/agent-runtime/tools/runtime-state.js",
       "dist/core/agent-runtime/tools/runtime-state.js.map",
       "dist/core/agent-runtime/tools/runtime-state.d.ts",
+      "dist/integrations/channels/wecom.js",
+      "dist/integrations/channels/webui-assist-run.d.ts",
+      "dist/integrations/channels/dingtalk-registration.js.map",
+      "dist/integrations/channels/retired/dingtalk-connector.js",
+      "dist/integrations/channels/retired-delivery/im-gateway.js",
+      "dist/integrations/office/office-integrations-runtime.js",
+      "dist/integrations/office/native-copy.d.ts",
     ];
     for (const relativePath of staleFiles) {
       const staleFile = path.join(root, relativePath);
       fs.mkdirSync(path.dirname(staleFile), { recursive: true });
       fs.writeFileSync(staleFile, "stale build output", "utf8");
+    }
+    const currentModules = ["integrations/channels/index", "integrations/channels/providers/dingtalk/channel", "integrations/office/runtime"];
+    for (const module of currentModules) {
+      const source = path.join(root, "src", module + ".ts");
+      fs.mkdirSync(path.dirname(source), { recursive: true });
+      fs.writeFileSync(source, "export {};");
+      const output = path.join(root, "dist", module + ".js");
+      fs.mkdirSync(path.dirname(output), { recursive: true });
+      fs.writeFileSync(output, "export {};");
     }
 
     copyAssets(root);
@@ -106,6 +128,9 @@ describe("build runtime assets", () => {
     expect(fs.existsSync(path.join(root, "dist/skills/my"))).toBe(false);
     for (const relativePath of staleFiles.slice(2)) {
       expect(fs.existsSync(path.join(root, relativePath))).toBe(false);
+    }
+    for (const module of currentModules) {
+      expect(fs.existsSync(path.join(root, "dist", module + ".js"))).toBe(true);
     }
     expect(fs.existsSync(path.join(root, "dist/templates/agent/subagent-announce.md"))).toBe(true);
     expect(fs.existsSync(path.join(root, "dist/templates/agent/verification-contract.md"))).toBe(true);

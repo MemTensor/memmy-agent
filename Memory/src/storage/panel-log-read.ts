@@ -1,3 +1,4 @@
+import { protectedRecords, protectApi } from "./skill-copies.js";
 import type Database from "better-sqlite3";
 import { agentIdMatchClause, agentIdExclusionClause, type ApiLogRecord } from "./repositories.js";
 import { MemoryServiceError } from "../utils/error.js";
@@ -102,7 +103,8 @@ export class PanelLogReader {
    FROM panel_log_facts l INDEXED BY idx_panel_logs_order WHERE ${conditions.join(" AND ")} ORDER BY l.called_at DESC,l.id DESC LIMIT ? OFFSET ?`).all(...params, limit + 1, offset) as Array<Omit<ApiLogRecord, "success"> & {
       success: number;
     }>;
-    const logs = rows.slice(0, limit).map(row => ({ ...row, sourceAgent: row.sourceAgent ?? undefined, success: Boolean(row.success), detailAvailable: true }));
+    const denied = protectedRecords(this.db, true);
+    const logs = rows.slice(0, limit).map(row => ({ ...protectApi(row, denied), sourceAgent: row.sourceAgent ?? undefined, success: Boolean(row.success), detailAvailable: true }));
     const last = logs.at(-1);
     return { logs, total, limit, offset, nextOffset: offset + logs.length < total ? offset + logs.length : undefined, nextCursor: rows.length > limit && last ? Buffer.from(JSON.stringify({ at: last.calledAt, id: last.id, skillId: input.skillId })).toString("base64url") : undefined, serverTime: new Date().toISOString() };
   }
@@ -120,6 +122,6 @@ export class PanelLogReader {
     }) | undefined;
     if (!row)
       throw new MemoryServiceError("not_found", "Log unavailable");
-    return { ...row, sourceAgent: row.sourceAgent ?? undefined, success: Boolean(row.success) };
+    return { ...protectApi(row, protectedRecords(this.db,true)), sourceAgent: row.sourceAgent ?? undefined, success: Boolean(row.success) };
   }
 }

@@ -1,5 +1,6 @@
 import { installSourceChanges } from "./source-changes.js";
 import { installFtsMappings, writeFts } from "./fts-maintenance.js";
+import { installSkillSchema } from "./skill-schema.js";
 import { installPanelSafetyTriggers } from "./panel-security.js";
 import type Database from "better-sqlite3";
 import { installQueueSchedulingSchema } from "./queue-scheduling-schema.js";
@@ -911,7 +912,25 @@ export function migrate(db: Database.Database): void {
       }
       // l3_items created by an earlier build of the new L3 lacks this column.
       addColumnIfMissing(db, "l3_items", "removed_evidence_at", "TEXT");
+      installSkillSchema(db);
+      addColumnIfMissing(db, "skill_display", "rule_version", "INTEGER NOT NULL DEFAULT 0");
+      addColumnIfMissing(db, "skill_display", "repair_pending", "INTEGER NOT NULL DEFAULT 0");
+      addColumnIfMissing(db, "skill_display", "fallback_label", "TEXT");
+      addColumnIfMissing(db, "skill_display", "work_rule", "INTEGER NOT NULL DEFAULT 0");
+      addColumnIfMissing(db, "skill_display", "issues_json", "TEXT");
+      addColumnIfMissing(db, "skill_display", "generation_json", "TEXT");
+      addColumnIfMissing(db, "skill_display", "failure_id", "TEXT");
+      db.exec('CREATE TRIGGER IF NOT EXISTS skill_panel_learning AFTER UPDATE OF work_rule,failure_id ON skill_display ' +
+        'WHEN OLD.work_rule IS NOT NEW.work_rule OR OLD.failure_id IS NOT NEW.failure_id ' +
+        "BEGIN INSERT INTO skill_panel_changes(instance_id,kind) VALUES(NEW.instance_id,'card') " +
+        'ON CONFLICT(instance_id,kind) DO UPDATE SET seq=excluded.seq; END;');
+      db.exec('CREATE TRIGGER IF NOT EXISTS skill_panel_rules AFTER UPDATE OF rule_version,fallback_label ON skill_display ' +
+        'WHEN OLD.rule_version IS NOT NEW.rule_version OR OLD.fallback_label IS NOT NEW.fallback_label ' +
+        "BEGIN INSERT INTO skill_panel_changes(instance_id,kind) VALUES(NEW.instance_id,'card') " +
+        'ON CONFLICT(instance_id,kind) DO UPDATE SET seq=excluded.seq; END;');
       installPanelSafetyTriggers(db);
+      addColumnIfMissing(db, "skill_instances", "content_revision", "INTEGER NOT NULL DEFAULT 1");
+      addColumnIfMissing(db, "skill_instances", "permission_revision", "INTEGER NOT NULL DEFAULT 1");
       // Remove derived data from the business file before installing the change journal.
       for (const row of db.prepare("SELECT name FROM sqlite_master WHERE type='trigger' AND name GLOB 'panel_cache_*'").all() as Array<{name:string}>)
         db.exec(`DROP TRIGGER "${row.name.replaceAll('"', '""')}"`);
@@ -936,6 +955,32 @@ export function migrate(db: Database.Database): void {
       ).run();
 
       installQueueSchedulingSchema(db);
+      // Only unresolved turns participate in the ordering probe. Never walk completed
+      // sessions or parse every historical payload while previewing a candidate.
+      db.exec(`CREATE INDEX IF NOT EXISTS idx_pending_turn_order ON raw_turns(session_id, created_at)
+        WHERE deleted_at IS NULL AND redacted_at IS NULL
+        AND json_extract(message_payload_json, '$.episode_assignment.status') IN ('pending', 'selected', 'applying');
+        CREATE INDEX IF NOT EXISTS idx_active_turn_judgments ON evolution_jobs(session_id, CAST(json_extract(payload_json, '$.turnAt') AS TEXT))
+        WHERE job_type = 'trace_summary' AND status IN ('queued', 'leased', 'failed')
+          AND COALESCE(json_extract(payload_json, '$.turnJudge'), 0) = 1;
+        CREATE INDEX IF NOT EXISTS idx_active_scope_predecessors ON evolution_jobs(job_type, scope_key, scope_seq)
+        WHERE status IN ('queued', 'leased', 'failed') AND scope_key IS NOT NULL;
+        CREATE INDEX IF NOT EXISTS idx_turn_judge_history ON evolution_jobs(json_extract(payload_json,'$.rawTurnId'), created_at)
+          WHERE job_type='trace_summary' AND json_extract(payload_json,'$.turnJudge')=1;
+        CREATE INDEX IF NOT EXISTS idx_turn_recovery ON evolution_jobs(id)
+          WHERE (job_type='episode_finalize' AND status='queued')
+            OR (job_type IN ('episode_assignment','episode_finalize') AND status='dead_letter');
+        CREATE INDEX IF NOT EXISTS idx_pending_observations ON evolution_jobs(id)
+          WHERE job_type='observation_extract' AND status IN ('queued','failed');
+        CREATE INDEX IF NOT EXISTS idx_observation_aggregates ON memories(user_id)
+          WHERE memory_layer='L1' AND deleted_at IS NULL
+            AND json_array_length(properties_json, '$.internal_info.external_evidence.parentSourceRecordIds')>0;
+        CREATE INDEX IF NOT EXISTS idx_active_processing_repair ON memory_processing_state(memory_id)
+          WHERE state IN ('summary_pending','summarizing','embedding_pending','embedding');
+        CREATE INDEX IF NOT EXISTS idx_failed_extractions ON memory_processing_state(memory_id)
+          WHERE stage='summary' AND state='failed' AND error_code='invalid_model_request';
+        CREATE INDEX IF NOT EXISTS idx_credit_waiting ON evolution_jobs(id) WHERE status='queued'
+          AND json_extract(payload_json, '$.creditState') = 'PAUSED_CREDIT';`);
 
       // This boundary belongs to the Memory database and is shared by Hook and scanners.
       db.prepare(`INSERT INTO runtime_kv (key, value_json, updated_at)

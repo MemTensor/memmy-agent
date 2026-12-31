@@ -389,10 +389,18 @@ export class L3FieldRepository {
 
   private requeueDeadLetters(filter: string, params: string[], at: string, markAuto: boolean, limit = -1, beforeRequeue?: (jobId: string) => void): string[] {
     return this.db.transaction(() => {
+      // Both rerun paths clear diagnostics. Exclude uncertain calls (including
+      // pre-marker errors) before LIMIT so a protected page cannot starve later batches.
       const jobs = this.db.prepare(
         `SELECT j.id, b.id AS batch_id FROM evolution_jobs j
          JOIN l3_unit_batches b ON b.id = CAST(json_extract(j.payload_json, '$.batchId') AS TEXT)
          WHERE j.job_type = 'l3_unit_update' AND j.status = 'dead_letter' AND b.status != 'applied' ${filter}
+           AND j.blocked_reason IS NOT 'credit_uncertain'
+           AND (j.last_error IS NULL OR (
+             instr(upper(j.last_error), 'CREDIT_CALL_UNCERTAIN') = 0
+             AND instr(j.last_error, '平台调用结果待核实') = 0
+             AND instr(j.last_error, '扣费状态不确定') = 0
+           ))
          ORDER BY j.scope_key, j.scope_seq LIMIT ?`
       ).all(...params, limit) as Array<{ id: string; batch_id: string }>;
       for (const job of jobs) {

@@ -55,7 +55,7 @@ describe("app reducer", () => {
     let state = appReducer(createInitialAppState(), appActions.bootstrapLoaded(bootstrap, "/memory-sources"));
     const unavailable = { code: "memory_scan_upgrade_required" as const, message: "Update Memory" };
     state = appReducer(state, appActions.agentSourceScanAvailability(unavailable));
-    state = appReducer(state, appActions.agentSourcesLoaded([]));
+    state = appReducer(state, appActions.agentSourcesLoaded([], { generation: 0, revision: 0 }));
     expect(state.startup.status).toBe("ready");
     expect(state.agentSources.scanUnavailable).toEqual(unavailable);
     expect(state.agentSources.lastFinishedScanJobId).toBeNull();
@@ -256,7 +256,7 @@ describe("app reducer", () => {
     expect(completedState.agentSources.scanProgress).toBeNull();
     expect(completedState.agentSources.recentScanCompletions).toEqual([{ jobId: "job-1", sourceId: "cursor", succeeded: true }]);
 
-    const loadedState = appReducer(completedState, appActions.agentSourcesLoaded([]));
+    const loadedState = appReducer(completedState, appActions.agentSourcesLoaded([], { generation: 0, revision: 0 }));
     expect(loadedState.agentSources.items).toEqual([]);
     expect(loadedState.agentSources.recentScanCompletions).toEqual([{ jobId: "job-1", sourceId: "cursor", succeeded: true }]);
 

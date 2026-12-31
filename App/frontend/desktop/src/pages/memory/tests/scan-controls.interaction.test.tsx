@@ -45,8 +45,24 @@ it("cancels an older service using its post-control idle query and rejects delay
   await act(async () => { stateApi.dispatch(a.agentSourceScanProgressReceived({ ...progress(1), version: undefined, attemptId: undefined })); });
   expect(stateApi.state.agentSources.scanProgress).toBeNull();
 });
+it("keeps one decorative scan indicator throughout the four stages", async () => {
+  await mount();
+  const sweep = container.querySelector(".mm-sweep");
+  expect(sweep?.getAttribute("aria-hidden")).toBe("true");
+  expect(sweep?.querySelector(".mm-line")).toBeTruthy();
+  const phases = ["saving_messages", "finding_skills", "skills", "finalizing"] as const;
+  for (const [index, phase] of phases.entries()) {
+    await act(async () => {
+      stateApi.dispatch(a.agentSourceScanProgressReceived({ ...progress(index + 2), phase }));
+    });
+    expect(stateApi.state.agentSources.scanProgress?.phase).toBe(phase);
+    expect(container.querySelector('[aria-busy="true"] .mm-sweep')).toBe(sweep);
+  }
+});
 it("1/2/4: pause, resume and cancel apply snapshots and reject late states", async () => {
   await mount();
+  const sweep = container.querySelector('[aria-busy="true"] .mm-sweep');
+  expect(sweep).toBeTruthy();
   const pause = deferred<Awaited<ReturnType<AppClients["agentSources"]["stopScan"]>>>();
   vi.mocked(clients.agentSources.stopScan).mockReturnValue(pause.promise);
   await act(async () => { button("暂停").click(); });
@@ -55,14 +71,17 @@ it("1/2/4: pause, resume and cancel apply snapshots and reject late states", asy
   expect(clients.agentSources.stopScan).toHaveBeenCalledWith({ expectedExecution: { jobId: "job", attemptId: "a" } });
   await act(async () => { stateApi.dispatch(a.agentSourceScanProgressReceived(progress(1))); });
   expect(button("继续").disabled).toBe(false);
+  expect(container.querySelector('[aria-busy="false"] .mm-sweep')).toBe(sweep);
   vi.mocked(clients.agentSources.startScan).mockResolvedValue({ jobId: "job", attemptId: "a", version: { generation: 1, sequence: 3 } });
   vi.mocked(clients.agentSources.getScanStatus).mockResolvedValue(status(3));
   await act(async () => { button("继续").click(); });
   await act(async () => { stateApi.dispatch(a.agentSourceScanProgressReceived(progress(2, "stopped"))); });
   expect(button("暂停").disabled).toBe(false);
+  expect(container.querySelector('[aria-busy="true"] .mm-sweep')).toBe(sweep);
   vi.mocked(clients.agentSources.cancelScan).mockResolvedValue({ ok: true, outcome: "applied", snapshot: { active: false, progress: null, status: "cancelled", version: { generation: 1, sequence: 4 }, execution: { jobId: "job", attemptId: "a" } } });
   await act(async () => { button("停止").click(); });
   await act(async () => { stateApi.dispatch(a.agentSourceScanProgressReceived(progress(3))); });
+  expect(container.querySelector(".mm-sweep")).toBeNull();
   expect(stateApi.state.agentSources.scanProgress).toBeNull(); expect(stateApi.state.agentSources.isScanning).toBe(false);
 });
 it("3: normal completion is accepted while pause is pending; old response cannot undo it", async () => {

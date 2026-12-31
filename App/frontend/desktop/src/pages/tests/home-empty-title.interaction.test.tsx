@@ -137,6 +137,20 @@ describe("HomePage empty screen title", () => {
     expect(title().querySelector(".home-empty-title__project")).toBeNull();
   });
 
+  it("shows a single preparation notice only for the first connection", async () => {
+    await render("zh-CN", { kind: "standalone" });
+    await act(async () => { app.dispatch(agentActions.connectionConnecting()); });
+    expect(container.querySelector(".home-preparing-notice")?.textContent).toBe("正在准备，请稍候…");
+    expect(container.querySelector(".home-empty-connection-status")).toBeNull();
+    await act(async () => { app.dispatch(agentActions.connectionFailed("offline")); });
+    expect(container.querySelector(".home-preparing-notice")).toBeNull();
+    expect(container.querySelector(".home-empty-connection-status")).not.toBeNull();
+    await act(async () => { app.dispatch(agentActions.wsEventReceived({ event: "ready", connection_generation: 1 })); });
+    expect(container.querySelector(".home-preparing-notice")).not.toBeNull();
+    await act(async () => { app.dispatch(agentActions.recoveryFinished(1)); });
+    expect(container.querySelector(".home-preparing-notice, .home-empty-connection-status")).toBeNull();
+  });
+
   it("puts the caret in the composer when the draft belongs to a project", async () => {
     await render("zh-CN", { kind: "project", projectId: PROJECT.id });
 

@@ -1,5 +1,6 @@
 import { afterEach, describe, expect, it, vi } from "vitest";
 import type { LlmClient } from "../../../src/index.js";
+import { MODEL_BACKGROUND_RECOVERY_MS, ModelExecutionInterruptedError } from "../../../src/model/execution-continuity.js";
 import { assignedEpisodeId, createMemoryServiceFixture, LEGACY_TEST_CONFIG } from "../../fixtures/memory-service-fixture.js";
 import { insertActivePolicyMemory, queueSkillCrystallizationJobForTest } from "../../fixtures/evolution-fixture.js";
 import { createNoToolSkillLlm } from "./evolution-llm-stubs.js";
@@ -8,7 +9,7 @@ const { cleanup, createTestService } = createMemoryServiceFixture();
 afterEach(async () => { await cleanup(); vi.useRealTimers(); });
 
 describe("L2 to Skill durable recovery", () => {
-  it.each(["transport", "invalid-json-shape", "unconfigured", "invalid-tools", "evidence-changed", "exhausted", "skip"])(
+  it.each(["interrupted", "transport", "invalid-json-shape", "unconfigured", "invalid-tools", "evidence-changed", "exhausted", "skip"])(
     "preserves input and reports the right outcome on %s", async (scenario) => {
       vi.useFakeTimers({ toFake: ["Date"] });
       const base = createNoToolSkillLlm();
@@ -22,6 +23,7 @@ describe("L2 to Skill durable recovery", () => {
           if (options.operation !== "skill.crystallize") return base.completeJson<T>(messages, options);
           calls++;
           if (!recovering) {
+            if (scenario === "interrupted") throw new ModelExecutionInterruptedError(6_000);
             if (scenario === "transport" || scenario === "exhausted") throw new Error("provider temporarily unavailable");
             if (scenario === "invalid-json-shape") return {} as T;
             if (scenario === "skip") return { skip: true } as unknown as T;
@@ -66,6 +68,17 @@ describe("L2 to Skill durable recovery", () => {
         const skills = () => db.db.prepare("SELECT id FROM memories WHERE memory_layer = 'Skill'").all();
         await run();
         expect(skills()).toHaveLength(0);
+        if (scenario === "interrupted") {
+          expect(job()).toMatchObject({ status: "queued", attempts: 0 });
+          expect(db.db.prepare("SELECT 1 FROM runtime_kv WHERE key = 'skill_crystallization_attempt:policy:new'").get()).toBeUndefined();
+          recovering = true;
+          vi.setSystemTime(Date.now() + MODEL_BACKGROUND_RECOVERY_MS);
+          await run();
+          expect(job()).toMatchObject({ status: "succeeded", attempts: 1 });
+          expect(calls).toBe(2);
+          expect(skills()).toHaveLength(1);
+          return;
+        }
         if (scenario === "skip") {
           expect(job().status).toBe("succeeded");
           expect(calls).toBe(1);

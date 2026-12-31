@@ -253,6 +253,7 @@ export function createAccountSessionRepository(db: DatabaseSync, secretStore: Se
           email: input.profile.email,
           phoneNumber: input.profile.phoneNumber,
           nickname: input.profile.nickname,
+          hasCloudNickname: Boolean(readRawProfileString(input.profile.rawProfile.userName)),
           avatarUrl: input.profile.avatarUrl,
           planType: input.profile.planType,
           hasFinishedGuide: input.profile.hasFinishedGuide,
@@ -499,12 +500,14 @@ function readRawProfileString(value: unknown): string | null {
  * @returns an account profile view without the cloud uuid.
  */
 function toProfileView(row: AccountSessionRow): AccountProfileView {
+  const rawProfile = parseRawProfile(row.raw_profile_json ?? "{}");
   return AccountProfileViewSchema.parse({
-    ...CreditAccountStateSchema.parse(row.raw_profile_json ? parseRawProfile(row.raw_profile_json) ?? {} : {}),
+    ...CreditAccountStateSchema.parse(rawProfile ?? {}),
     userId: row.user_id,
     email: row.email,
     phoneNumber: row.phone,
     nickname: row.nickname,
+    hasCloudNickname: Boolean(readRawProfileString(rawProfile?.userName)),
     avatarUrl: row.avatar,
     planType: row.plan_type,
     hasFinishedGuide: row.has_finished_guide === null ? null : row.has_finished_guide === 1,

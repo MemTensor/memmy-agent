@@ -1,0 +1,89 @@
+.film {
+  margin: 1.4rem 0 1.75rem;
+  border: 1px solid color-mix(in srgb, currentColor 12%, transparent);
+  border-radius: 14px;
+  overflow: hidden;
+}
+.frame {
+  position: relative;
+  background: #f1f8f7;
+}
+.frame video {
+  display: block;
+  width: 100%;
+  height: auto;
+  margin: 0;
+  aspect-ratio: 16/9;
+}
+.cover {
+  position: absolute;
+  inset: 0;
+  width: 100%;
+  cursor: pointer;
+  background: none;
+  border: 0;
+}
+.cover span {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  position: absolute;
+  top: 5%;
+  left: 3%;
+  padding: 6px 12px;
+  border-radius: 999px;
+  background: #153d36e8;
+  color: white;
+  font:
+    600 13px/1.4 system-ui,
+    sans-serif;
+  font-variant-numeric: tabular-nums;
+}
+.cover:hover span {
+  background: #00866f;
+}
+.cover:focus-visible {
+  outline: 3px solid #19b79b;
+  outline-offset: -4px;
+}
+.chapters {
+  display: grid;
+  grid-template-columns: repeat(3, 1fr);
+  padding: 6px;
+  gap: 3px;
+}
+.chapters button {
+  display: flex;
+  justify-content: center;
+  align-items: center;
+  gap: 8px;
+  background: none;
+  color: inherit;
+  padding: 10px 2px;
+  cursor: pointer;
+  font-size: 14px;
+  font-weight: 500;
+  line-height: 1.45;
+  border-radius: 8px;
+}
+.chapters span {
+  font-variant-numeric: tabular-nums;
+  font-size: 12px;
+  opacity: 0.75;
+}
+.chapters button:is([aria-current], :hover) {
+  background: rgba(28, 168, 142, 0.11);
+}
+@media (max-width: 720px) {
+  .cover span {
+    font-size: 11px;
+    padding: 4px 8px;
+    gap: 4px;
+  }
+  .chapters button {
+    font-size: 12px;
+    flex-direction: column;
+    gap: 2px;
+    padding: 6px 0;
+  }
+}

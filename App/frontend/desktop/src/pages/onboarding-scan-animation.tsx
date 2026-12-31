@@ -42,8 +42,11 @@ export function OnboardingScanAnimation(props: OnboardingScanAnimationProps) {
     sources
   } = props;
   const { t } = useTranslation();
-  const sourceAgents = useMemo(() => buildDiscoveredAgents(sources), [sources]);
-  const displayAgents: ScanDisplayAgent[] = sampledAgents ?? sourceAgents;
+  // A pending scan can still discover conversations. Once sampled, even an empty list is final.
+  const displayAgents = useMemo<ScanDisplayAgent[]>(
+    () => sampledAgents?.filter((agent) => agent.conversations > 0) ?? buildDiscoveredAgents(sources),
+    [sampledAgents, sources]
+  );
   const [revealedCount, setRevealedCount] = useState(0);
   const [forceComplete, setForceComplete] = useState(false);
   const [animatedCounts, setAnimatedCounts] = useState<Record<string, number>>({});
@@ -85,7 +88,7 @@ export function OnboardingScanAnimation(props: OnboardingScanAnimationProps) {
   }, [displayAgents, isPreparingReport, onComplete, shouldCompleteScan]);
 
   useEffect(() => {
-    if (revealedCount === 0) {
+    if (revealedCount === 0 || displayAgents.length === 0) {
       return;
     }
 
@@ -128,7 +131,7 @@ export function OnboardingScanAnimation(props: OnboardingScanAnimationProps) {
               />
             ))}
 
-            {revealedCount === 0 && (
+            {(revealedCount === 0 || displayAgents.length === 0) && (
               <div className="py-8 text-center text-xs text-text-ink/35">{t("onboarding.scan.waiting")}</div>
             )}
           </div>

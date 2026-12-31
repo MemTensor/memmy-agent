@@ -1213,6 +1213,77 @@ describe("AccountService", () => {
     ]);
   });
 
+  it.each([
+    ["timeout", new DOMException("request timed out", "TimeoutError")],
+    ["network failure", new TypeError("fetch failed")],
+    ["HTTP 503", new Error("Cloud request failed with HTTP 503")]
+  ])("keeps the authenticated session when cloud profile refresh has a transient %s", async (_name, failure) => {
+    const root = mkdtempSync(join(tmpdir(), "memmy-account-refresh-"));
+    const store = createAppStateStore({ databasePath: join(root, "app.sqlite") });
+    try {
+      store.repositories.accountSession.upsert({
+        uuid: "cloud-account-user-1", cloudUuid: "cloud.login.uuid", profile: cloudProfile(), authChannel: "email"
+      });
+      const service = createAccountService({
+        accountSessionRepository: store.repositories.accountSession,
+        cloudClient: {
+          ...createCloudClientStub(),
+          async getAccountInfo() { throw failure; }
+        }
+      });
+
+      await expect(service.getSession()).resolves.toMatchObject({ authenticated: true,
+        profile: { userId: "user-1" } });
+      expect(store.repositories.accountSession.get().authenticated).toBe(true);
+    } finally {
+      store.close();
+      rmSync(root, { recursive: true, force: true });
+    }
+  });
+
+  it("returns the persisted login when its post-login cloud profile refresh gets HTTP 503", async () => {
+    const root = mkdtempSync(join(tmpdir(), "memmy-account-login-refresh-"));
+    const store = createAppStateStore({ databasePath: join(root, "app.sqlite") });
+    try {
+      const service = createAccountService({
+        accountSessionRepository: store.repositories.accountSession,
+        cloudClient: {
+          ...createCloudClientStub(),
+          async getAccountInfo() { throw new Error("Cloud request failed with HTTP 503"); }
+        }
+      });
+      await expect(service.verifyCode({
+        channel: "email", email: "hello@example.com", verificationCode: "123456", loginSource: "Memmy"
+      })).resolves.toMatchObject({ session: { authenticated: true, profile: { userId: "user-1" } } });
+      expect(store.repositories.accountSession.get().authenticated).toBe(true);
+    } finally {
+      store.close();
+      rmSync(root, { recursive: true, force: true });
+    }
+  });
+
+  it("still clears an authenticated session when cloud profile refresh returns raw HTTP 401", async () => {
+    const root = mkdtempSync(join(tmpdir(), "memmy-account-expired-"));
+    const store = createAppStateStore({ databasePath: join(root, "app.sqlite") });
+    try {
+      store.repositories.accountSession.upsert({
+        uuid: "cloud-account-user-1", cloudUuid: "cloud.login.uuid", profile: cloudProfile(), authChannel: "email"
+      });
+      const service = createAccountService({
+        accountSessionRepository: store.repositories.accountSession,
+        cloudClient: {
+          ...createCloudClientStub(),
+          async getAccountInfo() { throw new Error("Cloud request failed with HTTP 401"); }
+        }
+      });
+      await expect(service.getSession()).rejects.toThrow("Cloud request failed with HTTP 401");
+      expect(store.repositories.accountSession.get().authenticated).toBe(false);
+    } finally {
+      store.close();
+      rmSync(root, { recursive: true, force: true });
+    }
+  });
+
   it("clears the owner-scoped account projection when cloud authentication expires", async () => {
     const calls: string[] = [];
     const service = createAccountService({

@@ -1,3 +1,9 @@
+import { subscribeNativeObserver, type ObserverInput } from "../../desktop-capture/native-observer-input.js";
+import { macAxAttempt, type AxAttemptRecord } from "./ax-attempt-coverage.js";
+import { recorderCheckpoints } from "./recorder-checkpoints.js";
+import { persistMacCheckpoint } from "./persisted-checkpoint.js";
+import { createRecorderWriter } from "../core/recorder-writer.js";
+import { CONTINUOUS_RECORDER_CAPABILITY, RECORDER_MARKER_REPAIR_EXIT } from "../core/recorder-rotation.js";
 // Record authorized foreground activity as a local JSONL event stream.
 
 import crypto from "node:crypto";
@@ -11,6 +17,7 @@ import { fileURLToPath } from "node:url";
 import { redactSensitive } from "./redaction.js";
 import { captureGapRecord, nativeRecorderDiagnostic, recorderHealthReporter } from "./recorder-health.js";
 import { historyNativeCommand } from "./native-helper.js";
+import { readRecorderPolicy } from "./settings-store.js";
 import { WeChatHistoryConsentStore, defaultWeChatConsentFile } from "./wechat-consent.js";
 import { isWindows11, windowsObserverCommand } from "../win/win11.js";
 import { readBrowserAuthority } from "../browser-privacy.js";
@@ -19,9 +26,8 @@ import { applyWindowsBrowserPrivacy, normalizeWindowsKeyboardAction, previousCon
 import {
   BROWSER_BUNDLE_IDS,
   DEFAULT_OBSERVATION_SETTINGS,
-  SENSITIVE_MESSAGE_APP_BUNDLE_IDS,
+  isWeChatApplication,
   evaluateObservation,
-  parseObservationSettings,
   type ObservationSettings,
   type ObservationSubject,
 } from "./observation-settings.js";
@@ -55,6 +61,8 @@ export interface RecorderArgs {
   observationSettings?: string;
   /** Windows only: authoritative browser tab state from the extension bridge. */
   browserAuthority?: string;
+  consentedAt?: number;
+  sharedObserver?: boolean;
   help?: boolean;
 }
 
@@ -138,6 +146,11 @@ export function parseArgs(argv: string[]): RecorderArgs {
     else if (key === "--allow-app") args.allowApps.push(value());
     else if (key === "--only-app") args.onlyApps.push(value());
     else if (key === "--observation-settings") args.observationSettings = value();
+    else if (key === "--consented-at") {
+      const boundary = value();
+      args.consentedAt = Date.parse(boundary);
+      if (!Number.isFinite(args.consentedAt) || new Date(args.consentedAt).toISOString() !== boundary) throw new Error("Invalid recording consent time");
+    } else if (key === "--shared-observer") args.sharedObserver = true;
     else if (key === "--browser-authority") args.browserAuthority = value();
     else if (key === "--no-screenshots") args.screenshots = false;
     else if (key === "--help" || key === "-h") args.help = true;
@@ -302,12 +315,14 @@ export function scrubAxSnapshot(ax: unknown): unknown {
 interface AxBaseline {
   windowKey: string;
   lines: string[];
+  helperEventId?: string;
   observedAt?: string;
   truncated?: boolean;
   readFailures?: number;
+  truncationReasons?: string[];
 }
 
-function prepareAuthorizedAxSnapshot(ax: unknown, previous: AxBaseline | null): {
+function prepareAuthorizedAxSnapshot(ax: unknown, previous: AxBaseline | null, helperEventId?: string): {
   snapshot: Record<string, unknown> | null;
   baseline: AxBaseline | null;
 } {
@@ -315,22 +330,25 @@ function prepareAuthorizedAxSnapshot(ax: unknown, previous: AxBaseline | null): 
   // Action envelopes may carry only focus/window identity. They contain no
   // replacement tree and must not erase an already-authorized baseline.
   if (current && !("mode" in current) && !("text" in current)) return { snapshot: null, baseline: previous };
-  // Only complete native observations can establish permission to store text.
+  // Only full native observations can establish permission to store text.
   // Legacy/unknown diffs may contain removed text from an excluded interval.
   if (current?.mode !== "fullTree" || typeof current.text !== "string") {
     return { snapshot: null, baseline: null };
   }
   const lines = current.text.split("\n");
   const baseline = typeof current.windowKey === "string"
-    ? { windowKey: current.windowKey, lines,
+    ? { windowKey: current.windowKey, lines, helperEventId,
       ...(typeof current.observedAt === "string" && Number.isFinite(Date.parse(current.observedAt))
         ? { observedAt: new Date(current.observedAt).toISOString() } : {}),
       ...(typeof current.truncated === "boolean" ? { truncated: current.truncated } : {}),
-      ...(typeof current.readFailures === "number" ? { readFailures: current.readFailures } : {}) } : null;
+      ...(typeof current.readFailures === "number" ? { readFailures: current.readFailures } : {}),
+      ...(Array.isArray(current.truncationReasons) ? { truncationReasons:
+        [...new Set(current.truncationReasons.filter((reason): reason is string => typeof reason === "string"))].sort() } : {}) } : null;
   if (!baseline || previous?.windowKey !== baseline.windowKey) return { snapshot: current, baseline };
   // A complete read can have the same text as an earlier partial one. Keep
   // that change in coverage instead of deduplicating its recovery evidence.
-  if (previous.truncated !== baseline.truncated || previous.readFailures !== baseline.readFailures) {
+  if (previous.truncated !== baseline.truncated || previous.readFailures !== baseline.readFailures
+    || JSON.stringify(previous.truncationReasons) !== JSON.stringify(baseline.truncationReasons)) {
     return { snapshot: current, baseline };
   }
   if (previous.lines.length === lines.length && previous.lines.every((line, index) => line === lines[index])) {
@@ -352,28 +370,12 @@ function prepareAuthorizedAxSnapshot(ax: unknown, previous: AxBaseline | null): 
 // to infer printability from modifiers: a keyboard.text_input event is text by
 // construction, and secure-input windows never produce one.
 
-// The recorder decides with the same policy the service and the agent tools
-// describe. It used to carry a copy, because as a standalone script it could
-// not import one, and the copy drifted: it lacked the unconditional
-// exclusions, and read a missing default as "record nothing".
-function loadObservationSettings(file: string | undefined): ObservationSettings {
-  if (!file) return DEFAULT_OBSERVATION_SETTINGS;
-  try {
-    return parseObservationSettings(JSON.parse(fs.readFileSync(file, "utf8")));
-  } catch {
-    // An explicit policy that is temporarily unreadable must not revert to
-    // recording everything. The next event retries the current file.
-    return { memory: { syncEnabled: false }, observation: {
-      defaultApplicationBehavior: "do_not_observe",
-      defaultURLBehavior: "do_not_observe",
-      rules: [],
-    } };
-  }
-}
+type RecorderSubject = ObservationSubject & { teachSession?: string; historyConsent?: string };
 
-function observationSubject(event: HelperEvent): ObservationSubject {
+function observationSubject(event: HelperEvent): RecorderSubject {
   return {
     bundleId: appFrom(event).bundleId,
+    teachSession: event.weChatTeachSession, historyConsent: event.weChatHistoryConsent,
     browser: event.window?.browser === true,
     url: typeof event.window?.url === "string" ? event.window.url : null,
   };
@@ -485,22 +487,17 @@ export async function checkPermissions(
 ): Promise<RecorderPermissions> {
   let permissions = await readPermissions(binary, "--permissions");
   const missingRequiredPermission = () => (
-    !permissions.inputMonitoring
-      || (screenshots && !permissions.screenRecording)
+    (screenshots && !permissions.screenRecording)
       || (accessibility && !permissions.accessibility)
   );
   if (missingRequiredPermission()) {
     const requests: string[] = [];
-    // Accessibility also grants event listening. Request it once rather than
-    // asking for a redundant Input Monitoring grant alongside it.
-    if (!accessibility && !permissions.inputMonitoring) requests.push("--request-input-monitoring");
     if (screenshots && !permissions.screenRecording) requests.push("--request-screen-recording");
     if (accessibility && !permissions.accessibility) requests.push("--request-accessibility");
     if (requests.length) permissions = await readPermissions(binary, "--permissions", requests);
   }
   if (missingRequiredPermission()) {
     const missing: string[] = [];
-    if (!permissions.inputMonitoring) missing.push("Input Monitoring");
     if (screenshots && !permissions.screenRecording) missing.push("Screen Recording");
     if (accessibility && !permissions.accessibility) missing.push("Accessibility");
     throw new Error(
@@ -521,18 +518,17 @@ async function captureScreenshot(file: string, width: number): Promise<string> {
   return file;
 }
 
-function appendJsonLine(file: string, payload: unknown): void {
-  fs.appendFileSync(file, `${JSON.stringify(payload)}\n`, { encoding: "utf8", mode: 0o600 });
-}
-
 export async function run(
   argv: string[] = process.argv,
+  readPolicy = readRecorderPolicy,
+  requireConsentTime = false,
 ): Promise<{ output: string; recordingId: string; events: number } | null> {
   const args = parseArgs(argv);
   if (args.help) {
     usage();
     return null;
   }
+  if (requireConsentTime && args.consentedAt === undefined) throw new Error("Demonstration recording requires a consent time");
   const windows = process.platform === "win32";
   if (windows && !isWindows11()) throw new Error("Computer History requires Windows 11 build 22000 or later");
   if (!windows && process.platform !== "darwin") throw new Error("Computer History requires macOS or Windows 11");
@@ -558,34 +554,50 @@ export async function run(
   if (fs.existsSync(output)) fs.chmodSync(output, 0o600);
 
   const startedAt = new Date().toISOString();
-  appendJsonLine(output, {
+  const metadata = (title: string, createdAt: string) => ({
     recordType: "human_history_metadata",
     schemaVersion: 1,
     recordingId,
-    title: args.title ?? `Human-operated ${windows ? "Windows 11" : "macOS"} workflow`,
-    createdAt: startedAt,
+    title,
+    createdAt,
     platform: windows ? "Windows 11" : "macOS",
     display: { width: permissions.mainDisplayWidth, height: permissions.mainDisplayHeight },
     captureText: args.captureText,
     captureSearchText: args.captureSearchText,
     allowedApplications: args.allowApps,
     captureScopeApplications: args.onlyApps,
-    ...(contextUrl && shouldObserve(loadObservationSettings(args.observationSettings), { browser: true, url: contextUrl })
+    ...(contextUrl && shouldObserve(readPolicy(args.observationSettings), { browser: true, url: contextUrl })
       ? { contextUrl } : {}),
     privacy: "Text is retained from observed applications when enabled, except in password fields. An explicit allow-app narrows text capture. Excluded applications and sites are skipped; credential patterns are redacted.",
   });
 
-  let sequence = 0;
-  const failWrite = () => {
+  const failWrite = (code = 1): never => {
     if (!helper.killed) helper.kill("SIGTERM");
-    process.exit(1);
+    process.exit(code);
   };
+  const writer = createRecorderWriter(output, {
+    metadata,
+    onUnrecoverableWrite(error) {
+      console.error("[recorder] " + error.message);
+      return failWrite(RECORDER_MARKER_REPAIR_EXIT);
+    },
+    async flushPending() {
+      await flushKeys();
+      health.flush();
+    },
+    onSegmentChanged() {
+      invalidateObservation();
+      lastPageContextUrl = null;
+    },
+  });
+  writer.append(metadata(args.title ?? `Human-operated ${windows ? "Windows 11" : "macOS"} workflow`, startedAt));
+
   const health = recorderHealthReporter((line) => {
     const signal = JSON.parse(line.slice("[recorder-health] ".length));
     if (signal.code !== "heartbeat" && signal.code !== "event_recorded") {
       // Retain content-free capture quality beside its events. Current health
       // cannot tell a later reader which historical intervals were incomplete.
-      try { appendJsonLine(output, { recordType: "capture_health", ...signal }); }
+      try { writer.append({ recordType: "capture_health", ...signal }); }
       catch {
         // Do not try to report a failed write through the same failing sink.
         console.error("[recorder] cannot persist capture health; stopping recording");
@@ -596,41 +608,45 @@ export async function run(
     console.log(line);
   });
   let snapshotHealthy: boolean | undefined;
-  const reportSnapshotHealth = (healthy: boolean) => {
+  const reportSnapshotHealth = (healthy: boolean, timestamp?: string) => {
     if (snapshotHealthy === healthy) return;
     snapshotHealthy = healthy;
-    health.report(healthy ? "ax_snapshot_ready" : "ax_snapshot_failed");
+    health.report(healthy ? "ax_snapshot_ready" : "ax_snapshot_failed", { timestamp });
   };
   let lastPageContextUrl: string | null = null;
   let axBaseline: AxBaseline | null = null;
   let observationEpoch = 0;
   const invalidateObservation = () => { axBaseline = null; observationEpoch += 1; };
   const weChatConsent = new WeChatHistoryConsentStore();
+  const teachSession = requireConsentTime && args.sharedObserver ? path.basename(recordingDir) : undefined;
   let observationPolicyVersion: string | null = null;
-  const canObserve = (subject: ObservationSubject) => {
+  const canObserve = (subject: RecorderSubject) => {
     // Exclusions and the separate WeChat consent are keyed by app identity.
     // The native Mac helper uses "unknown" when it cannot resolve that key.
     if (!subject.bundleId || subject.bundleId.trim().toLowerCase() === "unknown") {
       invalidateObservation();
       return false;
     }
-    const settings = loadObservationSettings(args.observationSettings);
+    const settings = readPolicy(args.observationSettings);
     const version = JSON.stringify(settings);
     if (version !== observationPolicyVersion) {
       invalidateObservation();
       observationPolicyVersion = version;
     }
-    const allowed = shouldObserve(settings, {
-      ...subject,
-      ...(subject.bundleId && SENSITIVE_MESSAGE_APP_BUNDLE_IDS.has(subject.bundleId.toLowerCase())
-        ? { weChatChatAccess: weChatConsent.read().enabled } : {}),
-    });
+    let weChatChatAccess = false;
+    if (isWeChatApplication(subject.bundleId)) {
+      if (teachSession) weChatChatAccess = subject.teachSession === teachSession;
+      else {
+        const consent = weChatConsent.read();
+        weChatChatAccess = consent.enabled && (!args.sharedObserver || consent.consentId === subject.historyConsent);
+      }
+    }
+    const allowed = shouldObserve(settings, { ...subject, weChatChatAccess });
     if (!allowed) invalidateObservation();
     return allowed;
   };
   let pendingKeys: HelperEvent[] = [];
   let pendingKeyTimer: ReturnType<typeof setTimeout> | null = null;
-  let processing: Promise<void> = Promise.resolve();
   let stopping = false;
   let finishPromise: Promise<void> | null = null;
   let terminalLines: readline.Interface | null = null;
@@ -647,6 +663,7 @@ export async function run(
       application = {},
       details = {},
       ax = null,
+      helperEvent,
       subjects,
       previousControlsEpoch,
     }: {
@@ -655,6 +672,7 @@ export async function run(
       application?: Application;
       details?: Record<string, unknown>;
       ax?: unknown;
+      helperEvent?: HelperEvent;
       subjects?: ObservationSubject[];
       previousControlsEpoch?: number;
     },
@@ -662,7 +680,8 @@ export async function run(
   ) => {
     const permitted = () => !subjects || subjects.every(canObserve);
     if (!permitted()) return;
-    sequence += 1;
+    // A native dedup marker has no human event and consumes no recording sequence.
+    const sequence = !ax && eventType === "accessibility_snapshot" ? undefined : writer.nextSequence();
     let screenshotPath = null;
     if (args.screenshots && screenshot) {
       screenshotPath = path.join(screenshotDir, `${String(sequence).padStart(4, "0")}-${eventType}.jpg`);
@@ -686,21 +705,35 @@ export async function run(
     }
     // There are no awaits between computing this delta and committing its
     // baseline. Thus it can only refer to permitted snapshots already on disk.
-    const preparedAx = ax ? prepareAuthorizedAxSnapshot(ax, axBaseline) : null;
+    const helperEventId = typeof helperEvent?.id === "string" ? helperEvent.id : undefined;
+    const preparedAx = ax ? prepareAuthorizedAxSnapshot(ax, axBaseline, helperEventId) : null;
+    const outcome = !windows && helperEvent ? macAxAttempt(helperEvent, !!preparedAx?.snapshot, axBaseline?.helperEventId) : null;
     const tree = ax && typeof ax === "object" ? ax as Record<string, unknown> : null;
     const attemptedTree = windows && tree && ("mode" in tree || "text" in tree);
     const completeTree = attemptedTree && tree.mode === "fullTree"
       && typeof tree.text === "string" && tree.text.trim().length > 0
       && tree.truncated === false && tree.readFailures === 0;
     if (attemptedTree && !completeTree) reportSnapshotHealth(false);
-    if (ax && !preparedAx?.snapshot && eventType === "accessibility_snapshot") {
-      axBaseline = preparedAx?.baseline ?? null;
+    const commitObservation = () => {
+      if (preparedAx) axBaseline = preparedAx.baseline;
+      if (!outcome) return;
+      const at = (timestamp && Number.isFinite(Date.parse(timestamp)) ? new Date(timestamp) : new Date()).toISOString();
+      writer.append({ recordType: "capture_ax_attempt", timestamp: at, outcome } satisfies AxAttemptRecord);
+      if (outcome === "dropped") axBaseline = null;
+      // Teach clips at Stop, so delayed AX signals must follow the consent-checked attempt time.
+      const healthAt = requireConsentTime && (helperEvent?.kind !== "mouse.drag" || helperEvent.completedAtMs !== undefined)
+        ? at : undefined;
+      if (outcome === "partial" || outcome === "dropped") reportSnapshotHealth(false, healthAt);
+      if (outcome === "full" || outcome === "unchanged") reportSnapshotHealth(true, healthAt);
+    };
+    if (!preparedAx?.snapshot && eventType === "accessibility_snapshot") {
+      commitObservation();
       if (completeTree && axBaseline) reportSnapshotHealth(true);
       return;
     }
     // Every event is written through here, so this is where accessibility
     // text is scrubbed: a new event type cannot forget to.
-    appendJsonLine(output, {
+    writer.append({
       recordType: "human_event",
       sequence,
       timestamp: timestamp ?? new Date().toISOString(),
@@ -711,7 +744,7 @@ export async function run(
       ...(screenshotPath ? { screenshot: screenshotPath } : {}),
     });
     if (eventType !== "recording_stopped") health.report("event_recorded");
-    if (preparedAx) axBaseline = preparedAx.baseline;
+    commitObservation();
     if (completeTree && preparedAx?.snapshot) reportSnapshotHealth(true);
   };
 
@@ -732,13 +765,12 @@ export async function run(
   const scheduleKeyFlush = () => {
     if (pendingKeyTimer) clearTimeout(pendingKeyTimer);
     pendingKeyTimer = setTimeout(() => {
-      processing = processing.then(safely(flushKeys));
+      writer.enqueue(safely(flushKeys));
     }, TEXT_IDLE_MS);
   };
 
   const ingest = async (event: HelperEvent) => {
     const application = appFrom(event);
-    if (event.kind === "session.ended") return;
     if (args.onlyApps.length && !appAllowed(application, args.onlyApps)) {
       invalidateObservation();
       return;
@@ -766,19 +798,19 @@ export async function run(
         application,
         subjects,
         details: { goal: args.title ?? `Human-operated ${windows ? "Windows 11" : "macOS"} workflow` },
-        ax: event.ax,
+        ax: event.ax, helperEvent: event,
       }, true);
       return;
     }
     // Authorize every full native snapshot before constructing any persisted
     // delta, independently of input burst merging or normalized action types.
-    if (event.ax) {
+    if (event.ax || (!windows && event.axSnapshotAttempted === true)) {
       await appendEvent({
         eventType: "accessibility_snapshot",
         timestamp: event.timestamp,
         application,
         subjects,
-        ax: event.ax,
+        ax: event.ax, helperEvent: event,
       });
     }
 
@@ -839,7 +871,8 @@ export async function run(
       if (captureAfterNavigation) {
         await new Promise<void>((resolve) => setTimeout(resolve, NAVIGATION_SETTLE_MS));
       }
-      await appendEvent({ ...normalizeKeyBurst([event], args), subjects }, captureAfterNavigation);
+      await appendEvent({ ...normalizeKeyBurst([event], args), subjects,
+        timestamp: args.consentedAt !== undefined ? event.timestamp : undefined }, captureAfterNavigation);
       return;
     }
 
@@ -927,15 +960,15 @@ export async function run(
       if (pendingKeyTimer) clearTimeout(pendingKeyTimer);
       // Let the Windows supervisor remove its temporary worker and close its
       // child job before falling back to termination if it cannot respond.
-      if (windows && helper.stdin && !helper.stdin.destroyed) {
-        helper.stdin.end('{"kind":"stop"}\n');
+      if (helper.stdin && !helper.stdin.destroyed) {
+        helper.stdin.end(windows ? '{"kind":"stop"}\n' : undefined);
       } else if (!helper.killed) helper.kill("SIGTERM");
       await Promise.race([
         childClosed,
         new Promise<void>((resolve) => setTimeout(resolve, 500)),
       ]);
       if (!helper.killed && !helperClosed) helper.kill("SIGTERM");
-      await processing;
+      await writer.drain();
       await flushKeys();
       // Shutdown has no fresh native app/window envelope to authorize a
       // screenshot; keep its control marker without capturing the desktop.
@@ -943,19 +976,49 @@ export async function run(
         eventType: "recording_stopped",
         details: { reason },
       });
-      console.log(`\nrecording written: ${output}`);
-      console.log(`events: ${sequence}`);
+      console.log(`\nrecording written: ${writer.output}`);
+      console.log(`events: ${writer.sequence}`);
     })();
     return finishPromise;
   };
 
   if (windows) command.args.push("--wechat-consent", defaultWeChatConsentFile());
-  const helper = spawn(command.binary, command.args, { stdio: [windows ? "pipe" : "ignore", "pipe", "pipe"], windowsHide: true,
+  const helper: ObserverInput = args.sharedObserver ? subscribeNativeObserver() : spawn(command.binary, command.args, { stdio: ["pipe", "pipe", "pipe"], windowsHide: true,
     ...(command.env ? { env: command.env } : {}) });
   helper.stdin?.on("error", () => { /* A closed stop pipe is covered by the child-exit handler. */ });
   if (!helper.stdout || !helper.stderr) throw new Error("history observer pipes are unavailable");
   let helperClosed = false;
   helper.once("close", () => { helperClosed = true; childClosedResolve(); });
+  const localRotation = (windows || !helper.stdin) && process.env.MEMMY_HISTORY_CONTINUOUS_OUTPUT === "1";
+  const checkpoints = !process.stdin.isTTY ? recorderCheckpoints({
+    input: process.stdin,
+    requestNative: (id: string, range?: import("../core/event-capture-source.js").CaptureRange) => {
+      if (!helper.stdin?.writable) throw new Error("native checkpoint unavailable");
+      helper.stdin.write(JSON.stringify({ kind: "checkpoint", id, ...range }) + "\n");
+    },
+    persist: (event, through) => {
+      // Enqueue synchronously at receipt of the marker. Awaiting the mutable
+      // processing tail would include later observations in the saved position.
+      return writer.boundary(async () => {
+        await flushKeys();
+        health.flush();
+        if (!windows && event && through) return persistMacCheckpoint({ file: writer.output, event, through, sequence: writer.nextSequence() });
+        const fd = fs.openSync(writer.output, "r+");
+        try { fs.fsyncSync(fd); } finally { fs.closeSync(fd); }
+      }, () => health.report("event_processing_error"));
+    },
+    rotateLocally(request) {
+      if (args.screenshots || (!localRotation && !writer.awaitingSync(request))) return false;
+      writer.checkpoint(request, result => console.log("[recorder-rotation] " + JSON.stringify(result)));
+      return true;
+    },
+    rotate: windows || args.screenshots ? undefined : (request, event, through) =>
+      writer.nativeRotation(request, through, () => persistMacCheckpoint({
+        file: writer.output, event, through, sequence: writer.nextSequence(),
+      }).watermark.nativeSessionId),
+    write: line => console.log(line),
+  }) : null;
+  if (checkpoints && !args.screenshots && (!windows || process.env.MEMMY_HISTORY_CONTINUOUS_OUTPUT === "1")) console.log(CONTINUOUS_RECORDER_CAPABILITY);
   const lines = readline.createInterface({ input: helper.stdout });
   let queuedWindowsEvents = 0;
   lines.on("line", (line: string) => {
@@ -966,19 +1029,41 @@ export async function run(
         health.report("helper_parse_error");
         return;
       }
+      if (checkpoints?.acknowledge(event)) return;
       if (event.type === "recorder.diagnostic") {
         const signal = nativeRecorderDiagnostic(event);
-        if (signal) processing = processing.then(safely(async () => {
+        if (signal) writer.enqueue(safely(async () => {
           if (signal.code === "ax_snapshot_failed") snapshotHealthy = false;
           health.report(signal.code, signal);
         }));
         else health.report("helper_parse_error");
         return;
       }
+      // Delayed native observations can arrive after a Teach writer attaches.
+      // Check occurrence time before buffering keys, updating AX state, or writing any payload.
+      if (event.kind === "session.ended") return;
+      if (args.consentedAt !== undefined) {
+        if (!Number.isSafeInteger(event.occurredAtMs) || event.occurredAtMs <= 0 || event.occurredAtMs > Date.now()) {
+          health.report("event_processing_error");
+          return;
+        }
+        if (event.occurredAtMs <= args.consentedAt) return;
+        if (!windows) {
+          // Drag consent uses mouse-down; the finished gesture belongs to mouse-up.
+          const completed = event.kind === "mouse.drag" ? event.completedAtMs : event.occurredAtMs;
+          if (event.kind !== "mouse.drag" || completed !== undefined) {
+            if (!Number.isSafeInteger(completed) || completed < event.occurredAtMs || completed > Date.now()) {
+              health.report("event_processing_error");
+              return;
+            }
+            event.timestamp = new Date(completed).toISOString();
+          }
+        }
+      }
       if (event.type === "recorder.capture_gap") {
         const gap = captureGapRecord(event);
-        if (gap) processing = processing.then(safely(async () => {
-          appendJsonLine(output, gap);
+        if (gap) writer.enqueue(safely(async () => {
+          writer.append(gap);
         }));
         else health.report("helper_parse_error");
         return;
@@ -990,9 +1075,10 @@ export async function run(
       if (stopping) return;
       if (windows && queuedWindowsEvents >= 64) { health.report("enrichment_backlog"); return; }
       if (windows) queuedWindowsEvents++;
-      processing = processing.then(safely(() => ingest(event))).finally(() => {
-        if (windows) queuedWindowsEvents--;
-      });
+      writer.enqueue(safely(async () => {
+        try { await ingest(event); }
+        finally { if (windows) queuedWindowsEvents--; }
+      }));
     } catch {
       health.report("helper_parse_error");
       console.error("[recorder] ignored malformed helper event");
@@ -1027,9 +1113,10 @@ export async function run(
         }, reject);
       });
     });
-    return { output, recordingId, events: sequence };
+    return { output: writer.output, recordingId, events: writer.sequence };
   } finally {
     // A short session or Stop must still publish the last successful write.
+    checkpoints?.close();
     health.close();
   }
 }

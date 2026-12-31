@@ -1,6 +1,7 @@
 import { expect, it, vi } from "vitest";
 import { DesktopProjectMemory, mixProjectRecall, awaitLocalRecall, prepareProjectRecall } from "../src/server/project-memory.js";
 import { countSummaryTokens } from "../src/model/llm.js";
+import { withInteractiveModelRequest } from "../src/model/request-scope.js";
 import { FOLLOW_UP_MEMORY_TOOLS, RECALLED_HISTORICAL_EVIDENCE } from "../src/service/retrieval/retrieval-service.js";
 import type { InjectedContext } from "../src/types.js";
 const section: InjectedContext["sections"][number] = { id: "memory-trace_log", title: "trace_log", kind: "trace", memoryLayer: "L1", memoryIds: ["trace_log"], content: "local diagnosis" };
@@ -169,6 +170,31 @@ it("starts the local recall deadline while project retrieval is still in flight"
 it("returns local recall when the project request fails", async () => {
   const joined = awaitLocalRecall(Promise.resolve(local), Promise.reject(new Error("gateway offline")));
   await expect(joined).resolves.toEqual({ local, found: { degraded: ["desktop_unavailable"] } });
+});
+
+it.each([8_000, 1_000])("keeps project evidence inside a %i ms HTTP budget when local search and ranking stall", async timeoutMs => {
+  vi.useFakeTimers();
+  try {
+    const cloud = Promise.resolve({ project_mem: {
+      decisions: [{ project_id: "p", id: "rule", content: "Retain the original decision." }]
+    } });
+    const rank = vi.fn(() => new Promise<never>(() => {}));
+    const pending = withInteractiveModelRequest(async () => {
+      const { found } = await awaitLocalRecall(new Promise<never>(() => {}), cloud);
+      return mixProjectRecall({ hits: [], sourceMemoryIds: [], injectedContext: { sections: [], markdown: "" } },
+        found!, "What did the project decide?", { limit: 2, rank });
+    }, { timeoutMs });
+    const result = expect(pending).resolves.toMatchObject({
+      degraded: ["local_unavailable"],
+      rankingStatus: ["llm_filter:joint_timeout_fallback"],
+      projectMemory: { selectedIds: ["rule"] }
+    });
+    await vi.advanceTimersByTimeAsync(timeoutMs - 1);
+    await result;
+    expect(rank).toHaveBeenCalledOnce();
+  } finally {
+    vi.useRealTimers();
+  }
 });
 
 it("keeps local recall that finishes after the old window and before 10 seconds", async () => {

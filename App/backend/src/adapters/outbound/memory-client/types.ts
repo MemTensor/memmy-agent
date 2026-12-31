@@ -1,3 +1,4 @@
+import type { SkillPageTiming } from "../../../utils/skill-page-timing.js";
 import type { PanelTaskCheckOutput } from "@memmy/local-api-contracts";
 import type {PanelLogsInput,PanelLogsOutput,PanelLogDetailOutput} from "@memmy/local-api-contracts";
 import type {PanelStatsOutput} from "@memmy/local-api-contracts";
@@ -10,6 +11,7 @@ import type {
   AddMemoryOutput,
   AgentSkillReconcileInput,
   AgentSkillReconcileOutput,
+  SkillLearningInput, SkillLearningOutput,
   SkillArchiveStateOutput,
   CloseSessionInput,
   CloseSessionOutput,
@@ -50,6 +52,9 @@ import type {
 
 /** Contract for memory client. */
 export interface MemoryRequestContext {
+  skillTiming?: SkillPageTiming;
+  /** Gateway-local monotonic deadline. Only remaining milliseconds cross HTTP. */
+  retrievalDeadlineAt?: number;
   signal?: AbortSignal;
   timeZone?: string;
   userId?: string;
@@ -72,9 +77,9 @@ export interface UpdateObservedSkillOutput extends ApproveObservedSkillOutput {
 
 export interface AgentSourceScanClient {
   connectionState(sourceId: string): Promise<{ connectionState: "connected" | "disconnected" | null; connectionEvent?: { id: string; revision?: number; state: "connected" | "disconnected"; kind?: "skill" | "plugin" } }>;
-  list(): Promise<import("@memmy/local-api-contracts").MemoryAgentSourceList>;
+  list(signal?: AbortSignal): Promise<import("@memmy/local-api-contracts").MemoryAgentSourceList>;
   start(input: import("@memmy/local-api-contracts").AgentSourceScanInput): Promise<import("@memmy/local-api-contracts").AgentSourceScanJobResponse>;
-  status(): Promise<import("@memmy/local-api-contracts").MemoryAgentSourceScanState>;
+  status(signal?: AbortSignal): Promise<import("@memmy/local-api-contracts").MemoryAgentSourceScanState>;
   results(jobId: string, cursor?: string, limit?: number): Promise<import("@memmy/local-api-contracts").ScanResultPage>;
   pause(input?: import("@memmy/local-api-contracts").ScanControlInput): Promise<import("@memmy/local-api-contracts").MemoryScanControlResponse>;
   cancel(input?: import("@memmy/local-api-contracts").ScanControlInput): Promise<import("@memmy/local-api-contracts").MemoryScanControlResponse>;
@@ -103,6 +108,7 @@ export interface MemoryClient {
   embeddingInference?(input: EmbeddingInferenceInput, options?: { signal?: AbortSignal }): Promise<EmbeddingInferenceOutput>;
   addMemory(input: AddMemoryInput, context?: MemoryRequestContext): Promise<AddMemoryOutput>;
   reconcileAgentSkills(input: AgentSkillReconcileInput, context?: MemoryRequestContext): Promise<AgentSkillReconcileOutput>;
+  retrySkillLearning(input: SkillLearningInput, context?: MemoryRequestContext): Promise<SkillLearningOutput>;
   archiveSkill(skillId: string, context?: MemoryRequestContext): Promise<SkillArchiveStateOutput>;
   reactivateSkill(skillId: string, context?: MemoryRequestContext): Promise<SkillArchiveStateOutput>;
   getMemory(input: { memoryId: string }, context?: MemoryRequestContext): Promise<GetMemoryOutput>;

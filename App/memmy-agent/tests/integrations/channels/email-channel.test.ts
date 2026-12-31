@@ -4,7 +4,7 @@ import path from "node:path";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { OutboundMessage } from "../../../src/core/runtime-messages/index.js";
 import { MessageBus } from "../../../src/core/runtime-messages/queue.js";
-import { EmailChannel, EmailConfig, type EmailEnvelope } from "../../../src/integrations/channels/email.js";
+import { EmailChannel, EmailConfig, type EmailEnvelope } from "../../../src/integrations/channels/providers/email/channel.js";
 
 const emailRuntimeMocks = vi.hoisted(() => {
   const api: any = {

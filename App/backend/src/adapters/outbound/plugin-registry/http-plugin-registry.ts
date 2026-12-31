@@ -1,6 +1,7 @@
 /** HTTPS-backed trusted plugin registry. */
 import { PluginManifestSchema } from "@memmy/local-api-contracts";
 import { z } from "zod";
+import { MEMMY_VERSION } from "../../../project-version.js";
 import type { PluginRegistry } from "./index.js";
 
 const MAX_REGISTRY_RESPONSE_BYTES = 1024 * 1024;
@@ -10,7 +11,8 @@ const PluginReleaseSchema = z.object({
     // Local registries return an origin-relative authenticated download path.
     url: z.string().url().or(z.string().regex(/^\/(?!\/)/)),
     sha256: z.string().regex(/^[a-f0-9]{64}$/i)
-  }).optional()
+  }).optional(),
+  nativeExecutionAllowed: z.boolean().optional()
 });
 
 export interface CreateHttpPluginRegistryOptions {
@@ -18,29 +20,36 @@ export interface CreateHttpPluginRegistryOptions {
   fetchFn?: typeof fetch;
   /** Supplies account credentials so the registry can gate entitlement-restricted releases. */
   authHeaders?: () => Record<string, string>;
+  /** Native execution is accepted only from an explicitly trusted registry origin. */
+  trustedNativeOrigin?: string;
 }
 
 export function createHttpPluginRegistry(options: CreateHttpPluginRegistryOptions): PluginRegistry {
   const baseUrl = new URL(options.baseUrl);
   assertAllowedProtocol(baseUrl);
   const fetchFn = options.fetchFn ?? fetch.bind(globalThis);
+  const requestHeaders = () => ({
+    accept: "application/json",
+    ...options.authHeaders?.(),
+    "x-memmy-host-version": MEMMY_VERSION
+  });
 
   return {
-    async list() {
+    async list(signal) {
       const response = await fetchFn(new URL("/api/v1/plugins", baseUrl), {
-        headers: { accept: "application/json", ...options.authHeaders?.() },
-        redirect: "error", signal: AbortSignal.timeout(15_000)
+        headers: requestHeaders(),
+        redirect: "error", signal: registryRequestSignal(signal)
       });
       if (!response.ok) throw new Error(`Plugin catalog request failed with ${response.status}`);
       return z.array(PluginManifestSchema).parse(JSON.parse(await readLimitedText(response)));
     },
-    async resolve(pluginId, version) {
+    async resolve(pluginId, version, signal) {
       const url = new URL(`/api/v1/plugins/${encodeURIComponent(pluginId)}`, baseUrl);
       if (version) url.searchParams.set("version", version);
       const response = await fetchFn(url, {
-        headers: { accept: "application/json", ...options.authHeaders?.() },
+        headers: requestHeaders(),
         redirect: "error",
-        signal: AbortSignal.timeout(15_000)
+        signal: registryRequestSignal(signal)
       });
       if (response.status === 401 || response.status === 403) {
         throw Object.assign(new Error(`Plugin release is not available for this account: ${pluginId}`), {
@@ -61,14 +70,20 @@ export function createHttpPluginRegistry(options: CreateHttpPluginRegistryOption
       if (release.manifest.id !== pluginId || (version && release.manifest.version !== version)) {
         throw Object.assign(new Error("Plugin registry returned a different release"), { code: "plugin_invalid" });
       }
-      if (release.artifact) {
-        const artifactUrl = new URL(release.artifact.url, baseUrl);
-        assertAllowedProtocol(artifactUrl);
-        release.artifact.url = artifactUrl.toString();
-      }
-      return release;
+      if (release.nativeExecutionAllowed === undefined) return release;
+      return { ...release,
+        nativeExecutionAllowed: release.nativeExecutionAllowed
+          && options.trustedNativeOrigin !== undefined
+          && new URL(options.trustedNativeOrigin).origin === baseUrl.origin,
+        registryOrigin: baseUrl.origin
+      };
     }
   };
+}
+
+function registryRequestSignal(signal?: AbortSignal): AbortSignal {
+  const timeout = AbortSignal.timeout(15_000);
+  return signal ? AbortSignal.any([signal, timeout]) : timeout;
 }
 
 function assertAllowedProtocol(url: URL): void {

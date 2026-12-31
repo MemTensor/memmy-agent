@@ -71,9 +71,40 @@ test.runIf(process.platform !== "win32")("a non-executable packaged helper is re
   expect(compiler.run).not.toHaveBeenCalled();
 });
 
+test("standalone History compiles the shared recorder in src and its local copy in dist", async () => {
+  vi.stubEnv("MEMMY_DEV_COMPUTER_USE_BINARY", "");
+  const app = path.join(root, "App");
+  const shared = path.join(app, "native-computer-use/apps/OpenComputerUse/Sources/MemmyComputerHistoryKit/HistoryRecorder.swift");
+  fs.mkdirSync(path.dirname(shared), { recursive: true });
+  fs.writeFileSync(shared, "shared v1");
+  for (const tree of ["src", "dist"]) {
+    const directory = path.join(app, "memmy-agent", tree, "tools/computer-history/mac");
+    const recorder = path.join(directory, "human-recorder.swift");
+    const entry = path.join(directory, "main.swift");
+    const stale = path.join(directory, "native", process.arch, "human-recorder");
+    fs.mkdirSync(path.dirname(stale), { recursive: true });
+    fs.writeFileSync(stale, "old helper", { mode: 0o755 });
+    fs.writeFileSync(entry, "entry");
+    if (tree === "dist") fs.writeFileSync(recorder, "distributed recorder");
+    const implementation = tree === "src" ? shared : recorder;
+    const first = await historyNativeCommand(recorder);
+    expect(first.managed).toBe(false);
+    expect(first.binary).not.toBe(stale);
+    expect(compiler.run.mock.lastCall?.[1].slice(3)).toEqual([implementation, entry]);
+    fs.writeFileSync(implementation, tree + " v2");
+    const second = await historyNativeCommand(recorder);
+    expect(second.binary).not.toBe(first.binary);
+    fs.writeFileSync(entry, "new entry");
+    expect((await historyNativeCommand(recorder)).binary).not.toBe(second.binary);
+    fs.unlinkSync(implementation);
+    await expect(historyNativeCommand(recorder)).rejects.toThrow(/ENOENT/);
+  }
+});
+
 test("development builds are cached and invalidated when Swift source changes", async () => {
   const source = path.join(root, "human-recorder.swift");
   fs.writeFileSync(source, "source v1");
+  fs.writeFileSync(path.join(root, "main.swift"), "entry");
   const first = await ensureNativeHistoryHelper(source, "recorder");
   expect(fs.readFileSync(first, "utf8")).toBe("compiled fixture");
   expect(await ensureNativeHistoryHelper(source, "recorder")).toBe(first);

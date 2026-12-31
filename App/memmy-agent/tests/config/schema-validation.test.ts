@@ -4,7 +4,7 @@ import path from "node:path";
 import YAML from "yaml";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { ConfigLoadError, loadConfig, saveConfig } from "../../src/config/loader.js";
-import { WebSocketConfig } from "../../src/integrations/channels/websocket.js";
+import { WebSocketConfig } from "../../src/integrations/channels/providers/websocket/channel.js";
 import { DEFAULT_MAX_TOKENS } from "../../src/token-budget.js";
 import { systemUtcOffset } from "../../src/utils/time-zone.js";
 import {
@@ -19,6 +19,7 @@ import {
   MCPServerConfig,
   ModelPresetConfig,
   SessionDagConfig,
+  readChannelSection,
 } from "../../src/config/schema.js";
 
 const roots: string[] = [];
@@ -39,6 +40,41 @@ function configFile(contents = ""): string {
 }
 
 describe("config schema validation", () => {
+  it("prefers current channel fields and supports extension-only runtime configs", () => {
+    const current = { botId: "current" };
+    const modelExtra = { wecom: { botId: "cached" } };
+    expect(readChannelSection({ wecom: current, modelExtra }, "wecom")).toBe(current);
+    expect(readChannelSection({ modelExtra }, "wecom")).toBe(modelExtra.wecom);
+    expect(readChannelSection({}, "wecom")).toBeNull();
+  });
+
+  it.each([{}, { wecom: { botId: "old-bot", secret: "old-secret" } }])(
+    "loads current channel credentials despite a stale modelExtra snapshot: %j",
+    (modelExtra) => {
+      const wecom = { enabled: true, botId: "current-bot", secret: "current-secret" };
+      const dingtalk = { enabled: true, clientId: "ding-app", clientSecret: "ding-secret" };
+      const file = configFile(YAML.stringify({ channels: { modelExtra, wecom, dingtalk, sendProgress: false } }));
+
+      for (let cycle = 0; cycle < 3; cycle++) {
+        const config = loadConfig(file);
+        expect(config.channels.modelExtra).toEqual({ wecom, dingtalk });
+        expect(config.channels).toMatchObject({ wecom, dingtalk, sendProgress: false });
+        saveConfig(config, file);
+      }
+    },
+  );
+
+  it("does not restore a removed channel from the saved modelExtra snapshot", () => {
+    const file = configFile(YAML.stringify({ channels: {
+      modelExtra: { wecom: { enabled: true, botId: "removed-bot", secret: "removed-secret" } },
+    } }));
+    const config = loadConfig(file);
+    expect(config.channels.modelExtra).toEqual({});
+    expect(config.channels).not.toHaveProperty("wecom");
+    saveConfig(config, file);
+    expect(loadConfig(file).channels.modelExtra).toEqual({});
+  });
+
   it("serializes only providers with explicit connection settings", () => {
     const emptyProviders = new Config().toObject().providers;
     expect(emptyProviders).toEqual({});

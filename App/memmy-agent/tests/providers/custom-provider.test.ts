@@ -155,11 +155,12 @@ describe("custom provider", () => {
     expect(result.usage.total_tokens).toBe(3);
   });
 
-  it("parses plain text streaming chunks", () => {
+  it("rejects plain text chunks without a terminal outcome", () => {
     const result = OpenAICompatProvider.parseChunks(["hello ", "world"]);
 
-    expect(result.finishReason).toBe("stop");
-    expect(result.content).toBe("hello world");
+    expect(result.finishReason).toBe("error");
+    expect(result.errorCode).toBe("MODEL_RESPONSE_INTERRUPTED");
+    expect(result.partialContent).toBe("hello world");
   });
 
   it("deduplicates parallel streaming tool call ids", () => {

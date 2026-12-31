@@ -915,6 +915,7 @@ function testProtocolFor(provider: string, capability: ModelConfigTestCapability
   if (capability === "embedding") return "openai-embeddings";
   if (capability === "asr") return "dashscope-input-audio-chat";
   if (capability === "image") return "openai-images";
+  if (provider === "openai_responses") return "openai-responses";
   return "openai-chat-completions";
 }
 

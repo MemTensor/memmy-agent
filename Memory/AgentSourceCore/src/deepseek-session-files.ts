@@ -29,6 +29,7 @@ export async function discoverDeepseekHarnessSessions(options: {
   signal?: AbortSignal;
   order?: "path_asc" | "recent_first";
   maxSessions?: number;
+  statCandidate?: (filePath: string) => Promise<{ mtimeMs: number } | undefined>;
 }): Promise<DeepseekHarnessSessionFile[]> {
   const byDirectory = new Map<string, { path: string; version: number; compressed: boolean; mtimeMs: number }>();
   const backups: Array<{ path: string; mtimeMs: number }> = [];
@@ -57,7 +58,11 @@ export async function discoverDeepseekHarnessSessions(options: {
       const parsed = parseDeepseekHarnessLogName(entry.name);
       if (!parsed || (parsed.backupTimestamp !== undefined && !options.includeBackups)) continue;
       let mtimeMs: number;
-      try { mtimeMs = (await stat(path)).mtimeMs; }
+      try {
+        const fileStat = await (options.statCandidate ?? stat)(path);
+        if (!fileStat) continue;
+        mtimeMs = fileStat.mtimeMs;
+      }
       catch (error) {
         if (isNodeError(error) && error.code === "ENOENT") continue;
         throw error;

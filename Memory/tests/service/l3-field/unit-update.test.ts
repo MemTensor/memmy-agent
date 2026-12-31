@@ -566,6 +566,27 @@ describe("new L3 update pipeline", () => {
     expect(complete.mock.calls.every(([, options]) => options?.maxTokens === 16_384)).toBe(true);
   });
 
+  it("waits for active L1 extraction, then advances the batch once without treating failed placeholders as evidence", async () => {
+    const { service, repos, pipeline, project, complete } = setup();
+    await captureTurn(service, "failed-l1", project);
+    const job = queuedUnitJob(repos);
+    const batchId = job.payload.batchId as string;
+    const l1 = repos.l3Field.getBatch(batchId)!.l1MemoryIds[0]!;
+    repos.db.prepare(`INSERT INTO memory_processing_state (memory_id,state,stage,updated_at)
+      VALUES (?,'summary_pending','summary',?) ON CONFLICT(memory_id) DO UPDATE SET state='summary_pending',stage='summary'`)
+      .run(l1, new Date().toISOString());
+    expect(repos.runtime.unsummarizedL3BatchL1(batchId)).toBe(l1);
+    expect(repos.runtime.leaseQueuedJobs(50, 60, undefined, false, ["l3_unit_update"])).toEqual([]);
+    repos.processing.update(l1, { state: "failed", stage: "summary", retryAction: "none", updatedAt: new Date().toISOString() }, ["summary_pending"]);
+    expect(repos.runtime.unsummarizedL3BatchL1(batchId)).toBeUndefined();
+    const leased = repos.runtime.leaseQueuedJobs(50, 60, undefined, false, ["l3_unit_update"])[0]!;
+    expect(leased.id).toBe(job.id);
+    await pipeline.process(leased);
+    await pipeline.process(leased);
+    expect(complete).not.toHaveBeenCalled();
+    expect(repos.l3Field.getBatch(batchId)!.status).toBe("applied");
+  });
+
   it("does not let a deleted L1 whose summary never finished hold its batch back", async () => {
     const { service, repos, project } = setup();
     await captureTurn(service, "deleted-l1", project);

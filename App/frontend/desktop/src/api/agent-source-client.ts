@@ -26,7 +26,7 @@ import {
 import { requestJson } from "./http.js";
 
 export interface AgentSourceClient {
-  listSources(): Promise<AgentSourceView[]>;
+  listSources(options?: { signal?: AbortSignal; requireMemory?: boolean }): Promise<AgentSourceView[]>;
   startScan(input?: AgentSourceScanInput): Promise<AgentSourceScanJobResponse>;
   getScanStatus(options?: { signal?: AbortSignal }): Promise<AgentSourceScanStatusResponse>;
   getScanResults(jobId: string, cursor?: string, limit?: number): Promise<ScanResultPage>;
@@ -44,10 +44,11 @@ export interface AgentSourceClient {
 
 export function createHttpAgentSourceClient(config: RuntimeConfig): AgentSourceClient {
   return {
-    async listSources() {
+    async listSources(options) {
       return requestJson({
         config,
-        path: "/api/agent-sources",
+        path: options?.requireMemory ? "/api/agent-sources?requireMemory=1" : "/api/agent-sources",
+        init: options?.signal ? { signal: options.signal } : undefined,
         schema: AgentSourceViewSchema.array()
       });
     },

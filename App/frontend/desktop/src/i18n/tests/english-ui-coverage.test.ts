@@ -9,11 +9,16 @@ const srcDir = resolve(__dirname, "..", "..");
 const allowedSourceFiles = new Set([
   "i18n/error-notice-messages.ts",
   "i18n/messages.ts",
+  "pages/channels/i18n/messages.ts",
+  "pages/channels/i18n/im-connections-messages.ts",
+  "pages/channels/i18n/im-office-messages.ts",
+  "pages/remote/messages.ts",
   // These two legacy plugin renderers explicitly select English or Chinese; locale behavior is covered separately.
   "app/plugin-interaction-waiting-label.ts",
   "pages/literature-review-source-card.tsx",
   "lib/nickname.ts",
   "pages/memory/skill-demo-data.ts",
+  "i18n/schedule-messages.ts",
   // Provider aliases are identifiers used for logo matching, not visible UI copy.
   "components/model-provider-logo.tsx",
   // App names people type to find an app in search, not visible UI copy.

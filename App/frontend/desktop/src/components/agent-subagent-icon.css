@@ -1,0 +1,26 @@
+/* One animation on the summary keeps the icon and label exactly in sync.
+   Expanded details stay steady and keep the shared tool row's interaction. */
+.agent-subagent-row--busy > .agent-activity-tool-details__summary,
+.agent-subagent-row--busy:not(details) {
+  animation: agent-subagent-breathe 800ms ease-in-out infinite;
+}
+
+.agent-subagent-row--busy .agent-activity-timeline-item__verb,
+.agent-subagent-row--busy .agent-activity-timeline-item__detail {
+  color: #248c7d;
+}
+
+:root[data-theme="dark"] .agent-subagent-row--busy .agent-activity-timeline-item__verb,
+:root[data-theme="dark"] .agent-subagent-row--busy .agent-activity-timeline-item__detail {
+  color: #6ec9ba;
+}
+
+@keyframes agent-subagent-breathe {
+  0%, 100% { opacity: 0.25; }
+  50% { opacity: 1; }
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .agent-subagent-row--busy > .agent-activity-tool-details__summary,
+  .agent-subagent-row--busy:not(details) { animation: none; }
+}

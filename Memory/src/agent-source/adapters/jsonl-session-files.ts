@@ -1,5 +1,6 @@
 import { readdir, stat } from "node:fs/promises";
 import { join } from "node:path";
+import { discoverSessionFile } from "./session-file-io.js";
 
 export interface JsonlSessionFile {
   sessionFilePath: string;
@@ -34,7 +35,8 @@ export async function discoverJsonlSessionFiles(
       if (entry.isDirectory()) {
         directories.push(path);
       } else if (entry.isFile() && entry.name.endsWith(".jsonl") && !/\.jsonl\.bak-/u.test(entry.name)) {
-        files.push({ path, mtimeMs: (await stat(path)).mtimeMs });
+        const fileStat = await discoverSessionFile(path, () => stat(path), options.root);
+        if (fileStat) files.push({ path, mtimeMs: fileStat.mtimeMs });
       }
     }
   }

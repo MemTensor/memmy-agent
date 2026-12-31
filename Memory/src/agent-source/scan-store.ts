@@ -1,6 +1,6 @@
 import { mkdir } from "node:fs/promises";
 import { rmSync } from "node:fs";
-import { dirname } from "node:path";
+import { dirname, isAbsolute } from "node:path";
 import Database from "better-sqlite3";
 import { cachedStatement } from "../storage/cached-statement.js";
 import { hasStagedSourceTurn, sourceTurnFromMessages } from "@memmy/agent-source-core";
@@ -22,11 +22,16 @@ export interface MemoryScanJobMeta { jobId: string; sourceId: string; mode: stri
 export interface MemoryAgentSourceScanStore extends ScanStore { readonly path: string;
   savePreparedBatch(turns: readonly PreparedTurn[], conversations: readonly PreparedConversation[]): void;
   requestedMode(): "initial_subset" | "incremental" | "full" | null | undefined;
+  saveProgress(value: string): void;
   saveRequestedMode(mode: "initial_subset" | "incremental" | "full" | null): void;
+  beginSessionFile(): void;
+  finishSessionFile(keep: boolean): void;
   beginAttempt(attemptId: string, startedAt?: string): void;
   resolveItem(sourceId: string, conversationId: string, itemKey: string): void;
   /** Skills are re-read in full by every scan, so their earlier errors are cleared first. */
   resolveSkillErrors(sourceId: string): void;
+  /** End a confirmed missing source's directory retry without advancing its sync progress. */
+  retireMissingSource(sourceId: string, scanDirectories: readonly string[]): void;
   /** Unresolved errors of conversations, leaving out skill import errors. */
   conversationErrorCount(sourceId: string): number;
   saveResult(result: ScanStoredResult & { itemKey?: string }): void;
@@ -79,6 +84,7 @@ export async function openMemoryAgentSourceScanStore(path: string, job: MemorySc
   db.exec("UPDATE schema_meta SET version=4 WHERE version<4");
   db.exec("CREATE INDEX IF NOT EXISTS scan_active_item ON scan_results(source_id,conversation_id,item_key,active)");
   let attemptId = (db.prepare("SELECT attempt_id FROM scan_meta").get() as { attempt_id: string }).attempt_id;
+  let sessionFileOrdinal: number | undefined;
   let ordinal = Number((db.prepare("SELECT COALESCE(MAX(ordinal),-1) AS value FROM staged_messages WHERE job_id=?").get(job.jobId) as { value: number }).value) + 1;
   const insert = db.prepare("INSERT OR IGNORE INTO staged_messages(job_id,source_id,conversation_id,message_id,role,content,created_at,workspace_path,git_root,raw_meta_json,ordinal) VALUES(?,?,?,?,?,?,?,?,?,?,?)");
   const refreshStaged = db.prepare(`UPDATE staged_messages
@@ -105,8 +111,13 @@ export async function openMemoryAgentSourceScanStore(path: string, job: MemorySc
       for (const conversation of conversations) store.saveConversationMeta(conversation);
     }),
     requestedMode() { return readScanRequestedMode(db); },
+    saveProgress(value) { cachedStatement(db,"INSERT OR REPLACE INTO scan_options(key,value) VALUES('progress',?)").run(value); },
     saveRequestedMode(mode) { db.prepare("INSERT OR REPLACE INTO scan_options(key,value) VALUES('requested_mode',?)").run(mode ?? "auto"); },
     beginAttempt(id, startedAt) {
+      // Invalidate old modes before detection can be interrupted on an automatic retry.
+      if (store.getMeta()?.phase === "failed" && store.requestedMode() === null) {
+        db.prepare("UPDATE scan_source_state SET mode='auto'").run();
+      }
       attemptId = id;
       db.prepare("UPDATE scan_meta SET attempt_id=?, attempt_started_at=?, phase='stage', updated_at=?, completion=NULL, error=NULL").run(id, startedAt ?? new Date().toISOString(), new Date().toISOString());
     },
@@ -114,8 +125,31 @@ export async function openMemoryAgentSourceScanStore(path: string, job: MemorySc
       cachedStatement(db, "UPDATE scan_results SET active=0 WHERE source_id=? AND conversation_id=? AND item_key=? AND error IS NOT NULL AND active=1").run(sourceId, conversationId, itemKey);
     },
     resolveSkillErrors(sourceId) {
-      cachedStatement(db, `UPDATE scan_results SET active=0 WHERE source_id=? AND error IS NOT NULL AND active=1 AND ${SKILL_RESULT}`).run(sourceId);
+      cachedStatement(db, `UPDATE scan_results SET active=0 WHERE source_id=? AND active=1 AND ${SKILL_RESULT}`).run(sourceId);
     },
+    retireMissingSource: db.transaction((sourceId: string, scanDirectories: readonly string[]) => {
+      if (!scanDirectories.length) return;
+      const staged = cachedStatement(db, "SELECT 1 FROM staged_messages WHERE job_id=? AND source_id=? LIMIT 1");
+      if (staged.get(job.jobId, sourceId)) return;
+
+      // The reader also saves file, parsing and other failures. Match the exact
+      // directory operation in the stored Node error, including its target.
+      const errors = db.prepare<[string], { conversation_id: string; item_key: string; error: string }>(
+        `SELECT conversation_id, item_key, error FROM scan_results
+         WHERE source_id=? AND active=1 AND error IS NOT NULL`);
+      let found = false;
+      for (const row of errors.iterate(sourceId)) {
+        if (row.conversation_id !== "scan" || row.item_key !== "reader") return;
+        const directory = /^E[A-Z0-9_]+: [^,\r\n]+, (?:scandir|opendir) (['"])(.+)\1$/u.exec(row.error)?.[2];
+        if (!directory || !isAbsolute(directory) || !scanDirectories.includes(directory)) return;
+        found = true;
+      }
+      if (!found) return;
+
+      store.resolveItem(sourceId, "scan", "reader");
+      cachedStatement(db, `UPDATE scan_source_state SET phase='done', error=NULL, error_count=0,
+        result_count=?, updated_at=? WHERE source_id=?`).run(store.resultCount(sourceId), new Date().toISOString(), sourceId);
+    }),
     conversationErrorCount(sourceId) {
       return (db.prepare(`SELECT COUNT(*) AS count FROM scan_results WHERE source_id=? AND error IS NOT NULL AND active=1 AND NOT ${SKILL_RESULT}`).get(sourceId) as { count: number }).count;
     },
@@ -144,6 +178,27 @@ export async function openMemoryAgentSourceScanStore(path: string, job: MemorySc
       const tx = db.transaction(() => { let count = 0; for (const message of messages) if (store.stage(message)) count += 1; return count; });
       try { return tx(); }
       catch (error) { messageCounts = undefined; throw error; }
+    },
+    beginSessionFile() {
+      if (sessionFileOrdinal !== undefined) throw new Error("A session file is already being staged");
+      db.exec("SAVEPOINT scan_session_file");
+      sessionFileOrdinal = ordinal;
+    },
+    finishSessionFile(keep) {
+      if (sessionFileOrdinal === undefined) throw new Error("No session file is being staged");
+      if (keep) {
+        db.exec("RELEASE scan_session_file");
+      } else {
+        try {
+          if (db.inTransaction) db.exec("ROLLBACK TO scan_session_file; RELEASE scan_session_file");
+        } finally {
+          ordinal = sessionFileOrdinal;
+          messageCounts = undefined;
+          sessionFileOrdinal = undefined;
+        }
+        return;
+      }
+      sessionFileOrdinal = undefined;
     },
     messages(sourceId, cursor, limit=500) { limit=Math.min(500,Math.max(1,limit)); const params: unknown[]=[job.jobId,sourceId]; let where="job_id=? AND source_id=?"; if(cursor){where += " AND (conversation_id, created_at, message_id, ordinal) > (?, ?, ?, ?)"; params.push(cursor.conversationId,cursor.createdAt,cursor.messageId,cursor.ordinal);} const rows = db.prepare(`SELECT source_id AS sourceId,conversation_id AS conversationId,message_id AS messageId,role,content,created_at AS createdAt,workspace_path AS workspacePath,git_root AS gitRoot,raw_meta_json AS rawMetaJson,ordinal FROM staged_messages WHERE ${where} ORDER BY conversation_id,created_at,message_id,ordinal LIMIT ?`).iterate(...params,limit) as Iterable<Record<string,unknown>>; return (function*(){let bytes=0; let count=0; for(const row of rows){const message=rowToMessage(row); yield message; count+=1; bytes+=Buffer.byteLength(JSON.stringify(message)); if(count>=500||bytes>=MAX_PAGE_BYTES) break;}})(); },
     saveScanCursor(s,c){db.prepare("INSERT INTO scan_cursors(source_id,conversation_id,created_at,message_id,ordinal) VALUES(?,?,?,?,?) ON CONFLICT(source_id) DO UPDATE SET conversation_id=excluded.conversation_id,created_at=excluded.created_at,message_id=excluded.message_id,ordinal=excluded.ordinal").run(s,c.conversationId,c.createdAt,c.messageId,c.ordinal);},

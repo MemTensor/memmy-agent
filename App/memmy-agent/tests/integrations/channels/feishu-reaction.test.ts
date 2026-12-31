@@ -1,6 +1,6 @@
 import { describe, expect, it, vi } from "vitest";
 import { MessageBus } from "../../../src/core/runtime-messages/queue.js";
-import { FeishuChannel, FeishuConfig, FeishuStreamBuffer } from "../../../src/integrations/channels/feishu.js";
+import { FeishuChannel, FeishuConfig, FeishuStreamBuffer } from "../../../src/integrations/channels/providers/feishu/channel.js";
 
 function reactionResponse(reactionId = "reaction_001", success = true): any {
   return {
@@ -45,6 +45,12 @@ function makeChannel(): FeishuChannel {
     new MessageBus(),
   );
   channel.client = makeClient();
+  (channel.client.im.v1 as any).message = {
+    create: vi.fn(() => ({ code: 0, data: { message_id: "out" } })),
+    reply: vi.fn(() => ({ code: 0, data: { message_id: "out" } })),
+    patch: vi.fn(() => ({ code: 0 })),
+  };
+  channel.running = true;
   channel.loop = null;
   return channel;
 }
@@ -171,9 +177,8 @@ describe("Feishu stream-end reaction cleanup", () => {
     await channel.sendDelta("oc_chat1", "first", { message_id: "om_first" });
     await channel.sendDelta("oc_chat1", "second", { message_id: "om_second" });
 
-    expect(channel.streamBuffers.om_first.text).toBe("first");
-    expect(channel.streamBuffers.om_second.text).toBe("second");
-    expect(channel.streamBuffers.oc_chat1).toBeUndefined();
+    expect(channel.client.im.v1.message.reply).toHaveBeenCalledTimes(2);
+    expect(channel.client.im.v1.message.reply.mock.calls.map((call: any[]) => call[0].path.message_id)).toEqual(["om_first", "om_second"]);
   });
 
   it("removes tracked reactions on final stream end", async () => {

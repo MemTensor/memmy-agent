@@ -6,6 +6,7 @@ import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { I18nProvider } from "../../i18n/i18n-provider.js";
 import type { AgentChatMessage } from "../../state/agent-chat-slice.js";
 import { THREAD_SEARCH_DEBOUNCE_MS } from "../agent-thread-search.js";
+import { ImChannelTitleIcon } from "../channels/components/channel-display.js";
 import { AgentThreadToolbar } from "../agent-thread-toolbar.js";
 
 (globalThis as typeof globalThis & { IS_REACT_ACT_ENVIRONMENT: boolean }).IS_REACT_ACT_ENVIRONMENT = true;
@@ -17,6 +18,7 @@ const messages: AgentChatMessage[] = [
 ];
 
 function Harness(props: {
+  withChannel?: boolean;
   panelOpen: boolean;
   onOpenPanel: () => void;
   onJump: (id: string) => void;
@@ -27,6 +29,7 @@ function Harness(props: {
     <>
       <AgentThreadToolbar
         title="Deploy task"
+        titleLeading={props.withChannel ? <ImChannelTitleIcon slug="wecom" name="企业微信" /> : null}
         messages={messages}
         panelOpen={props.panelOpen}
         onOpenPanel={props.onOpenPanel}
@@ -75,6 +78,16 @@ describe("AgentThreadToolbar", () => {
     });
     return props;
   }
+
+  it("places the IM mark before the title and clears it when switching to an ordinary task", () => {
+    render({ withChannel: true });
+    const heading = container.querySelector(".agent-conversation-title")!;
+    expect(heading.firstElementChild?.getAttribute("aria-label")).toBe("企业微信 logo");
+    expect(heading.lastElementChild?.textContent).toBe("Deploy task");
+    render();
+    expect(heading.querySelector(".im-channel-title-icon")).toBeNull();
+    expect(heading.textContent).toBe("Deploy task");
+  });
 
   it("searches the conversation with ⌘F, Enter and Shift+Enter, then closes with Escape", () => {
     const props = render();

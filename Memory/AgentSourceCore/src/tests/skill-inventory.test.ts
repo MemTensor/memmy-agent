@@ -44,6 +44,14 @@ describe("parseSkillFrontmatter", () => {
     expect(parsed.data).toMatchObject({ name: "quoted-name", version: "1.0" });
   });
 
+  it.each(["\n", "\r\n"])("reads a final quoted field with %j line endings", (newline) => {
+    const description = ["---", "name: sample", 'description: "Use when: testing."', "---", "Body"].join(newline);
+    expect(parseSkillFrontmatter(description)).toEqual({ data: { name: "sample", description: "Use when: testing." } });
+
+    const metadata = ["---", "name: sample", "metadata:", '  short-description: "A sample skill."', "---"].join(newline);
+    expect(parseSkillFrontmatter(metadata)).toEqual({ data: { name: "sample", metadata: { "short-description": "A sample skill." } } });
+  });
+
   it("falls back to top-level key lines when the YAML is invalid", () => {
     const parsed = parseSkillFrontmatter("---\nname: context-degradation\ndescription: Use when: the context grows\nversion: 1.0.0\n---\nBody\n");
     expect(parsed.error).toBeUndefined();
@@ -70,6 +78,7 @@ describe("parseSkillFrontmatter", () => {
     "---\nname: sample\ndisable-model-invocation: true\nBody"
   ])("marks untrustworthy invocation metadata as unknown", (content) => {
     expect(parseSkillFrontmatter(content).error).toBeTruthy();
+    expect(parseSkillFrontmatter(content.replaceAll("\n", "\r\n")).error).toBeTruthy();
   });
 
   it("retains valid quoted, nested and multiline YAML metadata", () => {
@@ -174,7 +183,11 @@ describe("readAgentSkillInventory", () => {
     const skills = join(root, "skills");
     writeSkill(root, "shared/linked-skill", "---\nname: linked-skill\n---\nLinked.\n");
     writeSkill(skills, "plain", "---\nname: plain\n---\nPlain.\n");
-    writeSkill(skills, "memmy-memory", "internal");
+    writeSkill(skills, "memmy-memory", "# Memmy Memory");
+    writeSkill(skills, "memmy-user", "---\nname: memmy-user\n---\n# User");
+    writeSkill(skills, "future", "---\nname: future\n# memmy-managed: agent-connection/v1\n---\nInternal");
+    writeSkill(skills, ".memmy-project.old.123.tmp", "internal");
+    writeSkill(skills, "memmy-resume", "# Memmy Resume\nmemmy-memory search");
     symlinkSync(join(root, "shared/linked-skill"), join(skills, "linked-skill"), "junction");
     symlinkSync(join(root, "missing-target"), join(skills, "broken-skill"), "junction");
     symlinkSync(skills, join(skills, "plain", "loop"), "junction");
@@ -182,7 +195,7 @@ describe("readAgentSkillInventory", () => {
     const inventory = await readAgentSkillInventory(skills);
 
     expect(inventory.complete).toBe(true);
-    expect(inventory.items.map((item) => item.sourceSkillId)).toEqual(["linked-skill", "plain"]);
+    expect(inventory.items.map((item) => item.sourceSkillId)).toEqual(["linked-skill", "memmy-user", "plain"]);
   });
 
   it("marks the inventory incomplete when a SKILL.md cannot be read", async () => {

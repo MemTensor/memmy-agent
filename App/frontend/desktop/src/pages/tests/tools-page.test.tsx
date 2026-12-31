@@ -1,7 +1,7 @@
 /** Tools page tests. */
 import { renderToString } from "react-dom/server";
 import { describe, expect, it, vi } from "vitest";
-import type { ChannelsClient } from "../../api/channels-client.js";
+import type { ChannelsClient } from "../channels/api/channels-client.js";
 import type { IntegrationsClient } from "../../api/integrations-client.js";
 import { AppProviders } from "../../app/providers.js";
 import type { IntegrationConnection } from "../../integrations/connection-state.js";
@@ -76,7 +76,7 @@ describe("ToolsPageView", () => {
     const channelsHtml = renderView(initialToolsState, { section: "channels" });
     const catalog = getAllIntegrationMeta();
 
-    expect(catalog.filter((item) => item.isChannel)).toHaveLength(6);
+    expect(catalog.filter((item) => item.isChannel)).toHaveLength(7);
     expect(catalog.filter((item) => !item.isChannel)).toHaveLength(117);
     expect(html).not.toContain("Telegram");
     expect(html).not.toContain("WeChat");
@@ -101,11 +101,10 @@ describe("ToolsPageView", () => {
     expect(html).toContain('style="padding-bottom:24px"');
     expect(html).toContain('data-tour-anchor="product-tour-tools-content"');
     expect(html).toContain("plugin-marketplace-grid");
-    expect(html).toContain("extension-catalog-heading");
-    expect(html).toContain("Connect app tools, IM assistants, and plugins to help Memmy do more for you");
-    expect(html.indexOf('class="tools-page-heading')).toBeLessThan(html.indexOf('role="tablist"'));
-    expect(html.match(/alt="Memmy"/g)).toHaveLength(1);
-    expect(html).toContain('alt="Memmy"');
+    // 顶部不再放吉祥物、标题和副标题，导航直接位于页面最上方。
+    expect(html).not.toContain("tools-page-heading");
+    expect(html).not.toContain("Connect app tools, IM assistants, and plugins to help Memmy do more for you");
+    expect(html).not.toContain('alt="Memmy"');
     expect(html).toContain("tools-page-navigation-actions");
     expect(html).not.toContain("extension-catalog-toolbar");
     expect(html).not.toContain("w-full max-w-3xl space-y-4");
@@ -147,8 +146,8 @@ describe("ToolsPageView", () => {
     expect(html).toContain("Plugin catalog fixture");
     expect(html).not.toContain("GitHub");
     expect(html).not.toContain("Telegram");
-    expect(html).toContain("tools-page-heading extension-catalog-heading");
-    expect(html.match(/alt="Memmy"/g)).toHaveLength(1);
+    expect(html).not.toContain("tools-page-heading");
+    expect(html).not.toContain('alt="Memmy"');
   });
 
   it("ready 后不按 Cloud 能力清单过滤本地静态工具", () => {
@@ -206,7 +205,7 @@ describe("ToolsPageView", () => {
     const html = renderView(state);
 
     expect(html).toContain("Connect WeChat");
-    expect(html).toContain("Scan with WeChat to connect this message channel.");
+    expect(html).toContain("Scan the QR code with WeChat on your phone and confirm there. Memmy checks the connection automatically.");
     expect(html).not.toContain("This channel connection is coming soon; awaiting backend");
     expect(html).not.toContain("open a browser window");
   });
@@ -252,7 +251,6 @@ function renderView(
             connectionFilter={options.connectionFilter}
             marketplace={<div>Plugin catalog fixture</div>}
             onSearchChange={() => undefined}
-            onCategoryChange={() => undefined}
             onOpenIntegration={() => undefined}
             onModalClose={() => undefined}
             onConnectionsChanged={() => undefined}

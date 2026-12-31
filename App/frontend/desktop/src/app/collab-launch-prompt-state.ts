@@ -84,6 +84,7 @@ const COLLAB_LAUNCH_SURFACE_PATHS = new Set([
   "/memory",
   "/memory-sources",
   "/knowledge",
+  "/scheduled-tasks",
   "/tools",
   "/settings",
   "/collab"

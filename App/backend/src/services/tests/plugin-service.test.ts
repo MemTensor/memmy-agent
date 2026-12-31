@@ -100,7 +100,8 @@ function createContext(
       isAuthenticated,
       catalogPluginIds,
       isEntitlementGranted,
-      hasActiveAgentTasks
+      hasActiveAgentTasks,
+      tryAcquireAgentUpdateLease: async () => async () => undefined
     })
   };
 }
@@ -204,6 +205,27 @@ describe("PluginService", () => {
     expect(runtimeHost.deactivate).not.toHaveBeenCalled();
     endTask(false);
     await expect(updating).resolves.toMatchObject({ version: next.version, state: "active" });
+  });
+
+  it("discards a staged automatic update if permissions were revoked during download", async () => {
+    const current = { ...publicPlugin, permissions: [release.manifest.permissions[0]!] };
+    const next = { ...current, version: "1.1.0" };
+    const { service, artifactManager, runtimeHost } = createContext([{ manifest: current }, { manifest: next }]);
+    await service.install(current.id, current.version);
+    await service.approvePermissions(current.id, current.permissions);
+    const staged = { artifactHash: null, rootPath: "/staged-plugin-fixture" };
+    let finishDownload!: () => void;
+    vi.mocked(artifactManager.install).mockImplementationOnce(() => new Promise(resolve => {
+      finishDownload = () => resolve(staged);
+    }));
+    const updating = service.update(current.id, next.version, current.version);
+    await vi.waitFor(() => expect(finishDownload).toBeDefined());
+    await service.approvePermissions(current.id, []);
+    finishDownload();
+    await expect(updating).rejects.toThrow(/permissions changed/);
+    expect(service.get(current.id).version).toBe(current.version);
+    expect(artifactManager.remove).toHaveBeenCalledExactlyOnceWith(staged);
+    expect(runtimeHost.activate).not.toHaveBeenCalled();
   });
 
   it.each(["deactivate", "activate"] as const)("honors a disable and permission revocation requested during %s", async phase => {
@@ -434,6 +456,28 @@ describe("PluginService", () => {
     );
   });
 
+  it("rejects invalid email formats in plugin configuration", async () => {
+    const emailRelease: PluginRelease = { manifest: {
+      ...release.manifest,
+      id: "com.example.email-config",
+      configSchema: {
+        type: "object",
+        required: ["contactEmail"],
+        properties: { contactEmail: { type: "string", format: "email" } },
+        additionalProperties: false
+      }
+    } };
+    const { service } = createContext([emailRelease]);
+    await service.install(emailRelease.manifest.id);
+
+    expect(() => service.configure(emailRelease.manifest.id, {
+      config: { contactEmail: "not-an-email" }
+    })).toThrow(/Invalid plugin config/);
+    expect(service.configure(emailRelease.manifest.id, {
+      config: { contactEmail: "user@example.com" }
+    }).config).toEqual({ contactEmail: "user@example.com" });
+  });
+
   it("installs, configures, approves, enables, disables, and uninstalls", async () => {
     const { service, runtimeHost, artifactManager, skillManager } = createContext();
     expect((await service.install(release.manifest.id)).state).toBe("pending_approval");
@@ -582,12 +626,12 @@ describe("PluginService", () => {
     expect((await updated).version).toBe("2.0.0");
     expect((await duplicate).version).toBe("2.0.0");
     expect(artifactManager.install).toHaveBeenCalledTimes(1);
-    expect(resolveSpy).toHaveBeenCalledWith(release.manifest.id, "2.0.0");
+    expect(resolveSpy).toHaveBeenCalledWith(release.manifest.id, "2.0.0", expect.any(AbortSignal));
     expect(service.get(release.manifest.id)).toMatchObject({ state: "active", activeCallCount: 0 });
     expect(service.get(release.manifest.id).update).toBeUndefined();
   });
 
-  it("blocks new calls during installation and preserves the old active version on download failure", async () => {
+  it("keeps the old active version callable and preserves it on update download failure", async () => {
     const next = { manifest: { ...release.manifest, version: "2.0.0" } };
     const { service, artifactManager } = createContext([release, next]);
     await service.install(release.manifest.id, "1.0.0");
@@ -601,7 +645,7 @@ describe("PluginService", () => {
     await vi.waitFor(() => expect(rejectDownload).toBeDefined());
     await expect(service.invoke({
       callId: "new", pluginId: release.manifest.id, capabilityId: "run", conversationId: "chat", input: {}
-    })[Symbol.asyncIterator]().next()).rejects.toThrow(/being installed/);
+    })[Symbol.asyncIterator]().next()).resolves.toMatchObject({ value: { type: "result", output: { ok: true } } });
     rejectDownload(new Error("download failed"));
     await failed;
     expect(service.get(release.manifest.id)).toMatchObject({ version: "1.0.0", state: "active" });
@@ -668,7 +712,7 @@ describe("PluginService", () => {
       agentBusy = false;
       await vi.advanceTimersByTimeAsync(1_000);
       expect((await update).version).toBe("2.0.0");
-      expect(resolve).toHaveBeenCalledExactlyOnceWith(release.manifest.id, "2.0.0");
+      expect(resolve).toHaveBeenCalledExactlyOnceWith(release.manifest.id, "2.0.0", expect.any(AbortSignal));
       expect(artifactManager.install).toHaveBeenCalledOnce();
     } finally { vi.useRealTimers(); }
   });
@@ -852,14 +896,14 @@ describe("PluginService", () => {
       finish = resolve; fail = reject;
     }));
     const a = service.enable(release.manifest.id), b = service.enable(release.manifest.id);
-    await Promise.resolve();
-    expect(service.get(release.manifest.id).state).toBe("enabling");
+    await vi.waitFor(() => expect(service.get(release.manifest.id).state).toBe("enabling"));
     expect(runtimeHost.activate).toHaveBeenCalledTimes(1);
     const results = Promise.allSettled([a, b]);
     if (outcome === "success") finish(); else fail(new Error("runtime unavailable"));
     expect((await results).map(result => result.status)).toEqual(outcome === "success"
       ? ["fulfilled", "fulfilled"] : ["rejected", "rejected"]);
-    expect(skillManager.activate).toHaveBeenCalledTimes(outcome === "success" ? 1 : 0);
+    expect(skillManager.activate).toHaveBeenCalledOnce();
+    if (outcome === "failure") expect(skillManager.deactivate).toHaveBeenCalledWith(release.manifest.id);
     expect(service.get(release.manifest.id).state).toBe(outcome === "success" ? "active" : "failed");
     await service.enable(release.manifest.id);
     expect(service.get(release.manifest.id).state).toBe("active");
@@ -874,6 +918,7 @@ describe("PluginService", () => {
       secrets: { "api-key": "secret" }
     });
     await service.approvePermissions(release.manifest.id, release.manifest.permissions);
+    store!.repositories.plugins.setDesiredEnabled(release.manifest.id, true);
     store!.repositories.plugins.setState(release.manifest.id, "enabling");
 
     // A fresh service has no in-memory activation promise, only persisted state.

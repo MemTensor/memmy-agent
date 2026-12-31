@@ -7,6 +7,7 @@ import { I18nProvider } from "../../../i18n/i18n-provider.js";
 import { AppStateProvider } from "../../../state/app-state.js";
 import { PoliciesSubPage } from "../policies-sub-page.js";
 import { WorldModelSubPage } from "../world-model-sub-page.js";
+import {NotificationCenterProvider} from "../../../components/notification-center.js";
 import { SkillsSubPage } from "../skills-sub-page.js";
 import { UserMemoriesSubPage } from "../user-memories-sub-page.js";
 import { clearMemoryPanelCache } from "../memory-panel-cache.js";
@@ -24,7 +25,10 @@ describe.each(Object.entries({ PoliciesSubPage, WorldModelSubPage, SkillsSubPage
       const requests: Array<{ op: string; page?: number }> = [];
       const page = (n: number, viewId: string) => ({ viewId, instanceId: "instance", safety: "safe",
         createdAt: "2026-10-28T00:00:00Z", serverTime: "2026-10-28T00:00:00Z", page: n, pageSize: 20,
-        total, totalPages: Math.ceil(total / 20), hasNext: n < Math.ceil(total / 20), hasPrev: n > 1, items: [memoryListItemFixture] });
+        total, totalPages: Math.ceil(total / 20), hasNext: n < Math.ceil(total / 20), hasPrev: n > 1, items: [Page === SkillsSubPage ? {...memoryListItemFixture,metadata:{instance:"primary",choices:[{
+          instance:"primary",record:memoryListItemFixture.id,source:"memmy",name:"sample",status:"activated",createdAt:"2026-10-28T00:00:00Z",
+          updatedAt:"2026-10-28T00:00:00Z",displayTitle:{"en-US":"Sample skill"},displayDescription:{},pending:true
+        }]}} : memoryListItemFixture] });
       vi.stubGlobal("fetch", vi.fn(async (_url: unknown, init?: RequestInit) => {
         const body = JSON.parse(String(init?.body)) as { op: string; page?: number; viewId?: string };
         requests.push(body);
@@ -43,7 +47,7 @@ describe.each(Object.entries({ PoliciesSubPage, WorldModelSubPage, SkillsSubPage
       const next = () => container.querySelectorAll<HTMLButtonElement>(".memory-pagination__button")[1]!.click();
       const refresh = () => container.querySelector<HTMLButtonElement>(".memory-refresh-button")!.click();
       try {
-        await act(async () => root.render(<AppStateProvider><I18nProvider language="en-US"><Page client={client} onOpenMemoryReference={() => {}} /></I18nProvider></AppStateProvider>));
+        await act(async () => root.render(<AppStateProvider><I18nProvider language="en-US"><NotificationCenterProvider><Page client={client} onOpenMemoryReference={() => {}} /></NotificationCenterProvider></I18nProvider></AppStateProvider>));
         await act(async () => vi.advanceTimersByTimeAsync(0));
         await act(async () => next());
         expect(current()).toBe(2);

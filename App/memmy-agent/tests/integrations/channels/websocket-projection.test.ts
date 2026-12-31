@@ -9,7 +9,7 @@ import {
   toGuiChatId,
 } from "../../../src/entrypoints/frontend-bridge/gui-session-projection.js";
 import { TerminalRunControl } from "../../../src/core/session/terminal-session-control.js";
-import { WebSocketChannel } from "../../../src/integrations/channels/websocket.js";
+import { WebSocketChannel } from "../../../src/integrations/channels/providers/websocket/channel.js";
 
 const originalDataDir = process.env.MEMMY_AGENT_DATA_DIR;
 const roots: string[] = [];

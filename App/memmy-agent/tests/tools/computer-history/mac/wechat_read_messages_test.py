@@ -65,6 +65,19 @@ class WeChatReadMessagesTests(unittest.TestCase):
                     (local_id, server_id, created_at, b"fixture message"),
                 )
 
+    def test_mac_denial_is_specific_to_wechat_sources(self):
+        with mock.patch.object(sys, "platform", "darwin"):
+            with mock.patch.object(Path, "iterdir", side_effect=PermissionError()):
+                with self.assertRaisesRegex(RuntimeError, "^wechat_data_access_required$"):
+                    reader.scan(self.root, self.keys, self.sqlcipher, {}, 10, False)
+            with mock.patch.object(os, "open", side_effect=PermissionError()):
+                with self.assertRaisesRegex(RuntimeError, "^wechat_data_access_required$"):
+                    reader.DatabaseSnapshot(self.database)
+            self.write_messages([1])
+            with mock.patch.object(tempfile, "TemporaryDirectory", side_effect=PermissionError()):
+                with self.assertRaisesRegex(RuntimeError, "^readonly_database_snapshot_failed$"):
+                    reader.DatabaseSnapshot(self.database)
+
     def test_builtin_integer_server_ids_remain_exact_strings_through_json(self):
         server_ids = [9_007_199_254_740_993, 9_223_372_036_854_775_807, 0, None]
         self.write_messages(server_ids)

@@ -24,6 +24,7 @@ import { withErrorEnvelope } from "../../../../services/error-envelope.js";
 /** Contract for register app config routes options. */
 export interface RegisterAppConfigRoutesOptions {
   appConfig: AppConfigService;
+  refreshAgentTools?: () => Promise<void>;
   authenticateRuntimeToken: (request: FastifyRequest, reply: FastifyReply) => Promise<unknown>;
 }
 
@@ -35,6 +36,7 @@ export function registerAppConfigRoutes(app: FastifyInstance, options: RegisterA
     withErrorEnvelope(async (request, reply) => {
       const input = PatchAppSettingsInputSchema.parse(request.body);
       const response = AppSettingsDtoSchema.parse(await options.appConfig.updateSettings(input));
+      if (input.userMode) await options.refreshAgentTools?.();
       return reply.send(response);
     })
   );

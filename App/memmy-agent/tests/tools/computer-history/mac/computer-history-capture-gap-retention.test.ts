@@ -2,6 +2,7 @@ import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
+import { persistMacCheckpoint } from "../../../../src/tools/computer-history/mac/persisted-checkpoint.js";
 import { ComputerHistoryDemoService } from "../../../../src/tools/computer-history/mac/computer-history-api.js";
 import { isCaptureInterruptionRecord, renderSummary } from "../../../../src/tools/computer-history/mac/summarize-history.js";
 
@@ -71,6 +72,8 @@ describe("capture failures remain retrievable without fabricated activity", () =
     expect(matches[0].matchedTerms).toContain(query);
     expect(matches[0].history.summaryStatus).toBe("pending");
     expect(matches[0].history.markdown).toContain(query);
+    expect(fs.existsSync(segment.historyFile)).toBe(false);
+    (service as unknown as { writeLiveSummary(value: typeof segment): void }).writeLiveSummary(segment);
     expect(fs.readFileSync(segment.historyFile, "utf8")).toContain("无法据此还原具体活动");
   });
 
@@ -88,6 +91,43 @@ describe("capture failures remain retrievable without fabricated activity", () =
     expect(checkpoint.evidence).toContain(timestamp);
     expect(fs.existsSync(segment.eventsFile)).toBe(false);
     expect(service.searchHistories(query, 5, { historyId })[0]?.matchedTerms).toContain(query);
+  });
+
+  it("records empty snapshot quality without replacing the segment title or description", () => {
+    const snapshot = { recordType: "human_event", eventType: "accessibility_snapshot", timestamp, sequence: 1,
+      details: {}, ax: { mode: "fullTree", text: "", truncated: false, readFailures: 0 } };
+    const segment = segmentWith([snapshot, failure]);
+    const service = makeService();
+    (service as unknown as { writeLiveSummary(value: typeof segment): void }).writeLiveSummary(segment);
+    const markdown = fs.readFileSync(segment.historyFile, "utf8");
+    expect(markdown).toContain("ax_empty_records: 1");
+    expect(markdown).toContain("coverage_quality: limited");
+    expect(markdown).toContain(`title: "Computer History ${id}"`);
+    expect(markdown).not.toContain("无法据此还原具体活动");
+  });
+
+  it("retains unconfirmed native boundaries after a healthy checkpoint without inventing missing actions", () => {
+    const segment = segmentWith([{ recordType: "human_history_metadata" }]);
+    const marker = { kind: "session.checkpoint", id: "c892ee91-1d7c-4b43-b149-97284fe3caff",
+      nativeSessionId: "b".repeat(32), nativeSequence: 2, complete: false };
+    const first = persistMacCheckpoint({ file: segment.eventsFile, through: timestamp, sequence: 1, event: marker });
+    expect(first.issues).toEqual(["native_checkpoint_incomplete"]);
+    expect(first.watermark).toMatchObject({ nativeSequence: 2, captureSequence: 2, recordingSequence: 1 });
+    const later = persistMacCheckpoint({ file: segment.eventsFile, through: timestamp, sequence: 2,
+      event: { ...marker, complete: true, nativeSequence: 3 } });
+    expect(later.issues).toEqual([]);
+    expect(later.watermark.bytes).toBeGreaterThan(first.watermark.bytes);
+    vi.setSystemTime(new Date("2026-10-18T10:00:00Z"));
+    makeService().snapshot();
+    const markdown = fs.readFileSync(segment.historyFile, "utf8");
+    expect(markdown).toContain("capture_complete: true");
+    expect(markdown).toContain("capture_complete_scope: segment_finalized");
+    expect(markdown).toContain("capture_incomplete_boundaries: 1");
+    expect(markdown).toContain("coverage_quality: limited");
+    expect(markdown).toContain("capture_gap_count: 0");
+    expect(markdown).toContain("capture_diagnostic_count: 0");
+    expect(markdown).toContain("无法据此还原具体活动");
+    expect(fs.existsSync(segment.eventsFile)).toBe(false);
   });
 
   it("preserves malformed failure evidence instead of treating it as an empty expired segment", () => {

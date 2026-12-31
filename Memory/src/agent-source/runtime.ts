@@ -1,5 +1,7 @@
+import type { AgentSkillInventoryItem, SourceSkillResult } from "@memmy/agent-source-core";
+import { isBusy } from "../storage/fts-maintenance.js";
 import { createConnectionCompensation, type ConnectionAction, type ConnectionEvent } from "@memmy/agent-source-core";
-import type { AgentSkillReconcileSkill } from "../service/import/agent-skill-library.js";
+import type { AgentSkillReconcileResult, AgentSkillReconcileSkill } from "../service/import/agent-skill-library.js";
 import { nextScanGeneration } from "./scan-version.js";
 import { matchesScanExecution, compareScanVersions, type ScanVersion, type ScanLifecycle, type ScanControlInput } from "@memmy/agent-source-core/scan-state";
 import { readLegacyScanState } from "./legacy-state.js";
@@ -11,7 +13,7 @@ import { mkdir, readFile, readdir, rename, rm, stat, writeFile } from "node:fs/p
 import { once } from "node:events";
 import { homedir } from "node:os";
 import { performance } from "node:perf_hooks";
-import { basename, dirname, join } from "node:path";
+import { basename, dirname, isAbsolute, join } from "node:path";
 import Database from "better-sqlite3";
 import { loadMemmyConfig } from "../config/index.js";
 import { createMemoryLogger, memoryErrorFields } from "../logging/logger.js";
@@ -38,6 +40,7 @@ import { createOpenclawSourceAdapter } from "./adapters/openclaw/index.js";
 import { createOpencodeSourceAdapter } from "./adapters/opencode/index.js";
 import { createPiSourceAdapter } from "./adapters/pi/index.js";
 import { createQwenworkSourceAdapter } from "./adapters/qwenwork/index.js";
+import { withSessionFileStaging } from "./adapters/session-file-io.js";
 import { createSourceRegistry, type SourceRegistry } from "./adapters/source-registry.js";
 import type { ConversationMessage, ScanProgress, SourceAdapter } from "./adapters/types.js";
 import {
@@ -121,7 +124,7 @@ export interface AgentSourceScanState {
   startedAt: string | null;
   completedAt: string | null;
   error: string | null;
-  results?: Array<{ sourceId: string; discoveredConversations: number; emittedMessages: number; skipped: number; memoryIds?: string[]; memoryIdCount?: number; errorCount?: number; detailsTruncated?: boolean; errors: Array<{ conversationId: string; reason: string }> }>;
+  results?: Array<{ sourceId: string; skills?: SourceSkillResult; conversationErrorCount?: number; discoveredConversations: number; emittedMessages: number; skipped: number; memoryIds?: string[]; memoryIdCount?: number; errorCount?: number; detailsTruncated?: boolean; errors: Array<{ conversationId: string; reason: string }> }>;
 }
 
 export interface ScanControlResult { ok: true; outcome: "applied" | "already_terminal" | "conflict"; snapshot: AgentSourceScanState }
@@ -132,6 +135,7 @@ export interface AgentSourceExecutor {
   clearAllData(): Promise<ReturnType<MemoryService["clearAllData"]>>;
   startScan(input: unknown): Promise<{ accepted: true; jobId: string; attemptId?: string; attemptStartedAt?: string; version?: ScanVersion }>;
   scanStatus(): AgentSourceScanState;
+  scanIdentity?(): Pick<AgentSourceScanState, "jobId" | "attemptId" | "progress">;
   pauseScan(input?: ScanControlInput): Promise<ScanControlResult>;
   cancelScan(input?: ScanControlInput): Promise<ScanControlResult>;
   scanResults?(jobId: string, cursor?: string, limit?: number): Promise<{ items: Array<{ sourceId: string; conversationId: string; memoryId?: string; error?: string }>; nextCursor: string | null; attemptId?: string }>;
@@ -209,6 +213,7 @@ export function createAgentSourceExecutor(options: CreateAgentSourceExecutorOpti
   let scanAbortController: AbortController | undefined;
   let activeScanRequest: ReturnType<typeof normalizeScanInput> | undefined;
   let scanPaused = false;
+  let pauseCount = 0;
   let progressBeforePause: ScanProgress | null = null;
   let resumePausedScan: (() => void) | undefined;
   let disposed = false;
@@ -370,7 +375,8 @@ export function createAgentSourceExecutor(options: CreateAgentSourceExecutorOpti
         completedAt: scan.completedAt ?? new Date().toISOString(),
         error: scan.error ?? (error instanceof Error ? error.message || "Agent source import failed" : String(error))
       });
-      logger.error("scan.failed", { jobId, sourceId: request.sourceId, ...memoryErrorFields(error) });
+      logger.error("scan.failed", { jobId, attemptId:scan.attemptId, sourceId:request.sourceId, phase:scan.progress?.phase,
+        reason:isBusy(error) ? "busy" : "import", failed:scan.results?.reduce((total,r)=>total+(r.errorCount??r.errors.length),0) });
     }).finally(() => {
       activeScans.delete(activeScan);
       if (scanAbortController === controller) {
@@ -404,12 +410,14 @@ export function createAgentSourceExecutor(options: CreateAgentSourceExecutorOpti
     const checkpoint = createScanCheckpoint(signal, () => waitWhilePaused(signal));
     const persistCompletion = (error: string | null) => {
       if (!store) return;
+      const savingStarted=Date.now();
       const completedAt = new Date().toISOString();
       const completion = { ...scan, running: false, completedAt, error };
       store.saveMeta({ jobId, sourceId: request.sourceId, mode: request.mode ?? "incremental",
         phase: error ? "failed" : "done", createdAt: store.getMeta()?.createdAt ?? completedAt,
         updatedAt: completedAt, ...(error ? { error } : {}), completion: JSON.stringify(completion) });
       setScan({ ...scan, running: false, completedAt, error });
+      logger.info("scan.save_result",{jobId,attemptId:scan.attemptId,sourceId:request.sourceId,durationMs:Date.now()-savingStarted});
     };
     try {
       checkpoints = openSourceCheckpoints(`${statePath}.checkpoints.sqlite`);
@@ -417,13 +425,98 @@ export function createAgentSourceExecutor(options: CreateAgentSourceExecutorOpti
         jobId, sourceId: request.sourceId, mode: request.mode ?? "incremental", phase: "stage",
         createdAt: new Date().toISOString(), updatedAt: new Date().toISOString()
       });
-      const requestedMode = store.requestedMode();
+      // A failed job's modes describe the failed attempt, not where each source should resume.
+      const reusedFailedJob = store.getMeta()?.phase === "failed";
+      const requestedMode = reusedFailedJob ? undefined : store.requestedMode();
       if (request.mode === undefined && requestedMode !== undefined) request.mode = requestedMode ?? undefined;
       if (requestedMode === undefined) store.saveRequestedMode(request.mode ?? null);
       setScan({ ...scan, mode: request.mode ?? null });
       store.beginAttempt(scan.attemptId!, scan.startedAt ?? undefined);
       // Legacy waitForProcessing requests/options no longer change scan completion.
       // Processing belongs to durable background jobs, independently of this scan.
+      const jobStore = store;
+      const showProgress = (progress: ScanProgress) => {
+        if (scan.jobId !== jobId || signal.aborted || scanPaused) return;
+        if (
+          progressBeforePause?.phase !== progress.phase ||
+          progressBeforePause.sourceId !== progress.sourceId ||
+          progress.phase === "skills" ||
+          progress.current % 100 === 0
+        )
+          jobStore.saveProgress(JSON.stringify(progress));
+        progressBeforePause = progress;
+        setScan({ ...scan, progress });
+      };
+      const syncSkills = async (sourceId: string, mode: MemoryDesktopAddScanMode | undefined) => {
+        const started = Date.now();
+        // A resumed scan must not grant access using the pre-pause snapshot.
+        for (;;) {
+          const generation = pauseCount;
+          const validate = () => {
+            if (generation !== pauseCount || scan.jobId !== jobId) throw new ScanInventoryChanged();
+          };
+          const check = async () => {
+            await checkpoint();
+            validate();
+          };
+          try {
+            const outcome = await ingestAgentSkills(
+              options.service,
+              sourceId,
+              jobStore,
+              check,
+              options.resolveAgentSkillRoot,
+              options.scheduleWorker,
+              options.memoryAddAnalytics,
+              mode,
+              () => skillsDisconnected(sourceId, state.sources[sourceId]),
+              signal,
+              check,
+              showProgress,
+              jobId,
+              scan.attemptId,
+              validate
+            );
+            await check();
+            logger.info("scan.skills", {
+              jobId,
+              attemptId: scan.attemptId,
+              sourceId,
+              durationMs: Date.now() - started,
+              ...outcome.skills
+            });
+            return outcome;
+          } catch (error) {
+            signal.throwIfAborted();
+            if (error instanceof ScanInventoryChanged) {
+              await checkpoint();
+              continue;
+            }
+            const reason = isBusy(error) ? "busy" : "write";
+            jobStore.saveResult({ sourceId, conversationId: "skills", error: reason });
+            return {
+              rootStatus: "unknown" as const,
+              written: 0,
+              errorCount: 1,
+              memoryIdCount: 0,
+              errors: [reason],
+              skills: { ...emptySkills(), failed: 1, reason } as SourceSkillResult
+            };
+          }
+        }
+      };
+      const failedSources = new Map<string, unknown>();
+      const isolateSourceFailure = (sourceId: string, phase: string, error: unknown) => {
+        if (signal.aborted || (error instanceof MemoryServiceError && error.code === "conflict")) throw error;
+        failedSources.set(sourceId, error);
+        const reason = error instanceof Error ? error.message : String(error);
+        jobStore.saveResult({ sourceId, conversationId: "scan", itemKey: phase, error: reason });
+        const current = jobStore.getSourceState(sourceId);
+        if (current) jobStore.saveSourceState({
+          ...current, phase: "failed", errorCount: jobStore.resultSummary(sourceId).errors,
+          resultCount: jobStore.resultCount(sourceId), updatedAt: new Date().toISOString()
+        });
+      };
       const available: SourceAdapter[] = [];
       // detect() looks for conversation data; an Agent can have skills before it
       // has any conversations, so its skills are still imported.
@@ -431,7 +524,15 @@ export function createAgentSourceExecutor(options: CreateAgentSourceExecutorOpti
       for (const adapter of adapters) {
         await waitWhilePaused(signal);
         signal.throwIfAborted();
-        if (await adapter.detect()) available.push(adapter);
+        let detected: boolean;
+        try {
+          detected = await adapter.detect();
+        } catch (error) {
+          isolateSourceFailure(adapter.descriptor.sourceId, "detect", error);
+          continue;
+        }
+        store.resolveItem(adapter.descriptor.sourceId, "scan", "detect");
+        if (detected) available.push(adapter);
         else if (resolveAgentSkillRoot(adapter.descriptor.sourceId)) skillOnly.push(adapter);
         else if (request.sourceId !== "all") throw new MemoryServiceError("not_found", `${adapter.descriptor.displayName} is not installed`);
       }
@@ -448,7 +549,7 @@ export function createAgentSourceExecutor(options: CreateAgentSourceExecutorOpti
         checkpoints.initializeSource(sourceId);
       }
       const preservedModes = new Map<string, "initial_subset" | "incremental" | "full">();
-      if (!request.mode) {
+      if (!request.mode && !reusedFailedJob) {
         for (const adapter of available) {
           const existing = store.getSourceState(adapter.descriptor.sourceId);
           if (existing && existing.phase !== "done" && (existing.mode === "initial_subset" || existing.mode === "incremental" || existing.mode === "full")) {
@@ -463,9 +564,7 @@ export function createAgentSourceExecutor(options: CreateAgentSourceExecutorOpti
         const stored = state.sources[adapter.descriptor.sourceId] ?? emptySourceState();
         const mode = stored.recoveryPending ? "full" : request.mode ?? preservedModes.get(adapter.descriptor.sourceId) ?? (stored.lastScannedAt ? "incremental" : "initial_subset");
         store.saveMeta({ jobId, sourceId: store.getMeta()?.sourceId ?? request.sourceId, mode, phase: "stage", createdAt: store.getMeta()?.createdAt ?? new Date().toISOString(), updatedAt: new Date().toISOString() });
-        stages.push(await stageStandaloneSource(adapter, stored, mode, store, signal, checkpoint, (progress) => {
-          if (scan.jobId === jobId && !signal.aborted && !scanPaused) { progressBeforePause = progress; setScan({ ...scan, progress }); }
-        }));
+        stages.push(await stageStandaloneSource(adapter, stored, mode, store, signal, checkpoint, showProgress));
       }
       for (const stage of stages) {
         await waitWhilePaused(signal);
@@ -474,12 +573,16 @@ export function createAgentSourceExecutor(options: CreateAgentSourceExecutorOpti
         store.saveMeta({ jobId, sourceId: store.getMeta()?.sourceId ?? request.sourceId, mode, phase: "prepare", createdAt: store.getMeta()?.createdAt ?? new Date().toISOString(), updatedAt: new Date().toISOString() });
         const sourceState = store.getSourceState(sourceId);
         store.saveSourceState({ ...(sourceState ?? { sourceId, mode, messageCount: store.count(sourceId), resultCount: store.resultCount(sourceId), errorCount: stage.scanErrorCount, updatedAt: new Date().toISOString() }), phase: "prepare", updatedAt: new Date().toISOString() });
-        preparedContentHashes.set(sourceId, await prepareStandaloneSource(store, checkpoints, sourceId, mode, stage.stored.latestSeenAt, checkpoint, (progress) => {
-          if (scan.jobId === jobId && !signal.aborted && !scanPaused) { progressBeforePause = progress; setScan({ ...scan, progress }); }
-        }));
+        try {
+          preparedContentHashes.set(sourceId, await prepareStandaloneSource(store, checkpoints, stage, checkpoint, showProgress));
+          store.resolveItem(sourceId, "scan", "prepare");
+        } catch (error) {
+          isolateSourceFailure(sourceId, "prepare", error);
+        }
       }
-      if (globalInitial) store.selectInitialTurns(stages.map((stage) => stage.sourceId), INITIAL_SCAN_MESSAGE_LIMIT, 200);
-      for (const stage of stages) {
+      const readyStages = stages.filter(stage => !failedSources.has(stage.sourceId));
+      if (globalInitial && readyStages.length > 0) store.selectInitialTurns(readyStages.map((stage) => stage.sourceId), INITIAL_SCAN_MESSAGE_LIMIT, 200);
+      for (const stage of readyStages) {
         await waitWhilePaused(signal);
         signal.throwIfAborted();
         const { stored, mode, sourceId } = stage;
@@ -487,28 +590,27 @@ export function createAgentSourceExecutor(options: CreateAgentSourceExecutorOpti
         store.saveMeta({ jobId, sourceId: store.getMeta()?.sourceId ?? request.sourceId, mode, phase: "ingest", createdAt: store.getMeta()?.createdAt ?? new Date().toISOString(), updatedAt: new Date().toISOString() });
         const preparedState = store.getSourceState(sourceId);
         store.saveSourceState({ ...(preparedState ?? { sourceId, mode, messageCount: store.count(sourceId), resultCount: store.resultCount(sourceId), errorCount: stage.scanErrorCount, updatedAt: new Date().toISOString() }), phase: "ingest", updatedAt: new Date().toISOString() });
-        const result = await ingestStagedMessages(options.service, store, checkpoints, sourceId, signal, checkpoint, (progress) => {
-          if (scan.jobId === jobId && !signal.aborted && !scanPaused) { progressBeforePause = progress; setScan({ ...scan, progress }); }
-        }, options.scheduleWorker, options.memoryAddAnalytics, persistentScanMode(mode));
-        const skillResult = await ingestAgentSkills(
-          options.service,
-          sourceId,
-          store,
-          checkpoint,
-          options.resolveAgentSkillRoot,
-          options.scheduleWorker,
-          options.memoryAddAnalytics,
-          persistentScanMode(mode),
-          () => skillsDisconnected(sourceId, state.sources[sourceId]),
-          signal,
-          () => waitWhilePaused(signal)
-        );
-        await checkpoint();
+        let result: Awaited<ReturnType<typeof ingestStagedMessages>>;
+        let skillResult: Awaited<ReturnType<typeof ingestAgentSkills>>;
+        try {
+          result = await ingestStagedMessages(options.service, store, checkpoints, stage, signal, checkpoint, showProgress, options.scheduleWorker, options.memoryAddAnalytics, persistentScanMode(mode));
+          skillResult = await syncSkills(sourceId,persistentScanMode(mode));
+          if (stage===readyStages.at(-1) && !skillOnly.length)
+            showProgress({sourceId:request.sourceId,phase:"finalizing",current:0,total:0});
+          await checkpoint();
+          store.resolveItem(sourceId, "scan", "ingest");
+        } catch (error) {
+          isolateSourceFailure(sourceId, "ingest", error);
+          continue;
+        }
         const sourceErrorCount = store.resultSummary(sourceId).errors;
         const sourceErrors = store.errorDetails(sourceId);
         // Skill import errors are reported with the source, but a skill that keeps
         // failing must not hold back the conversation watermark.
-        const conversationScanSucceeded = store.conversationErrorCount(sourceId) === 0 && !result.hasUncommittedSkips;
+        // Only skips that need an automatic retry hold back the source watermark.
+        const hasUncommittedSkips = stage.fileRetry === "automatic" || result.hasUncommittedSkips;
+        const canPublishCheckpoints = store.conversationErrorCount(sourceId) === 0 && !result.hasUncommittedSkips;
+        const conversationScanSucceeded = canPublishCheckpoints && stage.fileRetry !== "automatic";
         failureCount += sourceErrorCount;
         for (const detail of sourceErrors.map((item) => `${item.conversationId}: ${item.reason}`)) {
           if (failures.length >= 1000) break;
@@ -516,7 +618,7 @@ export function createAgentSourceExecutor(options: CreateAgentSourceExecutorOpti
         }
         const now = new Date().toISOString();
         signal.throwIfAborted();
-        if (conversationScanSucceeded) {
+        if (canPublishCheckpoints) {
           // Raw records and required jobs are durable now; model outcomes cannot invalidate this checkpoint.
           // Cancellation may retain committed batches. Keep source-wide completion below
           // publication so an interrupted scan can safely replay the remaining conversations.
@@ -549,6 +651,7 @@ export function createAgentSourceExecutor(options: CreateAgentSourceExecutorOpti
         setScan({ ...scan, results: [...(scan.results ?? []), {
           sourceId, discoveredConversations: summary.conversations,
           emittedMessages: store.count(sourceId), skipped: result.skipped,
+          skills:skillResult.skills,conversationErrorCount:store.conversationErrorCount(sourceId),
           memoryIds: details.flatMap((row) => row.memoryId ? [row.memoryId] : []),
           memoryIdCount: summary.memories, errorCount: Math.max(sourceErrorCount, summary.errors),
           detailsTruncated: store.resultCount(sourceId) > 500,
@@ -557,31 +660,58 @@ export function createAgentSourceExecutor(options: CreateAgentSourceExecutorOpti
         store.saveSourceState({
           sourceId,
           mode,
-          phase: sourceErrorCount > 0 || result.hasUncommittedSkips ? "failed" : "done",
+          phase: sourceErrorCount > 0 || hasUncommittedSkips ? "failed" : "done",
           messageCount: result.messageCount,
           resultCount: store.resultCount(sourceId),
           errorCount: sourceErrorCount,
           updatedAt: now
         });
-        setScan({ ...scan, progress: { sourceId, phase: "done", current: store.count(sourceId), total: store.count(sourceId), message: `Imported ${result.written} memories and ${skillResult.written} skills` } });
       }
       for (const adapter of skillOnly) {
         await waitWhilePaused(signal);
         signal.throwIfAborted();
-        const skillResult = await ingestAgentSkills(
-          options.service,
-          adapter.descriptor.sourceId,
-          store,
-          checkpoint,
-          options.resolveAgentSkillRoot,
-          options.scheduleWorker,
-          options.memoryAddAnalytics,
-          persistentScanMode(request.mode),
-          () => skillsDisconnected(adapter.descriptor.sourceId, state.sources[adapter.descriptor.sourceId]),
-          signal,
-          () => waitWhilePaused(signal)
-        );
-        failureCount += skillResult.errorCount;
+        const sourceId = adapter.descriptor.sourceId;
+        const skillResult = await syncSkills(sourceId, persistentScanMode(request.mode));
+        if (adapter === skillOnly.at(-1))
+          showProgress({ sourceId: request.sourceId, phase: "finalizing", current: 0, total: 0 });
+        // The full registry includes Agents with neither a root nor any data. Reconcile
+        // their missing installations as before, but do not count them as synced Agents.
+        if (request.sourceId === "all" && skillResult.rootStatus !== "present" && !skillResult.errorCount) {
+          if (reusedFailedJob && skillResult.rootStatus === "missing" && adapter.scanDirectories?.length) {
+            let directories = adapter.scanDirectories;
+            if (adapter.getRetirableScanDirectories) {
+              // Probe outside the transaction and discard observations made across a pause.
+              let generation: number;
+              do {
+                generation = pauseCount;
+                directories = await adapter.getRetirableScanDirectories();
+                await checkpoint();
+              } while (generation !== pauseCount);
+            }
+            if (directories.length) store.retireMissingSource(sourceId, directories);
+          }
+          continue;
+        }
+        const summary = store.resultSummary(sourceId);
+        setScan({
+          ...scan,
+          results: [
+            ...(scan.results ?? []),
+            {
+              sourceId,
+              discoveredConversations: 0,
+              emittedMessages: 0,
+              skipped: 0,
+              memoryIdCount: skillResult.memoryIdCount,
+              skills: skillResult.skills,
+              conversationErrorCount: store.conversationErrorCount(sourceId),
+              errorCount: summary.errors,
+              errors: store.errorDetails(sourceId),
+              detailsTruncated: summary.errors > 500
+            }
+          ]
+        });
+        failureCount += summary.errors;
         for (const detail of skillResult.errors) {
           if (failures.length >= 1000) break;
           failures.push(detail);
@@ -590,8 +720,8 @@ export function createAgentSourceExecutor(options: CreateAgentSourceExecutorOpti
       // A source disappearing between attempts must not erase its unresolved failures.
       for (const sourceId of store.unresolvedSourceIds()) {
         if (scan.results?.some((result) => result.sourceId === sourceId)) continue;
-        // Skill-only sources were just imported again and reported their current errors.
-        if (skillOnly.some((adapter) => adapter.descriptor.sourceId === sourceId)) continue;
+        // A failed job may still have unreported errors even without a saved source phase.
+        if (!reusedFailedJob && skillOnly.some((adapter) => adapter.descriptor.sourceId === sourceId)) continue;
         const summary = store.resultSummary(sourceId);
         const errors = store.errorDetails(sourceId);
         failureCount += summary.errors;
@@ -608,8 +738,10 @@ export function createAgentSourceExecutor(options: CreateAgentSourceExecutorOpti
         throw new Error(`Agent source scan has unfinished unavailable sources: ${unavailableSources.join(", ")}`);
       }
       if (failureCount > 0) {
+        if (failedSources.has(request.sourceId)) throw failedSources.get(request.sourceId);
         throw new Error(`Agent source scan completed with ${failureCount} import failure${failureCount === 1 ? "" : "s"}: ${failures.slice(0, 3).join("; ")}`);
       }
+      if (scan.progress) setScan({ ...scan, progress:{ ...scan.progress,phase:"done" } });
       persistCompletion(null);
     } catch (error) {
       if (signal.aborted) {
@@ -646,18 +778,20 @@ export function createAgentSourceExecutor(options: CreateAgentSourceExecutorOpti
     }
     progressBeforePause = scan.progress;
     scanPaused = true;
+    pauseCount++;
     setScan({
       ...scan,
       running: false,
       progress: {
         sourceId: scan.progress?.sourceId ?? activeScanRequest.sourceId,
         phase: "stopped",
+        pausedPhase: scan.progress?.phase,
         current: scan.progress?.current ?? 0,
         total: scan.progress?.total ?? 0,
         message: "Agent source scan paused"
       }
     });
-    logger.info("scan.paused", { jobId: scan.jobId, sourceId: activeScanRequest.sourceId });
+    logger.info("scan.paused", { jobId: scan.jobId, attemptId:scan.attemptId, sourceId: progressBeforePause?.sourceId ?? activeScanRequest.sourceId, phase:progressBeforePause?.phase, current:progressBeforePause?.current });
     return controlResult("applied");
   }
 
@@ -1313,6 +1447,7 @@ export function createAgentSourceExecutor(options: CreateAgentSourceExecutorOpti
     clearAllData,
     startScan,
     scanStatus: snapshot,
+    scanIdentity: () => ({ jobId:scan.jobId,attemptId:scan.attemptId,progress:scan.progress }),
     pauseScan,
     cancelScan,
     scanResults,
@@ -1436,7 +1571,10 @@ interface StandaloneSourceStage {
   sourceId: string;
   mode: "initial_subset" | "incremental" | "full";
   staged: number;
+  discovered: number;
   scanErrorCount: number;
+  fileRetry: "automatic" | "manual" | null;
+  resumingInitialScan: boolean;
   errors: string[];
 }
 
@@ -1456,6 +1594,14 @@ async function stageStandaloneSource(
   let batchBytes = 0;
   let staged = 0;
   let emittedOrdinal = 0;
+  const conversations = new Set<string>();
+  let discovered = 0;
+  const publishDiscovery = (current: number) => {
+    if (current && current <= discovered) return;
+    discovered = current;
+    onProgress({ sourceId, phase:"scan", current, total:0 });
+  };
+  publishDiscovery(0);
   store.saveSourceState({
     sourceId,
     mode,
@@ -1466,47 +1612,113 @@ async function stageStandaloneSource(
     updatedAt: new Date().toISOString(),
     ...(stored.latestSeenAt ? { watermarkedSince: stored.latestSeenAt } : {})
   });
+  // Small complete files share the usual batch. Open a savepoint only when an
+  // unfinished file would write to SQLite; a rollback restores the valid prefix.
+  let file: {
+    batchLength: number;
+    batchBytes: number;
+    staged: number;
+    ordinal: number;
+    savedPrefix?: ConversationMessage[];
+  } | undefined;
+  const beforeWrite = () => {
+    if (file && !file.savedPrefix) {
+      store.beginSessionFile();
+      file.savedPrefix = batch.slice(0, file.batchLength);
+    }
+  };
+  const flushBatch = () => {
+    const last = batch.at(-1);
+    if (!last) return;
+    beforeWrite();
+    staged += store.stageBatch(batch);
+    for (const message of batch) store.resolveItem(sourceId, message.conversationId, `read:${message.messageId}`);
+    store.saveScanCursor(sourceId, { conversationId: last.conversationId, createdAt: last.createdAt, messageId: last.messageId, ordinal: last.ordinal ?? 0 });
+    batch.length = 0;
+    batchBytes = 0;
+  };
+  const rollBackFile = (start: NonNullable<typeof file>) => {
+    if (start.savedPrefix) {
+      store.finishSessionFile(false);
+      batch.length = 0;
+      batch.push(...start.savedPrefix);
+    } else {
+      batch.length = start.batchLength;
+    }
+    batchBytes = start.batchBytes;
+    staged = start.staged;
+    emittedOrdinal = start.ordinal;
+  };
+  let fileRetry: StandaloneSourceStage["fileRetry"] = null;
+  const sessionStaging = {
+    unavailable(error: NodeJS.ErrnoException) {
+      // The reader already verified root access. A denied file can wait for a
+      // manual full scan, but never override a missing file or directory failure.
+      if ((error.code === "EACCES" || error.code === "EPERM") && error.syscall !== "scandir") {
+        fileRetry ??= "manual";
+      } else {
+        fileRetry = "automatic";
+      }
+      logger.warn("source.read_skipped", { sourceId, file: basename(error.path!), errorCode: error.code });
+    },
+    begin() {
+      if (file) throw new Error("A session file is already being staged");
+      file = { batchLength: batch.length, batchBytes, staged, ordinal: emittedOrdinal };
+    },
+    finish(keep: boolean) {
+      if (!file) return;
+      try {
+        if (!keep) rollBackFile(file);
+        else if (file.savedPrefix) {
+          try {
+            flushBatch();
+            store.finishSessionFile(true);
+          } catch (error) {
+            rollBackFile(file);
+            throw error;
+          }
+        }
+      } finally {
+        file = undefined;
+      }
+    }
+  };
   try {
-    for await (const message of adapter.scan({
-      ...(mode === "incremental" && stored.latestSeenAt ? { since: stored.latestSeenAt } : {}),
-      order: mode === "initial_subset" ? "recent_first" : "source_default",
-      // Incremental scans must honor the persisted boundary. Initial and full
-      // scans read every historical message; initial scans still select only
-      // the recent memory subset before capture.
-      fullHistory: mode === "initial_subset" || mode === "full",
-      signal,
-      onProgress
-    })) {
-      await checkpoint();
-      const normalizedMessage = message.sourceId === sourceId ? message : { ...message, sourceId };
-      const bytes = Buffer.byteLength(JSON.stringify(normalizedMessage));
-      if (bytes > 64 * 1024 * 1024) {
-        recordScanItemSkip(store, sourceId, message.conversationId, "record exceeds 64 MiB", `read:${message.messageId}`);
-        continue;
+    await withSessionFileStaging(sessionStaging, async () => {
+      for await (const message of adapter.scan({
+        ...(mode === "incremental" && stored.latestSeenAt ? { since: stored.latestSeenAt } : {}),
+        order: mode === "initial_subset" ? "recent_first" : "source_default",
+        // Incremental scans must honor the persisted boundary. Initial and full
+        // scans read every historical message; initial scans still select only
+        // the recent memory subset before capture.
+        fullHistory: mode === "initial_subset" || mode === "full",
+        signal,
+        // Readers also emit per-message counts and a local "done". Neither represents
+        // completion of a source, or the number of conversations discovered.
+        onProgress(progress) {
+          if (progress.phase==="scan") {
+            discovered = Math.max(discovered, progress.current);
+            onProgress(progress);
+          } else if (progress.phase==="discover" && progress.current) publishDiscovery(progress.current);
+        }
+      })) {
+        await checkpoint();
+        conversations.add(message.conversationId);
+        publishDiscovery(conversations.size);
+        const normalizedMessage = message.sourceId === sourceId ? message : { ...message, sourceId };
+        const bytes = Buffer.byteLength(JSON.stringify(normalizedMessage));
+        if (bytes > 64 * 1024 * 1024) {
+          beforeWrite();
+          recordScanItemSkip(store, sourceId, message.conversationId, "record exceeds 64 MiB", `read:${message.messageId}`);
+          continue;
+        }
+        if (batch.length && batchBytes + bytes > 8 * 1024 * 1024) flushBatch();
+        batch.push({ ...normalizedMessage, ordinal: emittedOrdinal++ });
+        batchBytes += bytes;
+        if (batch.length >= 100 || batchBytes >= 8 * 1024 * 1024) flushBatch();
       }
-      if (batch.length > 0 && (batch.length >= 100 || batchBytes + bytes > 8 * 1024 * 1024)) {
-        staged += store.stageBatch(batch);
-        const last = batch[batch.length - 1]!;
-        store.saveScanCursor(sourceId, { conversationId: last.conversationId, createdAt: last.createdAt, messageId: last.messageId, ordinal: last.ordinal ?? 0 });
-        batch.length = 0;
-        batchBytes = 0;
-      }
-      store.resolveItem(sourceId, message.conversationId, `read:${message.messageId}`);
-      batch.push({ ...normalizedMessage, ordinal: emittedOrdinal++ });
-      batchBytes += bytes;
-      if (batch.length >= 100 || batchBytes >= 8 * 1024 * 1024) {
-        staged += store.stageBatch(batch);
-        const last = batch[batch.length - 1]!;
-        store.saveScanCursor(sourceId, { conversationId: last.conversationId, createdAt: last.createdAt, messageId: last.messageId, ordinal: last.ordinal ?? 0 });
-        batch.length = 0;
-        batchBytes = 0;
-      }
-    }
-    if (batch.length > 0) {
-      staged += store.stageBatch(batch);
-      const last = batch[batch.length - 1]!;
-      store.saveScanCursor(sourceId, { conversationId: last.conversationId, createdAt: last.createdAt, messageId: last.messageId, ordinal: last.ordinal ?? 0 });
-    }
+      flushBatch();
+    });
     store.resolveItem(sourceId, "scan", "reader");
     if (!store.getConversationMeta(sourceId, "scan")) store.resolveItem(sourceId, "scan", "legacy");
   } catch (error) {
@@ -1526,7 +1738,9 @@ async function stageStandaloneSource(
     updatedAt: new Date().toISOString(),
     ...(stored.latestSeenAt ? { watermarkedSince: stored.latestSeenAt } : {})
   });
-  return { adapter, stored, sourceId, mode, staged, scanErrorCount, errors };
+  const resumingInitialScan = mode === "initial_subset" && !stored.lastScannedAt &&
+    stored.messageCount > 0 && store.requestedMode() === null;
+  return { adapter, stored, sourceId, mode, staged, discovered, scanErrorCount, fileRetry, resumingInitialScan, errors };
 }
 
 /** Ingests a source's staged turns; the Sessions it touched go to L3 even when the pass stops early. */
@@ -1534,7 +1748,7 @@ async function ingestStagedMessages(
   service: MemoryService,
   store: MemoryAgentSourceScanStore,
   checkpoints: SourceCheckpoints,
-  sourceId: string,
+  stage: StandaloneSourceStage,
   signal: AbortSignal,
   checkpoint: () => Promise<void>,
   onProgress: (progress: ScanProgress) => void,
@@ -1548,15 +1762,21 @@ async function ingestStagedMessages(
   const scannedSessionIds: string[] = [];
   try {
     return await ingestStagedTurns(
-      service, store, checkpoints, sourceId, signal, checkpoint, onProgress, scannedSessionIds, scheduleWorker, memoryAddAnalytics, scanMode
+      service, store, checkpoints, stage, signal, checkpoint, onProgress, scannedSessionIds, scheduleWorker, memoryAddAnalytics, scanMode
     );
   } finally {
+    if (!signal.aborted) {
+      const count = store.count(stage.sourceId);
+      if (count) onProgress({sourceId:stage.sourceId,phase:"saving_messages",current:count,total:count});
+    }
+    const savingStarted=Date.now();
     // Frozen batches are new queued jobs; wake the worker in case its drain already finished.
     try {
       if ((service.freezeScannedL3Sessions?.(scannedSessionIds) ?? 0) > 0) scheduleWorker?.();
     } catch {
       // A failed freeze must not hide the scan's own result; the idle sweep hands these Sessions over later.
     }
+    logger.info("scan.save_jobs",{sourceId:stage.sourceId,jobId:store.getMeta()?.jobId,attemptId:store.getMeta()?.attemptId,durationMs:Date.now()-savingStarted});
   }
 }
 
@@ -1564,7 +1784,7 @@ async function ingestStagedTurns(
   service: MemoryService,
   store: MemoryAgentSourceScanStore,
   checkpoints: SourceCheckpoints,
-  sourceId: string,
+  stage: StandaloneSourceStage,
   signal: AbortSignal,
   checkpoint: () => Promise<void>,
   onProgress: (progress: ScanProgress) => void,
@@ -1577,7 +1797,13 @@ async function ingestStagedTurns(
   >,
   scanMode?: MemoryDesktopAddScanMode
 ): Promise<{ written: number; skipped: number; messageCount: number; errors: string[]; errorCount: number; latestSeenAt: string | null; retryFrom: string | null; hasUncommittedSkips: boolean }> {
+  const { sourceId } = stage;
   const resolvedScanMode = persistentScanMode(store.getSourceState(sourceId)?.mode ?? scanMode);
+  // Missing turns still need history access. Replayed turns must not restart failed summaries.
+  const recovery = stage.resumingInitialScan ? { retryFailedSummaries: false } : {};
+  // Memmy retains errors across attempts. A failed full scan can include turns
+  // outside this automatic retry's incremental boundary or initial subset.
+  const hasPriorErrors = store.requestedMode() === null && store.conversationErrorCount(sourceId) > 0;
   let written = 0;
   let messageCount = 0;
   let skipped = 0;
@@ -1607,7 +1833,7 @@ async function ingestStagedTurns(
     hasUncommittedSkips = true;
   };
   const commitConversation = () => {
-    if (!activeConversationId || activeConversationFailed) return;
+    if (!activeConversationId || activeConversationFailed || (stage.fileRetry && !wholeConversationAttempted)) return;
     if (wholeConversationAttempted) store.resolveItem(sourceId, activeConversationId, "legacy");
     const meta = store.getConversationMeta(sourceId, activeConversationId);
     if (!meta) return;
@@ -1657,6 +1883,7 @@ async function ingestStagedTurns(
     }
     const conversationMeta = store.getConversationMeta(sourceId, turn.conversationId);
     if (conversationMeta?.selected === false) {
+      if (hasPriorErrors) store.resolveItem(sourceId, turn.conversationId, itemKey);
       wholeConversationAttempted = false;
       processed += turn.messages.length;
       onProgress({ sourceId, phase: "add", current: processed, total: totalMessages, message: "Capturing conversation turns" });
@@ -1664,6 +1891,7 @@ async function ingestStagedTurns(
     }
     const selectedTurn = store.getTurnMeta(sourceId, turn.conversationId, stableTurnIdentity(turn));
     if (selectedTurn && !selectedTurn.selected) {
+      if (hasPriorErrors) store.resolveItem(sourceId, turn.conversationId, itemKey);
       wholeConversationAttempted = false;
       processed += turn.messages.length;
       onProgress({ sourceId, phase: "add", current: processed, total: totalMessages, message: "Capturing conversation turns" });
@@ -1700,7 +1928,8 @@ async function ingestStagedTurns(
         const result = await service.completeSourceTurn({
           ...buildSourceTurnRequest(sourceTurn, "agent_source_scan"),
           ...(legacyImportTurnId ? { legacyImportTurnId } : {}),
-          ...(scanMode === "initial_subset" || scanMode === "full" ? { captureLegacyHistory: true } : {})
+          ...(scanMode === "initial_subset" || scanMode === "full" ? { captureLegacyHistory: true } : {}),
+          ...recovery
         }, () => { recoveredEvolutionScheduled = true; });
         // Recovery can enqueue committed work even when this turn remains pending.
         if (result.status === "stored" || recoveredEvolutionScheduled || result.result?.scheduledEvolution === true) scheduleWorker?.();
@@ -1778,7 +2007,7 @@ async function ingestStagedTurns(
       // Recovery belongs to an explicit history scan, not ordinary duplicate
       // imports or incremental synchronization with unchanged configuration.
       if (added.duplicate && (scanMode === "initial_subset" || scanMode === "full")) {
-        service.retryFailedMemoryProcessingOnScan(added.id, { source: sourceId, namespace: { source: sourceId, profileId: "default" } });
+        service.retryFailedMemoryProcessingOnScan(added.id, { source: sourceId, namespace: { source: sourceId, profileId: "default" }, ...recovery });
       }
       if (!added.duplicate) {
         memoryAddAnalytics?.trackAddStarted(addAnalyticsBase);
@@ -1824,16 +2053,14 @@ async function ingestStagedTurns(
 async function prepareStandaloneSource(
   store: MemoryAgentSourceScanStore,
   checkpoints: SourceCheckpoints,
-  sourceId: string,
-  mode: "initial_subset" | "incremental" | "full",
-  latestSeenAt: string | null,
+  stage: StandaloneSourceStage,
   checkpoint: () => Promise<void>,
   onProgress: (progress: ScanProgress) => void
 ): Promise<string> {
+  const { sourceId, mode, stored: { latestSeenAt } } = stage;
+  const useCheckpoints = mode === "incremental" || stage.resumingInitialScan;
   let cursor: Parameters<ScanStore["messages"]>[1];
-  let prepared = 0;
-  const total = store.count(sourceId);
-  onProgress({ sourceId, phase: "prepare", current: 0, total });
+  onProgress({ sourceId, phase: "prepare", current: stage.discovered, total:0 });
   let currentConversation: string | null = null;
   let currentTurn: ConversationMessage[] = [];
   let hash = createHash("sha256");
@@ -1876,8 +2103,8 @@ async function prepareStandaloneSource(
     if (!currentConversation || !latest) return;
     hash.update("]");
     const contentHash = hash.digest("hex");
-    const previous = mode === "incremental" ? checkpoints.getCheckpoint(sourceId, currentConversation) : null;
-    const selected = mode !== "incremental" || !previous
+    const previous = useCheckpoints ? checkpoints.getCheckpoint(sourceId, currentConversation) : null;
+    const selected = !previous
       || previous.contentHash !== contentHash
       || previous.lastCreatedAt !== latest.createdAt
       || previous.lastMessageId !== latest.messageId;
@@ -1895,7 +2122,6 @@ async function prepareStandaloneSource(
     if (page.length === 0) break;
     for (const message of page) {
       await checkpoint();
-      if (++prepared % 100 === 0) onProgress({ sourceId, phase: "prepare", current: prepared, total });
       if (message.conversationId !== currentConversation) {
         flushTurn();
         flushConversation();
@@ -1997,6 +2223,23 @@ function readScanPage(store: MemoryAgentSourceScanStore, sourceId: string, curso
   return page;
 }
 
+class ScanInventoryChanged extends Error {}
+
+function emptySkills(): SourceSkillResult {
+  return {
+    checked: 0,
+    imported: 0,
+    created: 0,
+    updated: 0,
+    unchanged: 0,
+    skipped: 0,
+    format: 0,
+    restricted: 0,
+    unknown: 0,
+    failed: 0
+  };
+}
+
 async function ingestAgentSkills(
   service: MemoryService,
   sourceId: string,
@@ -2004,19 +2247,30 @@ async function ingestAgentSkills(
   checkpoint: () => Promise<void>,
   resolveAgentSkillRoot: (sourceId: string) => string | null = agentRootDirectory,
   scheduleWorker?: () => void,
-  memoryAddAnalytics?: Pick<
-    MemoryDesktopAddAnalytics,
-    "trackAddStarted" | "trackAddSucceeded" | "trackAddFailed"
-  >,
+  memoryAddAnalytics?: Pick<MemoryDesktopAddAnalytics, "trackAddStarted" | "trackAddSucceeded" | "trackAddFailed">,
   scanMode?: MemoryDesktopAddScanMode,
   isDisconnected: () => Promise<boolean> = async () => false,
   signal?: AbortSignal,
-  waitIfPaused: () => Promise<void> = async () => undefined
-): Promise<{ written: number; memoryIdCount: number; errorCount: number; errors: string[] }> {
+  waitIfPaused: () => Promise<void> = async () => undefined,
+  onProgress?: (progress: ScanProgress) => void,
+  jobId?: string,
+  attemptId?: string,
+  validate?: () => void
+) {
+  const stats = emptySkills();
+  const failure = (reason: NonNullable<SourceSkillResult["reason"]>, count = 1) => {
+    stats.failed += count;
+    stats.reason ??= reason;
+    stats.failures ??= {};
+    stats.failures[reason] = (stats.failures[reason] ?? 0) + count;
+  };
   // Each scan reads every skill again; errors of an earlier attempt no longer apply.
   store.resolveSkillErrors(sourceId);
   const root = resolveAgentSkillRoot(sourceId);
-  if (!root) return { written: 0, memoryIdCount: 0, errorCount: 0, errors: [] };
+  if (!root)
+    return { rootStatus: "unknown" as const, written: 0, memoryIdCount: 0, errorCount: 0, errors: [] as string[], skills: stats };
+  // An empty inventory can still wait on reconciliation of previously installed skills.
+  onProgress?.({ sourceId, phase: "finding_skills", current: 0, total: 0 });
   const errors: string[] = [];
   let written = 0;
   let memoryIdCount = 0;
@@ -2024,40 +2278,69 @@ async function ingestAgentSkills(
   const reportScanErrors = (scanErrors: ReadonlyArray<{ path: string; reason: string }>) => {
     for (const skillError of scanErrors) {
       errorCount += 1;
-      errors.push(`skill:${skillError.path}: ${skillError.reason}`);
-      recordScanItemSkip(store, sourceId, `skill:${skillError.path}`, skillError.reason);
+      failure("read");
+      const reason = skillError.reason.match(/\bE[A-Z]{2,}\b/)?.[0] ?? "skill read failed";
+      errors.push(reason);
+      store.saveResult({ sourceId, conversationId: "skills", itemKey: "read:" + errorCount, error: reason });
     }
   };
 
-  let rootExists = false;
+  let rootStatus: "present" | "missing" | "unknown" = "unknown";
   let rootComplete = true;
   try {
-    rootExists = (await stat(root)).isDirectory();
+    if ((await stat(root)).isDirectory()) rootStatus = "present";
   } catch (error) {
-    const missing = error instanceof Error && "code" in error && (error.code === "ENOENT" || error.code === "ENOTDIR");
-    if (!missing) {
+    const code = isNodeError(error) ? error.code : undefined;
+    if (code === "ENOENT") {
+      if (isAbsolute(root)) rootStatus = "missing";
+    } else if (code !== "ENOTDIR") {
       rootComplete = false;
       reportScanErrors([{ path: root, reason: error instanceof Error ? error.message : String(error) }]);
     }
   }
+  let discovered = 0;
+  const discoveryStarted = Date.now();
+  const restrict = service.skillRestrictionObserver?.(sourceId);
+  const observe = (prefix: string) => (item: AgentSkillInventoryItem) => {
+    const sourceSkillId = prefix + item.sourceSkillId;
+    restrict?.({ ...item, sourceSkillId, title: item.name ?? basename(item.sourceSkillId) });
+    discovered++;
+    if (discovered === 1 || discovered % 10 === 0)
+      onProgress?.({ sourceId, phase: "finding_skills", current: discovered, total: 0 });
+  };
   const inventories: Array<{ prefix: string; inventory: AgentSkillInventory }> = [];
-  if (rootExists) {
-    inventories.push({ prefix: "", inventory: await readAgentSkillInventory(join(root, "skills"), { checkpoint }) });
+  if (rootStatus === "present") {
+    inventories.push({
+      prefix: "",
+      inventory: await readAgentSkillInventory(join(root, "skills"), { checkpoint, onItem: observe("") })
+    });
     // An absent Agent cannot load skills from the shared directory.
     for (const shared of sharedSkillRootsForAgent(sourceId, homedir())) {
-      inventories.push({ prefix: `shared:${shared.id}/`, inventory: await readAgentSkillInventory(shared.root, { checkpoint }) });
+      inventories.push({
+        prefix: `shared:${shared.id}/`,
+        inventory: await readAgentSkillInventory(shared.root, {
+          checkpoint,
+          onItem: observe("shared:" + shared.id + "/")
+        })
+      });
     }
   }
   const skills: AgentSkillReconcileSkill[] = [];
   for (const { prefix, inventory } of inventories) {
-    reportScanErrors(inventory.errors);
+    const metadata = new Set(
+      inventory.items.flatMap((item) => [
+        ...(item.frontmatterError ? [item.sourceSkillPath] : []),
+        ...(item.policyError ? [join(dirname(item.sourceSkillPath), "agents", "openai.yaml")] : [])
+      ])
+    );
+    reportScanErrors(inventory.errors.filter((issue) => !metadata.has(issue.path)));
     for (const skill of inventory.items) {
       if (skill.frontmatterError || skill.policyError) {
         logger.warn("skill.metadata_unreadable", {
+          jobId,
+          attemptId,
           sourceId,
-          sourceSkillPath: skill.sourceSkillPath,
-          ...(skill.frontmatterError ? { frontmatterError: skill.frontmatterError } : {}),
-          ...(skill.policyError ? { policyError: skill.policyError } : {})
+          reason: skill.frontmatterError ? "format" : "policy"
         });
       }
       skills.push({
@@ -2070,48 +2353,100 @@ async function ingestAgentSkills(
         ...(skill.version ? { version: skill.version } : {}),
         ...(skill.description ? { description: skill.description } : {}),
         disableModelInvocation: skill.disableModelInvocation,
-        ...(skill.allowImplicitInvocation === undefined ? {} : { allowImplicitInvocation: skill.allowImplicitInvocation }),
+        ...(skill.allowImplicitInvocation === undefined
+          ? {}
+          : { allowImplicitInvocation: skill.allowImplicitInvocation }),
         ...(skill.policyError ? { policyError: skill.policyError } : {}),
         ...(skill.frontmatterError ? { frontmatterError: skill.frontmatterError } : {}),
         hasSupportingFiles: skill.hasSupportingFiles
       });
     }
   }
-  const plugins = !rootExists
+  const plugins = rootStatus !== "present"
     ? { complete: rootComplete, items: [], errors: [] }
-    : sourceId === "claude_code" ? await readClaudeCodePluginSkills(root, { checkpoint })
-      : sourceId === "codex" ? await readCodexPluginSkills(root, { checkpoint }) : undefined;
+    : sourceId === "claude_code"
+      ? await readClaudeCodePluginSkills(root, { checkpoint })
+      : sourceId === "codex"
+        ? await readCodexPluginSkills(root, { checkpoint })
+        : undefined;
   if (plugins) reportScanErrors(plugins.errors);
+  logger.info("scan.skill_inventory", {
+    jobId,
+    attemptId,
+    sourceId,
+    discovered,
+    durationMs: Date.now() - discoveryStarted
+  });
+  if (discovered) onProgress?.({ sourceId, phase: "finding_skills", current: discovered, total: 0 });
 
   await checkpoint();
   await waitIfPaused();
   signal?.throwIfAborted();
   const startedAt = Date.now();
   let result;
+  const partial: AgentSkillReconcileResult["skills"] = [];
+  let failedPhase = "";
   try {
     const disconnected = await isDisconnected();
-    result = service.reconcileAgentSkills({
+    result = await service.reconcileAgentSkills({
+      scanControl: {
+        signal,
+        checkpoint: waitIfPaused,
+        jobId,
+        attemptId,
+        validate,
+        committed(items) {
+          partial.push(...items);
+        },
+        failedPhase(phase) {
+          failedPhase = phase;
+        },
+        progress(current, total) {
+          stats.checked = current;
+          const progress: ScanProgress = { sourceId, phase: "skills", current, total };
+          onProgress?.(progress);
+        }
+      },
       sourceAgentId: sourceId,
       complete: rootComplete && inventories.every(({ inventory }) => inventory.complete),
       disconnected,
       skills,
-      ...(plugins ? {
-        registrations: plugins.items.map((plugin) => ({
-          sourceSkillId: plugin.sourceSkillId,
-          sourceSkillPath: plugin.sourceSkillPath,
-          name: plugin.name,
-          pluginId: plugin.pluginId
-        })),
-        registrationsComplete: plugins.complete
-      } : {})
+      ...(plugins
+        ? {
+            registrations: plugins.items.map((plugin) => ({
+              sourceSkillId: plugin.sourceSkillId,
+              sourceSkillPath: plugin.sourceSkillPath,
+              name: plugin.name,
+              pluginId: plugin.pluginId
+            })),
+            registrationsComplete: plugins.complete
+          }
+        : {})
     });
   } catch (error) {
-    const reason = error instanceof Error ? error.message : String(error);
-    recordScanItemSkip(store, sourceId, "skills", reason);
-    return { written, memoryIdCount, errorCount: errorCount + 1, errors: [...errors, `skills: ${reason}`] };
+    if (error instanceof ScanInventoryChanged || signal?.aborted) throw error;
+    const kind =
+      failedPhase === "history" ? "history" : failedPhase === "catalog" ? "catalog" : isBusy(error) ? "busy" : "write";
+    const reason = kind === "busy" ? "database busy" : "skill import failed";
+    // A failed cleanup or projection is one maintenance operation, not a missing skill.
+    const failed = kind === "history" || kind === "catalog" ? 1 : Math.max(1, skills.length - stats.checked);
+    failure(kind, failed);
+    for (let n = 0; n < failed; n++) {
+      if (n % 50 === 0) await checkpoint();
+      store.saveResult({ sourceId, conversationId: "skills", itemKey: "write:" + n, error: reason });
+    }
+    errorCount = stats.failed;
+    errors.push(reason);
+    result = { skills: partial };
   }
+  const observed = new Map(skills.map((skill) => [skill.sourceSkillId, skill]));
   const contentHashes = new Map(skills.map((skill) => [skill.sourceSkillId, skill.contentHash]));
+  stats.checked = result.skills.length;
+  const disconnected = await isDisconnected();
+  let processed = 0;
   for (const item of result.skills) {
+    if (++processed % 50 === 0) await checkpoint();
+    const file = observed.get(item.sourceSkillId);
     const analyticsBase = {
       adapterId: `agent-source:${sourceId}`,
       conversationId: `skill:${item.sourceSkillId}`,
@@ -2121,13 +2456,40 @@ async function ingestAgentSkills(
     };
     if (item.outcome === "failed") {
       errorCount += 1;
-      errors.push(`skill:${item.sourceSkillId}: ${item.error ?? "skill import failed"}`);
-      recordScanItemSkip(store, sourceId, `skill:${item.sourceSkillId}`, item.error ?? "skill import failed");
+      failure("write");
+      // Only bounded failure categories can leave the importer. An exception may include file paths or source text.
+      const reason = /\bqueue (?:rejected|failed)\b/i.test(item.error ?? "")
+        ? "skill import failed (queue rejected)"
+        : "skill import failed (skill storage failed)";
+      errors.push(reason);
+      store.saveResult({ sourceId, conversationId: "skill:" + item.sourceSkillId, error: reason });
       memoryAddAnalytics?.trackAddStarted(analyticsBase);
-      memoryAddAnalytics?.trackAddFailed({ ...analyticsBase, durationMs: Date.now() - startedAt, error: new Error(item.error ?? "skill import failed") });
+      memoryAddAnalytics?.trackAddFailed({
+        ...analyticsBase,
+        durationMs: Date.now() - startedAt,
+        error: new Error(reason)
+      });
       continue;
     }
-    if (!item.memoryId) continue;
+    if (file?.frontmatterError || file?.policyError || !file?.content.trim()) {
+      const reason = file?.frontmatterError ? "format" : "policy_unknown";
+      if (file?.frontmatterError) stats.format++;
+      else stats.unknown++;
+      errorCount++;
+      errors.push(reason);
+      store.saveResult({ sourceId, conversationId: "skill:" + item.sourceSkillId, error: reason });
+      continue;
+    }
+    if (disconnected || file.disableModelInvocation || file.allowImplicitInvocation === false) {
+      stats.restricted++;
+      continue;
+    }
+    if (!item.memoryId || item.outcome === "deleted_by_user") {
+      stats.skipped++;
+      continue;
+    }
+    stats[item.outcome]++;
+    stats.imported++;
     written += 1;
     memoryIdCount += 1;
     store.saveResult({ sourceId, conversationId: `skill:${item.sourceSkillId}`, memoryId: item.memoryId });
@@ -2137,7 +2499,7 @@ async function ingestAgentSkills(
     }
   }
   if (result.skills.some((item) => item.outcome === "created" || item.outcome === "updated")) scheduleWorker?.();
-  return { written, memoryIdCount, errorCount, errors };
+  return { rootStatus, written, memoryIdCount, errorCount, errors, skills: stats };
 }
 
 /** The user removed this Agent's connection; its skills stop being shared. */
@@ -2378,10 +2740,12 @@ function restoredScanState(directory: string): AgentSourceScanState {
       // Legacy global jobs have no reliable request mode; retain their per-source
       // recovery behavior instead of forcing one source's mode on all others.
       const requestedMode = readScanRequestedMode(db);
+      const saved = requestedMode===undefined ? undefined : db.prepare("SELECT value FROM scan_options WHERE key='progress'").pluck().get();
+      const progress = typeof saved==="string" ? JSON.parse(saved) as ScanProgress : undefined;
       latest = { ...emptyScanState(), attemptId: row.attempt_id ?? `${row.job_id}:legacy`,
         ...(row.phase === "failed" ? { completedAt: row.updated_at, error: row.error ?? "Agent source import failed" } : {}), jobId: row.job_id, sourceId: row.source_id, mode: requestedMode === undefined ? (row.source_id === "all" ? null : row.mode) : requestedMode,
         startedAt: row.attempt_started_at ?? row.created_at,
-        progress: row.phase === "failed" ? null : { sourceId: row.source_id, phase: "stopped", current: 0, total: 0, message: "Interrupted scan is ready to resume" }
+        progress: row.phase === "failed" ? null : { sourceId:progress?.sourceId??row.source_id,phase:"stopped",pausedPhase:progress?.phase==="stopped"?undefined:progress?.phase,current:progress?.current??0,total:progress?.total??0,message: "Interrupted scan is ready to resume" }
       };
     } catch (error) {
       logger.warn("scan.restore_failed", { file: name, ...memoryErrorFields(error) });

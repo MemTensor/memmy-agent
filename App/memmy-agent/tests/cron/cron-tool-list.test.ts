@@ -286,7 +286,7 @@ describe("CronTool memmy list parity cases", () => {
     expect(params.properties.message.description).toContain("REQUIRED");
     expect(params.properties.message.description).toContain("action='add'");
     expect(params.properties.job_id.description).toContain("REQUIRED");
-    expect(params.properties.job_id.description).toContain("action='remove'");
+    expect(params.properties.job_id.description).toContain("update/pause/resume/end/remove");
   });
 
   it("requires message only for add during parameter validation", () => {

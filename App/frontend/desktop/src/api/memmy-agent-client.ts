@@ -7,6 +7,7 @@ import { isAgentCreditsError, requestCreditsExhaustedPrompt } from "../app/credi
  * bearer tokens and a WebSocket protocol owned by memmy-agent.
  */
 import { z } from "zod";
+import { EnterpriseScheduleAttachmentSchema, type EnterpriseScheduleAttachment, ScheduledTaskListSchema, type ScheduledTaskSnapshot, type ScheduledTaskMutation } from "@memmy/local-api-contracts";
 import {
   ApplicationIconSchema,
   ComputerHistorySnapshotSchema,
@@ -60,6 +61,18 @@ export type AgentGoalControlResult = {
   warning?: "turn_cancel_failed";
 };
 
+const AgentSubagentTaskSchema = z.object({
+  taskId: z.string(), parentTurnId: z.string().nullable(), label: z.string(),
+  state: z.enum(["running", "complete", "failed", "cancelled", "interrupted"]),
+  startedAt: z.string(), updatedAt: z.string(),
+  pendingResult: z.boolean().optional(), resultTurnId: z.string().nullable().optional(),
+});
+export type AgentSubagentTask = z.infer<typeof AgentSubagentTaskSchema>;
+export function parseSubagentTasks(value: unknown): AgentSubagentTask[] | null {
+  const result = z.array(AgentSubagentTaskSchema).safeParse(value);
+  return result.success ? result.data : null;
+}
+
 export type AgentTaskPlanItemStatus = "pending" | "in_progress" | "completed" | "blocked";
 export type AgentTaskPlanStatus = "active" | "completed" | "blocked";
 
@@ -100,7 +113,7 @@ export type ComputerHistoryEntry = {
   id: string;
   title: string;
   sourceType: ComputerHistorySourceType;
-  summaryStatus?: "ready" | "pending";
+  summaryStatus?: "ready" | "pending" | "skipped";
   createdAt: string;
   /** Not sent to the client: the timeline shows the description, never the body. */
   markdown?: string;
@@ -426,7 +439,14 @@ const SlashCommandSchema = z.object({
 });
 
 const SlashCommandsResponseSchema = z.object({
-  commands: z.array(SlashCommandSchema)
+  commands: z.array(SlashCommandSchema),
+  // Older agents return commands only.
+  skills: z.array(z.object({
+    name: z.string(),
+    title: z.string(),
+    description: z.string(),
+    source: z.string()
+  })).optional()
 });
 
 const SidebarStateSchema = z.object({
@@ -616,6 +636,11 @@ export type MemmyAgentSlashCommand = {
   description: string;
   icon: string;
   argHint: string;
+  /** Set for a skill offered as `/name`; sending it becomes the explicit `$name` reference. */
+  kind?: "skill";
+  skillName?: string;
+  /** Where the skill comes from (`workspace`, `plugin` or `builtin`), so the menu can list the person's own skills first. */
+  source?: string;
 };
 
 export type HistoryDagSourceRef = {
@@ -800,6 +825,7 @@ export type MemmyAgentWsEvent = {
   edits?: unknown;
   goal_state?: AgentGoalState;
   task_plan_state?: AgentTaskPlanState;
+  subagent_tasks?: AgentSubagentTask[];
   goal_id?: string;
   goal_outcome?: AgentGoalStatus;
   compaction_id?: string;
@@ -890,9 +916,9 @@ export interface MemmyAgentClient {
   clearComputerHistories(scope: "today" | "all"): Promise<ComputerHistorySnapshot>;
   pinComputerHistory(historyId: string, pinned: boolean): Promise<ComputerHistorySnapshot>;
   importComputerHistory(input: { title?: string; markdown: string }): Promise<ComputerHistorySnapshot>;
-  startComputerHistoryObservation(): Promise<ComputerHistorySnapshot>;
+  startComputerHistoryObservation(weChatDiskIssue?: "needed" | "error"): Promise<ComputerHistorySnapshot>;
   pauseComputerHistoryObservation(): Promise<ComputerHistorySnapshot>;
-  resumeComputerHistoryObservation(): Promise<ComputerHistorySnapshot>;
+  resumeComputerHistoryObservation(weChatDiskIssue?: "needed" | "error"): Promise<ComputerHistorySnapshot>;
   stopComputerHistoryObservation(): Promise<ComputerHistorySnapshot>;
   createComputerHistoryWorkflow(historyId: string, userRequest: string): Promise<ComputerHistorySnapshot>;
   getApplicationIcon(bundleId: string): Promise<string | null>;
@@ -915,6 +941,8 @@ export interface MemmyAgentClient {
     expectedRevision: string
   ): Promise<WorkspaceEnvironmentState>;
   listSlashCommands(): Promise<MemmyAgentSlashCommand[]>;
+  listScheduledTasks(signal?: AbortSignal): Promise<ScheduledTaskSnapshot>;
+  mutateScheduledTask(input: ScheduledTaskMutation): Promise<ScheduledTaskSnapshot>;
   readSidebarState(): Promise<MemmyAgentSidebarState>;
   writeSidebarState(
     baseUpdatedAt: string | null,
@@ -965,6 +993,7 @@ export interface MemmyAgentClient {
   resolveRecording(path: string): Promise<string>;
   revealArtifact(path: string, scope: ArtifactScope): Promise<void>;
   openArtifact(path: string, scope: ArtifactScope): Promise<void>;
+  uploadScheduleAttachments(attachments: { file: File; mime: string }[]): Promise<EnterpriseScheduleAttachment[]>;
   uploadAgentMedia(attachments: UploadAgentMediaInput[]): Promise<UploadedAgentMedia[]>;
   deleteRecordingFiles(paths: string[]): Promise<void>;
   uploadAgentImages(images: UploadAgentImageInput[]): Promise<UploadedAgentImage[]>;
@@ -1414,8 +1443,10 @@ class HttpMemmyAgentClient implements MemmyAgentClient {
     return this.request("/api/computer-history/import", ComputerHistorySnapshotSchema, { method: "POST", body: input });
   }
 
-  async startComputerHistoryObservation(): Promise<ComputerHistorySnapshot> {
-    return this.request("/api/computer-history/observation/start", ComputerHistorySnapshotSchema, { method: "POST", body: {} });
+  async startComputerHistoryObservation(weChatDiskIssue?: "needed" | "error"): Promise<ComputerHistorySnapshot> {
+    return this.request("/api/computer-history/observation/start", ComputerHistorySnapshotSchema, {
+      method: "POST", body: weChatDiskIssue ? { wechat_disk_issue: weChatDiskIssue } : {},
+    });
   }
 
   async checkComputerHistoryPermissions() {
@@ -1430,8 +1461,10 @@ class HttpMemmyAgentClient implements MemmyAgentClient {
     return this.request("/api/computer-history/observation/pause", ComputerHistorySnapshotSchema, { method: "POST", body: {} });
   }
 
-  async resumeComputerHistoryObservation(): Promise<ComputerHistorySnapshot> {
-    return this.request("/api/computer-history/observation/resume", ComputerHistorySnapshotSchema, { method: "POST", body: {} });
+  async resumeComputerHistoryObservation(weChatDiskIssue?: "needed" | "error"): Promise<ComputerHistorySnapshot> {
+    return this.request("/api/computer-history/observation/resume", ComputerHistorySnapshotSchema, {
+      method: "POST", body: weChatDiskIssue ? { wechat_disk_issue: weChatDiskIssue } : {},
+    });
   }
 
   async stopComputerHistoryObservation(): Promise<ComputerHistorySnapshot> {
@@ -1532,9 +1565,38 @@ class HttpMemmyAgentClient implements MemmyAgentClient {
     );
   }
 
+  async listScheduledTasks(signal?: AbortSignal): Promise<ScheduledTaskSnapshot> {
+    return this.schedulePages(await this.request("/api/webui/scheduled-tasks", ScheduledTaskListSchema, { signal }), signal);
+  }
+
+  async mutateScheduledTask(input: ScheduledTaskMutation): Promise<ScheduledTaskSnapshot> {
+    const first = await this.request("/api/webui/scheduled-tasks", ScheduledTaskListSchema, { method: "POST", body: input });
+    return this.schedulePages(first);
+  }
+
+  private async schedulePages(first: ScheduledTaskSnapshot, signal?: AbortSignal): Promise<ScheduledTaskSnapshot> {
+    if (!first.hasNext) return first;
+    // A new execution shifts every offset. Restart the read, never the mutation.
+    for (let attempt = 0; attempt < 3; attempt++) {
+      let snapshot = first;
+      const runs = [...first.runs];
+      for (let page = 2; page <= 100; page++) {
+        snapshot = await this.request(`/api/webui/scheduled-tasks?page=${page}`, ScheduledTaskListSchema, { signal });
+        if (snapshot.revision !== first.revision) break;
+        runs.push(...snapshot.runs);
+        if (!snapshot.hasNext) return { ...first, runs, hasNext: false };
+        if (page === 100) throw new Error("Schedule run pagination exceeded the safety limit.");
+      }
+      const latest = await this.request("/api/webui/scheduled-tasks", ScheduledTaskListSchema, { signal });
+      first = { ...latest, runId: first.runId, affectedIds: first.affectedIds, retainedRunIds: first.retainedRunIds, cancellationFailures: first.cancellationFailures };
+      if (!first.hasNext) return first;
+    }
+    throw new Error("Schedule history changed during pagination.");
+  }
+
   async listSlashCommands(): Promise<MemmyAgentSlashCommand[]> {
     const response = await this.request("/api/commands", SlashCommandsResponseSchema);
-    return response.commands
+    const commands: MemmyAgentSlashCommand[] = response.commands
       .map((command) => ({
         command: command.command,
         title: command.title,
@@ -1542,6 +1604,17 @@ class HttpMemmyAgentClient implements MemmyAgentClient {
         icon: command.icon,
         argHint: command.arg_hint
       }));
+    const skills: MemmyAgentSlashCommand[] = (response.skills ?? []).map((skill) => ({
+      command: `/${skill.name}`,
+      title: skill.title,
+      description: skill.description,
+      icon: "wand",
+      argHint: "",
+      kind: "skill",
+      skillName: skill.name,
+      source: skill.source
+    }));
+    return [...commands, ...skills];
   }
 
   async readSidebarState(): Promise<MemmyAgentSidebarState> {
@@ -1701,8 +1774,25 @@ class HttpMemmyAgentClient implements MemmyAgentClient {
       }
       return form;
     };
+    const response = await this.uploadForm("/api/webui/media/upload", buildBody);
+    const parsed = UploadedAgentMediaResponseSchema.parse(await response.json());
+    return normalizeGatewayMediaUrls(parsed.attachments ?? parsed.images ?? [], this.baseUrl);
+  }
+
+  async uploadScheduleAttachments(attachments: { file: File; mime: string }[]): Promise<EnterpriseScheduleAttachment[]> {
+    return Promise.all(attachments.map(async ({ file, mime }) => {
+      const response = await this.uploadForm("/api/webui/scheduled-tasks/attachments", () => {
+        const form = new FormData();
+        form.append("files", file.slice(0, file.size, mime), file.name);
+        return form;
+      });
+      return z.object({ attachments: z.tuple([EnterpriseScheduleAttachmentSchema]) }).parse(await response.json()).attachments[0];
+    }));
+  }
+
+  private async uploadForm(path: string, buildBody: () => FormData): Promise<Response> {
     const send = async (boot: MemmyAgentBootstrap): Promise<Response> => this.fetchFn(
-      new URL("/api/webui/media/upload", this.baseUrl),
+      new URL(path, this.baseUrl),
       {
         method: "POST",
         headers: { Authorization: `Bearer ${boot.token}` },
@@ -1723,8 +1813,7 @@ class HttpMemmyAgentClient implements MemmyAgentClient {
       throw new MemmyAgentRequestError(await errorMessage(response), response.status);
     }
 
-    const parsed = UploadedAgentMediaResponseSchema.parse(await response.json());
-    return normalizeGatewayMediaUrls(parsed.attachments ?? parsed.images ?? [], this.baseUrl);
+    return response;
   }
 
   async deleteRecordingFiles(paths: string[]): Promise<void> {
@@ -2599,6 +2688,10 @@ class MemmyAgentWebSocketSession implements MemmyAgentWebSocketConnection {
       connection_generation: generation
     };
 
+    if (normalized.event === "schedules_changed") {
+      if (typeof window !== "undefined") window.dispatchEvent(new Event("memmy:schedules-changed"));
+      return;
+    }
     if (normalized.event === "ready") {
       if (this.readyGeneration !== generation) {
         this.clearReadyHandshakeTimer();

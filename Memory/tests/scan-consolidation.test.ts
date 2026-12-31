@@ -227,6 +227,73 @@ describe("unified scan behavior", () => {
 });
 
 describe("scan repair regressions", () => {
+  it("retires a full scan failure only when the initial subset excludes the failed turn", async () => {
+    const start = Date.parse("2026-11-01T00:00:00Z");
+    const messages = Array.from({ length: 1001 }, (_, i) =>
+      turn(String(i), new Date(start + i * 2000).toISOString()).map(message => ({ ...message, conversationId: "history" }))
+    ).flat();
+    const written = new Set<string>();
+    const addMemory = vi.fn(({ requestId }: { requestId: string }) => {
+      const duplicate = written.has(requestId);
+      written.add(requestId);
+      return { id: requestId, duplicate };
+    }).mockImplementationOnce(() => { throw new Error("old write"); });
+    const scan = executor(root(), adapter(messages), service({ addMemory }));
+    const run = async (mode?: "full") => {
+      await scan.startScan({ sourceId: "fixture", mode });
+      return done(scan);
+    };
+    const first = await run("full");
+    expect(first.error).toContain("old write");
+    expect(written.size).toBe(1000);
+    expect((await scan.list()).sources[0]!.lastScannedAt).toBeNull();
+
+    const retry = await run();
+    expect(retry.jobId).toBe(first.jobId);
+    expect(retry.error).toBeNull();
+    expect((await scan.list()).sources[0]!.lastScannedAt).not.toBeNull();
+    expect(written.size).toBe(1000);
+    expect((await run("full")).error).toBeNull();
+    expect(written.size).toBe(1001);
+  });
+
+  it("retires only write failures skipped by the incremental boundary or an unchanged checkpoint", async () => {
+    const directory = root();
+    const messages = turn("saved", "2026-11-10T10:00:00Z");
+    const addMemory = vi.fn(({ requestId }: { requestId: string }) => ({ id: requestId, duplicate: false }));
+    const scan = executor(directory, adapter(messages), service({ addMemory }));
+    const latest = () => JSON.parse(readFileSync(join(directory, "state.json"), "utf8")).sources.fixture.latestSeenAt;
+    const run = async (mode?: "full") => {
+      await scan.startScan({ sourceId: "fixture", mode });
+      return done(scan);
+    };
+    expect((await run("full")).error).toBeNull();
+    const previous = latest();
+
+    messages.push(...turn("older", "2026-11-02T10:00:00Z"));
+    addMemory.mockImplementationOnce(() => { throw new Error("old write"); })
+      .mockImplementationOnce(() => { throw new Error("saved write"); });
+    const failed = await run("full");
+    expect(failed.results?.[0]?.errorCount).toBe(2);
+
+    messages.push(...turn("new", "2026-11-12T10:00:00Z"));
+    addMemory.mockClear().mockImplementationOnce(() => { throw new Error("new write"); });
+    const retry = await run();
+    expect(retry.jobId).toBe(failed.jobId);
+    expect(retry.results?.[0]?.errors).toEqual([{ conversationId: "new", reason: "new write" }]);
+    expect(latest()).toBe(previous);
+    expect((await run()).error).toBeNull();
+    expect(addMemory).toHaveBeenCalledTimes(2);
+    expect(latest()).toBe(messages.at(-1)!.createdAt);
+
+    addMemory.mockClear();
+    expect((await run("full")).error).toBeNull();
+    expect(addMemory).toHaveBeenCalledTimes(3);
+    messages.push(...turn("next", "2026-11-14T10:00:00Z"));
+    expect((await run()).error).toBeNull();
+    expect(latest()).toBe(messages.at(-1)!.createdAt);
+  });
+
   it("keeps retries isolated, resolves only successful items, and restores completion", async () => {
     const directory = root();
     let fail = true;
@@ -335,6 +402,63 @@ it("does not hide unresolved errors when the failed source disappears before ret
   await scan.startScan({ sourceId: "all", mode: "full" });
   expect((await done(scan)).results?.[0]?.errorCount).toBe(1);
   expect(scan.scanStatus().error).not.toBeNull();
+});
+
+it.each(["skills", "conversations"])("keeps conversation errors on a skill-only retry when %s recover first", async first => {
+  const directory = root();
+  mkdirSync(join(directory, "skills", "sample"), { recursive: true });
+  writeFileSync(join(directory, "skills", "sample", "SKILL.md"), "A sample skill.");
+  const source = adapter();
+  let skillsReady = false;
+  const memory = service({
+    addMemory: vi.fn().mockImplementationOnce(() => { throw new Error("conversation failed"); })
+      .mockReturnValue({ id: "memory-one", duplicate: false }),
+    agentSkillsDisconnected: () => false,
+    reconcileAgentSkills: () => ({ skills: [skillsReady
+      ? { sourceSkillId: "sample", outcome: "created", memoryId: "skill-one" }
+      : { sourceSkillId: "sample", outcome: "failed", error: "skill failed" }] })
+  });
+  const scan = executor(directory, source, memory, { resolveAgentSkillRoot: () => directory });
+  const run = async () => {
+    await scan.startScan({ sourceId: "all" });
+    return done(scan);
+  };
+  const initial = await run();
+  expect(initial.results?.[0]).toMatchObject({ conversationErrorCount: 1, errorCount: 2 });
+
+  source.detect = async () => false;
+  const retry = await run();
+  expect(retry.jobId).toBe(initial.jobId);
+  expect(retry.attemptId).not.toBe(initial.attemptId);
+  expect(retry.results?.[0]).toMatchObject({ conversationErrorCount: 1, errorCount: 2, skills: { failed: 1 } });
+
+  skillsReady = first === "skills";
+  source.detect = async () => first === "conversations";
+  const partial = await run();
+  expect(partial.results?.[0]).toMatchObject({
+    conversationErrorCount: skillsReady ? 1 : 0, errorCount: 1, skills: { failed: skillsReady ? 0 : 1 }
+  });
+  expect(partial.error).not.toBeNull();
+  skillsReady = true;
+  source.detect = async () => true;
+  expect(await run()).toMatchObject({ error: null, results: [{ conversationErrorCount: 0, errorCount: 0 }] });
+});
+
+it("counts an unresolved conversation in the task total even without a saved source phase", async () => {
+  const directory = root();
+  const jobId = "agent-scan-retry";
+  const store = await openMemoryAgentSourceScanStore(join(directory, "scans", jobId + ".sqlite"), {
+    jobId, sourceId: "all", mode: "incremental", phase: "failed", createdAt: "2026-10-20", updatedAt: "2026-10-20"
+  });
+  try {
+    store.saveResult({ sourceId: "fixture", conversationId: "one", error: "conversation failed" });
+  } finally { store.close(); }
+  const source = adapter([]);
+  source.detect = async () => false;
+  const memory = service({ reconcileAgentSkills: () => ({ skills: [] }), agentSkillsDisconnected: () => false });
+  const scan = executor(directory, source, memory, { resolveAgentSkillRoot: () => directory });
+  expect((await scan.startScan({ sourceId: "all" })).jobId).toBe(jobId);
+  expect(await done(scan)).toMatchObject({ status: "failed", error: expect.stringMatching(/with 1 import failure\b/) });
 });
 
 it("rolls back Skill capture if its embedding job cannot be created, then retries cleanly", async () => {

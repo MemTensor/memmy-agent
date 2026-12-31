@@ -11,6 +11,7 @@ import {
 } from "../../core/session/manager.js";
 import {
   appendTranscriptObject,
+  hasTranscriptProgress,
   readTranscriptChunk,
   webuiTranscriptPath,
 } from "./transcript.js";
@@ -77,7 +78,10 @@ export class GuiTranscriptMirror {
       if (session.metadata?.webui !== true) return null;
       return readWebuiSessionBinding(session);
     }
-    if (sessionKey !== `${message.channel}:${message.chatId}`) return null;
+    const route = session.metadata.imRoute;
+    const routedImSession = sessionKey === message.sessionKey
+      && route?.channel === message.channel && route?.chatId === message.chatId;
+    if (sessionKey !== `${message.channel}:${message.chatId}` && !routedImSession) return null;
     const expected: WebuiSessionBinding = { projectId: null, cwd: this.workspace };
     if (session.metadata?.webui === true) {
       const binding = readWebuiSessionBinding(session);
@@ -192,7 +196,7 @@ export class GuiTranscriptMirror {
         ...(cancellationTerminal ? { cancellation_terminal: true } : {}),
       });
     }
-    if (!content && fileEditEvents.length && !options.toolEvents) return;
+    if (!hasTranscriptProgress(content, options.toolEvents, options.agentUi)) return;
     this.appendTurn(turn, {
       event: "message",
       chat_id: turn.chatId,
@@ -267,6 +271,7 @@ export class GuiTranscriptMirror {
       failedProvider?: string;
       failedModel?: string;
     } | null = null,
+    mediaPaths: string[] = [],
   ): void {
     this.appendTurn(turn, {
       event: "message",
@@ -276,6 +281,7 @@ export class GuiTranscriptMirror {
       turn_id: turn.turnId,
       ...(latencyMs == null ? {} : { latency_ms: latencyMs }),
       ...(agentUi != null ? { agent_ui: agentUi } : {}),
+      ...(mediaPaths.length ? { media_paths: mediaPaths } : {}),
       ...(modelError || errorCategory
         ? { model_error: modelError ?? { category: errorCategory } }
         : {}),

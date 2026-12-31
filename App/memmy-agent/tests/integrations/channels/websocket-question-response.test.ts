@@ -8,7 +8,7 @@ import {
   pendingAgentQuestionCount,
 } from "../../../src/core/agent-runtime/tools/ask-question.js";
 import { RequestContext } from "../../../src/core/agent-runtime/tools/context.js";
-import { WebSocketChannel } from "../../../src/integrations/channels/websocket.js";
+import { WebSocketChannel } from "../../../src/integrations/channels/providers/websocket/channel.js";
 
 let dataRoot: string;
 beforeEach(() => {

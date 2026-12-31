@@ -46,6 +46,10 @@ const requiredFiles = [
 if (platform === "darwin") requiredFiles.push("dist/native/memmy-pip.node", "dist/native/menu-bar-appearance.node");
 if (platform === "win32") {
   requiredFiles.push(
+    "dist/main/lock-screen-remote.js",
+    "dist/main/system-sleep-block.js",
+    "node_modules/koffi/index.cjs",
+    "node_modules/koffi/src/koffi/index.cjs",
     "dist/main/computer-use-window-capture.js",
     "dist/runtime/memmy-agent/dist/tools/computer-use/managed-ocu-session.js",
     "dist/runtime/memmy-agent/dist/tools/computer-use/native-surface-control.js",

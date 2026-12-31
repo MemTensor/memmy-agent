@@ -33,7 +33,7 @@ describe("2026-06-04 prototype modals", () => {
     expect(pageSource).toContain('"checking_plugins"');
     expect(pageSource).toContain("clients.agentSources.getMemoryPluginConflicts()");
     expect(pageSource).toContain("void startFirstScanInBackground().catch((error)");
-    expect(pageSource).toContain("await startFirstScanWithAnimation()");
+    expect(pageSource).toContain("startFirstScanWithAnimation();");
     expect(pageSource).toContain("startAgentSourceScan({");
     expect(pageSource).toContain('queuedMessage: t("memory.scanQueued")');
   });
@@ -137,7 +137,7 @@ describe("2026-06-09 prototype modals", () => {
     expect(stylesSource).toContain("font-weight: 600");
     expect(onboardingSource).toContain('"plugin_conflict"');
     expect(onboardingSource).toContain("void startFirstScanInBackground().catch((error)");
-    expect(onboardingSource).toContain("await startFirstScanWithAnimation()");
+    expect(onboardingSource).toContain("startFirstScanWithAnimation();");
     expect(onboardingSource).toContain("setFirstScanAnimationStartedAt(Date.now());");
     expect(onboardingSource).toContain("finishMemoryPluginConflictInstall(replace, conflicts)");
     expect(onboardingSource).not.toContain("completionPaused");

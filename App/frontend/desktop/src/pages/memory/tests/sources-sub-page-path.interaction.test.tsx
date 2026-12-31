@@ -5,6 +5,8 @@ import { createRoot, type Root } from "react-dom/client";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import type { AppClients } from "../../../api/client-types.js";
 import { AppProviders, useApiClients } from "../../../app/providers.js";
+import { useAgentSourceListSync } from "../../../app/use-agent-source-sync.js";
+import { useAppState } from "../../../state/app-state.js";
 import { SourcesSubPage } from "../sources-sub-page.js";
 
 (globalThis as typeof globalThis & { IS_REACT_ACT_ENVIRONMENT: boolean }).IS_REACT_ACT_ENVIRONMENT = true;
@@ -92,7 +94,9 @@ describe("SourcesSubPage local data path", () => {
 });
 
 function ClientsHarness(props: { clients: AppClients }) {
-  const { setClients } = useApiClients();
+  const { clients, setClients } = useApiClients();
+  const { state } = useAppState();
+  useAgentSourceListSync(state.agentSources.sourcesStatus === "idle" ? null : clients?.agentSources ?? null);
 
   useEffect(() => {
     setClients(props.clients);

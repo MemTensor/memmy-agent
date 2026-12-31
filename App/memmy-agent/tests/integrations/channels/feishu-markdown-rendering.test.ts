@@ -1,5 +1,5 @@
 import { describe, expect, it } from "vitest";
-import { FeishuChannel } from "../../../src/integrations/channels/feishu.js";
+import { FeishuChannel } from "../../../src/integrations/channels/providers/feishu/channel.js";
 
 describe("Feishu markdown rendering", () => {
   it("parses markdown tables and strips inline formatting in cells", () => {

@@ -23,14 +23,16 @@ resolve_target_cpu() {
 
   for arg in "$@"; do
     case "$arg" in
-      --arm64|arm64)
-        target_cpu="arm64"
+      --arm64|arm64|--x64|x64)
+        if [ -n "$target_cpu" ] && [ "$target_cpu" != "${arg#--}" ]; then
+          echo "Specify a single macOS package architecture." >&2
+          exit 1
+        fi
+        target_cpu="${arg#--}"
         ;;
-      --x64|x64)
-        target_cpu="x64"
-        ;;
-      --universal|universal)
-        echo "Universal macOS packaging is not supported by this script yet; build --arm64 and --x64 separately." >&2
+      # electron-builder also accepts boolean flags and target:arch selectors.
+      --x64=*|*:x64|--universal|universal|--universal=*|*:universal|--no-arm64|--arm64=*|--arch|--arch=*)
+        echo "Use a single explicit architecture flag for macOS packaging." >&2
         exit 1
         ;;
     esac
@@ -799,6 +801,13 @@ verify_packaged_mac_unpacked_artifacts() {
     verify_desktop_native_deployment_target "$native_addon"
     if [ "${MEMMY_SKIP_CODESIGN:-}" != 1 ]; then codesign --verify --strict "$native_addon"; fi
   done
+  local update_window="$app_path/Contents/Resources/native/MemmyUpdateWindow"
+  require_packaged_runtime_file "$update_window"
+  test -x "$update_window"
+  lipo "$update_window" -verify_arch "$cpu"
+  verify_desktop_native_deployment_target "$update_window"
+  if [ "${MEMMY_SKIP_CODESIGN:-}" != 1 ]; then codesign --verify --strict "$update_window"; fi
+  cmp "$DESKTOP_DIR/build/update-window-artwork.png" "$app_path/Contents/Resources/native/update-window-artwork.png"
   verify_computer_history_helpers "$unpacked_runtime/memmy-agent/dist/tools/computer-history/mac" "$target_cpu"
   verify_computer_use_helpers "$unpacked_runtime/memmy-agent/dist/tools/computer-use/mac" "$target_cpu"
   if [ "$target_cpu" = arm64 ]; then
@@ -1000,6 +1009,11 @@ npm --prefix "$AGENT_DIR" run build
 package_step_start "Build Electron desktop shell"
 MEMMY_DESKTOP_NATIVE_ARCH="$TARGET_CPU" npm run build -w @memmy/desktop
 verify_desktop_surface_artifacts "$DESKTOP_DIR/dist" "$TARGET_CPU"
+package_step_start "Build macOS update progress window"
+UPDATE_WINDOW_CPU="$TARGET_CPU"
+if [ "$UPDATE_WINDOW_CPU" = "x64" ]; then UPDATE_WINDOW_CPU=x86_64; fi
+xcrun --sdk macosx swiftc -O -target "$UPDATE_WINDOW_CPU-apple-macosx12.0" \
+  "$DESKTOP_DIR/native/UpdateWindow.swift" -o "$DESKTOP_DIR/dist/native/MemmyUpdateWindow"
 package_step_start "Verify production renderer initialization without GUI"
 node "$ROOT_DIR/scripts/internal/shared/verify-renderer-bootstrap.mjs" \
   --renderer-dir "$DESKTOP_DIR/dist/renderer" --platform darwin

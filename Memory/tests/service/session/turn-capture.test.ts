@@ -749,14 +749,16 @@ describe("MemoryService / session / turn capture", () => {
             name: "memmy_memory_search",
             arguments: JSON.stringify({ query: "old task" })
           }
-        }
+        },
+        { id: "call-test", name: "run_tests" }
       ],
       toolResults: [
         {
           toolCallId: "call-memory",
           name: "memmy_memory_search",
           output: '<memmy_memory_context source="tool_search">\nHistorical User: old task\n</memmy_memory_context>'
-        }
+        },
+        { toolCallId: "call-test", output: "login tests passed" }
       ]
     }));
 

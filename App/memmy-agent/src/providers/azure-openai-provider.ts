@@ -1,3 +1,4 @@
+import { buildBudgetedModelRequest, ModelRequestTooLargeError } from "./model-request-budget.js";
 import crypto from "node:crypto";
 import OpenAI from "openai";
 import { createProviderAbortError, isProviderAbortError, LLMProvider, LLMResponse, providerAbortOptions } from "./base.js";
@@ -126,16 +127,16 @@ export class AzureOpenAIProvider extends LLMProvider {
     const args = Array.isArray(argsOrMessages)
       ? { messages: argsOrMessages, tools, model, maxTokens, temperature, reasoningEffort, toolChoice }
       : argsOrMessages;
-    const body = this.buildBody(
-      args.messages,
-      args.tools ?? null,
-      args.model ?? null,
-      args.maxTokens ?? 4096,
-      args.temperature ?? 0.7,
-      args.reasoningEffort ?? null,
-      args.toolChoice ?? null,
-    );
     try {
+      const body = buildBudgetedModelRequest(args, request => this.buildBody(
+        request.messages,
+        request.tools ?? null,
+        request.model ?? null,
+        request.maxTokens ?? 4096,
+        request.temperature ?? 0.7,
+        request.reasoningEffort ?? null,
+        request.toolChoice ?? null,
+      ));
       if (args.signal?.aborted) throw createProviderAbortError();
       const options = providerAbortOptions(args.signal);
       const response = options
@@ -144,6 +145,7 @@ export class AzureOpenAIProvider extends LLMProvider {
       return parseResponseOutput(response);
     } catch (error) {
       if (isProviderAbortError(error)) throw error;
+      if (error instanceof ModelRequestTooLargeError) return error.response();
       return this.handleError(error);
     }
   }
@@ -178,17 +180,17 @@ export class AzureOpenAIProvider extends LLMProvider {
     const args: any = Array.isArray(argsOrMessages)
       ? { messages: argsOrMessages, tools, model, maxTokens, temperature, reasoningEffort, toolChoice, onContentDelta, onToolCallDelta }
       : argsOrMessages;
-    const body = this.buildBody(
-      args.messages,
-      args.tools ?? null,
-      args.model ?? null,
-      args.maxTokens ?? 4096,
-      args.temperature ?? 0.7,
-      args.reasoningEffort ?? null,
-      args.toolChoice ?? null,
-    );
-    body.stream = true;
     try {
+      const body = buildBudgetedModelRequest(args, request => ({ ...this.buildBody(
+        request.messages,
+        request.tools ?? null,
+        request.model ?? null,
+        request.maxTokens ?? 4096,
+        request.temperature ?? 0.7,
+        request.reasoningEffort ?? null,
+        request.toolChoice ?? null,
+      ), stream: true }));
+
       if (args.signal?.aborted) throw createProviderAbortError();
       const options = providerAbortOptions(args.signal);
       const stream = options
@@ -208,6 +210,7 @@ export class AzureOpenAIProvider extends LLMProvider {
       });
     } catch (error) {
       if (isProviderAbortError(error)) throw error;
+      if (error instanceof ModelRequestTooLargeError) return error.response();
       return this.handleError(error);
     }
   }

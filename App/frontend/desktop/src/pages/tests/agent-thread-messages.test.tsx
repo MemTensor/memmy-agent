@@ -2248,6 +2248,15 @@ describe("AgentThreadMessages", () => {
     expect(stylesSource).toContain("animation: agent-context-compaction-shimmer");
   });
 
+  it("keeps relative chat links scoped to the task when no Markdown file is being previewed", () => {
+    const html = renderToString(
+      <I18nProvider language="zh-CN">
+        <AgentMessageContent content="[source](references/source.json)" />
+      </I18nProvider>,
+    );
+    expect(html).toContain('title="references/source.json"');
+  });
+
   it("detects local artifact paths from markdown link hrefs", () => {
     expect(localArtifactPathFromHref("/Users/yuan/deck.pptx")).toBe("/Users/yuan/deck.pptx");
     expect(localArtifactPathFromHref("file:///Users/yuan/deck.pptx")).toBe("/Users/yuan/deck.pptx");

@@ -1,4 +1,5 @@
 import { AsyncLocalStorage } from "node:async_hooks";
+import { interactiveModelSignal, withoutInteractiveModelRequest } from "./request-scope.js";
 import { embeddingIdentity, rememberEmbeddingIdentity } from "./embedding-identity.js";
 import type { MemmyConfig } from "../config/index.js";
 import { providerDescriptor, type WorkerConcurrencyController } from "../service/worker/worker-concurrency.js";
@@ -60,7 +61,7 @@ export class MemoryModelTaskRouter {
   runWith<T>(context: MemoryModelTaskContext, operation: () => T): T {
     // A worker may already own a claim while its execution microtask is queued.
     if (this.closing && !this.concurrency?.hasActiveWorkerPermit()) throw new Error("Model task router is closing");
-    return this.track(() => this.storage.run(context, operation));
+    return this.track(() => withoutInteractiveModelRequest(() => this.storage.run(context, operation)));
   }
 
   request<T>(
@@ -69,14 +70,22 @@ export class MemoryModelTaskRouter {
     kind: "summary" | "evolution" | "embedding",
     { batchSize, admissionSignal }: { batchSize?: number; admissionSignal?: AbortSignal } = {}
   ): Promise<T> {
-    if (!this.concurrency && !this.observer) return operation();
-    const descriptor = providerDescriptor(config, this.concurrency?.limits);
+    const embedding = kind === "embedding";
+    const signal = interactiveModelSignal();
+    const invoke = async () => {
+      interactiveModelSignal()?.throwIfAborted();
+      const result = await operation();
+      interactiveModelSignal()?.throwIfAborted();
+      return result;
+    };
+    if (!this.concurrency && !this.observer) return invoke();
+    const descriptor = providerDescriptor(config, this.concurrency?.limits, embedding ? "embedding" : "llm");
     const measured = this.observer ? async () => {
       // Called only after actual request admission, never while waiting for a
       // provider permit. Delegate retries remain part of this logical request.
       const started = performance.now();
       let failure: "429" | "timeout" | "other" | undefined;
-      try { return await operation(); }
+      try { return await invoke(); }
       catch (error) {
         const status = error && typeof error === "object" && "httpStatus" in error ? error.httpStatus : undefined;
         const name = error instanceof Error ? error.name : "";
@@ -87,10 +96,10 @@ export class MemoryModelTaskRouter {
           providerKey: descriptor.providers[0]!.key, modelKey: descriptor.providers.at(-1)!.key,
           durationMs: performance.now() - started, outcome: failure ? "failed" : "succeeded", failure, batchSize });
       }
-    } : operation;
+    } : invoke;
     return this.concurrency
-      ? this.concurrency.runRequest(descriptor, measured, kind === "embedding", {
-          foreground: this.isForeground(), signal: admissionSignal
+      ? this.concurrency.runRequest(descriptor, measured, embedding, signal, {
+          foreground: this.isForeground(), admissionSignal
         })
       : measured();
   }

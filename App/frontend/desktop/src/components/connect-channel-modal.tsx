@@ -1,22 +1,16 @@
-/** Connect channel modal module. */
-import { useCallback, useEffect, useRef, useState, type CSSProperties, type ReactNode } from "react";
+/** Memmy v1.2.4 channel presentation, driven by the employee channel controller. */
+import { useLayoutEffect, useRef, type CSSProperties, type ReactNode } from "react";
 import { createPortal } from "react-dom";
-import type { ChannelProvider, ConnectChannelInput, ConnectChannelResponse } from "@memmy/local-api-contracts";
-import type { ChannelsClient } from "../api/channels-client.js";
-import type { IntegrationConnection } from "../integrations/connection-state.js";
+import { RefreshCw } from "lucide-react";
+import type { ChannelDefinition, ChannelProvider, ConnectChannelResponse } from "@memmy/local-api-contracts";
 import { IntegrationLogoBadge, type IntegrationMeta } from "../integrations/integration-meta.js";
 import { useTranslation } from "../i18n/use-translation.js";
+import { useImOfficeTranslation, type ImOfficeTranslate } from "../pages/channels/i18n/im-office-messages.js";
+import { isOfficeProvider } from "../pages/channels/api/im-office-client.js";
 import { openExternalUrl } from "../utils/open-url.js";
-import { TOOL_CONNECTION_CANCELLED_ERROR_CODE } from "./connect-integration-modal.js";
-import {
-  deriveChannelConnectResponseAfterConnectionRefresh,
-  deriveChannelPhaseAfterConnectionRefresh,
-  deriveInitialChannelPhase,
-  type ConnectChannelPhase
-} from "./connect-channel-modal-state.js";
+import "./connect-channel-modal.css";
 
-export type { ConnectChannelPhase } from "./connect-channel-modal-state.js";
-
+export type ConnectChannelPhase = "idle" | "starting" | "pendingQr" | "connected" | "disconnecting" | "error" | "unsupported";
 type ChannelMessageKey = Parameters<ReturnType<typeof useTranslation>["t"]>[0];
 
 interface ChannelCredentialField {
@@ -25,7 +19,7 @@ interface ChannelCredentialField {
   secret?: boolean;
 }
 
-type FeishuSetupMethod = "scan" | "manual";
+export type ChannelSetupMethod = "scan" | "manual";
 
 const CHANNEL_CREDENTIAL_FIELDS: Partial<Record<ChannelProvider, ChannelCredentialField[]>> = {
   feishu: [
@@ -53,6 +47,15 @@ const CHANNEL_FORM_BODY_KEY: Partial<Record<ChannelProvider, ChannelMessageKey>>
   imessage: "tools.channel.imessageBody"
 };
 
+const CHANNEL_CONNECTED_HINT_KEY: Partial<Record<ChannelProvider, ChannelMessageKey>> = {
+  feishu: "tools.channel.feishuConnectedHint",
+  dingtalk: "tools.channel.dingtalkConnectedHint",
+  wechat: "tools.channel.wechatConnectedHint",
+  telegram: "tools.channel.telegramConnectedHint",
+  discord: "tools.channel.discordConnectedHint",
+  imessage: "tools.channel.imessageConnectedHint"
+};
+
 const FEISHU_FORM_PERMISSION_NOTE_ITEMS: ReadonlyArray<{
   scopeKey: ChannelMessageKey;
   descKey: ChannelMessageKey;
@@ -61,10 +64,6 @@ const FEISHU_FORM_PERMISSION_NOTE_ITEMS: ReadonlyArray<{
   { scopeKey: "tools.channel.feishuPermissionNoteScope2", descKey: "tools.channel.feishuPermissionNoteDesc2" },
   { scopeKey: "tools.channel.feishuPermissionNoteScope3", descKey: "tools.channel.feishuPermissionNoteDesc3" }
 ];
-
-const QR_CHANNELS: ChannelProvider[] = ["wechat", "feishu"];
-
-const LOCAL_CHANNELS: ChannelProvider[] = ["imessage"];
 
 const MACOS_FULL_DISK_ACCESS_URL = "x-apple.systempreferences:com.apple.preference.security?Privacy_AllFiles";
 const MACOS_AUTOMATION_URL = "x-apple.systempreferences:com.apple.preference.security?Privacy_Automation";
@@ -88,276 +87,95 @@ const CHANNEL_TUTORIAL: Partial<Record<ChannelProvider, { url: string; labelKey:
   }
 };
 
-/** Contract for connect channel modal props. */
+
 export interface ConnectChannelModalProps {
   open: boolean;
   channel: IntegrationMeta | null;
-  connection?: IntegrationConnection;
-  client: ChannelsClient;
-  onClose: () => void;
-  onChanged: () => void;
-  forcedPhase?: ConnectChannelPhase;
-  forcedConnectResponse?: ConnectChannelResponse;
+  definition: ChannelDefinition | null;
+  phase: ConnectChannelPhase;
+  connectResponse?: ConnectChannelResponse;
+  credentials: Record<string, string>;
+  errorMessage: string;
+  lastError?: string | null;
+  qrExpired?: boolean;
+  setupMethod: ChannelSetupMethod;
+  onSetupMethodChange(method: ChannelSetupMethod): void;
+  onCredentialChange(key: string, value: string): void;
+  onConnect(): void;
+  onPoll(): void;
+  onDisconnect(): void;
+  onClose(): void;
+  onDismiss(): void;
+  onRefreshQr(): void;
+  officePanel?: ReactNode;
 }
 
-/** Handles connect channel modal. */
 export function ConnectChannelModal(props: ConnectChannelModalProps) {
   const { t } = useTranslation();
-  const provider = toChannelProvider(props.channel?.slug);
-  const [phase, setPhase] = useState<ConnectChannelPhase>(() =>
-    deriveInitialChannelPhase(props.connection, props.forcedPhase, props.forcedConnectResponse)
-  );
-  const [activeConnection, setActiveConnection] = useState<IntegrationConnection | undefined>(props.connection);
-  const [connectResponse, setConnectResponse] = useState<ConnectChannelResponse | undefined>(props.forcedConnectResponse);
-  const [credentials, setCredentials] = useState<Record<string, string>>({});
-  const [feishuSetupMethod, setFeishuSetupMethod] = useState<FeishuSetupMethod>("scan");
-  const [errorMessage, setErrorMessage] = useState("");
-  const inFlightConnectRef = useRef(false);
-  const phaseRef = useRef(phase);
-  phaseRef.current = phase;
-
-  useEffect(() => {
-    setPhase(deriveInitialChannelPhase(props.connection, props.forcedPhase, props.forcedConnectResponse));
-    setActiveConnection(props.connection);
-    setConnectResponse(props.forcedConnectResponse);
-    setErrorMessage("");
-    inFlightConnectRef.current = false;
-  }, [props.open, props.channel?.slug, props.forcedPhase, props.forcedConnectResponse]);
-
-  useEffect(() => {
-    if (!props.open) {
-      return;
-    }
-
-    setActiveConnection(props.connection);
-    setConnectResponse((currentResponse) =>
-      deriveChannelConnectResponseAfterConnectionRefresh(currentResponse, props.connection)
-    );
-
-    const nextPhase = deriveChannelPhaseAfterConnectionRefresh(props.connection);
-    if (nextPhase) {
-      setPhase(nextPhase);
-      if (nextPhase === "connected" || nextPhase === "error") {
-        inFlightConnectRef.current = false;
-        setErrorMessage("");
-      }
-    }
-  }, [props.open, props.connection]);
-
-  useEffect(() => {
-    setCredentials({});
-  }, [props.channel?.slug]);
-
-  useEffect(() => {
-    if (props.open) {
-      setFeishuSetupMethod("scan");
-    }
-  }, [props.open, props.channel?.slug]);
-
-  const handleClose = useCallback(() => {
-    const currentPhase = phaseRef.current;
-    const shouldReportCancel =
-      inFlightConnectRef.current && (currentPhase === "starting" || currentPhase === "pendingQr");
-    if (shouldReportCancel && provider) {
-      inFlightConnectRef.current = false;
-      void reportChannelConnectCancelled(props.client, provider);
-    }
-    props.onClose();
-  }, [props, provider]);
-
-  useEffect(() => {
-    if (!props.open) {
-      return undefined;
-    }
-
-    const onKeyDown = (event: KeyboardEvent) => {
-      if (event.key === "Escape") {
-        handleClose();
-      }
+  const { t: officeT } = useImOfficeTranslation();
+  const dialogRef = useRef<HTMLDivElement>(null);
+  const dismissRef = useRef(props.onClose);
+  dismissRef.current = props.onClose;
+  useLayoutEffect(() => {
+    if (!props.open) return;
+    const focused = document.activeElement as HTMLElement | null;
+    const overflow = document.body.style.overflow;
+    document.body.style.overflow = "hidden";
+    dialogRef.current?.focus();
+    const keydown = (event: KeyboardEvent) => {
+      if (event.key === "Escape") { event.preventDefault(); dismissRef.current(); }
+      if (event.key !== "Tab") return;
+      const focusable = [...(dialogRef.current?.querySelectorAll<HTMLElement>('button:not(:disabled), input:not(:disabled), a[href], [tabindex="0"]') ?? [])];
+      const first = focusable[0]; const last = focusable.at(-1);
+      if (!first || !last) event.preventDefault();
+      else if (event.shiftKey && (document.activeElement === first || document.activeElement === dialogRef.current)) { event.preventDefault(); last.focus(); }
+      else if (!event.shiftKey && (document.activeElement === last || document.activeElement === dialogRef.current)) { event.preventDefault(); first.focus(); }
     };
-
-    document.addEventListener("keydown", onKeyDown);
-    return () => document.removeEventListener("keydown", onKeyDown);
-  }, [handleClose, props.open]);
-
-  const handleConnect = useCallback(async () => {
-    if (!props.channel || !provider) {
-      return;
-    }
-
-    if (!canConnectChannel(provider)) {
-      setPhase("unsupported");
-      return;
-    }
-
-    const credentialFields = provider === "feishu" && feishuSetupMethod === "scan"
-      ? undefined
-      : CHANNEL_CREDENTIAL_FIELDS[provider];
-    if (credentialFields && credentialFields.some((field) => !(credentials[field.key] ?? "").trim())) {
-      setErrorMessage(t("tools.channel.formRequired"));
-      setPhase("error");
-      return;
-    }
-
-    inFlightConnectRef.current = true;
-    setPhase("starting");
-    setErrorMessage("");
-
-    try {
-      const response = await props.client.connect(provider, buildChannelConnectInput(credentialFields, credentials));
-      applyConnectResponse({
-        provider,
-        response,
-        setPhase,
-        setConnectResponse,
-        setActiveConnection,
-        onChanged: props.onChanged,
-        onTerminalOutcome: () => {
-          inFlightConnectRef.current = false;
-        }
-      });
-    } catch (error) {
-      inFlightConnectRef.current = false;
-      setErrorMessage(toErrorMessage(error));
-      setPhase("error");
-    }
-  }, [credentials, feishuSetupMethod, props, provider, t]);
-
-  const handlePoll = useCallback(async () => {
-    if (!provider || !connectResponse?.pollToken) {
-      return;
-    }
-
-    inFlightConnectRef.current = true;
-    setPhase("starting");
-    setErrorMessage("");
-
-    try {
-      const response = await props.client.pollConnect(provider, connectResponse.pollToken);
-      applyConnectResponse({
-        provider,
-        response,
-        setPhase,
-        setConnectResponse,
-        setActiveConnection,
-        onChanged: props.onChanged,
-        onTerminalOutcome: () => {
-          inFlightConnectRef.current = false;
-        }
-      });
-    } catch (error) {
-      inFlightConnectRef.current = false;
-      setErrorMessage(toErrorMessage(error));
-      setPhase("error");
-    }
-  }, [connectResponse?.pollToken, props, provider]);
-
-  const handleDisconnect = useCallback(async () => {
-    if (!provider) {
-      return;
-    }
-
-    inFlightConnectRef.current = false;
-    setPhase("disconnecting");
-    setErrorMessage("");
-
-    try {
-      await props.client.disconnect(provider);
-      setActiveConnection(undefined);
-      setConnectResponse(undefined);
-      setPhase("idle");
-      props.onChanged();
-    } catch (error) {
-      setErrorMessage(toErrorMessage(error));
-      setPhase("error");
-    }
-  }, [props, provider]);
-
-  if (!props.open || !props.channel) {
-    return null;
-  }
-
-  const body = (
-    <div
-      className="fixed inset-0 z-[9999] bg-black/30 backdrop-blur-sm flex items-center justify-center p-4"
-      onMouseDown={handleClose}
+    document.addEventListener("keydown", keydown);
+    return () => {
+      document.body.style.overflow = overflow;
+      document.removeEventListener("keydown", keydown);
+      if (focused?.isConnected) focused.focus();
+    };
+  }, [props.open]);
+  if (!props.open || !props.channel || !props.definition) return null;
+  const channel = props.channel;
+  const body = <div
+    className="fixed inset-0 z-[9999] bg-black/30 backdrop-blur-sm flex items-center justify-center p-4"
+    onMouseDown={(event) => { if (event.target === event.currentTarget) props.onClose(); }}
+  >
+    <div ref={dialogRef} role="dialog" aria-modal="true" aria-labelledby="channel-connect-title" tabIndex={-1}
+      className="channel-connect-dialog bg-white border border-stone-200 rounded-3xl shadow-large w-full max-w-[460px] max-h-[calc(100dvh-32px)] overflow-y-auto animate-fade-up focus:outline-none focus:ring-0"
+      style={{ animationDuration: "200ms", animationTimingFunction: "cubic-bezier(0.25, 0.46, 0.45, 0.94)", animationFillMode: "both", WebkitAppRegion: "no-drag" } as CSSProperties}
+      onMouseDown={(event) => event.stopPropagation()}
     >
-      <div
-        role="dialog"
-        aria-modal="true"
-        aria-labelledby="channel-connect-title"
-        tabIndex={-1}
-        className="bg-white border border-stone-200 rounded-3xl shadow-large w-full max-w-[460px] overflow-hidden animate-fade-up focus:outline-none focus:ring-0"
-        style={{
-          animationDuration: "200ms",
-          animationTimingFunction: "cubic-bezier(0.25, 0.46, 0.45, 0.94)",
-          animationFillMode: "both",
-          WebkitAppRegion: "no-drag"
-        } as CSSProperties}
-        onMouseDown={(event) => event.stopPropagation()}
-      >
-        <div className="p-4 border-b border-stone-200">
-          <div className="flex items-start justify-between">
-            <div className="flex-1 min-w-0 pr-2">
-              <div className="flex items-center gap-2">
-                <IntegrationLogoBadge slug={props.channel.slug} name={props.channel.name} surface={props.channel.surface} />
-                <h2 id="channel-connect-title" className="text-base font-semibold text-stone-900">
-                  {phase === "connected" ? `${t("tools.modal.manage")} ${props.channel.name}` : `${t("tools.modal.connect")} ${props.channel.name}`}
-                </h2>
-              </div>
-              <p className="text-xs text-stone-400 mt-1.5 line-clamp-2">{props.channel.description}</p>
+      <div className="p-4 border-b border-stone-200">
+        <div className="flex items-start justify-between">
+          <div className="flex-1 min-w-0 pr-2">
+            <div className="flex items-center gap-2">
+              <IntegrationLogoBadge slug={channel.slug} name={channel.name} surface={channel.surface} />
+              <h2 id="channel-connect-title" className="text-base font-semibold text-stone-900">
+                {props.phase === "connected" ? `${t("tools.modal.manage")} ${channel.name}` : `${t("tools.modal.connect")} ${channel.name}`}
+              </h2>
             </div>
-            <button
-              type="button"
-              className="p-1 text-stone-400 hover:text-stone-900 transition-colors rounded-lg hover:bg-stone-100 flex-shrink-0"
-              onClick={handleClose}
-              aria-label={t("common.close")}
-            >
-              <svg className="w-5 h-5" fill="none" stroke="currentColor" viewBox="0 0 24 24" aria-hidden="true">
-                <path strokeLinecap="round" strokeLinejoin="round" strokeWidth={2} d="M6 18L18 6M6 6l12 12" />
-              </svg>
-            </button>
+            <p className="text-xs text-stone-400 mt-1.5 line-clamp-2">{channel.description}</p>
           </div>
-        </div>
-
-        <div className="p-4 space-y-3">
-          {renderChannelPhaseBody({
-            phase,
-            provider,
-            channel: props.channel,
-            connectResponse,
-            credentials,
-            feishuSetupMethod,
-            errorMessage,
-            lastError: activeConnection?.lastError ?? null,
-            onCredentialChange: (key, value) => setCredentials((prev) => ({ ...prev, [key]: value })),
-            onFeishuSetupMethodChange: setFeishuSetupMethod,
-            onConnect: handleConnect,
-            onPoll: handlePoll,
-            onDisconnect: handleDisconnect,
-            onClose: handleClose,
-            onDismiss: () => {
-              setErrorMessage("");
-              setPhase("idle");
-            },
-            t
-          })}
+          <button type="button" className="p-1 text-stone-400 hover:text-stone-900 transition-colors rounded-lg hover:bg-stone-100 flex-shrink-0" onClick={props.onClose} aria-label={t("common.close")}>
+            <svg className="w-5 h-5" fill="none" stroke="currentColor" viewBox="0 0 24 24" aria-hidden="true"><path strokeLinecap="round" strokeLinejoin="round" strokeWidth={2} d="M6 18L18 6M6 6l12 12" /></svg>
+          </button>
         </div>
       </div>
+      <div className="channel-connect-body p-4">
+        {renderChannelPhaseBody({ ...props, channel, definition: props.definition, provider: props.definition.id, t, officeT })}
+      </div>
     </div>
-  );
-
-  if (typeof document === "undefined") {
-    return body;
-  }
-
-  return createPortal(body, document.body);
+  </div>;
+  return typeof document === "undefined" ? body : createPortal(body, document.body);
 }
-
 /**
  * Renders the official tutorial external link for the current channel.
  *
- * Only credential channels with a tutorial configured in CHANNEL_TUTORIAL (Feishu, DingTalk) render it; QR-code channels (WeChat) have no credentials and return null.
+ * Credential channels use their official setup tutorial; channels without one return null.
  *
  * @param provider the current channel id.
  * @param t the translation function.
@@ -503,17 +321,28 @@ function renderFeishuPermissionBanner(
  * @param input the phase render input.
  * @returns the phase body node.
  */
+function renderChannelError(provider: ChannelProvider | null, message: string, t: ReturnType<typeof useTranslation>["t"]): ReactNode {
+  return provider === "feishu" && /permission|scope|权限|99991672/iu.test(message)
+    ? renderFeishuPermissionBanner(message, t)
+    : <div className="agent-model-error-notice" role="alert"><p className="agent-model-error-notice__title">{message}</p></div>;
+}
+
 function renderChannelPhaseBody(input: {
+  officePanel?: ReactNode;
+  officeT: ImOfficeTranslate;
   phase: ConnectChannelPhase;
+  definition: ChannelDefinition;
+  qrExpired?: boolean;
+  onRefreshQr?: () => void;
   provider: ChannelProvider | null;
   channel: IntegrationMeta;
   connectResponse?: ConnectChannelResponse;
   credentials: Record<string, string>;
-  feishuSetupMethod: FeishuSetupMethod;
+  setupMethod: ChannelSetupMethod;
+  onSetupMethodChange(method: ChannelSetupMethod): void;
   errorMessage: string;
   lastError?: string | null;
   onCredentialChange: (key: string, value: string) => void;
-  onFeishuSetupMethodChange: (method: FeishuSetupMethod) => void;
   onConnect: () => void;
   onPoll: () => void;
   onDisconnect: () => void;
@@ -521,18 +350,30 @@ function renderChannelPhaseBody(input: {
   onDismiss: () => void;
   t: ReturnType<typeof useTranslation>["t"];
 }): ReactNode {
+  const manualSetup = isOfficeProvider(input.provider) && input.definition.authKind === "qrCode" && input.setupMethod === "scan" ? (
+    <button type="button" className="w-full text-xs font-medium text-stone-500 py-1 hover:text-action-sky transition-colors"
+      onClick={() => input.onSetupMethodChange("manual")}>
+      {input.provider === "feishu" ? input.t("tools.channel.feishuUseManual") : input.officeT("useManual", { name: input.channel.name })}
+    </button>
+  ) : null;
   if (input.phase === "starting") {
-    return <p className="text-sm text-stone-500">{input.t("tools.connect.connecting")}</p>;
+    return <>
+      <p role="status" className="text-sm text-stone-500">{input.definition.authKind === "qrCode" && input.setupMethod === "scan"
+        ? input.t("tools.modal.qrPending") : input.t("tools.channel.connectingBody", { name: input.channel.name })}</p>
+      {manualSetup}
+      {input.officePanel}
+    </>;
   }
 
   if (input.phase === "connected") {
     return (
       <>
-        <div className="flex items-center gap-2 text-sm text-sage-700">
-          <span className="w-2 h-2 rounded-full bg-sage-500" />
-          <span>{input.t("tools.channel.connected", { name: input.channel.name })}</span>
-        </div>
-        {input.lastError ? renderFeishuPermissionBanner(input.lastError, input.t) : null}
+        {input.provider === "feishu" ? <h3 className="im-connection-step">{input.officeT("messageStepTitle", { name: input.channel.name })}</h3> : null}
+        <p role="status" className="channel-connect-status text-sm text-sage-700">{input.t("tools.channel.connected", { name: input.channel.name })}</p>
+        {input.provider ? <p className="channel-connect-description text-sm text-stone-600">{input.provider === "wecom" ? input.officeT("wecomHint") : input.t(CHANNEL_CONNECTED_HINT_KEY[input.provider]!)}</p> : null}
+        {input.provider && !isOfficeProvider(input.provider) ? <p className="text-xs text-stone-500">{input.officeT(({ wechat: "wechatOperations", telegram: "telegramOperations", discord: "discordOperations", imessage: "imessageOperations" } as const)[input.provider])}</p> : null}
+        {input.lastError ? renderChannelError(input.provider, input.lastError, input.t) : null}
+        {input.officePanel}
         <div className="grid grid-cols-2 gap-3">
           <button
             type="button"
@@ -560,15 +401,13 @@ function renderChannelPhaseBody(input: {
   if (input.phase === "pendingQr") {
     return (
       <>
-        <div className="flex items-center gap-2 text-sm text-stone-600">
-          <span className="w-2 h-2 rounded-full bg-amber-300" />
-          <span>
-            {input.provider === "feishu"
-              ? input.t("tools.channel.feishuQrHint")
-              : input.t("tools.channel.pendingQr", { name: input.channel.name })}
-          </span>
-        </div>
-        <QrCodePreview channel={input.channel} qrCodeDataUrl={input.connectResponse?.qrCodeDataUrl} />
+        {input.provider === "feishu" ? <h3 className="im-connection-step">{input.officeT("messageStepTitle", { name: input.channel.name })}</h3> : null}
+        <p className="channel-connect-description text-sm text-stone-600">
+          {input.provider === "feishu"
+            ? input.t("tools.channel.feishuQrHint")
+            : input.t("tools.channel.pendingQr", { name: input.channel.name })}
+        </p>
+        <QrCodePreview channel={input.channel} qrCodeDataUrl={input.connectResponse?.qrCodeDataUrl} expired={input.qrExpired} onRefresh={input.onRefreshQr} />
         <button
           type="button"
           className="w-full rounded-xl border border-stone-200 bg-white text-stone-700 text-sm font-semibold py-2.5 hover:bg-stone-50 transition-colors"
@@ -576,6 +415,8 @@ function renderChannelPhaseBody(input: {
         >
           {input.t("tools.channel.scanned")}
         </button>
+        {manualSetup}
+        {input.officePanel}
       </>
     );
   }
@@ -586,7 +427,8 @@ function renderChannelPhaseBody(input: {
     if (input.lastError) {
       return (
         <>
-          {renderFeishuPermissionBanner(input.lastError, input.t)}
+          {renderChannelError(input.provider, input.lastError, input.t)}
+          {input.officePanel}
           <div className="grid grid-cols-2 gap-3">
             <button
               type="button"
@@ -613,18 +455,19 @@ function renderChannelPhaseBody(input: {
             <p className="agent-model-error-notice__title">{input.errorMessage || input.t("tools.modal.connectionFailed")}</p>
           </div>
         </div>
+        {input.officePanel}
         <button
           type="button"
           className="w-full rounded-xl border border-stone-200 bg-white text-stone-700 text-sm font-normal py-2 hover:bg-stone-50 transition-colors"
           onClick={input.onDismiss}
         >
-          {input.t("common.dismiss")}
+          {input.t("tools.channel.continueSetup")}
         </button>
       </>
     );
   }
 
-  if (!input.provider || !canConnectChannel(input.provider) || input.phase === "unsupported") {
+  if (!input.provider || !input.definition.enabled || input.phase === "unsupported") {
     return (
       <>
         <p className="text-sm font-normal text-stone-600">{input.t("tools.channel.unsupported")}</p>
@@ -641,33 +484,31 @@ function renderChannelPhaseBody(input: {
 
   // By this point the provider has passed canConnectChannel: it's either a form credential channel (has credentialFields),
   // or a QR-code channel (no input, just shows a description + connect button, and transitions to pendingQr on connect).
-  const credentialFields = CHANNEL_CREDENTIAL_FIELDS[input.provider];
+  const credentialFields = input.definition.fields;
   const bodyKey = CHANNEL_FORM_BODY_KEY[input.provider];
-  if (input.provider === "feishu" && input.feishuSetupMethod === "scan") {
+  if (isOfficeProvider(input.provider) && input.definition.authKind === "qrCode" && input.setupMethod === "scan") {
     return (
       <>
-        <p className="text-sm font-normal text-stone-600">{input.t("tools.channel.feishuScanBody")}</p>
+        {input.provider === "feishu" ? <h3 className="im-connection-step">{input.officeT("messageStepTitle", { name: input.channel.name })}</h3> : null}
+        <p className="channel-connect-description text-sm font-normal text-stone-600">{input.provider === "feishu" ? input.t("tools.channel.feishuScanBody") : input.officeT("scanBody", { name: input.channel.name })}</p>
         <button
           type="button"
           className="w-full rounded-xl bg-action-sky text-white text-sm font-normal py-2.5 hover:bg-action-sky-hover transition-colors"
           onClick={input.onConnect}
         >
-          {input.t("tools.channel.feishuScanConnect")}
+          {input.provider === "feishu" ? input.t("tools.channel.feishuScanConnect") : input.officeT("scanConnect", { name: input.channel.name })}
         </button>
-        <button
-          type="button"
-          className="w-full text-xs font-medium text-stone-500 py-1 hover:text-action-sky transition-colors"
-          onClick={() => input.onFeishuSetupMethodChange("manual")}
-        >
-          {input.t("tools.channel.feishuUseManual")}
-        </button>
+        {manualSetup}
+        {input.officePanel}
       </>
     );
   }
   return (
     <>
-      {bodyKey ? <p className="text-sm font-normal text-stone-600">{input.t(bodyKey)}</p> : null}
+      {input.provider === "feishu" ? <h3 className="im-connection-step">{input.officeT("messageStepTitle", { name: input.channel.name })}</h3> : null}
+      {input.provider === "wecom" ? <p className="channel-connect-description text-sm font-normal text-stone-600">{input.officeT("wecomBody")}</p> : bodyKey ? <p className="channel-connect-description text-sm font-normal text-stone-600">{input.t(bodyKey)}</p> : null}
       {renderChannelTutorialLink(input.provider, input.t)}
+      {input.provider === "wecom" ? <a href="https://open.work.weixin.qq.com/help2/pc/21657" target="_blank" rel="noreferrer" className="inline-flex text-xs text-action-sky hover:underline">{input.officeT("wecomTutorial")}</a> : null}
       {input.provider === "feishu" ? renderFeishuFormPermissionNote(input.t) : null}
       {input.provider === "imessage" ? (
         <div className="channel-permission-note rounded-xl border border-amber-200 bg-amber-50">
@@ -695,10 +536,12 @@ function renderChannelPhaseBody(input: {
           {credentialFields.map((field) => (
             <ChannelInput
               key={field.key}
-              label={input.t(field.labelKey)}
+              label={CHANNEL_CREDENTIAL_FIELDS[input.definition.id]?.find((known) => known.key === field.key)?.labelKey
+                ? input.t(CHANNEL_CREDENTIAL_FIELDS[input.definition.id]!.find((known) => known.key === field.key)!.labelKey)
+                : field.label}
               value={input.credentials[field.key] ?? ""}
               onChange={(value) => input.onCredentialChange(field.key, value)}
-              type={field.secret ? "password" : "text"}
+              type={field.kind === "secret" ? "password" : "text"}
               autoComplete="off"
             />
           ))}
@@ -711,15 +554,11 @@ function renderChannelPhaseBody(input: {
       >
         {input.t("tools.modal.connect")} {input.channel.name}
       </button>
-      {input.provider === "feishu" ? (
-        <button
-          type="button"
-          className="w-full text-xs font-medium text-stone-500 py-1 hover:text-action-sky transition-colors"
-          onClick={() => input.onFeishuSetupMethodChange("scan")}
-        >
-          {input.t("tools.channel.feishuUseScan")}
-        </button>
+      {isOfficeProvider(input.provider) && input.definition.authKind === "qrCode" ? (
+        <button type="button" className="w-full text-xs font-medium text-stone-500 py-1 hover:text-action-sky transition-colors"
+          onClick={() => input.onSetupMethodChange("scan")}>{input.provider === "feishu" ? input.t("tools.channel.feishuUseScan") : input.officeT("useScan")}</button>
       ) : null}
+      {input.officePanel}
     </>
   );
 }
@@ -762,8 +601,9 @@ function ChannelInput(props: {
  * @param props.qrCodeDataUrl the QR code image data URL.
  * @returns the QR code image or a waiting placeholder.
  */
-function QrCodePreview(props: { channel: IntegrationMeta; qrCodeDataUrl?: string }) {
+function QrCodePreview(props: { channel: IntegrationMeta; qrCodeDataUrl?: string; expired?: boolean; onRefresh?: () => void }) {
   const { t } = useTranslation();
+  const { t: officeT } = useImOfficeTranslation();
 
   if (!props.qrCodeDataUrl) {
     return (
@@ -775,157 +615,17 @@ function QrCodePreview(props: { channel: IntegrationMeta; qrCodeDataUrl?: string
 
   return (
     <div className="flex justify-center rounded-xl border border-stone-200 bg-stone-50 p-3">
+      <div className={`connect-modal-qr-frame${props.expired ? " is-expired" : ""}`}>
       <img
         src={props.qrCodeDataUrl}
-        alt={t("tools.channel.qrAlt", { name: props.channel.name })}
-        className="h-40 w-40 rounded-lg bg-white object-contain"
+        alt={props.channel.slug === "feishu" ? officeT("messageQrAlt", { name: props.channel.name }) : t("tools.channel.qrAlt", { name: props.channel.name })}
+        className="h-40 w-40 rounded-lg bg-white object-contain connect-modal-qr-image"
       />
+      {props.expired ? <div className="connect-modal-qr-mask" role="status">
+        <span>{t("tools.channel.qrExpired")}</span>
+        <button type="button" className="connect-modal-qr-refresh" onClick={props.onRefresh} aria-label={t("tools.channel.qrRefresh")}><RefreshCw size={16} /></button>
+      </div> : null}
+      </div>
     </div>
   );
-}
-
-/**
- * Best-effort analytics when the user closes during QR / starting connect.
- */
-export async function reportChannelConnectCancelled(
-  client: Pick<ChannelsClient, "reportConnectionEvent">,
-  toolkit: ChannelProvider
-): Promise<void> {
-  try {
-    await client.reportConnectionEvent({
-      surface: "channel",
-      toolkit,
-      event: "failed",
-      errorCode: TOOL_CONNECTION_CANCELLED_ERROR_CODE
-    });
-  } catch (error) {
-    console.warn("[tools] Failed to report channel connection cancel analytics:", error);
-  }
-}
-
-/**
- * Applies the backend connection response to the modal state.
- *
- * @param input the connection response and state setters.
- */
-function applyConnectResponse(input: {
-  provider: ChannelProvider;
-  response: ConnectChannelResponse;
-  setPhase: (phase: ConnectChannelPhase) => void;
-  setConnectResponse: (response: ConnectChannelResponse | undefined) => void;
-  setActiveConnection: (connection: IntegrationConnection | undefined) => void;
-  onChanged: () => void;
-  onTerminalOutcome?: () => void;
-}) {
-  input.setConnectResponse(input.response);
-
-  if (input.response.status === "connected") {
-    input.onTerminalOutcome?.();
-    input.setActiveConnection({
-      id: input.response.connectionId,
-      toolkit: input.provider,
-      status: "connected"
-    });
-    input.setPhase("connected");
-    if (shouldRefreshAfterChannelConnectStatus(input.response.status)) {
-      input.onChanged();
-    }
-    return;
-  }
-
-  if (input.response.status === "pendingQr") {
-    input.setPhase("pendingQr");
-    return;
-  }
-
-  if (input.response.status === "starting" || input.response.status === "restarting") {
-    input.setPhase("starting");
-    if (shouldRefreshAfterChannelConnectStatus(input.response.status)) {
-      input.onChanged();
-    }
-    return;
-  }
-
-  if (input.response.status === "unsupported") {
-    input.onTerminalOutcome?.();
-    input.setPhase("unsupported");
-    return;
-  }
-
-  input.onTerminalOutcome?.();
-  input.setPhase(input.response.status === "error" || input.response.status === "expired" ? "error" : "idle");
-}
-
-/**
- * Determines whether the connection response requires refreshing the parent page's connection list.
- *
- * @param status the channel connection status returned by the backend.
- * @returns true if the parent page should re-read the connection list.
- */
-export function shouldRefreshAfterChannelConnectStatus(status: ConnectChannelResponse["status"]): boolean {
-  return status === "connected" || status === "starting" || status === "restarting";
-}
-
-/**
- * Converts an integration slug to a product channel id.
- *
- * @param slug the integration catalog slug.
- * @returns a supported ChannelProvider; null if not a channel.
- */
-function toChannelProvider(slug?: string): ChannelProvider | null {
-  if (
-    slug === "telegram" ||
-    slug === "discord" ||
-    slug === "imessage" ||
-    slug === "wechat" ||
-    slug === "feishu" ||
-    slug === "dingtalk"
-  ) {
-    return slug;
-  }
-
-  return null;
-}
-
-/**
- * Determines whether real connection is enabled in phase one.
- *
- * @param provider the product channel id.
- * @returns true for form credential channels (Feishu, DingTalk) or QR-code channels (WeChat) that have real connection enabled.
- */
-function canConnectChannel(provider: ChannelProvider): boolean {
-  return Boolean(CHANNEL_CREDENTIAL_FIELDS[provider]) || QR_CHANNELS.includes(provider) || LOCAL_CHANNELS.includes(provider);
-}
-
-/**
- * Collects connection input according to the credential field table.
- *
- * @param fields the credential field descriptors for the current channel; returns undefined when absent (non-form channel).
- * @param credentials the raw values the user entered in the form.
- * @returns the connection input to submit to the backend.
- */
-function buildChannelConnectInput(
-  fields: ChannelCredentialField[] | undefined,
-  credentials: Record<string, string>
-): ConnectChannelInput | undefined {
-  if (!fields) {
-    return undefined;
-  }
-
-  const input: ConnectChannelInput = {};
-  for (const field of fields) {
-    input[field.key] = (credentials[field.key] ?? "").trim();
-  }
-
-  return input;
-}
-
-/**
- * Converts an unknown error into display text.
- *
- * @param error the caught error.
- * @returns the error message.
- */
-function toErrorMessage(error: unknown): string {
-  return error instanceof Error ? error.message : String(error);
 }

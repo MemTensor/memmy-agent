@@ -412,17 +412,19 @@ jobs:
           set -euo pipefail
           mkdir -p release-assets
           base="https://memtensor-cdn.oss-cn-shanghai.aliyuncs.com/memmy/$VERSION"
-          artifacts=(
-            "Memmy-$VERSION-win32-x64-cn-signed.exe"
-            "Memmy-$VERSION-win32-x64-intl-signed.exe"
-            "Memmy-$VERSION-darwin-arm64-cn-signed.dmg"
-            "Memmy-$VERSION-darwin-arm64-intl-signed.dmg"
-            "Memmy-$VERSION-darwin-x64-cn-signed.dmg"
-            "Memmy-$VERSION-darwin-x64-intl-signed.dmg"
-          )
+          # Historical recovery checks out an older target without the current installer policy.
+          controller="$RUNNER_TEMP/main-sync-controller"
+          mkdir -p "$controller"
+          git archive "$GITHUB_WORKFLOW_SHA" scripts/main-sync | tar -x -C "$controller"
+          (cd "$controller" && node --input-type=module -e '
+            import { releaseInstallerNames } from "./scripts/main-sync/cli.mjs";
+            console.log(releaseInstallerNames("v" + process.env.VERSION).join("\n"));
+          ') > release-assets/INSTALLERS.txt
           : > release-assets/OSS_VERIFICATION.jsonl
+          : > release-assets/MD5SUMS.txt
+          : > release-assets/SHA256SUMS.txt
 
-          for artifact in "${artifacts[@]}"; do
+          while IFS= read -r artifact; do
             url="$base/$artifact"
             headers="$(mktemp)"
             if ! curl --fail --location --retry 5 --retry-all-errors --head \
@@ -447,11 +449,10 @@ jobs:
             printf '%s\n' "$integrity" \
               | jq -c --arg artifact "$artifact" '. + {artifact: $artifact}' \
               >> release-assets/OSS_VERIFICATION.jsonl
-          done
+            (cd release-assets && md5sum "$artifact" >> MD5SUMS.txt && sha256sum "$artifact" >> SHA256SUMS.txt)
+          done < release-assets/INSTALLERS.txt
 
           jq -s '.' release-assets/OSS_VERIFICATION.jsonl > release-assets/OSS_VERIFICATION.json
-          (cd release-assets && md5sum Memmy-* > MD5SUMS.txt)
-          (cd release-assets && sha256sum Memmy-* > SHA256SUMS.txt)
 
       - name: Build release notes
         if: ${{ steps.release.outputs.preflight_level == 'full' }}
@@ -712,20 +713,28 @@ jobs:
             fi
           fi
 
+          printf '\n## Downloads\n\n' >> "$notes"
+          while IFS= read -r artifact; do
+            case "$artifact" in
+              *-win32-x64-*) platform="Windows x64" ;;
+              *-darwin-arm64-*) platform="macOS Apple Silicon" ;;
+              *-darwin-x64-*) platform="macOS Intel" ;;
+              *) echo "Unknown installer platform: $artifact" >&2; exit 1 ;;
+            esac
+            case "$artifact" in
+              *-cn-signed.*) edition="China" ;;
+              *-intl-signed.*) edition="International" ;;
+              *) echo "Unknown installer edition: $artifact" >&2; exit 1 ;;
+            esac
+            printf -- '- %s (%s): [%s](https://github.com/%s/releases/download/%s/%s)\n' \
+              "$platform" "$edition" "$artifact" "$GITHUB_REPOSITORY" "$TAG" "$artifact" >> "$notes"
+          done < release-assets/INSTALLERS.txt
+
           cat >> "$notes" <<EOF
-
-          ## Downloads
-
-          - Windows x64 (China): [Memmy-$VERSION-win32-x64-cn-signed.exe](https://github.com/$GITHUB_REPOSITORY/releases/download/$TAG/Memmy-$VERSION-win32-x64-cn-signed.exe)
-          - Windows x64 (International): [Memmy-$VERSION-win32-x64-intl-signed.exe](https://github.com/$GITHUB_REPOSITORY/releases/download/$TAG/Memmy-$VERSION-win32-x64-intl-signed.exe)
-          - macOS Apple Silicon (China): [Memmy-$VERSION-darwin-arm64-cn-signed.dmg](https://github.com/$GITHUB_REPOSITORY/releases/download/$TAG/Memmy-$VERSION-darwin-arm64-cn-signed.dmg)
-          - macOS Apple Silicon (International): [Memmy-$VERSION-darwin-arm64-intl-signed.dmg](https://github.com/$GITHUB_REPOSITORY/releases/download/$TAG/Memmy-$VERSION-darwin-arm64-intl-signed.dmg)
-          - macOS Intel (China): [Memmy-$VERSION-darwin-x64-cn-signed.dmg](https://github.com/$GITHUB_REPOSITORY/releases/download/$TAG/Memmy-$VERSION-darwin-x64-cn-signed.dmg)
-          - macOS Intel (International): [Memmy-$VERSION-darwin-x64-intl-signed.dmg](https://github.com/$GITHUB_REPOSITORY/releases/download/$TAG/Memmy-$VERSION-darwin-x64-intl-signed.dmg)
 
           ## Installation
 
-          On Windows, download the appropriate signed exe and run the installer. On Apple Silicon or Intel Macs, download the appropriate signed dmg, open it, and drag Memmy to Applications.
+          On Windows, run the signed exe. On macOS, open the signed dmg listed for your Mac and drag Memmy to Applications.
 
           ## Checksums
 
@@ -901,6 +910,11 @@ jobs:
           TAG_PREEXISTS: ${{ steps.existing.outputs.tag_preexists }}
         run: |
           set -euo pipefail
+          test -s release-assets/INSTALLERS.txt
+          installers=()
+          while IFS= read -r artifact; do
+            installers+=("release-assets/$artifact")
+          done < release-assets/INSTALLERS.txt
           draft_created=0
           cleanup_draft_release() {
             status="$?"
@@ -927,7 +941,7 @@ jobs:
             exit 1
           fi
           draft_created=1
-          if ! gh release upload "$TAG" release-assets/Memmy-* release-assets/MD5SUMS.txt release-assets/SHA256SUMS.txt release-assets/RELEASE_NOTES.md release-assets/RELEASE_NOTES_SOURCE.json release-assets/QUALITY_REPORT.json release-assets/RELEASE_EVIDENCE.json \
+          if ! gh release upload "$TAG" "${installers[@]}" release-assets/MD5SUMS.txt release-assets/SHA256SUMS.txt release-assets/RELEASE_NOTES.md release-assets/RELEASE_NOTES_SOURCE.json release-assets/QUALITY_REPORT.json release-assets/RELEASE_EVIDENCE.json \
             --repo "$GITHUB_REPOSITORY"; then
             echo "::error title=Draft asset upload failed::Asset upload failed after Draft Release creation. Automatic recovery: the workflow will delete the half-created Draft Release and tag so it can be safely re-run." >&2
             exit 1

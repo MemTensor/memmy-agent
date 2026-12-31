@@ -98,6 +98,15 @@ export async function* readJsonlObjects(filePath: string, signal?: AbortSignal, 
     if (window) return;
     const parsed = parseSegments();
     if (parsed) yield parsed;
+  } catch (error) {
+    // A stream read after open can fail without reporting the file path.
+    if (stream?.errored === error && error instanceof Error) {
+      const failure = error as NodeJS.ErrnoException;
+      if (failure.code === "ENOENT" || failure.code === "EACCES" || failure.code === "EPERM") {
+        failure.path ??= filePath;
+      }
+    }
+    throw error;
   } finally {
     stream?.destroy();
   }

@@ -56,6 +56,11 @@ export function writeProcessDiagnostic(message: string): void {
   log.error(message);
 }
 
+/** A Finder launch may have no terminal. Use the existing rotated log and level. */
+export function writeSkillPageTiming(event: "skill.page.desktop", fields: Record<string, string | number | undefined>): void {
+  log.info(event, fields);
+}
+
 export function applyLogLevel(level: LogLevel): void {
   const normalized = parseLogLevel(level);
   log.transports.file.level = normalized;

@@ -138,7 +138,7 @@ is added to the MPP or desktop bundle.
 `.github/workflows/texlive-runtime.yml` builds Windows x64, Linux x64/ARM64, and
 macOS ARM64/x64 on native GitHub runners. Linux is a renderer compatibility target;
 this does not add a Linux desktop release or certify CLI plugin integration.
-Memmy's published desktop installers currently cover macOS ARM64/x64 and Windows x64.
+Starting with v1.3.0, Memmy desktop installers cover macOS ARM64 and Windows x64.
 
 The provisioner pins official TinyTeX v2026.10 archives and their SHA-256 digests.
 Only release builders update/provision TeX packages, synchronize installed font

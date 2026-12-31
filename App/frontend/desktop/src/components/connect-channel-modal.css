@@ -1,0 +1,24 @@
+.channel-connect-dialog {
+  text-align: left;
+}
+
+.channel-connect-body {
+  display: flex;
+  flex-direction: column;
+  gap: 16px;
+}
+
+.channel-connect-body > * {
+  flex-shrink: 0;
+}
+
+.channel-connect-description,
+.channel-connect-status {
+  margin: 0;
+  line-height: 1.65;
+  overflow-wrap: anywhere;
+}
+
+.channel-connect-status {
+  color: var(--color-status-success);
+}

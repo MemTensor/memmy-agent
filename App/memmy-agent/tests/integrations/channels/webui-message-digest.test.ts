@@ -1,5 +1,5 @@
 import { describe, expect, it } from "vitest";
-import { computeWebuiMessageDigest } from "../../../src/integrations/channels/websocket.js";
+import { computeWebuiMessageDigest } from "../../../src/integrations/channels/providers/websocket/channel.js";
 
 const base = {
   chatId: "chat-1",

@@ -328,7 +328,7 @@ export class MemmyMemoryHook extends AgentHook implements MemmyMemoryToolRuntime
             query: userText || "(conversation continued)",
             layers: this.options.retrievalLayers ?? undefined,
           });
-          const response = await this.client.startTurn(turnId, startRequest, { signal, timeoutMs: INTERACTIVE_RECALL_TIMEOUT_MS });
+          const response = await this.client.startTurn(turnId, startRequest, { signal, timeoutMs: turn.deadline - performance.now() });
           signal.throwIfAborted();
           this.assertCurrentTurn(turn);
           // Only take images from this request, before recall packets are injected.

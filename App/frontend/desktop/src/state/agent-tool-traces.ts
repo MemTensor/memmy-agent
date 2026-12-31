@@ -147,6 +147,10 @@ const TOOL_NAME_ALIASES: Record<string, string> = {
   browser: "browser_use",
   browser_navigate: "browser_use",
   subagent: "subagent",
+  spawn: "subagent",
+  spawn_agent: "subagent",
+  spawnagent: "subagent",
+  spawn_subagent: "subagent",
   task: "subagent",
   askquestion: "ask_question",
   ask_question: "ask_question",
@@ -195,6 +199,21 @@ export function summarizeToolCall(call: unknown): ToolTraceSummary | null {
   const args = parseToolArguments(fn && "arguments" in fn ? fn.arguments : call.arguments);
   const canonicalName = canonicalToolName(rawName);
   return describeToolCall(canonicalName, rawName, args);
+}
+
+export function isSubagentToolEvent(call: unknown): boolean {
+  const summary = summarizeToolCall(call);
+  return summary !== null && canonicalToolName(summary.toolName) === "subagent";
+}
+
+/** Join the launch row to its saved child by identity, never by a reusable label. */
+export function subagentTaskIdForToolEvent(event: AgentToolProgressEvent): string | null {
+  if (!isSubagentToolEvent(event)) return null;
+  const resultId = typeof event.result === "string"
+    ? /^Subagent \[[^\n]*\] started \(id: ([^)]+)\)/u.exec(event.result)?.[1] : undefined;
+  if (resultId) return resultId;
+  const args = parseToolArguments(event.function?.arguments ?? event.arguments);
+  return typeof args.resume_task_id === "string" ? args.resume_task_id : null;
 }
 
 const CANONICAL_TOOL_NAMES = new Set([
@@ -332,7 +351,7 @@ function buildToolSummary(
       return { verb: "Used browser", detail: detail ? truncate(detail, 96) : "", category: "browser" };
     }
     case "subagent": {
-      const detail = firstStringField(args, ["description", "task", "prompt", "subagent_type"]);
+      const detail = firstStringField(args, ["label", "description", "task", "prompt", "subagent_type"]);
       return { verb: "Launched", detail: detail ? truncate(detail, 96) : "subagent", category: "task" };
     }
     case "ask_question": {

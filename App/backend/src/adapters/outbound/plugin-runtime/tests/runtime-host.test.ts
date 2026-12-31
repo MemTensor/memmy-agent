@@ -119,6 +119,27 @@ describe("PluginRuntimeHost", () => {
     }))).toEqual([expect.objectContaining({ type: "error", code: "plugin_invalid" })]);
   });
 
+  it("rejects malformed UUIDs in capability input", async () => {
+    const runtimeAdapter = adapter([{ type: "result", output: { text: "done" } }]);
+    const installed = plugin();
+    installed.manifest.capabilities[0]!.inputSchema = {
+      type: "object",
+      required: ["session_id"],
+      properties: { session_id: { type: "string", format: "uuid" } }
+    };
+    const host = createPluginRuntimeHost(new PluginAdapterRegistry([runtimeAdapter]));
+    await host.activate(installed, {});
+
+    expect(await collect(host.invoke({
+      callId: "invalid-uuid", pluginId: installed.id, capabilityId: "echo",
+      conversationId: "conversation-1", input: { session_id: "invalid" }
+    }))).toEqual([expect.objectContaining({ type: "error", code: "plugin_invalid" })]);
+    expect(await collect(host.invoke({
+      callId: "valid-uuid", pluginId: installed.id, capabilityId: "echo",
+      conversationId: "conversation-1", input: { session_id: "119c0d62-1f82-43f6-88b3-9281fa5eb0f8" }
+    }))).toEqual([{ type: "result", output: { text: "done" } }]);
+  });
+
   it("rejects invalid plugin output", async () => {
     const host = createPluginRuntimeHost(new PluginAdapterRegistry([
       adapter([{ type: "result", output: { text: 42 } }])
@@ -234,4 +255,25 @@ describe("PluginRuntimeHost", () => {
     expect(runtimeAdapter.cancel).toHaveBeenCalledWith(expect.any(Object), "run-target");
     expect((await target.next()).value).toMatchObject({ type: "error", code: "plugin_cancelled", retryable: false });
   });
+  it("clears rejected activation promises and can create a fresh worker on retry", async () => {
+    const runtimeAdapter = adapter([]);
+    vi.mocked(runtimeAdapter.activate).mockRejectedValueOnce(new Error("fetch failed"));
+    const host = createPluginRuntimeHost(new PluginAdapterRegistry([runtimeAdapter]));
+    await expect(host.activate(plugin(), {})).rejects.toThrow("fetch failed");
+    await host.activate(plugin(), {});
+    expect(runtimeAdapter.activate).toHaveBeenCalledTimes(2);
+    await host.deactivate(plugin().id);
+  });
+  it("aborts a pending activation without retaining a failed cache entry", async () => {
+    const runtimeAdapter = adapter([]);
+    vi.mocked(runtimeAdapter.activate).mockImplementationOnce(context => new Promise((_resolve, reject) => {
+      context.signal!.addEventListener("abort", () => reject(context.signal!.reason), { once: true });
+    }));
+    const host = createPluginRuntimeHost(new PluginAdapterRegistry([runtimeAdapter]));
+    const pending = host.activate(plugin(), {}); const rejected = expect(pending).rejects.toThrow();
+    await vi.waitFor(() => expect(runtimeAdapter.activate).toHaveBeenCalledOnce());
+    await host.deactivate(plugin().id); await rejected;
+    await host.activate(plugin(), {}); await host.deactivate(plugin().id);
+  });
+
 });

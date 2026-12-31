@@ -32,7 +32,7 @@ function harness(options: HarnessOptions = {}) {
     memoryBudgetPaused: () => false, memoryBudgetJobConsumes: () => false,
     memoryBudgetModelSources: () => ({ embedding: { mode: "local" } }),
     memoryBudgetNextWakeAtMs: () => Date.now(), summaryModelConfigured: () => true,
-    schedulingShadow: { enabled: false }, concurrency: options.concurrency,
+    concurrency: options.concurrency,
     ...(options.algorithm ? { scheduling: { algorithm: options.algorithm } } : {}),
     nowIso: () => new Date().toISOString(), encodeChangeCursor: String,
     namespaceIdFromMemory: () => "synthetic",

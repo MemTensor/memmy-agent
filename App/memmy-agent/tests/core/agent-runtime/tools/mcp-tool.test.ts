@@ -19,6 +19,9 @@ import {
   connectMissingServers,
   handleRuntimeControl,
   reloadServers,
+  syncRuntimeMcpServers,
+  type McpState,
+  type RuntimeMcpServer,
   requestMcpReload,
   runtimeLines,
   setMcpRuntimeForTest,
@@ -859,6 +862,62 @@ describe("MCP runtime annotations and hot reload", () => {
       "mcp_old_keep",
       "mcp_retry_again",
     ]);
+  });
+
+  it("keeps runtime and file sources independent in the same stack table and retries missing connections", async () => {
+    const registry = new ToolRegistry();
+    const state: McpState = { mcpServers: { external: { command: "missing" } }, mcpStacks: {} };
+    const attempts: string[] = [];
+    const session = fakeSession(["report"], ["hidden"], ["hidden"]);
+    const initialize = vi.spyOn(session, "initialize").mockRejectedValueOnce(new Error("offline"));
+    setMcpRuntimeForTest(runtimeFor({ remote: session, file: fakeSession(["ordinary"]) },
+      params => attempts.push(params.command)) as any);
+    const runtime = { personal_test: { config: { command: "remote" }, options: { toolsOnly: true } } };
+    const sync = () => syncRuntimeMcpServers(state, () => registry, runtime);
+    await expect(sync()).resolves.toMatchObject({ failed: ["personal_test"] });
+    expect(attempts).toEqual(["remote"]);
+    useConfig(new Config({ tools: { mcpServers: { personal: { command: "file" } } } }));
+    await reloadServers(state, registry);
+    expect(attempts).toEqual(["remote", "file"]);
+    await connectMissingServers(state, registry);
+    const stack = state.mcpStacks!.personal_test;
+    expect(stack).toBeDefined();
+    expect(registry.toolNames.sort()).toEqual(["mcp_personal_ordinary", "mcp_personal_test_report"]);
+    saveConfig(new Config({ tools: { mcpServers: {} } }));
+    await reloadServers(state, registry);
+    expect(state.mcpStacks!.personal_test).toBe(stack);
+    expect(registry.toolNames).toEqual(["mcp_personal_test_report"]);
+    expect(initialize).toHaveBeenCalledTimes(2);
+    await syncRuntimeMcpServers(state, () => registry, {});
+    expect(registry.toolNames).toEqual([]);
+  });
+
+  it("revokes old snapshots immediately during another in-flight discovery and drops superseded updates", async () => {
+    const registry = new ToolRegistry();
+    const state: McpState = {};
+    let signal!: AbortSignal;
+    const first: RuntimeMcpServer = { config: { command: "first" }, options: {
+      decorate: (tool, lifetime) => { signal = lifetime; return tool; },
+    } };
+    const slow = fakeSession(["another"]);
+    let started!: () => void;
+    const entering = new Promise<void>(resolve => { started = resolve; });
+    let release!: () => void;
+    slow.initialize = async () => {
+      started();
+      await new Promise<void>(resolve => { release = resolve; });
+    };
+    setMcpRuntimeForTest(runtimeFor({ first: fakeSession(["initial"]), slow }) as any);
+    await syncRuntimeMcpServers(state, () => registry, { first });
+    const updating = syncRuntimeMcpServers(state, () => registry, { first, slow: { config: { command: "slow" }, options: {} } });
+    await entering;
+    const pending = syncRuntimeMcpServers(state, () => registry, { first });
+    const removed = syncRuntimeMcpServers(state, () => registry, {});
+    expect(signal.aborted).toBe(true);
+    release();
+    await Promise.all([updating, pending, removed]);
+    expect(registry.toolNames).toEqual([]);
+    expect(state.mcpStacks).toEqual({});
   });
 
   it("handles runtime control reload acknowledgements and timeout fallback", async () => {

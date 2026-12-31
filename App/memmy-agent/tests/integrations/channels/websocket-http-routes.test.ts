@@ -6,7 +6,7 @@ import path from "node:path";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { MessageBus } from "../../../src/core/runtime-messages/index.js";
 import { ChannelManager } from "../../../src/integrations/channels/manager.js";
-import { WebSocketChannel, normalizeConfigPath, stripTrailingSlash } from "../../../src/integrations/channels/websocket.js";
+import { WebSocketChannel, normalizeConfigPath, stripTrailingSlash } from "../../../src/integrations/channels/providers/websocket/channel.js";
 import { Session, SessionManager } from "../../../src/core/session/manager.js";
 import { appendTranscriptObject, webuiTranscriptPath } from "../../../src/entrypoints/frontend-bridge/transcript.js";
 import { ProjectStore } from "../../../src/entrypoints/frontend-bridge/projects.js";
@@ -86,6 +86,21 @@ describe("WebSocket HTTP route helpers", () => {
     expect(await activity()).toEqual({ busy: true });
     await channel.terminalRunControl!.remove("cli:external", "external-turn");
     expect(await activity()).toEqual({ busy: false });
+    const token = "12345678-1234-1234-1234-123456789abc";
+    const leaseUrl = `${base}/api/runtime/plugin-update-lease`;
+    expect((await fetch(leaseUrl, { method: "POST" })).status).toBe(401);
+    expect((await fetch(leaseUrl, { headers })).status).toBe(405);
+    expect((await fetch(leaseUrl, { headers, method: "POST", body: "{}" })).status).toBe(400);
+    const lease = async (action: string) => (await fetch(leaseUrl, {
+      headers, method: "POST", body: JSON.stringify({ token, action, ownerPid: process.pid })
+    })).json();
+    expect(await lease("acquire")).toEqual({ acquired: true });
+    const run = vi.fn(async () => {}), waiting = agentTaskActivity.run(run);
+    try {
+      expect(await lease("acquire")).toEqual({ acquired: true });
+      expect(run).not.toHaveBeenCalled();
+    } finally { expect(await lease("release")).toEqual({ released: true }); await waiting; }
+    expect(run).toHaveBeenCalledOnce();
   });
 
   function tmpRoot(prefix = "memmy-ws-http-"): string {
@@ -314,6 +329,73 @@ describe("WebSocket HTTP route helpers", () => {
     expect((channel as WebSocketChannel).workspacePath).toBe(path.resolve(root));
     expect((channel as WebSocketChannel).runtimeModelName?.()).toBe("openai/gpt-4.1");
     expect((channel as WebSocketChannel).runtimeToolNames?.()).toEqual(["exec", "read_file"]);
+  });
+
+  it("protects DingTalk registration and office endpoints with token and POST checks", async () => {
+    const channel = makeChannel();
+    const headers = withApiToken(channel);
+    const admin = { dingtalkLogin: vi.fn(async () => ({ status: "pendingQr", pollToken: "ding" })),
+      dingtalkOffice: vi.fn(async () => ({ provider: "dingtalk", status: "authorizing", cliName: "dws" })) };
+    channel.setChannelAdmin(admin as any);
+    const path = "/api/channels/dingtalk/office/start";
+    expect((await channel.dispatchHttp(localConnection, { path, method: "POST", headers: {}, body: "{}" }))?.status).toBe(401);
+    expect((await channel.dispatchHttp(localConnection, { path, method: "GET", headers }))?.status).toBe(405);
+    const result = await channel.dispatchHttp(localConnection, { path, method: "POST", headers, body: JSON.stringify({ reauthorize: true }) });
+    expect(responseJson(result!)).toMatchObject({ status: "authorizing" });
+    expect(admin.dingtalkOffice).toHaveBeenCalledWith("start", { reauthorize: true });
+    const login = await channel.dispatchHttp(localConnection, { path: "/api/channels/dingtalk/login/poll", method: "POST", headers, body: JSON.stringify({ pollToken: "ding" }) });
+    expect(responseJson(login!)).toEqual({ status: "pendingQr", pollToken: "ding" });
+    expect(admin.dingtalkLogin).toHaveBeenCalledWith("poll", "ding");
+  });
+
+  it("protects and routes all Feishu office actions separately from messaging", async () => {
+    const channel = makeChannel();
+    const headers = withApiToken(channel);
+    const admin = { feishuOffice: vi.fn(async () => ({ provider: "feishu", status: "ready", cliName: "lark-cli" })) };
+    channel.setChannelAdmin(admin as any);
+    const path = "/api/channels/feishu/office/start";
+    expect((await channel.dispatchHttp(localConnection, { path, method: "POST", headers: {}, body: "{}" }))?.status).toBe(401);
+    expect((await channel.dispatchHttp(localConnection, { path, method: "GET", headers }))?.status).toBe(405);
+    expect((await channel.dispatchHttp(localConnection, { path, method: "POST", headers, body: "[]" }))?.status).toBe(400);
+    for (const action of ["state", "start", "cancel", "disable"]) {
+      const result = await channel.dispatchHttp(localConnection, { path: `/api/channels/feishu/office/${action}`, method: "POST", headers, body: "{}" });
+      expect(responseJson(result!)).toMatchObject({ provider: "feishu", status: "ready" });
+      expect(admin.feishuOffice).toHaveBeenLastCalledWith(action, {});
+    }
+    expect(admin.feishuOffice).toHaveBeenCalledTimes(4);
+  });
+
+  it("protects and routes all WeCom office actions separately from messaging", async () => {
+    const channel = makeChannel();
+    const headers = withApiToken(channel);
+    const admin = { wecomOffice: vi.fn(async () => ({ provider: "wecom", status: "ready", cliName: "wecom-cli" })) };
+    channel.setChannelAdmin(admin as any);
+    const path = "/api/channels/wecom/office/start";
+    expect((await channel.dispatchHttp(localConnection, { path, method: "POST", headers: {}, body: "{}" }))?.status).toBe(401);
+    expect((await channel.dispatchHttp(localConnection, { path, method: "GET", headers }))?.status).toBe(405);
+    expect((await channel.dispatchHttp(localConnection, { path, method: "POST", headers, body: "[]" }))?.status).toBe(400);
+    for (const action of ["state", "start", "cancel", "disable"]) {
+      const result = await channel.dispatchHttp(localConnection, { path: `/api/channels/wecom/office/${action}`, method: "POST", headers, body: "{}" });
+      expect(responseJson(result!)).toMatchObject({ provider: "wecom", status: "ready" });
+      expect(admin.wecomOffice).toHaveBeenLastCalledWith(action, {});
+    }
+    expect(admin.wecomOffice).toHaveBeenCalledTimes(4);
+  });
+
+  it("protects and routes WeCom QR start, poll and cancellation", async () => {
+    const channel = makeChannel();
+    const headers = withApiToken(channel);
+    const admin = { wecomLogin: vi.fn(async () => ({ status: "pendingQr", pollToken: "wecom" })) };
+    channel.setChannelAdmin(admin as any);
+    const path = "/api/channels/wecom/login/start";
+    expect((await channel.dispatchHttp(localConnection, { path, method: "POST", headers: {}, body: "{}" }))?.status).toBe(401);
+    expect((await channel.dispatchHttp(localConnection, { path, method: "GET", headers }))?.status).toBe(405);
+    expect((await channel.dispatchHttp(localConnection, { path: "/api/channels/wecom/login/poll", method: "POST", headers, body: "{}" }))?.status).toBe(400);
+    for (const action of ["start", "poll", "cancel", "disconnect"]) {
+      const result = await channel.dispatchHttp(localConnection, { path: `/api/channels/wecom/login/${action}`, method: "POST", headers, body: JSON.stringify({ pollToken: "wecom" }) });
+      expect(responseJson(result!)).toMatchObject({ status: "pendingQr" });
+      expect(admin.wecomLogin).toHaveBeenCalledWith(action, "wecom", {});
+    }
   });
 
   it("routes channel admin HTTP requests to the injected admin API", async () => {
@@ -1771,6 +1853,31 @@ describe("WebSocket HTTP route helpers", () => {
       (enabled as any).handleCommands({}),
     ).commands.map((entry: any) => entry.command);
     expect(afterDiskChange).toContain("/dream");
+  });
+
+  it("lists the workspace skills a person can start from the command palette", () => {
+    const root = tmpRoot();
+    const workspacePath = path.join(root, "workspace");
+    const skillDir = path.join(workspacePath, "skills", "weekly-report");
+    fs.mkdirSync(skillDir, { recursive: true });
+    fs.writeFileSync(
+      path.join(skillDir, "SKILL.md"),
+      "---\nname: weekly-report\ndescription: 把本周工作整理成周报。\n---\n\n# 整理周报\n",
+      "utf8",
+    );
+    const channel = makeChannel({ workspacePath });
+    vi.spyOn(channel as any, "checkApiToken").mockReturnValue(true);
+
+    const body = responseJson((channel as any).handleCommands({}));
+
+    expect(body.commands.map((entry: any) => entry.command)).toContain("/new");
+    expect(body.skills).toContainEqual({
+      name: "weekly-report",
+      title: "整理周报",
+      description: "把本周工作整理成周报。",
+      source: "workspace",
+    });
+    expect(body.skills.map((skill: any) => skill.name)).not.toContain("agent-memory-onboarding");
   });
 
   it("purges expired API tokens while keeping live tokens", () => {

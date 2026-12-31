@@ -945,6 +945,13 @@ export async function patchMcpServerConfigInMemmyConfig(
   await mutateRuntimeConfig(configPath, (config) => {
     const tools = isRecord(config.tools) ? { ...config.tools } : {};
     const mcpServers = isRecord(tools.mcpServers) ? { ...tools.mcpServers } : {};
+    // Retire only the old Desktop-managed entry. Preserve user servers with the same name.
+    const legacy = mcpServers.memmy_personal;
+    if (normalizedName === "composio" && isRecord(legacy) && legacy.type === "streamableHttp"
+      && typeof legacy.url === "string" && /^http:\/\/127\.0\.0\.1:\d+\/mcp\/personal$/.test(legacy.url)
+      && isRecord(legacy.headers) && typeof legacy.headers["x-memmy-mcp-token"] === "string") {
+      delete mcpServers.memmy_personal;
+    }
     mcpServers[normalizedName] = { ...omitUndefined(serverConfig) };
     tools.mcpServers = mcpServers;
     config.tools = tools;

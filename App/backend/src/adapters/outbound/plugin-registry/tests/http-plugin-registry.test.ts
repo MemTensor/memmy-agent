@@ -1,4 +1,5 @@
 import { describe, expect, it, vi } from "vitest";
+import { MEMMY_VERSION } from "../../../../project-version.js";
 import { createHttpPluginRegistry } from "../http-plugin-registry.js";
 
 const release = {
@@ -25,6 +26,47 @@ const release = {
 };
 
 describe("HttpPluginRegistry", () => {
+  it.each([false, true])("sends the Host version on catalog and release requests (signed in: %s)", async signedIn => {
+    const fetchFn = vi.fn<typeof fetch>()
+      .mockResolvedValueOnce(Response.json([release.manifest]))
+      .mockResolvedValueOnce(Response.json(release))
+      .mockResolvedValueOnce(Response.json(release));
+    const registry = createHttpPluginRegistry({
+      baseUrl: "https://registry.example", fetchFn,
+      authHeaders: signedIn ? () => ({ authorization: "Bearer test" }) : undefined
+    });
+
+    await registry.list!();
+    await registry.resolve(release.manifest.id);
+    await registry.resolve(release.manifest.id, release.manifest.version);
+
+    expect(fetchFn).toHaveBeenCalledTimes(3);
+    for (const [, init] of fetchFn.mock.calls) {
+      const headers = new Headers(init?.headers);
+      expect(headers.get("X-Memmy-Host-Version")).toBe(MEMMY_VERSION);
+      expect(headers.get("authorization")).toBe(signedIn ? "Bearer test" : null);
+    }
+  });
+
+  it.each(["list", "resolve"] as const)("cancels an in-flight %s request on Host shutdown", async operation => {
+    const controller = new AbortController();
+    let requestSignal: AbortSignal | undefined;
+    const fetchFn = vi.fn<typeof fetch>(async (_input, init) => {
+      requestSignal = init?.signal ?? undefined;
+      return new Promise<Response>((_resolve, reject) => {
+        requestSignal!.addEventListener("abort", () => reject(requestSignal!.reason), { once: true });
+      });
+    });
+    const registry = createHttpPluginRegistry({ baseUrl: "https://registry.example", fetchFn });
+    const pending = operation === "list" ? registry.list!(controller.signal)
+      : registry.resolve(release.manifest.id, "1.0.0", controller.signal);
+    const rejected = expect(pending).rejects.toMatchObject({ name: "AbortError" });
+    expect(requestSignal?.aborted).toBe(false);
+    controller.abort();
+    expect(requestSignal?.aborted).toBe(true);
+    await rejected;
+  });
+
   it("resolves the local registry's relative download URL against its origin", async () => {
     const fetchFn = vi.fn<typeof fetch>(async () => new Response(JSON.stringify({
       ...release, artifact: { ...release.artifact, url: "/api/v1/plugins/com.example.review/artifact?version=1.0.0" }

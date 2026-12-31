@@ -1,3 +1,4 @@
+import { projectMemoryStub } from "./fixtures/http-project-memory.js";
 import { type Server } from "node:http";
 import { afterEach, expect, it, vi } from "vitest";
 import { createMemoryHttpServer, closeMemoryHttpServer, type MemoryHttpServerOptions } from "../src/server/http.js";
@@ -6,7 +7,7 @@ import { probeMemoryAuthentication } from "../src/cli/auth-probe.js";
 const servers: Server[] = [];
 afterEach(async () => { await Promise.all(servers.splice(0).map(closeMemoryHttpServer)); });
 async function serve(auth?: MemoryHttpServerOptions["auth"]) {
-  const service = { health: () => ({ ok: true }), projectMemoryEvaluationConfig: () => undefined,
+  const service = { ...projectMemoryStub, health: () => ({ ok: true }),
     setAppBudgetReconcileListener() {}, setWorkerStartupBarrier() {}, setCapturePendingListener() {}, setPersistRecoveredListener() {} } as unknown as MemoryService;
   const shutdown = vi.fn();
   const server = createMemoryHttpServer({ service, auth, onShutdownRequested: shutdown, workerStartupFallbackMs: 600_000, workerPostHealthDelayMs: 600_000 });

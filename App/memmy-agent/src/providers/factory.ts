@@ -51,14 +51,12 @@ function providerInit(
   preset: ModelPresetConfig,
 ): any {
   const endpoint = exactEndpoint(config, providerConfig, preset);
-  const protocol = endpoint?.protocol;
   const effective = endpointOptions(providerConfig, endpoint);
   return {
     ...effective,
     apiBase: endpoint?.apiBase ?? config.getApiBase(model, { preset }),
     defaultModel: model,
-    // The catalog's default Chat tag identifies OpenAI compatibility, not a request to disable negotiation.
-    apiType: protocol === "openai-responses" ? "responses" : "auto",
+    apiType: endpoint?.apiType ?? providerConfig?.apiType ?? "auto",
     spec,
   };
 }

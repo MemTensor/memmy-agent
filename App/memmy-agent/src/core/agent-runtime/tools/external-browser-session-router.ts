@@ -67,6 +67,23 @@ function claimKey(claim: Pick<ExternalBrowserClaim, "connectionId" | "tabId">): 
   return `${claim.connectionId}:${claim.tabId}`;
 }
 
+// A legacy worker may return just {}. Never infer removal from a successful
+// send, a missing claim, or evidence for a different tab.
+function tabCloseResult(tabId: number, result: unknown): string {
+  const evidence = result as Record<string, unknown> | null;
+  if (evidence?.tabId === tabId && typeof evidence.commandAcknowledged === 'boolean'
+    && typeof evidence.tabRemoved === 'boolean') {
+    const { status, commandAcknowledged, tabRemoved } = evidence;
+    if (status === 'closed' && commandAcknowledged && tabRemoved) {
+      return JSON.stringify({ status, tabId, commandAcknowledged, tabRemoved });
+    }
+    if (status === 'unconfirmed' && evidence.reason === 'timeout') {
+      return JSON.stringify({ status, tabId, commandAcknowledged, tabRemoved, reason: 'timeout' });
+    }
+  }
+  return JSON.stringify({ status: 'unconfirmed', tabId, reason: 'Missing tab close confirmation' });
+}
+
 function preferredClaim(available: ExternalBrowserClaim[]): ExternalBrowserClaim {
   const active = available.filter(claim => claim.active === true);
   const pool = active.length > 0 ? active : available;
@@ -677,24 +694,33 @@ export class ExternalBrowserSessionRouter {
           await bridge.command(claim, 'allowOrigin', { origin: destination.origin }, signal ?? undefined);
         }
       }
-      if (signal?.aborted || this.bindingFor(scope, binding.identity) !== binding
+      const closingTab = claim.browser !== 'memmy' && operation === 'cdpWrite'
+        && actionName === 'Page.close' && !approvedTarget;
+      const blocked = () => signal?.aborted || this.bindingFor(scope, binding.identity) !== binding
+        || (closingTab && this.sitePolicy.decision(initialUrl, 'access') === 'block')
         || (approvedTarget && (this.sitePolicy.decision(approvedTarget.url, 'access') === 'block'
           || this.sitePolicy.decision(approvedTarget.url, 'fullCdp') === 'block'))
         || this.sitePolicy.decision(initialUrl, 'fullCdp') === 'block'
         || targetUrls.some(url => this.sitePolicy.decision(url, 'access') === 'block'
-          || this.sitePolicy.decision(url, 'fullCdp') === 'block')) {
-        throw new Error('Browser CDP operation is blocked');
+          || this.sitePolicy.decision(url, 'fullCdp') === 'block');
+      if (blocked()) throw new Error('Browser CDP operation is blocked');
+      let result: unknown;
+      let interrupted: string | undefined;
+      try {
+        result = await bridge.command(claim, operation,
+          claim.browser === 'memmy' ? args : { ...args, approvedOrigin: initialOrigin,
+            ...(approvedTarget ? { approvedTarget } : {}) }, signal ?? undefined);
+      } catch (error) {
+        if (!closingTab || !(error instanceof Error) || !['External browser disconnected',
+          'Browser bridge closed', 'External browser command timed out'].includes(error.message)) throw error;
+        interrupted = error.message;
       }
-      const result = await bridge.command(claim, operation,
-        claim.browser === 'memmy' ? args : { ...args, approvedOrigin: initialOrigin,
-          ...(approvedTarget ? { approvedTarget } : {}) }, signal ?? undefined);
-      if (signal?.aborted || this.bindingFor(scope, binding.identity) !== binding
-        || (approvedTarget && (this.sitePolicy.decision(approvedTarget.url, 'access') === 'block'
-          || this.sitePolicy.decision(approvedTarget.url, 'fullCdp') === 'block'))
-        || this.sitePolicy.decision(initialUrl, 'fullCdp') === 'block'
-        || targetUrls.some(url => this.sitePolicy.decision(url, 'access') === 'block'
-          || this.sitePolicy.decision(url, 'fullCdp') === 'block')) {
-        throw new Error('Browser CDP operation is no longer approved');
+      if (blocked()) throw new Error('Browser CDP operation is no longer approved');
+      // The extension confirms root Page.close with tabs.onRemoved. The
+      // corresponding claim and tab may both be gone before the reply arrives.
+      if (closingTab) {
+        return interrupted ? JSON.stringify({ status: 'unconfirmed', tabId: claim.tabId, reason: interrupted })
+          : tabCloseResult(claim.tabId, result);
       }
       if (claim.browser !== 'memmy') {
         const afterRead = await bridge.command(claim, 'tabState', {}, signal ?? undefined) as {

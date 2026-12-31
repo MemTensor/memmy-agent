@@ -46,8 +46,9 @@ export const DEFAULT_MEMOS_MEMORY_TIMEOUT_MS = 60_000;
  * 30 seconds. A best-effort enrichment must never outlast the path it decorates.
  */
 export const INTERACTIVE_MEMORY_TIMEOUT_MS = 8_000;
-// Turn-start also waits for up to 10 seconds of local retrieval and the joint reranker.
-export const INTERACTIVE_RECALL_TIMEOUT_MS = 15_000;
+// Turn start and explicit searches share the server's interactive retrieval budget.
+export const INTERACTIVE_RECALL_TIMEOUT_MS = INTERACTIVE_MEMORY_TIMEOUT_MS;
+const RETRIEVAL_BUDGET_HEADER = "x-memmy-retrieval-budget-ms";
 
 export class MemmyMemoryClient {
   baseUrl: string;
@@ -84,6 +85,7 @@ export class MemmyMemoryClient {
     timeoutMs?: number;
     signal?: AbortSignal;
   } = {}): Promise<T> {
+    opts.signal?.throwIfAborted();
     const headers: Record<string, string> = { accept: "application/json", ...(opts.headers ?? {}) };
     headers["x-memmy-time-zone"] = this.timeZone;
     if (!this.token && this.rediscover) {
@@ -120,7 +122,7 @@ export class MemmyMemoryClient {
     return this.request<T>("GET", path, { ...options, query });
   }
 
-  post<T = any>(path: string, body: any = {}, options: MemoryRequestOptions = {}): Promise<T> {
+  post<T = any>(path: string, body: any = {}, options: MemoryRequestOptions & { headers?: Record<string, string> } = {}): Promise<T> {
     return this.request<T>("POST", path, { ...options, body });
   }
 
@@ -141,15 +143,25 @@ export class MemmyMemoryClient {
       ...body,
       turnId,
       query: body.query,
-    }, options);
+    }, this.retrievalOptions(options));
   }
 
   completeTurn(turnId: string, body: JsonRecord & MemmyMemoryRequestEnvelope, options: MemoryRequestOptions = {}): Promise<JsonRecord> {
     return this.post(`/api/v1/turns/${encodeURIComponent(turnId)}/complete`, body, options);
   }
 
-  search(body: JsonRecord & MemmyMemoryRequestEnvelope): Promise<JsonRecord> {
-    return this.post("/api/v1/memory/search", body);
+  search(body: JsonRecord & MemmyMemoryRequestEnvelope, options: MemoryRequestOptions = {}): Promise<JsonRecord> {
+    return this.post("/api/v1/memory/search", body, this.retrievalOptions(options));
+  }
+
+  private retrievalOptions(options: MemoryRequestOptions) {
+    const timeoutMs = Math.max(0, Math.floor(Math.min(
+      options.timeoutMs ?? this.timeoutMs, this.timeoutMs, INTERACTIVE_MEMORY_TIMEOUT_MS
+    )));
+    const signal = timeoutMs === 0
+      ? AbortSignal.abort(options.signal?.reason ?? new DOMException("Memory retrieval deadline exceeded", "TimeoutError"))
+      : options.signal;
+    return { signal, timeoutMs, headers: { [RETRIEVAL_BUDGET_HEADER]: String(timeoutMs) } };
   }
 
   getMemory(id: string): Promise<JsonRecord> {

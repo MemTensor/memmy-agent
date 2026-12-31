@@ -1,6 +1,6 @@
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { MessageBus, OutboundMessage } from "../../../src/core/runtime-messages/index.js";
-import { markdownToTelegramHtml, stripMdBlock, TelegramChannel, TelegramConfig } from "../../../src/integrations/channels/telegram.js";
+import { markdownToTelegramHtml, stripMdBlock, TelegramChannel, TelegramConfig } from "../../../src/integrations/channels/providers/telegram/channel.js";
 
 const grammyMock = vi.hoisted(() => {
   const api: any = { instances: [] as any[] };
@@ -48,6 +48,7 @@ vi.mock("grammy", () => ({ Bot: grammyMock.Bot, InputFile: grammyMock.InputFile 
 
 afterEach(() => {
   vi.restoreAllMocks();
+  vi.unstubAllGlobals();
   vi.useRealTimers();
   grammyMock.reset();
 });
@@ -70,6 +71,15 @@ function makeBot(overrides: Record<string, any> = {}): Record<string, any> {
 function channelWithBot(config: Record<string, any> = {}, botOverrides: Record<string, any> = {}): [TelegramChannel, Record<string, any>] {
   const bot = makeBot(botOverrides);
   const channel = new TelegramChannel({ allowFrom: ["*"], app: { bot }, ...config }, new MessageBus());
+  channel.running = true;
+  vi.stubGlobal("fetch", vi.fn(async (url: string, init: RequestInit) => {
+    const method = url.split("/").at(-1)!;
+    const handlers: Record<string, string> = { sendMessage: "send_message", editMessageText: "edit_message_text" };
+    const handler = handlers[method];
+    if (!handler) throw Error(`Unexpected test request: ${method}`);
+    const result = await bot[handler](JSON.parse(String(init.body)));
+    return Response.json({ ok: true, result: result ?? {} });
+  }));
   return [channel, bot];
 }
 
@@ -81,6 +91,7 @@ describe("Telegram channel", () => {
 
     expect(grammyMock.Bot).toHaveBeenCalledWith("telegram-token");
     expect(grammyMock.instances[0].on).toHaveBeenCalledWith("message", expect.any(Function));
+    expect(grammyMock.instances[0].on).toHaveBeenCalledWith("edited_message", expect.any(Function));
     expect(grammyMock.instances[0].on).toHaveBeenCalledWith("callback_query:data", expect.any(Function));
     expect(grammyMock.instances[0].start).toHaveBeenCalled();
     expect(channel.botUserId).toBe(999);
@@ -167,7 +178,7 @@ describe("Telegram channel", () => {
 
   it("sends text with HTML rendering and button fallback", async () => {
     const bot = { send_message: vi.fn(async (_args: any) => ({ message_id: 1 })) };
-    const channel = new TelegramChannel({ app: { bot } });
+    const [channel] = channelWithBot({}, bot);
 
     await channel.send(new OutboundMessage({
       channel: "telegram",
@@ -177,7 +188,7 @@ describe("Telegram channel", () => {
     }));
 
     expect(bot.send_message).toHaveBeenCalledWith(expect.objectContaining({
-      chat_id: 123,
+      chat_id: "123",
       parse_mode: "HTML",
       text: expect.stringContaining("<b>Choose</b>"),
     }));
@@ -189,18 +200,26 @@ describe("Telegram channel", () => {
       send_message: vi.fn(async (_args: any) => ({ message_id: 10 })),
       edit_message_text: vi.fn(async (_args: any) => undefined),
     };
-    const channel = new TelegramChannel({ app: { bot }, streamEditInterval: 999 });
+    const [channel] = channelWithBot({ streamEditInterval: 999 }, bot);
 
     await channel.sendDelta("123", "**Hel", { streamId: "s1" });
     await channel.sendDelta("123", "lo**", { streamId: "s1", streamEnd: true });
 
     expect(bot.send_message).toHaveBeenCalledWith(expect.objectContaining({ text: "**Hel" }));
     expect(bot.edit_message_text).toHaveBeenCalledWith(expect.objectContaining({
-      chat_id: 123,
-      message_id: 10,
+      chat_id: "123",
+      message_id: "10",
       text: "<b>Hello</b>",
       parse_mode: "HTML",
     }));
+  });
+
+  it("preserves the Telegram topic and native metadata for a scheduled push", () => {
+    expect(TelegramChannel.inboundRoute({
+      chat_id: -123, chat: { type: "supergroup" }, message_thread_id: 42, reply_to_message: { message_id: 7 },
+    })).toEqual({
+      chatId: "-123", threadKey: "42", metadata: { chatType: "supergroup", messageThreadId: 42, replyToMessageId: 7 },
+    });
   });
 
   it("normalizes and forwards inbound Telegram messages", async () => {
@@ -379,6 +398,23 @@ describe("Telegram channel", () => {
     const [channel] = channelWithBot();
 
     expect(await channel.extractReplyContext({ reply_to_message: { text: null, caption: null } })).toBeNull();
+  });
+
+  it("only binds scheduled delivery for gateway messages addressed to this bot", async () => {
+    const [channel] = channelWithBot({ groupPolicy: "open" });
+    channel.botUsername = "Memmy_Bot";
+    channel.startTyping = vi.fn();
+    channel.addReaction = async () => undefined;
+    const routes: unknown[] = [];
+    channel.handleMessage = async input => { if (typeof input !== "string") routes.push(input.imRoute); };
+    const effective_user = { id: 42 };
+    const message = { chat_id: 123, chat: { type: "group" }, text: "/new@memmy_bot" };
+    await channel.processMessageUpdate({ effective_user, message }, {});
+    await channel.processMessageUpdate({ effective_user, message: { ...message,
+      entities: [{ type: "bot_command", offset: 0, length: message.text.length }] } }, {});
+    await channel.processMessageUpdate({ effective_user, message: { chat_id: 42, location: {} } }, {});
+    await channel.onCallbackQuery({ effective_user, callback_query: { message, data: "ok" } }, {});
+    expect(routes).toEqual([null, expect.objectContaining({ chatId: "123" }), null, null]);
   });
 
   it("includes reply context in incoming message content", async () => {
@@ -689,7 +725,7 @@ describe("Telegram channel", () => {
     );
 
     expect(bot.send_message.mock.calls[0][0].text).toContain("[Yes] [No]\n[Cancel]");
-    expect(bot.send_message.mock.calls[0][0].reply_markup).toBeNull();
+    expect(bot.send_message.mock.calls[0][0].reply_markup).toBeUndefined();
   });
 
   it("uses native keyboards when inline keyboard support is enabled", async () => {

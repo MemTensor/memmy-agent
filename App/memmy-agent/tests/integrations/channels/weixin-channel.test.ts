@@ -2,8 +2,12 @@ import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import { afterEach, describe, expect, it, vi } from "vitest";
+import { SessionManager } from "../../../src/core/session/manager.js";
+import { ChannelManager } from "../../../src/integrations/channels/manager.js";
 import { OutboundMessage } from "../../../src/core/runtime-messages/index.js";
 import { MessageBus } from "../../../src/core/runtime-messages/queue.js";
+import { SessionManager } from "../../../src/core/session/manager.js";
+import { ChannelManager } from "../../../src/integrations/channels/manager.js";
 import {
   BASE_INFO,
   ITEM_IMAGE,
@@ -19,7 +23,7 @@ import {
   WeixinConfig,
   decryptAesEcb,
   encryptAesEcb,
-} from "../../../src/integrations/channels/weixin.js";
+} from "../../../src/integrations/channels/providers/weixin/channel.js";
 
 const oldConfig = process.env.MEMMY_CONFIG;
 const roots: string[] = [];
@@ -33,6 +37,7 @@ function tmpRoot(): string {
 
 afterEach(() => {
   vi.restoreAllMocks();
+  vi.unstubAllGlobals();
   vi.useRealTimers();
   process.env.MEMMY_CONFIG = oldConfig;
   for (const root of roots.splice(0)) fs.rmSync(root, { recursive: true, force: true });
@@ -48,6 +53,15 @@ function makeChannel(
     new WeixinConfig({ enabled: true, allowFrom, stateDir: path.join(root, "state"), ...config }),
     bus,
   );
+  vi.stubGlobal("fetch", vi.fn(async (url: string, init: RequestInit = {}) => {
+    if (String(url).startsWith(channel.config.baseUrl)) {
+      const endpoint = String(url).slice(channel.config.baseUrl.length + 1);
+      return Response.json(await channel.apiPost(endpoint, JSON.parse(String(init.body))));
+    }
+    if (!channel.client?.post) throw Error("Unexpected test upload");
+    const response = await channel.client.post(url, { content: Buffer.from(init.body as Uint8Array), headers: init.headers });
+    return new Response(response.content, { status: response.status, headers: response.headers });
+  }));
   return { channel, bus, root };
 }
 
@@ -127,6 +141,19 @@ describe("Weixin protocol helpers", () => {
     const ciphertext = encryptAesEcb(Buffer.from("hello-weixin-padding"), keyB64);
 
     expect(decryptAesEcb(ciphertext, keyB64).toString()).toBe("hello-weixin-padding");
+  });
+
+  it("discards a confirmed scan received after the IM dialog cancels it", async () => {
+    const { channel } = makeChannel(["*"], { appId: "cli_memmy" });
+    channel.client = {};
+    vi.spyOn(channel, "fetchQrCode").mockResolvedValue(["qr-1", "data:image/png;base64,qr"]);
+    vi.spyOn(channel, "apiGetWithBase").mockImplementation(async () => {
+      channel.cancelPendingLogin();
+      return { status: "confirmed", bot_token: "cancelled-token" };
+    });
+    const started = await channel.startLoginSession(true);
+    expect(await channel.pollLoginSession(started.pollToken)).toEqual({ status: "expired" });
+    expect(channel.authToken).not.toBe("cancelled-token");
   });
 
   it("starts and polls a UI QR login session", async () => {
@@ -242,6 +269,32 @@ describe("Weixin inbound processing", () => {
     expect(inbound.content).toBe("hello");
     expect(channel.contextTokens["wx-user"]).toBe("ctx-1");
     expect(bus.inbound.size).toBe(0);
+  });
+
+  it("restores the scheduled recipient token without exposing it to the agent and prefers the live cache", async () => {
+    const { channel, bus, root } = makeChannel();
+    const sessions = new SessionManager(path.join(root, "sessions"));
+    const bind = () => {
+      const manager = new ChannelManager({}, bus, { sessionManager: sessions, imAccountId: () => "a" });
+      manager.register(channel);
+      return manager;
+    };
+    bind();
+    await channel.processMessage({ message_type: 1, message_id: "m-schedule", from_user_id: "wx-user",
+      context_token: "ctx-owner", item_list: [{ type: ITEM_TEXT, text_item: { text: "ping" } }] });
+    expect((await bus.consumeInbound()).metadata).not.toHaveProperty("contextToken");
+    const manager = bind();
+    channel.running = true;
+    channel.client = {};
+    channel.authToken = "token";
+    vi.spyOn(channel, "getTypingTicket").mockResolvedValue("");
+    const send = vi.spyOn(channel, "sendText").mockResolvedValue(undefined);
+    delete channel.contextTokens["wx-user"];
+    await manager.pushScheduleResult("wechat", "first");
+    expect(send).toHaveBeenLastCalledWith("wx-user", "first", "ctx-owner");
+    channel.contextTokens["wx-user"] = "ctx-new";
+    await manager.pushScheduleResult("wechat", "second");
+    expect(send).toHaveBeenLastCalledWith("wx-user", "second", "ctx-new");
   });
 
   it("uses cached context tokens for outbound replies", async () => {
@@ -1065,7 +1118,7 @@ describe("Weixin media transfer", () => {
 
     await channel.sendMediaFile("wx-user", voicePath, "ctx-voice");
 
-    expect(post).toHaveBeenCalledWith("https://upload-full.example.test/path", expect.objectContaining({ headers: { "Content-Type": "application/octet-stream" } }));
+    expect(post).toHaveBeenCalledWith("https://upload-full.example.test/path", expect.objectContaining({ headers: { "content-type": "application/octet-stream" } }));
     const uploadBody = (channel.apiPost as any).mock.calls[0][1];
     expect(uploadBody.media_type).toBe(UPLOAD_MEDIA_VOICE);
     const sendBody = (channel.apiPost as any).mock.calls[1][1];
@@ -1089,7 +1142,7 @@ describe("Weixin media transfer", () => {
     expect(post.mock.calls[0][0]).toContain("&filekey=");
   });
 
-  it("falls back to text when outbound media is missing", async () => {
+  it("rejects without fallback when outbound media is missing", async () => {
     const { channel, root } = makeChannel();
     const missing = path.join(root, "missing.jpg");
     channel.client = {};
@@ -1097,9 +1150,9 @@ describe("Weixin media transfer", () => {
     freshContext(channel);
     (channel as any).sendText = vi.fn().mockResolvedValue(undefined);
 
-    await channel.send(new OutboundMessage({ channel: "weixin", chatId: "wx-user", content: "", media: [missing] }));
+    await expect(channel.send(new OutboundMessage({ channel: "weixin", chatId: "wx-user", content: "", media: [missing] }))).rejects.toThrow();
 
-    expect(channel.sendText).toHaveBeenCalledWith("wx-user", "[Failed to send: missing.jpg]", "ctx-1");
+    expect(channel.sendText).not.toHaveBeenCalled();
   });
 
   it("propagates network-like media send errors without text fallback", async () => {
@@ -1160,7 +1213,7 @@ describe("Weixin media transfer", () => {
     expect(channel.sendText).not.toHaveBeenCalled();
   });
 
-  it("falls back to text for 4xx media send errors", async () => {
+  it("rejects without fallback for 4xx media send errors", async () => {
     const { channel } = makeChannel();
     channel.client = {};
     channel.authToken = "token";
@@ -1170,12 +1223,12 @@ describe("Weixin media transfer", () => {
     (channel as any).sendMediaFile = vi.fn().mockRejectedValue(err);
     (channel as any).sendText = vi.fn().mockResolvedValue(undefined);
 
-    await channel.send(new OutboundMessage({ channel: "weixin", chatId: "wx-user", media: ["/tmp/photo.jpg"] }));
+    await expect(channel.send(new OutboundMessage({ channel: "weixin", chatId: "wx-user", media: ["/tmp/photo.jpg"] }))).rejects.toThrow();
 
-    expect(channel.sendText).toHaveBeenCalledWith("wx-user", "[Failed to send: photo.jpg]", "ctx-1");
+    expect(channel.sendText).not.toHaveBeenCalled();
   });
 
-  it("falls back to text for file-not-found media send errors", async () => {
+  it("rejects without fallback for file-not-found media send errors", async () => {
     const { channel } = makeChannel();
     channel.client = {};
     channel.authToken = "token";
@@ -1183,12 +1236,12 @@ describe("Weixin media transfer", () => {
     (channel as any).sendMediaFile = vi.fn().mockRejectedValue(new Error("Media file not found: /tmp/missing.jpg"));
     (channel as any).sendText = vi.fn().mockResolvedValue(undefined);
 
-    await channel.send(new OutboundMessage({ channel: "weixin", chatId: "wx-user", media: ["/tmp/missing.jpg"] }));
+    await expect(channel.send(new OutboundMessage({ channel: "weixin", chatId: "wx-user", media: ["/tmp/missing.jpg"] }))).rejects.toThrow();
 
-    expect(channel.sendText).toHaveBeenCalledWith("wx-user", "[Failed to send: missing.jpg]", "ctx-1");
+    expect(channel.sendText).not.toHaveBeenCalled();
   });
 
-  it("falls back to text for value-style media send errors", async () => {
+  it("rejects without fallback for value-style media send errors", async () => {
     const { channel } = makeChannel();
     channel.client = {};
     channel.authToken = "token";
@@ -1196,12 +1249,12 @@ describe("Weixin media transfer", () => {
     (channel as any).sendMediaFile = vi.fn().mockRejectedValue(new Error("Unsupported media format"));
     (channel as any).sendText = vi.fn().mockResolvedValue(undefined);
 
-    await channel.send(new OutboundMessage({ channel: "weixin", chatId: "wx-user", media: ["/tmp/file.xyz"] }));
+    await expect(channel.send(new OutboundMessage({ channel: "weixin", chatId: "wx-user", media: ["/tmp/file.xyz"] }))).rejects.toThrow();
 
-    expect(channel.sendText).toHaveBeenCalledWith("wx-user", "[Failed to send: file.xyz]", "ctx-1");
+    expect(channel.sendText).not.toHaveBeenCalled();
   });
 
-  it("does not make a second API call after network-like media send errors", async () => {
+  it("sends text once before media and propagates media failure without replay", async () => {
     const { channel } = makeChannel();
     channel.client = {};
     channel.authToken = "token";
@@ -1214,7 +1267,7 @@ describe("Weixin media transfer", () => {
     await expect(channel.send(new OutboundMessage({ channel: "weixin", chatId: "wx-user", content: "hello", media: ["/tmp/img.png"] }))).rejects.toThrow("connection refused");
 
     expect(channel.sendMediaFile).toHaveBeenCalledTimes(1);
-    expect(channel.sendText).not.toHaveBeenCalled();
+    expect(channel.sendText).toHaveBeenCalledExactlyOnceWith("wx-user", "hello", "ctx-1");
   });
 
   it("raises on send text API errors and succeeds on zero errcode", async () => {
@@ -1223,8 +1276,11 @@ describe("Weixin media transfer", () => {
     channel.authToken = "token";
     (channel as any).apiPost = vi.fn().mockResolvedValueOnce({ ret: 1, errcode: 0, errmsg: "bad" }).mockResolvedValueOnce({ ret: 0, errcode: 0 });
 
-    await expect(channel.sendText("wx-user", "bad", "ctx")).rejects.toThrow(/send text error/);
+    await expect(channel.sendText("wx-user", "bad", "ctx")).rejects.toThrow(/WeChat send failed/);
     await expect(channel.sendText("wx-user", "ok", "ctx")).resolves.toBeUndefined();
+    expect(channel.apiPost).toHaveBeenLastCalledWith("ilink/bot/sendmessage", expect.objectContaining({
+      msg: expect.objectContaining({ client_id: expect.stringMatching(/^memmy-[a-f0-9]{12}$/) }),
+    }));
   });
 
   it("raises when send text returns nonzero ret even with zero errcode", async () => {
@@ -1233,6 +1289,34 @@ describe("Weixin media transfer", () => {
     channel.authToken = "token";
     (channel as any).apiPost = vi.fn().mockResolvedValue({ ret: 2, errcode: 0, errmsg: "ret failed" });
 
-    await expect(channel.sendText("wx-user", "bad", "ctx")).rejects.toThrow(/ret=2/);
+    await expect(channel.sendText("wx-user", "bad", "ctx")).rejects.toThrow(/ret failed/);
+  });
+
+  it("marks normal inbound WeChat messages as direct so scheduled task results can push back", async () => {
+    const { channel, bus, root } = makeChannel();
+    channel.running = true;
+    channel.client = {};
+    channel.authToken = "token";
+    const sendText = vi.fn().mockResolvedValue(undefined);
+    (channel as any).sendText = sendText;
+    vi.stubEnv("MEMMY_AGENT_DATA_DIR", root);
+    const sessions = new SessionManager(path.join(root, "sessions"));
+    const manager = new ChannelManager({}, bus, { sessionManager: sessions, imAccountId: () => "account-a" });
+    manager.register(channel);
+
+    try {
+      await channel.processMessage({
+        message_type: 1,
+        message_id: "m-schedule-dm",
+        from_user_id: "wx-user",
+        context_token: "ctx-schedule-dm",
+        item_list: [{ type: ITEM_TEXT, text_item: { text: "hello" } }],
+      });
+
+      await expect(manager.pushScheduleResult("wechat", "scheduled result")).resolves.toBe("delivered");
+      expect(sendText).toHaveBeenCalledWith("wx-user", "scheduled result", "ctx-schedule-dm");
+    } finally {
+      vi.unstubAllEnvs();
+    }
   });
 });

@@ -3,7 +3,7 @@ import { isImportedSkill } from "../../storage/imported-skill.js";
 import type { EpisodeSelectionContext } from "../session/episode-selection.js";
 import { embeddingIdentity, vectorEmbeddingIdentity } from "../../model/embedding-identity.js";
 import { l2VectorCacheKey, readL2VectorCache } from "./l2-vector-cache.js";
-import { isRecord } from "../../utils/json.js";
+import { isRecord, stringifyForMemory } from "../../utils/json.js";
 
 export class SummaryModelUnconfiguredError extends Error {
   constructor() {
@@ -50,6 +50,7 @@ import {
   IMPORT_DEFAULT_VALUE
 } from "../import/memory-import-pipeline.js";
 import { namespaceForMemory } from "../namespace/namespace-scope.js";
+import { pairedToolResults, readMemorySourceTurn, toolObservationMetadata } from "../read-model/memory-provenance.js";
 import { processingJobMatchesMemory } from "../worker/job-handlers.js";
 import {
   buildUserMemory,
@@ -79,7 +80,7 @@ type TurnCaptureDecision = {
   correctedUserMemoryContent?: string;
   l1Evidence: Array<{ quote: string; sourceRole: "user" | "assistant" | "tool"; kind: string }>;
   reason: string;
-  // turn.judge.v1 only. unverifiedAnswer is the final flag after the tool check;
+  // Turn judgment only. unverifiedAnswer is the model's classification of the answer;
   // turnJudge carries what the model said and the checks recorded.
   unverifiedAnswer?: boolean;
   turnJudge?: TurnJudgeRecord;
@@ -101,6 +102,7 @@ type UserMemoryCaptureResult = {
 };
 
 export interface PreparedEmbeddingJob {
+  permission?: string;
   job: EvolutionJobRecord;
   memory: MemoryRow;
   text: string;
@@ -146,7 +148,8 @@ export interface ScheduleEmbeddingAfterTextUpdateInput {
 
 /** The host supplies cross-domain policy rather than this module reaching into MemoryService. */
 export interface EmbeddingJobProcessorDeps {
-  repos: Pick<Repositories, "isImportedSkillEligibleForEmbedding" | "transaction" | "memories" | "userMemories" | "processing" | "runtime">;
+  localMemory?: boolean;
+  repos: Partial<Pick<Repositories, "skillRevision">> & Pick<Repositories, "isImportedSkillEligibleForEmbedding" | "transaction" | "memories" | "userMemories" | "processing" | "runtime">;
   embedder: Embedder;
   llm: LlmClient;
   capture: { embedAfterCapture: boolean };
@@ -303,6 +306,7 @@ export class EmbeddingJobProcessor {
 
     const text = embeddingTextForMemory(memory);
     const item: PreparedEmbeddingJob = {
+      permission: isImportedSkill(memory) ? this.deps.repos.skillRevision?.(memory.id) : undefined,
       job,
       memory,
       text,
@@ -326,6 +330,7 @@ export class EmbeddingJobProcessor {
   applyEmbeddingVector(item: PreparedEmbeddingJob, vector: number[]): void {
     this.deps.repos.transaction(() => {
       const current = this.deps.repos.memories.get(item.memory.id);
+      if (item.permission && this.deps.repos.skillRevision?.(item.memory.id) !== item.permission) return;
       if (isImportedSkill(item.memory) && (!current || !this.deps.repos.isImportedSkillEligibleForEmbedding(current))) {
         this.deps.repos.memories.deleteVector(item.memory.id, item.vectorField);
         this.deps.repos.runtime.deleteEmbeddingRetriesForMemory(item.memory.id);
@@ -399,6 +404,7 @@ export class EmbeddingJobProcessor {
       let memory = item.memory;
       let text = item.text;
       if (isImportedSkill(memory)) {
+        if (item.permission && this.deps.repos.skillRevision?.(memory.id) !== item.permission) return true;
         const current = this.deps.repos.memories.get(memory.id);
         if (!current || !this.deps.repos.isImportedSkillEligibleForEmbedding(current)) {
           this.deps.repos.memories.deleteVector(memory.id, item.vectorField);
@@ -472,7 +478,9 @@ export class EmbeddingJobProcessor {
       return;
     }
     const decideCapture = job.payload.decideCapture === true;
-    const mustKeep = turnJudge ? isDeviceMemoryForcedCapture(memory, trace) : isForcedL1Capture(memory, trace);
+    const observations = this.recheckPendingToolClaim(memory);
+    const mustKeep = observations?.length !== 0 &&
+      (turnJudge ? isDeviceMemoryForcedCapture(memory, trace) : isForcedL1Capture(memory, trace));
     const judged = turnJudge
       ? await this.judgeCapturedTurn(job, memory, trace, mustKeep)
       : undefined;
@@ -499,8 +507,8 @@ export class EmbeddingJobProcessor {
     if (!currentTrace) throw new Error(`trace payload is missing: ${current.id}`);
     const decision = proposedDecision
       ? judgment
-        ? constrainTurnJudgeDecision(proposedDecision, current, currentTrace)
-        : constrainTurnMemoryDecision(proposedDecision, current, currentTrace)
+        ? constrainTurnJudgeDecision(proposedDecision)
+        : constrainTurnMemoryDecision(proposedDecision, current, currentTrace, observations)
       : undefined;
     const title = (decision?.l1Title ?? proposedSummary.title).trim();
     const summary = decision?.l1Summary ?? proposedSummary.summary;
@@ -515,7 +523,7 @@ export class EmbeddingJobProcessor {
     // every episode it touched runs after the commit.
     const applyJudgment = () => {
       if (!judged || !currentTrace.rawTurnId) return;
-      this.recordTurnJudgment(currentTrace.rawTurnId, judged.judgment, at);
+      this.recordTurnJudgment(currentTrace.rawTurnId, judged.judgment, judged.snapshot, at);
       const applied = this.deps.applyTurnJudgment?.({
         rawTurnId: currentTrace.rawTurnId,
         relation: judged.snapshot.taskEmpty ? null : judged.judgment.relation,
@@ -538,7 +546,7 @@ export class EmbeddingJobProcessor {
       if (decision && !decision.createL1) {
         this.recordTurnCaptureDiagnostics(currentTrace, current.id, decision, userMemoryCapture, job, at);
         const rejected = this.deps.repos.memories.update(
-          recordTurnMemoryDecision(current, decision, "rejected", at)
+          recordTurnMemoryDecision(current, decision, "rejected", at, observations)
         );
         const deleted = this.deps.repos.memories.softDelete(rejected.id, at);
         if (deleted) this.appendMemoryChange(deleted, current, "worker.turn_memory_decision.rejected", at);
@@ -556,7 +564,7 @@ export class EmbeddingJobProcessor {
         ? this.deps.repos.memories.update(updateTraceSummary(current, { summary: summary.trim(), title, updatedAt: at }))
         : previous;
       const saved = decision
-        ? this.deps.repos.memories.update(acceptTurnMemoryDecision(summarized, decision, at))
+        ? this.deps.repos.memories.update(acceptTurnMemoryDecision(summarized, decision, at, observations))
         : summarized;
       if (saved !== previous) this.appendMemoryChange(saved, previous, "worker.trace_summary", at);
       if (decision) {
@@ -692,6 +700,17 @@ export class EmbeddingJobProcessor {
     }
   }
 
+  // v1 claims predate pairing, and even a paired source can be redacted
+  // while the job is pending. Use the same check for mandatory L1 and for saving.
+  private recheckPendingToolClaim(memory: MemoryRow): ReturnType<typeof pairedToolResults> | undefined {
+    const internal = memory.properties.internal_info;
+    const pending = internal.capture_decision;
+    if (!isRecord(pending) || (pending.status !== "pending" && pending.status !== "failed") ||
+        pending.original_evidence_status !== "verified") return undefined;
+    const raw = readMemorySourceTurn(this.deps.repos.runtime, memory, undefined, this.deps.localMemory);
+    return raw ? pairedToolResults(raw) : [];
+  }
+
   // Builds the input once (stored on the raw turn) and reuses it on every
   // retry, so a later attempt does not see turns stored after this one.
   private async judgeCapturedTurn(
@@ -716,8 +735,8 @@ export class EmbeddingJobProcessor {
       });
     }
     const stored = isRecord(rawTurn.messagePayload?.turn_judge) ? rawTurn.messagePayload.turn_judge : {};
-    let snapshot = turnJudgeSnapshotFromPayload(stored.input);
-    if (!snapshot) {
+    let snapshot = rawTurn.redactedAt || rawTurn.deletedAt ? undefined : turnJudgeSnapshotFromPayload(stored.input);
+    if (!snapshot || (snapshot.mustKeep && !mustKeep)) {
       snapshot = this.deps.buildTurnJudgeSnapshot({
         trace,
         rawTurn,
@@ -732,11 +751,18 @@ export class EmbeddingJobProcessor {
           turn_judge: { ...stored, prompt_version: TURN_JUDGE_PROMPT_VERSION, status: "pending", input: storedTurnJudgeInput(snapshot) }
         }
       });
+    } else if (snapshot.visible.toolResults?.length) {
+      // A saved range can point into an argument. Require the same invocation's
+      // stored output or error as well as a visible match in the snapshot.
+      const paired = pairedToolResults(rawTurn);
+      snapshot.visible.toolResults = snapshot.visible.toolResults.filter(({ callId, text }) =>
+        paired.some(result => result.callId === callId &&
+          (stringifyForMemory(result.output).includes(text) || result.error?.includes(text))));
     }
     return { judgment: await this.deps.judgeTurnForCapture({ trace, rawTurn, snapshot }), snapshot };
   }
 
-  private recordTurnJudgment(rawTurnId: string, judgment: TurnJudgment, at: string): void {
+  private recordTurnJudgment(rawTurnId: string, judgment: TurnJudgment, snapshot: TurnJudgeSnapshot, at: string): void {
     const rawTurn = this.deps.repos.runtime.getRawTurn(rawTurnId);
     if (!rawTurn) return;
     const stored = isRecord(rawTurn.messagePayload?.turn_judge) ? rawTurn.messagePayload.turn_judge : {};
@@ -746,7 +772,8 @@ export class EmbeddingJobProcessor {
         ...rawTurn.messagePayload,
         turn_judge: {
           ...stored,
-          ...(this.deps.turnJudgeKeepInput?.() ? {} : { input: prunedTurnJudgeInput(stored.input) }),
+          input: this.deps.turnJudgeKeepInput?.() && !rawTurn.redactedAt && !rawTurn.deletedAt
+            ? storedTurnJudgeInput(snapshot) : prunedTurnJudgeInput(stored.input),
           prompt_version: TURN_JUDGE_PROMPT_VERSION,
           status: "judged",
           judged_at: at,
@@ -998,26 +1025,41 @@ export function updateTraceSummary(memory: MemoryRow, input: { summary: string; 
 function acceptTurnMemoryDecision(
   memory: MemoryRow,
   decision: TurnCaptureDecision,
-  updatedAt: string
+  updatedAt: string,
+  observations?: ReturnType<typeof pairedToolResults>
 ): MemoryRow {
-  const internal = memory.properties.internal_info;
-  const pending = isRecord(internal.capture_decision) ? internal.capture_decision : {};
+  const internal = { ...memory.properties.internal_info };
+  const pending = isRecord(internal.capture_decision) ? { ...internal.capture_decision } : {};
+  const observedAt = typeof internal.observed_at === "string" ? internal.observed_at : updatedAt;
+  const claim = Array.isArray(internal.claims) ? internal.claims[0] : undefined;
+  if (observations) {
+    if (!observations.length) {
+      delete pending.original_evidence_status;
+      internal.claims = [];
+    } else if (claim?.key) {
+      if (observations.length === 1) internal.claims = [{ ...claim, tool_call_id: observations[0]!.callId }];
+    } else {
+      Object.assign(internal, toolObservationMetadata(observations, observedAt).internal);
+    }
+  }
+  const scope = internal.evidence_status_scope ? { evidence_status_scope: internal.evidence_status_scope } : {};
   const pendingEvidenceStatus = typeof pending.original_evidence_status === "string"
     ? pending.original_evidence_status
     : undefined;
-  // turn.judge.v1: only the model's unverified_answer (after the tool check)
-  // marks an L1 provisional; a verified tool observation stays verified.
+  // An unverified answer can coexist with a verified tool observation.
   const originalEvidenceStatus = decision.unverifiedAnswer === undefined
     ? pendingEvidenceStatus
     : decision.unverifiedAnswer
       ? "provisional"
       : pendingEvidenceStatus === "verified" ? "verified" : undefined;
-  const observedAt = typeof internal.observed_at === "string" ? internal.observed_at : updatedAt;
   const unverifiedFields = decision.unverifiedAnswer === true ? { observed_at: observedAt } : {};
   const unverifiedClaims = decision.unverifiedAnswer === true
     ? {
         observed_at: observedAt,
-        claims: [{ source_role: "agent", evidence_status: "provisional", observed_at: observedAt }]
+        claims: [
+          ...(Array.isArray(internal.claims) ? internal.claims.filter(claim => claim.source_role === "tool") : []),
+          { source_role: "agent", evidence_status: "provisional", observed_at: observedAt }
+        ]
       }
     : {};
   const { evidence_status: _infoEvidenceStatus, ...info } = memory.info;
@@ -1028,6 +1070,7 @@ function acceptTurnMemoryDecision(
     status: "activated",
     info: {
       ...info,
+      ...scope,
       ...unverifiedFields,
       policy_eligible: decision.policyEligible,
       ...(originalEvidenceStatus ? { evidence_status: originalEvidenceStatus } : {})
@@ -1037,6 +1080,7 @@ function acceptTurnMemoryDecision(
       status: "activated",
       info: {
         ...propertyInfo,
+        ...scope,
         ...unverifiedFields,
         policy_eligible: decision.policyEligible,
         ...(originalEvidenceStatus ? { evidence_status: originalEvidenceStatus } : {})
@@ -1057,10 +1101,15 @@ function recordTurnMemoryDecision(
   memory: MemoryRow,
   decision: TurnCaptureDecision,
   status: "accepted" | "rejected",
-  updatedAt: string
+  updatedAt: string,
+  observations?: ReturnType<typeof pairedToolResults>
 ): MemoryRow {
-  const internal = memory.properties.internal_info;
-  const pending = isRecord(internal.capture_decision) ? internal.capture_decision : {};
+  const internal = { ...memory.properties.internal_info };
+  const pending = isRecord(internal.capture_decision) ? { ...internal.capture_decision } : {};
+  if (observations?.length === 0) {
+    delete pending.original_evidence_status;
+    internal.claims = [];
+  }
   return {
     ...memory,
     properties: {
@@ -1154,16 +1203,8 @@ function captureDecisionFromTurnJudgment(judgment: TurnJudgment): TurnCaptureDec
   };
 }
 
-// turn.judge.v1 keeps only the checks that rules can settle: no real-time
-// keyword guard, and an L1 the model marks unverified stays unverified only
-// when the turn has no non-recall tool result.
-function constrainTurnJudgeDecision(
-  decision: TurnCaptureDecision,
-  memory: MemoryRow,
-  trace: TraceMeta
-): TurnCaptureDecision {
+function constrainTurnJudgeDecision(decision: TurnCaptureDecision): TurnCaptureDecision {
   const userMemoryTypes = uniq(decision.userMemoryEvidence.map((item) => item.type));
-  const verifiedToolObservation = hasVerifiedDurableToolObservation(memory, trace, false);
   const createUserMemory = userMemoryTypes.length > 0 &&
     decision.createUserMemory && decision.userMemoryEvidence.length > 0;
   const guards: string[] = [];
@@ -1173,16 +1214,14 @@ function constrainTurnJudgeDecision(
   if (decision.createL1 && decision.l1Evidence.length === 0) {
     guards.push("l1-evidence-missing");
   }
-  const unverified = decision.createL1 && decision.unverifiedAnswer === true && !verifiedToolObservation;
   return {
     ...decision,
-    policyEligible: unverified ? false : isPolicyEligibleCapture(decision, decision.createL1, verifiedToolObservation),
+    policyEligible: decision.unverifiedAnswer !== true && isPolicyEligibleCapture(decision, decision.createL1),
     createUserMemory,
     userMemoryTypes: createUserMemory ? userMemoryTypes : [],
     userMemoryAction: createUserMemory ? decision.userMemoryAction : "none",
     matchedUserMemoryId: createUserMemory ? decision.matchedUserMemoryId : undefined,
     correctedUserMemoryContent: createUserMemory ? decision.correctedUserMemoryContent : undefined,
-    ...(decision.createL1 ? { unverifiedAnswer: unverified } : {}),
     reason: guards.length > 0 ? `guards=${guards.join(",")}` : ""
   };
 }
@@ -1196,13 +1235,15 @@ export function isDeviceMemoryForcedCapture(memory: MemoryRow, trace: TraceMeta)
 function constrainTurnMemoryDecision(
   decision: TurnCaptureDecision,
   memory: MemoryRow,
-  trace: TraceMeta
+  trace: TraceMeta,
+  observations?: ReturnType<typeof pairedToolResults>
 ): typeof decision {
   const text = trace.userText.trim();
   const evidenceTypes = decision.userMemoryEvidence.map((item) => item.type);
   const userMemoryTypes = uniq(evidenceTypes);
   const dynamicCurrent = isDynamicCurrentFactQuery(text);
-  const verifiedToolObservation = hasVerifiedDurableToolObservation(memory, trace, dynamicCurrent);
+  const verifiedToolObservation = observations?.length !== 0 &&
+    hasVerifiedDurableToolObservation(memory, trace, dynamicCurrent);
 
   const createUserMemory = !dynamicCurrent && userMemoryTypes.length > 0 &&
     decision.createUserMemory && decision.userMemoryEvidence.length > 0;
@@ -1221,7 +1262,7 @@ function constrainTurnMemoryDecision(
     createL1 = true;
     guards.push("verified-tool-evidence");
   }
-  const policyEligible = isPolicyEligibleCapture(decision, createL1, verifiedToolObservation);
+  const policyEligible = isPolicyEligibleCapture(decision, createL1);
 
   return {
     ...decision,
@@ -1237,11 +1278,7 @@ function constrainTurnMemoryDecision(
   };
 }
 
-function isPolicyEligibleCapture(
-  decision: TurnCaptureDecision,
-  createL1: boolean,
-  verifiedToolObservation: boolean
-): boolean {
+function isPolicyEligibleCapture(decision: TurnCaptureDecision, createL1: boolean): boolean {
   if (!createL1 || !decision.policyEligible) return false;
   return decision.l1Evidence.some((evidence) => {
     if (
@@ -1252,7 +1289,7 @@ function isPolicyEligibleCapture(
         evidence.kind === "correction")
     ) return true;
     if (evidence.kind !== "task_outcome") return false;
-    return evidence.sourceRole === "user" || evidence.sourceRole === "tool" || verifiedToolObservation;
+    return evidence.sourceRole === "user" || evidence.sourceRole === "tool";
   });
 }
 

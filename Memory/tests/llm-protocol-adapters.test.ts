@@ -30,6 +30,46 @@ describe("memory protocol adapters", () => {
     expect(bedrock.ok && bedrock.context.protocol).toBe("bedrock-converse");
   });
 
+  it.each([
+    ["gpt-6.1-terra", "max_completion_tokens"],
+    ["openai/gpt-5.1-mini", "max_completion_tokens"],
+    ["o3-mini", "max_completion_tokens"],
+    ["gpt-4.1-mini", "max_tokens"],
+    ["deepseek-chat", "max_tokens"]
+  ])("sends only the supported summary token limit for %s", async (model, field) => {
+    const fetchMock = stubFetch(Response.json({ choices: [{ message: { content: '{"summary":"ok"}' } }] }));
+    vi.stubGlobal("fetch", fetchMock);
+    const client = createLlmClient(llmConfig({ provider: "openai_compatible", model }), {
+      modelRole: "memory_summary"
+    });
+
+    await client.completeJson([{ role: "user", content: "Summarize this." }], {
+      operation: "capture.summarize", maxTokens: 512
+    });
+
+    const body = requestBody(fetchMock);
+    expect(body[field]).toBe(512);
+    expect(body).not.toHaveProperty(field === "max_tokens" ? "max_completion_tokens" : "max_tokens");
+  });
+
+  it.each([
+    { model: "gpt-6.1-terra", defaults: { max_tokens: 8192 }, expected: 320 },
+    { model: "custom-alias", defaults: { max_tokens: 8192, max_completion_tokens: 640 }, expected: 640 }
+  ])("prevents conflicting endpoint token limits for $model", async ({ model, defaults, expected }) => {
+    const fetchMock = stubFetch(Response.json({ choices: [{ message: { content: "ok" } }] }));
+    vi.stubGlobal("fetch", fetchMock);
+    const extraBody = Object.freeze({ ...defaults, custom_option: true });
+    const client = createLlmClient(llmConfig({ provider: "openai_compatible", model, extraBody }));
+
+    await client.complete([{ role: "user", content: "Filter this." }], {
+      operation: "retrieval.filter", maxTokens: 320
+    });
+
+    const body = requestBody(fetchMock);
+    expect(body).toMatchObject({ max_completion_tokens: expected, custom_option: true });
+    expect(body).not.toHaveProperty("max_tokens");
+  });
+
   it("posts memory summary turns to the Responses API", async () => {
     const fetchMock = stubFetch(responsesBody("{\"summary\":\"ok\"}"));
     vi.stubGlobal("fetch", fetchMock);

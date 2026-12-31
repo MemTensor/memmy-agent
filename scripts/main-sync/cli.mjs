@@ -7,6 +7,27 @@ import { assertSha, positiveInteger, normalizeConfig, validateRelease, digest, r
 
 const root=path.resolve(path.dirname(fileURLToPath(import.meta.url)),'../..');
 const metadata=['MD5SUMS.txt','SHA256SUMS.txt','RELEASE_NOTES.md','RELEASE_NOTES_SOURCE.json','QUALITY_REPORT.json','RELEASE_EVIDENCE.json'];
+
+// Draft creation and recovery must agree on the installers for the release tag.
+export function releaseInstallerNames(tag) {
+  requireValue(typeof tag === 'string' && /^v\d+\.\d+\.\d+$/.test(tag), 'Unsupported release tag');
+  const version = tag.slice(1);
+  const [major, minor] = version.split('.').map(Number);
+  const installers = [
+    `Memmy-${version}-win32-x64-cn-signed.exe`,
+    `Memmy-${version}-win32-x64-intl-signed.exe`,
+    `Memmy-${version}-darwin-arm64-cn-signed.dmg`,
+    `Memmy-${version}-darwin-arm64-intl-signed.dmg`,
+  ];
+  if (major < 1 || (major === 1 && minor < 3)) {
+    installers.push(
+      `Memmy-${version}-darwin-x64-cn-signed.dmg`,
+      `Memmy-${version}-darwin-x64-intl-signed.dmg`,
+    );
+  }
+  return installers;
+}
+
 export async function tagCommit(api,tag) {
   let value=api.request('GET','/git/ref/tags/'+encodeURIComponent(tag),undefined,{optional404:true});
   if (!value) return undefined;
@@ -33,12 +54,13 @@ export async function createRequest({api,env,configBytes,assetDirectory,allowPub
   requireValue(release?.id ===releaseId,'Release id changed');
   if (env.SYNC_TAG) requireValue(release.tag_name ===env.SYNC_TAG,'Release tag changed');
   const assets=release.assets;
-  requireValue(Array.isArray(assets) && assets.filter(item=>item.name?.startsWith('Memmy-')).length >=6 &&
-    metadata.every(name=>assets.some(item=>item.name ===name)),'Canonical release assets are missing');
+  const requiredNames = [...releaseInstallerNames(release.tag_name), ...metadata];
+  requireValue(Array.isArray(assets) && requiredNames.every(name => assets.some(item => item.name === name)),
+    'Canonical release assets are missing');
   let expectedAssets;
   if (assetDirectory) {
-    const names=fs.readdirSync(assetDirectory).filter(name=>name.startsWith('Memmy-') || metadata.includes(name)).sort();
-    requireValue(names.filter(name=>name.startsWith('Memmy-')).length >=6 && metadata.every(name=>names.includes(name)),'Local release assets are missing');
+    const names = fs.readdirSync(assetDirectory).filter(name => requiredNames.includes(name)).sort();
+    requireValue(names.length === requiredNames.length, 'Local release assets are missing');
     expectedAssets=[];
     for (const name of names) {
       const file=path.join(assetDirectory,name),stat=fs.lstatSync(file);

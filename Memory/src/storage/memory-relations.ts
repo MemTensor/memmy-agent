@@ -7,7 +7,7 @@ import { isRecord, parseJson } from "../utils/json.js";
 export const RAW_SOURCE_SQL = `coalesce(nullif(json_extract(m.properties_json,'$.internal_info.source_raw_turn_id'),''),
   nullif(json_extract(m.properties_json,'$.internal_info.raw_turn_id'),''),
   nullif(json_extract(m.properties_json,'$.internal_info.trace.raw_turn_id'),''),json_extract(m.info_json,'$.raw_turn_id'))`;
-const EPISODE_SOURCE_SQL = `coalesce(json_extract(m.properties_json,'$.internal_info.trace.episode_id'),json_extract(m.info_json,'$.episode_id'))`;
+export const EPISODE_SOURCE_SQL = `coalesce(json_extract(m.properties_json,'$.internal_info.trace.episode_id'),json_extract(m.info_json,'$.episode_id'))`;
 const POLICY_SOURCES_SQL = `coalesce(json_extract(m.properties_json,'$.internal_info.policy.source_trace_ids'),json_extract(m.properties_json,'$.internal_info.source_trace_ids'))`;
 
 interface TurnSource { id: string; sessionId: string; episodeId?: string }
@@ -115,7 +115,7 @@ export function maintainMemoryRelations(db: Database.Database, id: string, inval
   // New raw turns opt in at creation. Keep this inverse relation in the same
   // transaction as insert/update/import, including tombstones. Stale IDs are
   // harmless: readers revalidate each target's current declared provenance.
-  const rawIds = db.prepare(`SELECT json_extract(info_json,'$.raw_turn_id') AS direct,
+  const rawIds = cachedStatement(db, `SELECT json_extract(info_json,'$.raw_turn_id') AS direct,
     json_extract(properties_json,'$.internal_info.trace.raw_turn_id') AS trace,
     json_extract(properties_json,'$.internal_info.span.raw_turn_id') AS span,
     CASE WHEN json_extract(properties_json,'$.internal_info.memory_kind')='span'
@@ -131,12 +131,9 @@ export function maintainMemoryRelations(db: Database.Database, id: string, inval
         AND NOT EXISTS(SELECT 1 FROM json_each(message_payload_json,'$.captured_memory_ids') WHERE value=?)`)
       .run(id, rawId, id);
   }
-  const memory = db
-    .prepare(
-      `SELECT id,user_id AS userId,session_id AS sessionId,memory_layer AS layer,updated_at AS at,
+  const memory = cachedStatement(db, `SELECT id,user_id AS userId,session_id AS sessionId,memory_layer AS layer,updated_at AS at,
     ${RAW_SOURCE_SQL} AS rawId,${EPISODE_SOURCE_SQL} AS episodeId,${POLICY_SOURCES_SQL} AS sources
-    FROM memories m WHERE id=? AND deleted_at IS NULL AND status!='deleted'`
-    )
+    FROM memories m WHERE id=? AND deleted_at IS NULL AND status!='deleted'`)
     .get(id) as
     | {
         id: string;

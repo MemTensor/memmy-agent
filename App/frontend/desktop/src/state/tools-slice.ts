@@ -20,7 +20,7 @@ export type ToolsAction =
   | { type: "tools/loadFailure"; message: string }
   | { type: "tools/openToolModal"; surface: IntegrationSurface; slug: string }
   | { type: "tools/closeModal" }
-  | { type: "tools/connectionsUpdated"; connections: IntegrationConnection[] }
+  | { type: "tools/connectionsUpdated"; connections: IntegrationConnection[]; surface?: IntegrationSurface }
   | { type: "tools/connectionFailure"; message: string };
 
 export const initialToolsState: ToolsState = {
@@ -48,9 +48,13 @@ export function toolsReducer(state: ToolsState = initialToolsState, action: Tool
       return { ...state, modal: { kind: action.surface, slug: action.slug } };
     case "tools/closeModal":
       return { ...state, modal: { kind: "closed" } };
-    case "tools/connectionsUpdated":
-      if (state.status === "ready" && state.loadError === null && sameConnections(state.connections, action.connections)) return state;
-      return { ...state, status: "ready", connections: action.connections, loadError: null };
+    case "tools/connectionsUpdated": {
+      const connections = action.surface
+        ? [...state.connections.filter(connection => normalizeConnectionSurface(connection) !== action.surface), ...action.connections]
+        : action.connections;
+      if (state.status === "ready" && state.loadError === null && sameConnections(state.connections, connections)) return state;
+      return { ...state, status: "ready", connections, loadError: null };
+    }
     case "tools/connectionFailure":
       return { ...state, loadError: action.message };
     default:

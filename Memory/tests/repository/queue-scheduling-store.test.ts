@@ -2,6 +2,7 @@ import { existsSync, mkdtempSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { afterEach, describe, expect, it, vi } from "vitest";
+import { mainQueueEligibility } from "../../src/storage/queue-eligibility.js";
 import { MemoryDb } from "../../src/storage/db.js";
 import { Repositories } from "../../src/storage/repositories.js";
 import { JOB_POLICY_VERSION, jobPolicyRegistry } from "../../src/service/worker/job-policy-registry.js";
@@ -50,6 +51,7 @@ afterEach(() => {
 });
 
 function removeSchedulingSchema(db: MemoryDb): void {
+  db.db.exec("DROP INDEX evolution_jobs_foreground_fifo");
   for (const table of ["evolution_jobs", "embedding_retry_queue"]) {
     for (const suffix of ["enqueue_sequence", "policy_dirty"]) db.db.exec(`DROP TRIGGER ${table}_${suffix}`);
     db.db.exec(`DROP INDEX ${pendingPolicyIndex(table)}`);
@@ -99,6 +101,7 @@ describe("queue scheduling metadata and read-only candidates", () => {
     resources.find(r => r.root === h.root)!.db = reopened;
     const runtime = new Repositories(reopened.db).runtime;
     expect(reopened.schemaVersion().version).toBe(SCHEMA_VERSION);
+    expect(reopened.db.prepare("SELECT 1 FROM sqlite_schema WHERE type='index' AND name='evolution_jobs_foreground_fifo'").get()).toBeDefined();
     expect(existsSync(`${path}.pre-v${SCHEMA_VERSION}.bak`)).toBe(true);
     expect(runtime.getJob("first-main")).toMatchObject({ enqueueSeq: 1, firstQueuedAt: "2026-10-22T00:00:01.000Z", status: "queued" });
     expect(runtime.getEmbeddingRetry("middle-retry")).toMatchObject({ enqueueSeq: 2, firstQueuedAt: "2026-10-22T00:00:02.000Z", status: "pending" });
@@ -628,4 +631,16 @@ describe("real-scheduler policy preparation", () => {
     ]);
     expect(h.runtime.getJob("unknown")).toMatchObject({ queueLane: "unregistered", status: "queued", attempts: 0 });
   });
+});
+
+it("probes unresolved turns and L3 dependencies by key instead of scanning processing history", () => {
+  const { db } = harness();
+  const filter = mainQueueEligibility(at, { includeDueFailed: true });
+  const plan = db.db.prepare(`EXPLAIN QUERY PLAN SELECT id FROM evolution_jobs WHERE ${filter.sql}`)
+    .all(...filter.params) as { detail: string }[];
+  const details = plan.map(step => step.detail).join("\n");
+  expect(details).toContain("idx_pending_turn_order");
+  expect(details).toContain("idx_active_turn_judgments");
+  expect(details).toContain("idx_active_scope_predecessors");
+  expect(details).toMatch(/SEARCH l1_state .*\(memory_id=\?\)/);
 });

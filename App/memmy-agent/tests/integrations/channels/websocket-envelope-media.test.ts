@@ -5,7 +5,7 @@ import { afterEach, describe, expect, it, vi } from "vitest";
 import { getMediaDir } from "../../../src/config/paths.js";
 import { MessageBus } from "../../../src/core/runtime-messages/index.js";
 import { SessionManager } from "../../../src/core/session/manager.js";
-import { WebSocketChannel, WebSocketConfig, extractDataUrlMime, sniffImageMime } from "../../../src/integrations/channels/websocket.js";
+import { WebSocketChannel, WebSocketConfig, extractDataUrlMime, sniffImageMime } from "../../../src/integrations/channels/providers/websocket/channel.js";
 
 const roots: string[] = [];
 const oldDataDir = process.env.MEMMY_AGENT_DATA_DIR;

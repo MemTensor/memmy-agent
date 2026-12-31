@@ -1,5 +1,5 @@
-import { spawnSync } from "node:child_process";
-import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { execFileSync, spawnSync } from "node:child_process";
+import { cpSync, existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { resolve } from "node:path";
 import { pathToFileURL } from "node:url";
@@ -225,6 +225,115 @@ describe("release identifier policy in actual workflow programs", () => {
   });
 });
 
+describe("Development branch version push", () => {
+  const workflow = YAML.parse(readFileSync(resolve(repoRoot, ".github/workflows/version-branch.yml"), "utf8"));
+  const job = workflow.jobs.sync;
+  const select = job.steps.find((step: { id?: string }) => step.id === "target");
+  const sync = job.steps.find((step: { run?: string }) => step.run?.includes("npm run version:sync"));
+  const push = job.steps.find((step: { id?: string }) => step.id === "push");
+
+  it("only requests contents write access on branch creation or manual retry", () => {
+    expect(Object.keys(workflow.on).sort()).toEqual(["create", "workflow_dispatch"]);
+    expect(job.if).toContain("github.repository == 'MemTensor/memmy-agent'");
+    expect(job.if).toContain("github.ref_type == 'branch'");
+    expect(job.permissions).toEqual({ contents: "write" });
+    expect(JSON.stringify(job.steps)).not.toContain("create-pull-request");
+    expect(job.steps[0].with["persist-credentials"]).toBe(false);
+    expect(push.env).toEqual({ VERSION: "${{ steps.target.outputs.version }}", GH_TOKEN: "${{ github.token }}" });
+    expect(sync.if).toBe("steps.target.outputs.version != ''");
+    expect(push.if).toBe(sync.if);
+    expect(job.steps.indexOf(push)).toBeGreaterThan(job.steps.indexOf(sync));
+    expect(push.run).not.toContain("--force");
+    expect(sync.run).toContain("npm run version:check");
+  });
+
+  it("only pushes version metadata to the selected branch and rejects stale checkouts", () => {
+    const directory = mkdtempSync(resolve(tmpdir(), "memmy-branch-version-"));
+    const cwd = resolve(directory, "checkout");
+    const origin = resolve(directory, "origin.git");
+    const env = {
+      ...process.env,
+      GIT_CONFIG_GLOBAL: "/dev/null",
+      GIT_CONFIG_NOSYSTEM: "1",
+      GIT_ALLOW_PROTOCOL: "file",
+    };
+    const git = (...args: string[]) => execFileSync("git", args, { cwd, env, encoding: "utf8" }).trim();
+    try {
+      const versionFiles = [
+        "package.json",
+        "package-lock.json",
+        ...memmyVersionedManifests,
+        "App/memmy-agent/package-lock.json",
+        "App/backend/src/project-version.ts",
+        "App/native-computer-use/packages/OpenComputerUseKit/Sources/OpenComputerUseKit/OpenComputerUseVersion.swift",
+        "App/native-computer-use/apps/OpenComputerUseLinux/version.go",
+        "App/native-computer-use/apps/OpenComputerUseWindows/version.go",
+      ];
+      for (const file of ["scripts/main-sync/core.mjs", "scripts/sync-project-version.mjs", ...versionFiles]) {
+        cpSync(resolve(repoRoot, file), resolve(cwd, file));
+      }
+      const run = (script: string, variables: Record<string, string>, expectedStatus = 0) => {
+        const result = spawnSync("bash", ["-eo", "pipefail", "-c", script], {
+          cwd, env: { ...env, ...variables }, encoding: "utf8",
+        });
+        expect(result.status, result.stderr).toBe(expectedStatus);
+        return result.stdout;
+      };
+      const output = resolve(directory, "output");
+      const target = (branch: string, release = "v1.3.1") => {
+        writeFileSync(output, "");
+        run(select.run, { GITHUB_REF_NAME: branch, RELEASE_TAG: release, GITHUB_OUTPUT: output });
+        return readFileSync(output, "utf8").trim();
+      };
+      const manifest = resolve(cwd, "package.json");
+      const pkg = JSON.parse(readFileSync(manifest, "utf8"));
+      writeFileSync(manifest, JSON.stringify({ ...pkg, version: "1.3.2" }, null, 2) + "\n");
+      for (const branch of ["main", "release/v1.3.3", "v1.3.3_dev", "v01.3.3", "v1.3.2", "v1.3.1"]) {
+        expect(target(branch), branch).toBe("");
+      }
+      expect(target("v1.3.3", "v1.3.10")).toBe("");
+      expect(target("v1.3.3", "v1.3.3")).toBe("");
+      expect(target("v1.3.3")).toBe("version=1.3.3");
+
+      run("npm run version:sync", {});
+      git("init", "-q", "--initial-branch=v1.3.3");
+      git("config", "user.name", "Version fixture");
+      git("config", "user.email", "fixture@example.invalid");
+      git("add", ".");
+      git("commit", "-qm", "initial");
+      git("init", "-q", "--bare", origin);
+      git("remote", "add", "origin", origin);
+      git("push", "-q", "origin", "HEAD:refs/heads/main");
+      git("commit", "--allow-empty", "-qm", "concurrent change");
+      git("push", "-q", "origin", "HEAD:refs/heads/v1.3.3");
+      const tip = git("rev-parse", "HEAD");
+      git("switch", "-q", "--detach", "HEAD^");
+      run(sync.run, { VERSION: "1.3.3" });
+      for (const file of ["package.json", ...memmyVersionedManifests, "package-lock.json", "App/memmy-agent/package-lock.json"]) {
+        expect(JSON.parse(readFileSync(resolve(cwd, file), "utf8")).version).toBe("1.3.3");
+      }
+      const variables = { GITHUB_REF: "refs/heads/v1.3.3", VERSION: "1.3.3" };
+      run(push.run, { ...variables, GITHUB_REF: "refs/heads/main" }, 1);
+      expect(run(push.run, variables, 1)).toContain("branch advanced");
+      expect(git("--git-dir", origin, "rev-parse", variables.GITHUB_REF)).toBe(tip);
+      git("switch", "-q", "v1.3.3");
+      writeFileSync(resolve(cwd, "unrelated.txt"), "unrelated");
+      git("add", "unrelated.txt");
+      run(push.run, variables);
+      expect(git("rev-parse", "HEAD^")).toBe(tip);
+      expect(git("log", "-1", "--format=%s")).toBe("chore: bump version to 1.3.3");
+      expect(git("diff", "--name-only", "HEAD^", "HEAD").split("\n")).toEqual(versionFiles.sort());
+      expect(git("ls-remote", "--heads", "origin").split("\n")).toEqual([
+        `${git("rev-parse", "HEAD^^")}\trefs/heads/main`,
+        `${git("rev-parse", "HEAD")}\trefs/heads/v1.3.3`,
+      ]);
+      expect(target("v1.3.3")).toBe("");
+    } finally {
+      rmSync(directory, { recursive: true, force: true });
+    }
+  }, 15_000);
+});
+
 describe("Memmy release workflow metadata", () => {
   it("keeps Memmy metadata aligned while preserving the independent Memory version", () => {
     const version = readJson("package.json").version;
@@ -250,14 +359,14 @@ describe("Memmy release workflow metadata", () => {
     expect(existsSync(legacyWorkflowPath)).toBe(false);
   });
 
-  it("tracks release notes whose title matches the current project version", () => {
-    const version = readJson("package.json").version;
-    const notes = readFileSync(
-      resolve(repoRoot, `.github/release-notes/v${version}.md`),
-      "utf8",
-    );
-
-    expect(notes.split(/\r?\n/, 1)[0]).toBe(`# Memmy v${version}`);
+  it("checks each manual override title while allowing Doc Agent to generate new release notes", () => {
+    const directory = resolve(repoRoot, ".github/release-notes");
+    const files = readdirSync(directory).filter((name) => /^v\d+\.\d+\.\d+\.md$/.test(name));
+    expect(files.length).toBeGreaterThan(0);
+    for (const file of files) {
+      const notes = readFileSync(resolve(directory, file), "utf8");
+      expect(notes.split(/\r?\n/, 1)[0], file).toBe(`# Memmy ${file.slice(0, -3)}`);
+    }
   });
 
   it("allows versioned manual release notes to be tracked", () => {
@@ -586,7 +695,7 @@ describe("GitHub Draft Release v2 workflow", () => {
     expect(draftSource).not.toContain("Publish release as latest");
   });
 
-  it("downloads all six OSS artifacts and verifies Normal MD5 or Multipart CRC64", () => {
+  it("verifies each required OSS artifact using Normal MD5 or Multipart CRC64", () => {
     expect(draftSteps.find((step) => step.name === "Download and verify OSS artifacts")?.if).toBe(
       "${{ steps.release.outputs.preflight_level == 'full' }}",
     );
@@ -599,7 +708,6 @@ describe("GitHub Draft Release v2 workflow", () => {
     expect(download).toContain("Installer checksum verification failed");
     expect(download).toContain('[[ ! -s "release-assets/$artifact" ]]');
     expect(download).toContain("Installer download is empty");
-    expect(download.match(/Memmy-\$VERSION-/g)).toHaveLength(6);
     expect(download).toContain("MD5SUMS.txt");
     expect(download).toContain("SHA256SUMS.txt");
     expect(ossIntegritySource).toContain('metadata.objectType === "Normal"');
@@ -607,6 +715,66 @@ describe("GitHub Draft Release v2 workflow", () => {
     expect(ossIntegritySource).toContain("Content-MD5 mismatch");
     expect(ossIntegritySource).toContain("CRC64/XZ mismatch");
     expect(draftSource).toContain("ossIntegrity: $ossIntegrity[0]");
+  });
+
+  it.each([
+    { version: "1.2.901", intel: true },
+    { version: "1.3.0", intel: false },
+  ])("uses the controller's $version installer list for OSS, checksums and release links", ({ version, intel }) => {
+    const tag = "v" + version;
+    withReleaseHistory({ tags: [], noteTags: [tag] }, (fixture) => {
+      const targets = ["win32-x64", "darwin-arm64", ...(intel ? ["darwin-x64"] : [])];
+      const expected = targets.flatMap((platform) => ["cn", "intl"].map((edition) =>
+        `Memmy-${version}-${platform}-${edition}-signed.${platform === "win32-x64" ? "exe" : "dmg"}`));
+      const scripts = resolve(fixture.checkout, "scripts");
+      cpSync(resolve(repoRoot, "scripts/main-sync"), resolve(scripts, "main-sync"), { recursive: true });
+      fixture.git(["add", "scripts"]);
+      fixture.git(["commit", "-m", "Current release controller"]);
+      const controllerSha = fixture.git(["rev-parse", "HEAD"]);
+      fixture.git(["checkout", "--detach", fixture.targetSha]);
+      expect(existsSync(resolve(scripts, "main-sync/cli.mjs"))).toBe(false);
+      for (const file of ["verify-oss-object-integrity.mjs", "internal/shared/oss-object-integrity.mjs", "internal/shared/oss-crc64.mjs"]) {
+        cpSync(resolve(repoRoot, "scripts", file), resolve(scripts, file));
+      }
+      writeFileSync(resolve(fixture.bin, "curl"), `#!${process.execPath}
+const fs = require("node:fs");
+const { createHash } = require("node:crypto");
+const args = process.argv.slice(2);
+const name = new URL(args.at(-1)).pathname.split("/").pop();
+if (!JSON.parse(process.env.OSS_NAMES).includes(name)) process.exit(22);
+const contents = Buffer.from("signed fixture " + name);
+if (args.includes("--dump-header")) {
+  const md5 = createHash("md5").update(contents).digest("base64");
+  fs.writeFileSync(args[args.indexOf("--dump-header") + 1], [
+    "HTTP/1.1 200 OK", "Content-Length: " + contents.length, "Content-MD5: " + md5, "x-oss-object-type: Normal", ""
+  ].join("\\n"));
+} else {
+  fs.writeFileSync(args[args.indexOf("--output") + 1], contents);
+}
+`, { mode: 0o755 });
+      const env = { VERSION: version, PREVIOUS_TAG: "v1.2.8", GITHUB_WORKFLOW_SHA: controllerSha,
+        RUNNER_TEMP: fixture.directory, OSS_NAMES: JSON.stringify(expected) };
+      const assets = resolve(fixture.checkout, "release-assets");
+      mkdirSync(assets);
+      writeFileSync(resolve(assets, "Memmy-stale-installer.dmg"), "left over from an earlier download");
+      const download = runReleaseHistoryStep(fixture, "Download and verify OSS artifacts", tag, env);
+      expect(download.status, download.stderr).toBe(0);
+      const read = (file: string) => readFileSync(resolve(assets, file), "utf8");
+      const verification = JSON.parse(read("OSS_VERIFICATION.json")) as Array<{ artifact: string }>;
+      expect(verification.map((entry) => entry.artifact)).toEqual(expected);
+      for (const file of ["MD5SUMS.txt", "SHA256SUMS.txt"]) {
+        expect(read(file).trim().split("\n").map((line) => line.trim().split(/\s+/).at(-1))).toEqual(expected);
+      }
+      const notes = runReleaseHistoryStep(fixture, "Build release notes", tag, env);
+      expect(notes.status, notes.stderr).toBe(0);
+      const markdown = read("RELEASE_NOTES.md");
+      const links = [...markdown.matchAll(/\]\(https:\/\/github\.com\/ReleaseFixture\/memmy-agent\/releases\/download\/([^/]+)\/([^)]*)\)/g)];
+      expect(links.map(([, linkTag, file]) => [linkTag, file])).toEqual(expected.map((file) => [tag, file]));
+      expect(markdown.includes("macOS Intel")).toBe(intel);
+      for (const platform of ["Windows x64", "macOS Apple Silicon"]) {
+        for (const edition of ["China", "International"]) expect(markdown).toContain(`${platform} (${edition})`);
+      }
+    });
   });
 
   it("does not expect a nonexistent head_commit in GitHub Compare metadata", () => {
@@ -709,13 +877,6 @@ describe("GitHub Draft Release v2 workflow", () => {
     expect(releaseNotes).toContain(
       "doc-agent: source-id=memmy-official-changelog-v2",
     );
-    expect(releaseNotes).toContain(
-      "macOS Intel (China): [Memmy-$VERSION-darwin-x64-cn-signed.dmg]",
-    );
-    expect(releaseNotes).toContain(
-      "macOS Intel (International): [Memmy-$VERSION-darwin-x64-intl-signed.dmg]",
-    );
-    expect(releaseNotes).toContain("On Apple Silicon or Intel Macs");
     const uploadAudit = draftSteps.find((step) => step.name === "Upload release audit artifact");
     expect(uploadAudit?.uses).toBe("actions/upload-artifact@v4");
     expect(JSON.stringify(uploadAudit)).toContain("RELEASE_NOTES.md");

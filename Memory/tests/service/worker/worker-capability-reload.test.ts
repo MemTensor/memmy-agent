@@ -29,7 +29,7 @@ function harness(process?: (job: EvolutionJobRecord) => Promise<void>) {
   let enabled = true, reconcileAt: number | undefined;
   const noWrite = (): WorkerRunSummary => ({ leased: 0, succeeded: 0, failed: 0, jobs: [],
     embeddingRetries: { leased: 0, succeeded: 0, failed: 0, items: [] }, changeSeq: 0, syncCursor: "0", serverTime: new Date().toISOString() });
-  const deps: WorkerRunnerDeps = { repos, concurrency: controller, scheduling: { algorithm: "wrr" }, schedulingShadow: { enabled: false },
+  const deps: WorkerRunnerDeps = { repos, concurrency: controller, scheduling: { algorithm: "wrr" },
     embedder: createCapturingEmbedder(embedded), capture: { embedAfterCapture: true }, embeddingRetryWorkerId: "capability-review",
     memoryAddEnabled: () => enabled, memoryBudgetPaused: () => false, memoryBudgetJobConsumes: () => false,
     memoryBudgetModelSources: () => ({ embedding: { mode: "local" } }), memoryBudgetNextWakeAtMs: () => Date.now(),

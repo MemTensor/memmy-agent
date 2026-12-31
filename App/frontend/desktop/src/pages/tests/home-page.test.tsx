@@ -32,12 +32,10 @@ import {
   hydrateAgentThreadInBackground,
   isAgentConversationAtBottom,
   isComposingKeyboardEvent,
-  isSingleLineComposerInput,
   isSteerableCurrentTurn,
   parseStoredAgentRestartState,
   parseComposerCommandDraft,
   readFocusedAgentChatId,
-  requestNewSessionReset,
   requestAgentRestart,
   requestAgentStop,
   replaceVoiceTranscript,
@@ -160,10 +158,12 @@ describe("HomePage", () => {
     expect(source).toContain("selectedComposerCommandsByScope[chatScopeKey] ?? null");
     expect(source).toContain("setSelectedComposerCommandForScope(chatScopeKey, COMPOSER_GOAL_COMMAND);");
     expect(source).toContain('label={t("home.command.goalChip")}');
-    expect(source).toContain("placeholder={composerPlaceholder}");
+    expect(source.match(/placeholder=\{composerPlaceholder\}/g)).toHaveLength(2);
+    expect(source.match(/leadingToken=\{composerLeadingToken\}/g)).toHaveLength(2);
     expect(source).toContain("const composerPlaceholder = assistTarget");
     expect(source).toContain('t("home.assist.placeholder", { name: assistTarget.name })');
-    expect(source).toContain('? t("home.goal.input") : t("home.input")');
+    expect(source).toContain('selectedComposerCommand ? t("home.goal.input")');
+    expect(source).toContain('composerLeadingToken ? undefined : t("home.input")');
     expect(styles).toContain(".agent-composer-shell--expanded textarea.agent-composer-input--conversation");
   });
 
@@ -179,17 +179,14 @@ describe("HomePage", () => {
     const commands = ["/goal", "/new", "/status", "/history-dag", "/last-compaction"].map(command);
     const source = readFileSync(homePageSourcePath, "utf8");
 
-    expect(filterGoalModeSlashCommands(commands, true).map((item) => item.command)).toEqual([
-      "/status",
-      "/history-dag",
-      "/last-compaction"
-    ]);
-    expect(filterGoalModeSlashCommands(commands, false).map((item) => item.command)).toEqual([
-      "/last-compaction"
-    ]);
-    expect(source).toContain("const slashQuery = slashMenuDismissed ? null : slashQueryFromInput(composerInput);");
+    expect(filterGoalModeSlashCommands(commands, true).map((item) => item.command)).toEqual(["/status"]);
+    expect(filterGoalModeSlashCommands(commands, false)).toEqual([]);
+    // Listed with the conversation commands, so a bare slash in Goal mode still shows them.
+    expect(filterGoalModeSlashCommands(commands, true).every((item) => item.group === "chat")).toBe(true);
+    expect(source).toContain("const activeSlashQuery = slashMenuDismissed || composerCaret !== composerSelectionEnd");
+    expect(source).toContain("const slashQuery = activeSlashQuery?.query ?? null;");
     expect(source).toContain("clearAuxiliarySlashQuery();");
-    expect(source).toContain('setCurrentComposerDraft(buildComposerCommandDraft(selectedComposerCommand, ""));');
+    expect(source).toContain("setComposerDraftAtCaret(`${before}${after}`, before.length);");
   });
 
   it("在空白和已有会话 composer 都展示由 Agent state 隔离的 catalog preset 选择器", () => {
@@ -291,7 +288,7 @@ describe("HomePage", () => {
       source.indexOf("  useEffect(() => {\n    if (!clients?.memmyAgent)")
     );
     const updateComposerInputBlock = source.slice(
-      source.indexOf("function updateComposerInput(value: string)"),
+      source.indexOf("function updateComposerInput(value: string, caret = value.length)"),
       source.indexOf("  /**\n   * 自动收缩或展开输入框高度。")
     );
 
@@ -307,7 +304,7 @@ describe("HomePage", () => {
     expect(loadSlashCommandsBlock).toContain("if (requestId !== slashCommandsRequestIdRef.current)");
     expect(loadSlashCommandsBlock).toContain("window.setTimeout");
     expect(source).toContain("window.clearTimeout(slashCommandsRetryTimerRef.current);");
-    expect(updateComposerInputBlock).toContain("slashQueryFromInput(value) != null");
+    expect(updateComposerInputBlock).toContain("slashQueryFromInput(value, caret) != null");
     expect(updateComposerInputBlock).toContain("slashCommandsRef.current.length === 0");
     expect(updateComposerInputBlock).toContain("!slashCommandsInFlightRef.current");
     expect(updateComposerInputBlock).toContain("loadSlashCommands({ resetAttempts: true });");
@@ -319,19 +316,24 @@ describe("HomePage", () => {
     expect(source).toContain("const slashMenuOpen = filteredSlashCommands.length > 0;");
     expect(source.match(/\{slashMenuOpen && \(/g)).toHaveLength(2);
     expect(source).toContain("const [lastCompactionPanel, setLastCompactionPanel] = useState<StatusPanelState>({ open: false });");
-    expect(source).toContain("const lastCompactionSlashCommand: SlashCommandPaletteItem = {");
-    expect(source).toContain('command: "/last-compaction"');
-    expect(source).toContain("const slashCommandsWithLocal = [");
-    expect(source).toContain("lastCompactionSlashCommand,");
-    expect(source).toContain('...localizedSlashCommands.filter((command) => command.command !== "/last-compaction")');
+    expect(source).toContain("const projectSlashCommand: SlashCommandPaletteItem = {");
+    expect(source).toContain('command: "/project"');
+    expect(source).toContain('command: "/tools"');
+    expect(source).toContain("const slashCommandsWithLocal = composeSlashCommands(");
+    // The project picker only exists in the blank composer, so the entry does too.
+    expect(source).toContain("[...(state.agent.currentChatId ? [] : [projectSlashCommand]), toolsSlashCommand, ...localizedSlashCommands]");
+    expect(source).toContain("features.commandSkillIds");
     expect(source).toContain('buildVisibleSlashCommands(slashCommandsWithLocal, state.agent.isSending, stopSlashCommand, slashQuery ?? "")');
     expect(source).toContain("{statusPanel.open && !slashMenuOpen && (");
     expect(source).toContain("{lastCompactionPanel.open && !slashMenuOpen && (");
     expect(source).toContain("{lastCompactionPanel.open && !statusPanel.open && !slashMenuOpen && (");
     expect(source).toContain("{historyDagPanel.open && !statusPanel.open && !lastCompactionPanel.open && !slashMenuOpen && (");
-    expect(source).toContain("requestNewSessionReset({");
-    expect(source).toContain("ensureChatSubscription,");
-    expect(source).toContain('content: "/new"');
+    // New chat returns to the blank composer like the sidebar button, instead of sending /new to the agent.
+    expect(source).toContain("startNewConversation();");
+    expect(source).toContain("dispatch(agentActions.newChatRequested());");
+    expect(source).not.toContain('content: "/new"');
+    expect(source).toContain("setModelMenuSignal((value) => value + 1);");
+    expect(source.match(/openSignal=\{modelMenuSignal\}/g)).toHaveLength(2);
   });
 
   it("keeps the active conversation using shared container spacing hooks", () => {
@@ -339,12 +341,12 @@ describe("HomePage", () => {
 
     expect(source).toContain('className="agent-conversation-panel flex flex-col h-full"');
     expect(source).toContain("const activeConversationTitle = state.agent.currentSessionKey");
-    expect(source).toContain("const activeImTitleDisplay = imChannelTitleDisplay(activeConversationTitle);");
+    expect(source).toContain("const activeImTitleDisplay = imChannelTitleDisplay(activeConversationTitle, language);");
     expect(source).toContain("formatConversationTitleForDisplay(activeImTitleDisplay?.title ?? activeConversationTitle)");
     expect(source).toContain("topBar={hasConversationShell ? (");
     expect(source).toContain("<AgentThreadToolbar");
     expect(source).toContain("title={activeConversationTitleDisplay}");
-    expect(source).toContain("titleTrailing={activeImTitleDisplay ? <ImChannelTitleIcon");
+    expect(source).toContain("titleLeading={activeImTitleDisplay ? <ImChannelTitleIcon");
     expect(source).not.toContain("selectedDraftProject?.name");
     expect(source).toContain("topBarBorder={hasConversationShell}");
     expect(source).toContain("topBarInset={hasConversationShell ? false : undefined}");
@@ -561,6 +563,7 @@ describe("HomePage", () => {
     expect(sendBlock).toContain("if (!fromRecommendation && runExactLocalSlashCommand(input))");
     expect(sendBlock.indexOf("runExactLocalSlashCommand(input)")).toBeLessThan(sendBlock.indexOf("submitAgentComposerMessage({"));
     expect(localSlashBlock).toContain("if (pendingAttachments.length > 0) return false;");
+    expect(localSlashBlock).toContain('normalized === "/new" || normalized === "/model"');
     expect(localSlashBlock).toContain('normalized === "/last-compaction"');
     expect(localSlashBlock).toContain("requestLastCompactionPanel();");
     expect(localSlashBlock).toContain('normalized === "/history-dag"');
@@ -584,6 +587,19 @@ describe("HomePage", () => {
     expect(sendBlock).toContain("clearComposer: () => { if (!fromRecommendation) stageComposerForSend(sendScopeKey); }");
   });
 
+  it("starts a plugin command that hands the request to the Agent with the plugin's sentence", () => {
+    const source = readFileSync(homePageSourcePath, "utf8");
+    const selectBlock = source.slice(source.indexOf("function selectSlashCommand"), source.indexOf("  /**\n   * Handles keyboard interaction"));
+
+    expect(source).toContain('import { pluginStarterPrompt } from "../lib/plugin-starter-prompt.js";');
+    // Only a plugin command with an Agent skill gets the sentence; a capability command keeps its argument token.
+    expect(selectBlock).toContain('command.group === "plugin" && command.skillName');
+    expect(selectBlock).toContain("pluginStarterPrompt(command.skillName, command.title, t)");
+    expect(selectBlock).toContain("command.argHint || isCommandTokenEntry(command) ? `${command.command} ` : command.command");
+    // A plugin command without a skillName falls through to the unchanged expression.
+    expect(selectBlock.match(/pluginStarterPrompt\(/g)).toHaveLength(1);
+  });
+
   it("keeps last-compaction as a local composer panel backed by the session HTTP snapshot", () => {
     const source = readFileSync(homePageSourcePath, "utf8");
     const requestBlock = source.slice(source.indexOf("function requestLastCompactionPanel()"), source.indexOf("  /**\n   * Requests and opens the current conversation's history DAG panel."));
@@ -598,8 +614,9 @@ describe("HomePage", () => {
     expect(requestBlock).toContain("requestId !== lastCompactionRequestIdRef.current");
     expect(requestBlock).toContain("pendingLastCompactionChatRef.current !== chatId");
     expect(requestBlock).toContain('payload.available ? payload.text : t("home.lastCompaction.noSummary")');
-    expect(selectBlock).toContain('command.command === "/last-compaction"');
-    expect(selectBlock).toContain("requestLastCompactionPanel();");
+    // Left out of the menu, but still opened when typed in full.
+    expect(selectBlock).not.toContain('command.command === "/last-compaction"');
+    expect(source).toContain('if (normalized === "/last-compaction") {');
     expect(source).not.toContain('content: "/last-compaction"');
   });
 
@@ -678,7 +695,7 @@ describe("HomePage", () => {
     const source = readFileSync(homePageSourcePath, "utf8");
     const styles = readFileSync(stylesSourcePath, "utf8");
 
-    expect(source).toContain('${isComposerSingleLine ? "agent-composer-input--single " : ""}agent-composer-input--conversation block w-full pl-4 py-3 text-sm rounded-card-lg bg-background-paper');
+    expect(source).toContain('agent-composer-input--conversation block w-full pl-4 text-sm rounded-card-lg bg-background-paper');
     expect(source).not.toContain("agent-composer-input--command-selected");
     expect(styles).not.toContain("padding-left: 86px;");
     expect(source).toContain('className="relative agent-composer-shell agent-composer-shell--expanded rounded-card-lg"');
@@ -686,7 +703,7 @@ describe("HomePage", () => {
     expect(source).toContain('<div className="agent-conversation-content agent-conversation-content--composer agent-conversation-column">');
     expect(styles).toMatch(/\.agent-composer-toolbar\s*{[^}]*display:\s*flex;/s);
     expect(styles).toMatch(/\.agent-composer-toolbar \.composer-actions\s*{[^}]*margin-left:\s*auto;/s);
-    expect(source).toContain("COMPOSER_SINGLE_LINE_HEIGHT_PX = 76");
+    expect(source.match(/rows=\{3\}/g)).toHaveLength(2);
   });
 
   it("docks the thread side panel beside the conversation instead of the legacy environment popover", () => {
@@ -755,53 +772,37 @@ describe("HomePage", () => {
     expect(window.getComputedStyle(editor).paddingRight).toBe("16px");
   });
 
-  it("keeps the single-line conversation composer on a 76px field with the first line 12px from the top", () => {
+  it("sizes new and existing drafts by wrapped lines and scrolls only after the cap", () => {
+    const css = readFileSync(stylesSourcePath, "utf8");
+    const selector = ":is(.home-empty-input, .agent-conversation-composer) .composer-rich-input textarea";
+    const rule = css.split(selector)[1]?.split("}")[0];
+    expect(rule).toContain("field-sizing: content");
+    expect(rule).toContain("min-height: 3lh");
+    expect(rule).toContain("max-height: 6lh");
+    expect(rule).toContain("overflow-y: auto");
+    expect(css.split("@media (height < 640px)")[1]?.split("}")[0]).toContain(selector);
+    expect(css.split("@media (height < 640px)")[1]?.split("}")[0]).toContain("max-height: 4lh");
+  });
+
+  it("keeps the top inset outside scrolling conversation text and aligned with highlights", () => {
     const window = new Window();
     const style = window.document.createElement("style");
     style.textContent = readFileSync(stylesSourcePath, "utf8").replace(/^@import[^;]+;$/gm, "");
     window.document.head.append(style);
-
-    const composer = window.document.createElement("div");
-    composer.className = "agent-conversation-composer";
-    const shell = window.document.createElement("div");
-    shell.className = "agent-composer-shell agent-composer-shell--expanded";
-    const editor = window.document.createElement("textarea");
-    editor.className = "agent-composer-input--single agent-composer-input--conversation py-3 text-sm";
-    shell.append(editor);
-    composer.append(shell);
-    window.document.body.append(composer);
-
+    window.document.body.innerHTML = `
+      <div class="agent-conversation-composer"><div class="agent-composer-shell">
+        <div class="composer-rich-input">
+          <div class="composer-rich-input__backdrop"></div>
+          <textarea class="agent-composer-input--conversation" rows="3"></textarea>
+        </div>
+      </div></div>`;
+    const editor = window.document.querySelector("textarea")!;
     const computed = window.getComputedStyle(editor);
-    expect(computed.height).toBe("76px");
     expect(computed.fontSize).toBe("15px");
     expect(computed.lineHeight).toBe("26.25px");
-    expect(computed.paddingTop).toBe("12px");
-    expect(computed.paddingBottom).toBe("0px");
-    // Must stay scrollable if wrapped content briefly lags behind single-line detection.
     expect(computed.overflowY).toBe("auto");
-  });
-
-  it("resyncs composer height when the draft or conversation chrome changes", () => {
-    const source = readFileSync(homePageSourcePath, "utf8");
-    expect(source).toContain("useLayoutEffect(() => {\n    if (!inputRef.current) {\n      return;\n    }\n    resizeComposerInput(inputRef.current);\n  }, [input, hasActiveConversation]);");
-  });
-
-  it("applies the composer single-line treatment only while the input is one line", () => {
-    vi.stubGlobal("window", {
-      getComputedStyle: () => ({
-        lineHeight: "24px",
-        paddingTop: "12px",
-        paddingBottom: "12px"
-      })
-    });
-
-    const element = { clientHeight: 48, scrollHeight: 48 } as HTMLElement;
-    expect(isSingleLineComposerInput(element)).toBe(true);
-
-    Object.defineProperty(element, "scrollHeight", { value: 76 });
-    expect(isSingleLineComposerInput(element)).toBe(false);
-
-    vi.unstubAllGlobals();
+    expect(window.getComputedStyle(editor.parentElement!).paddingTop).toBe("12px");
+    expect(window.getComputedStyle(editor.previousElementSibling!).top).toBe("12px");
   });
 
   it("keeps auto-scroll pinned only while the conversation is near the bottom", () => {
@@ -1118,34 +1119,6 @@ describe("HomePage", () => {
     expect(ensureChatSubscription).not.toHaveBeenCalled();
     expect(dispatch).not.toHaveBeenCalled();
     expect(track).not.toHaveBeenCalled();
-  });
-
-  it("validates and sends slash new before clearing the composer", () => {
-    const sendMessage = vi.fn(async () => ({ status: "accepted" as const }));
-    const ensureChatSubscription = vi.fn();
-    const clearInput = vi.fn();
-    const clearPendingMedia = vi.fn();
-    const dismissSlashMenu = vi.fn();
-    const focusInput = vi.fn();
-
-    expect(requestNewSessionReset({
-      chatId: "chat-1",
-      connection: { getReadyGeneration: () => 1, sendMessage },
-      canSubmitOrdinaryMessage: true,
-      ensureChatSubscription,
-      clearInput,
-      clearPendingMedia,
-      dismissSlashMenu,
-      focusInput
-    })).toBe(true);
-
-    expect(clearInput).toHaveBeenCalledTimes(1);
-    expect(clearPendingMedia).toHaveBeenCalledTimes(1);
-    expect(dismissSlashMenu).toHaveBeenCalledTimes(1);
-    expect(ensureChatSubscription).toHaveBeenCalledWith("chat-1");
-    expect(sendMessage).toHaveBeenCalledWith({ chatId: "chat-1", content: "/new" }, 1);
-    expect(mockCallOrder(sendMessage)).toBeLessThan(mockCallOrder(ensureChatSubscription));
-    expect(focusInput).toHaveBeenCalledTimes(1);
   });
 
   it("opens the system media picker directly from the plus button without rendering a floating media menu", () => {

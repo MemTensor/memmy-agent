@@ -41,7 +41,7 @@ describe("feedback experience worker model admission", () => {
       expect(snapshot.activeJobs).toBe(1);
       expect(snapshot.resources).toEqual({ evolution_llm: 1 });
       expect(snapshot.embeddingRequests).toBe(1);
-      for (const provider of providerDescriptor(embeddingConfig, controller.limits).providers) {
+      for (const provider of providerDescriptor(embeddingConfig, controller.limits, "embedding").providers) {
         expect(snapshot.providers[provider.key]).toBe(1);
       }
     }

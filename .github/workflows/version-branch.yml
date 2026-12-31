@@ -1,0 +1,91 @@
+name: Sync version from development branch
+
+on:
+  create:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  sync:
+    if: >-
+      github.repository == 'MemTensor/memmy-agent' &&
+      github.ref_type == 'branch' && startsWith(github.ref, 'refs/heads/v')
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    permissions:
+      contents: write
+    concurrency:
+      group: version-branch-${{ github.ref }}
+      cancel-in-progress: false
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ github.ref }}
+          persist-credentials: false
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+      - name: Read latest published version
+        id: release
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          tag="$(gh api "repos/$GITHUB_REPOSITORY/releases/latest" --jq .tag_name)"
+          echo "tag=$tag" >> "$GITHUB_OUTPUT"
+      - name: Select a newer development version
+        id: target
+        env:
+          RELEASE_TAG: ${{ steps.release.outputs.tag }}
+        run: |
+          node --input-type=module <<'NODE'
+          import { appendFileSync, readFileSync } from "node:fs";
+          import { isNewerDevelopmentBranch } from "./scripts/main-sync/core.mjs";
+
+          const branch = process.env.GITHUB_REF_NAME;
+          const current = JSON.parse(readFileSync("package.json", "utf8")).version;
+          if (!isNewerDevelopmentBranch(branch, process.env.RELEASE_TAG) ||
+              !isNewerDevelopmentBranch(branch, "v" + current)) {
+            console.log("Skipping branch without a version upgrade.");
+            process.exit(0);
+          }
+          appendFileSync(process.env.GITHUB_OUTPUT, `version=${branch.slice(1)}\n`);
+          NODE
+      - name: Synchronize and verify version metadata
+        if: steps.target.outputs.version != ''
+        env:
+          VERSION: ${{ steps.target.outputs.version }}
+        run: |
+          npm pkg set version="$VERSION"
+          npm run version:sync
+          npm run version:check
+      - name: Commit and push to the triggering version branch
+        id: push
+        if: steps.target.outputs.version != ''
+        env:
+          VERSION: ${{ steps.target.outputs.version }}
+          GH_TOKEN: ${{ github.token }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          if [[ "$GITHUB_REF" != "refs/heads/v$VERSION" ]]; then
+            echo "::error::The target version does not match the triggering branch."
+            exit 1
+          fi
+          remote_git=(git -c 'credential.helper=!gh auth git-credential')
+          tip="$("${remote_git[@]}" ls-remote --exit-code origin "$GITHUB_REF" | cut -f1)"
+          if [[ "$tip" != "$(git rev-parse HEAD)" ]]; then
+            echo "::error::The version branch advanced. Retry on its latest commit."
+            exit 1
+          fi
+          git config user.name 'github-actions[bot]'
+          git config user.email '41898282+github-actions[bot]@users.noreply.github.com'
+          git commit --only -m "chore: bump version to $VERSION" -- \
+            package.json package-lock.json \
+            App/memmy-agent/package.json App/memmy-agent/package-lock.json \
+            App/shell/desktop/package.json App/backend/src/project-version.ts \
+            App/native-computer-use/apps/OpenComputerUseLinux/version.go \
+            App/native-computer-use/apps/OpenComputerUseWindows/version.go \
+            App/native-computer-use/packages/OpenComputerUseKit/Sources/OpenComputerUseKit/OpenComputerUseVersion.swift
+          "${remote_git[@]}" push origin "HEAD:$GITHUB_REF"

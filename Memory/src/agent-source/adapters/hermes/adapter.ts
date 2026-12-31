@@ -1,7 +1,9 @@
 /** Adapter module. */
 import { access } from "node:fs/promises";
 import { join } from "node:path";
-import { resolveHermesHomeDirectory } from "../../agent-paths.js";
+import { resolveHermesHomeCandidates, resolveHermesHomeDirectory } from "../../agent-paths.js";
+import { isConfirmedMissingDirectory } from "../read-directory.js";
+import { readSessionFile } from "../session-file-io.js";
 import { streamConversationWindow, remainingMessageCapacity } from "../conversation-window.js";
 import { redactSecrets } from "../secret-redactor.js";
 import type { ConversationMessage, ScanOptions, SourceAdapter, SourceDescriptor } from "../types.js";
@@ -24,6 +26,7 @@ type HermesScanTarget =
 /** Creates create hermes source adapter. */
 export function createHermesSourceAdapter(deps: CreateHermesSourceAdapterDeps = {}): SourceAdapter {
   const rootDirectory = deps.rootDirectory ?? resolveHermesHomeDirectory();
+  const sessionsRoot = join(rootDirectory, "sessions");
   const descriptor =
     deps.descriptor ??
     Object.freeze({
@@ -35,6 +38,16 @@ export function createHermesSourceAdapter(deps: CreateHermesSourceAdapterDeps = 
 
   return {
     descriptor,
+    scanDirectories: [sessionsRoot],
+    async getRetirableScanDirectories() {
+      // After removal and restart, Windows selects the new default even for a legacy-only install.
+      const [current, legacy] = deps.rootDirectory === undefined ? resolveHermesHomeCandidates() : [rootDirectory];
+      if (rootDirectory !== current && rootDirectory !== legacy) return [];
+      if (!(await isConfirmedMissingDirectory(current))) return [];
+      if (!legacy) return [sessionsRoot];
+      if (!(await isConfirmedMissingDirectory(legacy))) return [];
+      return [join(current, "sessions"), join(legacy, "sessions")];
+    },
 
     async detect() {
       try {
@@ -52,7 +65,7 @@ export function createHermesSourceAdapter(deps: CreateHermesSourceAdapterDeps = 
     async *scan(options: ScanOptions) {
       throwIfAborted(options.signal);
       options.onProgress?.({ sourceId: descriptor.sourceId, phase: "discover", current: 0, total: 1 });
-      const targets = await discoverHermesTargets(rootDirectory, options);
+      const targets = await discoverHermesTargets(rootDirectory, sessionsRoot, options);
       options.onProgress?.({
         sourceId: descriptor.sourceId,
         phase: "discover",
@@ -79,13 +92,15 @@ export function createHermesSourceAdapter(deps: CreateHermesSourceAdapterDeps = 
             ? streamJsonlMessages(target.session, options.signal)
             : readHermesStateDb(target.stateDbPath, options.signal, options.conversationIds);
 
-        for await (const message of streamConversationWindow(
+        const window = streamConversationWindow(
           iterable,
           options.since,
           options.signal,
           remainingMessageCapacity(options.maxMessages, emittedMessages),
           options.fullHistory
-        )) {
+        );
+        const messages = target.kind === "jsonl" ? readSessionFile(target.session.sessionFilePath, window, join(rootDirectory, "sessions")) : window;
+        for await (const message of messages) {
           throwIfAborted(options.signal);
           options.onProgress?.({
             sourceId: descriptor.sourceId,
@@ -114,9 +129,9 @@ export function createHermesSourceAdapter(deps: CreateHermesSourceAdapterDeps = 
   };
 }
 
-async function discoverHermesTargets(rootDirectory: string, options: ScanOptions): Promise<HermesScanTarget[]> {
+async function discoverHermesTargets(rootDirectory: string, sessionsRoot: string, options: ScanOptions): Promise<HermesScanTarget[]> {
   const sessions = await discoverHermesSessions({
-    root: rootDirectory,
+    sessionsRoot,
     order: options.order === "recent_first" ? "recent_first" : "path_asc",
     maxSessions: options.maxScanTargets
   });

@@ -1,5 +1,5 @@
 import { describe, expect, it } from "vitest";
-import { FeishuChannel, extractPostContent } from "../../../src/integrations/channels/feishu.js";
+import { FeishuChannel, extractPostContent } from "../../../src/integrations/channels/providers/feishu/channel.js";
 
 describe("Feishu post content", () => {
   it("extracts post content from the post wrapper shape", () => {

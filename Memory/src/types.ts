@@ -90,6 +90,8 @@ export type JobType =
   | "skill_crystallization"
   | "skill_cluster_assign"
   | "skill_batch_evolve"
+  | "skill_display"
+  | "skill_guide_upgrade"
   | "skill_trial_resolve"
   | "work_memory_extract"
   | "work_memory_idle_flush"
@@ -171,6 +173,8 @@ export interface MemoryStatsRow {
   memoryLayer: MemoryLayer;
   createdAt: IsoTime;
   updatedAt: IsoTime;
+  /** Final source from the panel projection, already normalized. */
+  displayedSource?: string;
   infoSource?: unknown;
   internalSource?: unknown;
 }
@@ -593,8 +597,27 @@ export interface ExternalEvidenceSyncRequest extends RequestEnvelope {
   parentSourceRecordIds?: string[];
 }
 
+export interface ExternalEvidenceL1Summary {
+  revision: string;
+  title: string;
+  text: string;
+}
+
+export interface ExternalEvidenceStatusEntry {
+  sourceRecordId: string;
+  id?: string;
+  status: "activated" | "deleted" | "missing";
+  /** Current source revision and ordered dependencies read in the same snapshot as the terminal result. */
+  sourceRevision?: string;
+  parentRevisions?: Array<[string, string]>;
+  l1Summary?: ExternalEvidenceL1Summary;
+  skippedSummaryRevision?: string;
+}
+
 /** Read-only reconciliation for an optional external evidence producer. */
 export interface ExternalEvidenceStatusRequest extends RequestEnvelope {
+  /** Include processed L1 prose or the revision skipped by the observation worker. */
+  includeL1Summary?: boolean;
   source: string;
   sourceRecordIds: string[];
   skillIds?: string[];

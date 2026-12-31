@@ -6,11 +6,12 @@ import {
 } from "../../fixtures/memory-service-fixture.js";
 
 const { cleanup, createTestService } = createMemoryServiceFixture();
-afterEach(async () => { vi.restoreAllMocks(); await cleanup(); });
+afterEach(async () => { vi.useRealTimers(); vi.restoreAllMocks(); await cleanup(); });
 const namespace = { source: "codex", profileId: "default", userId: "bug903-recovery-user" };
 
 function setup() {
-  const fixture = createTestService({ llm: createBatchReflectionLlm([]) });
+  const calls: Parameters<typeof createBatchReflectionLlm>[0] = [];
+  const fixture = createTestService({ llm: createBatchReflectionLlm(calls) });
   const added = addAgentSourceImport(fixture.service, namespace, "Preserve source content when recovering a failed summary.", "bug903-recovery");
   const repos = new Repositories(fixture.db.db);
   const processing = repos.processing.get(added.id)!;
@@ -18,8 +19,73 @@ function setup() {
   repos.processing.save({ ...processing, state: "failed", stage: "summary", activeJobId: null,
     errorCode: "invalid_model_request", errorMessage: "Request is missing x-opencode-session",
     retryAction: "none", failedAt: new Date().toISOString() });
-  return { ...fixture, added, repos };
+  return { ...fixture, added, repos, calls };
 }
+
+describe("legacy account failures on imported conversations", () => {
+  it("blocks scan and manual retries when only the historical job records an uncertain call", () => {
+    const { service, repos, added } = setup();
+    const old = repos.runtime.latestJobForTarget(added.id, "import_summary")!;
+    repos.db.prepare("UPDATE evolution_jobs SET last_error='扣费状态不确定' WHERE id=?").run(old.id);
+    expect(service.retryFailedMemoryProcessingOnScan(added.id, { namespace })).toBe(false);
+    expect(service.retryMemoryProcessing(added.id, { namespace }).accepted).toBe(false);
+    service.reconcileWorkerStartup();
+    expect(repos.processing.get(added.id)?.errorCode).toBe("CREDIT_CALL_UNCERTAIN");
+    expect(repos.runtime.latestJobForTarget(added.id, "import_summary")?.id).toBe(old.id);
+  });
+
+  it.each(["积分不足", "积分暂被其他调用占用"])("recovers %s once across startup, rescan and manual retry", async message => {
+    vi.useFakeTimers({ toFake: ["Date"] });
+    const { service, repos, added, calls } = setup();
+    const old = repos.runtime.latestJobForTarget(added.id, "import_summary")!;
+    repos.db.prepare("UPDATE evolution_jobs SET last_error=? WHERE id=?").run("40000 " + message, old.id);
+    repos.processing.update(added.id, { errorMessage: message });
+    let ready = false;
+    service["workerRunner"]["deps"].canResumeCredits = async () => ready;
+    service.reconcileWorkerStartup();
+    const pending = repos.runtime.getPendingJob(added.id, "import_summary")!;
+    expect(pending).toMatchObject({ status: "queued", payload: { previousJobId: old.id } });
+    expect(repos.processing.get(added.id)).toMatchObject({ state: "summary_pending", activeJobId: pending.id });
+    if (message === "积分不足") expect(pending.payload.creditState).toBe("PAUSED_CREDIT");
+    else expect(Date.parse(pending.availableAt!)).toBe(Date.now() + 30_000);
+    vi.setSystemTime(Date.now() + 10_000);
+    service.reconcileWorkerStartup();
+    expect(service.retryFailedMemoryProcessingOnScan(added.id, { namespace })).toBe(false);
+    expect(service.retryMemoryProcessing(added.id, { namespace }).accepted).toBe(false);
+    await service.runWorkerOnce(5);
+    expect(repos.runtime.getPendingJob(added.id, "import_summary")).toMatchObject({ id: pending.id, availableAt: pending.availableAt });
+    expect(calls.filter(call => call.options.operation === "capture.summarize")).toHaveLength(0);
+    ready = true;
+    vi.setSystemTime(Date.now() + 31_000);
+    await service.runWorkerOnce(5);
+    await service.runWorkerOnce(5);
+    service.reconcileWorkerStartup();
+    await service.runWorkerOnce(5);
+    expect(calls.filter(call => call.options.operation === "capture.summarize")).toHaveLength(1);
+    expect(repos.processing.get(added.id)?.state).toBe("ready");
+    expect(repos.runtime.getJob(old.id)).toMatchObject({ status: "dead_letter", lastError: "40000 " + message });
+  });
+
+  it.each(["uncertain", "changed", "completed", "deleted", "other owner", "in flight"])("leaves %s imports alone", reason => {
+    const { service, repos, added } = setup();
+    const old = repos.runtime.latestJobForTarget(added.id, "import_summary")!;
+    repos.processing.update(added.id, { errorMessage: "积分不足" });
+    if (reason === "uncertain") repos.db.prepare("UPDATE evolution_jobs SET last_error='平台调用结果待核实' WHERE id=?").run(old.id);
+    if (reason === "changed") repos.db.prepare("UPDATE evolution_jobs SET payload_json=json_set(payload_json,'$.contentHash','old') WHERE id=?").run(old.id);
+    if (reason === "other owner") repos.db.prepare("UPDATE evolution_jobs SET user_id='other' WHERE id=?").run(old.id);
+    if (reason === "deleted") repos.db.prepare("UPDATE memories SET deleted_at=? WHERE id=?").run(old.createdAt, added.id);
+    if (reason === "in flight") repos.db.prepare("UPDATE evolution_jobs SET status='leased' WHERE id=?").run(old.id);
+    if (reason === "completed") repos.memories.update(updateTraceImportSummary(repos.memories.get(added.id)!, {
+      summary: "Already processed", alpha: 0, value: 0, priority: 0.5, tags: [], updatedAt: old.createdAt
+    }));
+    service.reconcileWorkerStartup();
+    expect(repos.runtime.latestJobForTarget(added.id, "import_summary")?.id).toBe(old.id);
+    if (reason === "uncertain") {
+      expect(repos.processing.get(added.id)).toMatchObject({ errorCode: "CREDIT_CALL_UNCERTAIN", retryAction: "none" });
+      expect(service.retryFailedMemoryProcessingOnScan(added.id, { namespace })).toBe(false);
+    }
+  });
+});
 
 describe("recovery after repairing model configuration", () => {
   it("batches polling lookups without loading vectors or changing stored diagnostics", () => {

@@ -30,6 +30,11 @@ type WindowsImageObservation = { targetKey: string; windowID: number; pid: numbe
   generation: number; desktopCapture: boolean };
 type NativeTurn = { targetKeys: Set<string> };
 
+function windowsPidRequired() {
+  return { isError: true, _meta: { memmyComputerUse: { noActionDispatched: true } },
+    content: [{ type: 'text', text: '请调用 list_apps 获取当前进程列表，再用目标进程的 PID 调用 get_app_state。尚未请求应用授权或发送输入。' }] };
+}
+
 function nativeTurnKey(context: RequestContext | null): string | null {
   const scope = [context?.sessionKey, context?.channel, context?.chatId];
   const turnID = context?.metadata.turnId ?? context?.metadata.turn_id;
@@ -191,6 +196,14 @@ export class ManagedOcuSession {
     this.targetWindows.delete(key);
     this.targetWindows.set(key, windowID);
     while (this.targetWindows.size > 256) this.targetWindows.delete(this.targetWindows.keys().next().value!);
+  }
+  private forgetUnavailableWindow(key: string, windowID: number): void {
+    if (this.targetWindows.get(key) === windowID) this.targetWindows.delete(key);
+    if (this.modelTargetWindows.get(key) === windowID) this.modelTargetWindows.delete(key);
+    const observationKey = this.windowKey(key, windowID);
+    this.modelObservations.delete(observationKey);
+    for (const [imageKey, image] of this.windowsImageObservations)
+      if (image.targetKey === observationKey) this.windowsImageObservations.delete(imageKey);
   }
   private windowKey(targetKey: string, windowID: number | undefined): string {
     return windowID === undefined ? targetKey : JSON.stringify([targetKey, windowID]);
@@ -478,6 +491,8 @@ export class ManagedOcuSession {
           catch (error) { signal.throwIfAborted(); throw new NativeConnectionStageError('list-apps', error); }
           if ((listing as { isError?: unknown })?.isError === true) throw new NativeConnectionStageError('list-apps', new Error('Application discovery failed'));
           let app = resolveNativeAppIdentity(listing, target, this.platform);
+          if (this.platform === 'win32' && !app && (/^\d+$/.test(target.trim()) || name !== 'get_app_state'))
+            return windowsPidRequired();
           if (!app) {
             stage = 'installed-app-lookup';
             try { app = await this.appIdentityResolver(target, this.platform, signal); }
@@ -488,8 +503,12 @@ export class ManagedOcuSession {
               const label = code === 'not-found' ? '未找到这个已安装应用'
                 : code === 'ambiguous' ? '找到多个匹配应用，无法确定操作对象'
                   : code === 'blocked' ? '这个应用不允许通过电脑操作使用' : '未能读取已安装应用的身份';
+              if (this.platform === 'win32' && (code === 'ambiguous' || code === 'not-found'))
+                return windowsPidRequired();
               throw new NativeAppApprovalDenied(`${label}，本次应用操作未执行。诊断编号：${diagnostic.id}。`);
             }
+            // Only an installed app without a window can be opened by name.
+            if (this.platform === 'win32' && app?.runtimeSelector) return windowsPidRequired();
           }
           if (!app) {
             const diagnostic = recordNativeFailure('installed-app-lookup', null, context);
@@ -500,7 +519,9 @@ export class ManagedOcuSession {
           if (signal?.aborted || this.closed) throw new OcuBlocked({ state: 'unknown' });
           resolvedApp = app;
           const key = typeof args.app === 'string' ? 'app' : typeof args.app_name === 'string' ? 'app_name' : 'application';
-          authorizedArgs = { ...args, [key]: app.runtimeSelector ?? app.appId };
+          // A numeric Start menu identity would be interpreted as a PID by the runtime.
+          const launchSelector = this.platform === 'win32' && /^\d+$/.test(app.appId) ? target : app.appId;
+          authorizedArgs = { ...args, [key]: app.runtimeSelector ?? launchSelector };
           if (this.platform === 'win32') { authorizedAppId = app.appId; opensByIdentity = !app.runtimeSelector; }
         }
       } catch (error) {
@@ -615,6 +636,13 @@ export class ManagedOcuSession {
             result = await this.observeAfterYield(name, target, timeout,
               new OcuUserYielded(yielded.dispatched, !idle), signal, windowID, authorizedAppId);
           }
+        }
+        const nativeWindow = result?._meta?.memmyComputerUse;
+        if (this.platform === 'win32' && nativeWindow?.targetWindowUnavailable === true
+          && isWindowsWindowID(nativeWindow.requestedWindowID) && nativeWindow.requestedWindowID === windowID) {
+          // A closed dialog cannot remain the default for later observations.
+          // Forget only that binding; never choose another window or replay input.
+          this.forgetUnavailableWindow(targetKey, nativeWindow.requestedWindowID);
         }
         const returnedWindowID = mcpTargetWindowId(result, this.platform);
         if (windowBoundPlatform && protectedTool && result?.isError !== true

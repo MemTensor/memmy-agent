@@ -1,5 +1,6 @@
 /** Agent runtime module. */
 import type { FastifyInstance, FastifyReply, FastifyRequest } from "fastify";
+import type { SkillTimingSink } from "../../../../../utils/skill-page-timing.js";
 import type { BackendServices } from "../../../../../services/index.js";
 import { registerAdminRoutes } from "./admin.js";
 import { registerHealthRoute } from "./health.js";
@@ -10,6 +11,7 @@ import { registerSessionRoutes } from "./sessions.js";
 import { registerTurnRoutes } from "./turns.js";
 
 export interface AgentRuntimeRouteDeps {
+  onSkillPageTiming?: SkillTimingSink;
   services: BackendServices;
   timeZone?: string;
   authenticateRuntimeToken: (request: FastifyRequest, reply: FastifyReply) => Promise<unknown>;

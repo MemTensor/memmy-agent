@@ -5,6 +5,38 @@ import { createBootstrapService } from "../bootstrap-service.js";
 import { MEMMY_VERSION } from "../../project-version.js";
 
 describe("BootstrapService", () => {
+  it("returns while Memory is pending, shares the check per user, and retries after a late timeout", async () => {
+    let userId = "first";
+    let reject!: (reason: Error) => void;
+    const health = vi.fn()
+      .mockImplementationOnce(() => new Promise((_resolve, fail) => { reject = fail; }))
+      .mockResolvedValue({ ok: true });
+    const service = createBootstrapService({
+      ...createUnauthenticatedOptions({}), getMemoryUserId: () => userId, timeZone: "+02:00",
+      memoryClient: { health } as never
+    });
+    const first = await service.getBootstrap();
+    expect(first.health).toEqual({ localApi: "ok", memory: "checking", cloud: "ok" });
+    expect((await service.getBootstrap()).health.memory).toBe("checking");
+    expect(health).toHaveBeenCalledTimes(1);
+    userId = "second";
+    expect((await service.getBootstrap()).health.memory).toBe("ok");
+    expect(health).toHaveBeenLastCalledWith({ userId: "second", timeZone: "+02:00" });
+    reject(new Error("memory layer timeout"));
+    userId = "first";
+    expect((await service.getBootstrap()).health.memory).toBe("ok");
+    expect(health).toHaveBeenCalledTimes(3);
+    expect(first.health.memory).toBe("checking");
+  });
+
+  it("tolerates a synchronous failure of the optional health check", async () => {
+    const service = createBootstrapService({
+      ...createUnauthenticatedOptions({}),
+      memoryClient: { health() { throw new Error("unreachable"); } } as never
+    });
+    expect((await service.getBootstrap()).health.memory).toBe("unavailable");
+  });
+
   it("includes published content using the actual client version and tolerates an old cloud", async () => {
     const getDesktopContent = vi.fn(async (query: { locale: string }) => ({ locale: query.locale, agreements: [], pages: [], promotions: [] }));
     const options = createUnauthenticatedOptions({ getDesktopContent });

@@ -1,6 +1,6 @@
 import { describe, expect, it, vi } from "vitest";
 import { MessageBus, OutboundMessage } from "../../../src/core/runtime-messages/index.js";
-import { BaseChannel } from "../../../src/integrations/channels/base.js";
+import { BaseChannel } from "../../../src/integrations/channels/runtime/base-channel.js";
 import { ChannelManager } from "../../../src/integrations/channels/manager.js";
 import { Config } from "../../../src/config/schema.js";
 
