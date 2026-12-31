@@ -73,7 +73,7 @@ Opening a configured SideDive page or panel can start a preference lookup. Spoke
 In Terminal, open your download directory and run `shasum -a 256 Memmy-SideDive-2.0.0-Experimental.dmg`. If the result differs from the SHA-256 below, do not install the file.
 
 ```text
-d33470d3def4a5563325a979e7c87daea2b987f40844d1b7d1a530b61b519f34
+ecd7083b7d22b4a1e822c3faa7ead9050d7213fa2e3804854cfec862a9f7f7e5
 ```
 
 ## Updates

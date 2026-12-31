@@ -73,7 +73,7 @@
 在下载目录打开终端，运行 `shasum -a 256 Memmy-SideDive-2.0.0-Experimental.dmg`。若结果与下方 SHA-256 不一致，请勿安装。
 
 ```text
-d33470d3def4a5563325a979e7c87daea2b987f40844d1b7d1a530b61b519f34
+ecd7083b7d22b4a1e822c3faa7ead9050d7213fa2e3804854cfec862a9f7f7e5
 ```
 
 ## 更新
