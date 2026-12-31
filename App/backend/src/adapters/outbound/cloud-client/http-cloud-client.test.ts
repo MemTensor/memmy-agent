@@ -382,3 +382,31 @@ it("reports unconfigured improvement rewards without fetching account info or re
   await expect(client.grantImprovementProgramTokens({ uuid: "uuid-1" })).rejects.toMatchObject({ code: "REWARD_NOT_CONFIGURED" });
   expect(fetchImpl).toHaveBeenCalledTimes(1);
 });
+
+it.each([[40305, "input_token_limit_exceeded"], [413, "invalid_argument"]] as const)(
+  "distinguishes project memory token overflow from upload size on HTTP 413 (code %i)", async (code, error) => {
+    const client = createHttpCloudClient({
+      baseUrl: "https://cloud.test",
+      fetchImpl: async () => Response.json({ code, message: "Too large" }, { status: 413 })
+    });
+    await expect(client.projectMemory!("member", "POST", "add", {})).rejects.toMatchObject({ code: error });
+  }
+);
+
+it("allows the normal cloud timeout for topic reads without delaying recall or status checks", async () => {
+  const timeout = vi.spyOn(AbortSignal, "timeout");
+  const client = createHttpCloudClient({
+    baseUrl: "https://cloud.test",
+    fetchImpl: async () => Response.json({ code: 0, data: {} })
+  });
+  try {
+    await client.projectMemory!("member", "POST", "add", {});
+    await client.projectMemory!("member", "GET", "submissions/s?project_id=A");
+    await client.projectMemory!("member", "POST", "search", {});
+    await client.projectMemory!("member", "POST", "topics", { project_id: "A" });
+    await client.projectMemory!("member", "GET", "topics/topic_1?project_id=A");
+    expect(timeout.mock.calls.map(([ms]) => ms)).toEqual([20_000, 2_000, 2_000, 15_000, 15_000]);
+  } finally {
+    timeout.mockRestore();
+  }
+});

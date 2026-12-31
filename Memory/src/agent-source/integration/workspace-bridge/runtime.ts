@@ -1,3 +1,4 @@
+export { renderTurnStartMemory } from "@memmy/agent-source-core/turn-start-memory";
 import {
   buildSourceTurnRequest,
   deepseekHarnessSessionDirectory,
@@ -15,6 +16,7 @@ import {
   type SourceTurn
 } from "@memmy/agent-source-core";
 export {
+  prepareTurnQuery,
   antigravityConversationId, antigravityUserText, findAntigravityTranscript, readAntigravityHookTurn,
   readClaudeCodeSourceTurn, readCodexSourceTurn
 } from "@memmy/agent-source-core";
@@ -72,6 +74,8 @@ export interface OpenRuntimeSessionInput {
   source: string;
   sessionKey: string;
   workspaceRoot?: string | null;
+  launchFolder?: string | null;
+  workspaceRoots?: string[];
   transition: "allow_legacy_rollover" | "resume_only";
   pinnedOwner?: boolean;
   adapterId?: string;
@@ -113,7 +117,9 @@ export async function openRuntimeSession(
   const supportsV2 = numberArray(features.l3WorldModelProtocolVersions).includes(2);
   const adapterId = input.adapterId || `memmy-${input.source}-adapter`;
   const profileId = input.profileId || "default";
-  if (!supportsV2) return openLegacyRuntimeSession(client, config, input, adapterId, profileId);
+  const launchFolder = input.launchFolder === undefined ? input.workspaceRoot : input.launchFolder;
+  const meta = launchFolder !== undefined || input.workspaceRoots ? { launchFolder, workspaceRoots: input.workspaceRoots } : undefined;
+  if (!supportsV2) return openLegacyRuntimeSession(client, config, input, adapterId, profileId, meta);
 
   const resolvedWorkspaceRoot = input.workspaceRoot ? await canonicalWorkspaceRoot(input.workspaceRoot) : null;
   const workspaceRoot = resolvedWorkspaceRoot && config.workspaceHostId ? resolvedWorkspaceRoot : null;
@@ -125,12 +131,13 @@ export async function openRuntimeSession(
       ...envelope,
       l3WorldModelProtocolVersion: 2,
       l3WorldModelTransition: input.transition,
+      meta,
       workspaceUri: workspaceUri || undefined,
       workspaceHostId: workspaceUri ? config.workspaceHostId : undefined,
     })));
   } catch (error) {
     if (input.transition !== "resume_only" || !isV2ResumeConflict(error)) throw error;
-    return openLegacyRuntimeSession(client, config, input, adapterId, profileId);
+    return openLegacyRuntimeSession(client, config, input, adapterId, profileId, meta);
   }
   const sessionId = text(opened.sessionId);
   if (!sessionId) return null;
@@ -153,6 +160,7 @@ async function openLegacyRuntimeSession(
   input: OpenRuntimeSessionInput,
   adapterId: string,
   profileId: string,
+  meta: { launchFolder?: string | null; workspaceRoots?: string[] } | undefined,
 ): Promise<RuntimeSession> {
   const externalSessionId = input.sessionKey;
   const opened = objectValue(await client.post("/api/v1/sessions/open", {
@@ -160,6 +168,7 @@ async function openLegacyRuntimeSession(
     source: input.source,
     profileId: profileId !== "default" ? profileId : undefined,
     workspacePath: input.workspaceRoot || undefined,
+    meta,
   }));
   return {
     protocol: "legacy",
@@ -274,10 +283,21 @@ export async function completeRuntimeTurn(
   await client.post(`/api/v1/turns/${encodeURIComponent(input.turnId)}/complete`, compact(body));
 }
 
+/** The local service resolves and verifies the file under its own Codex sessions root. */
+export async function queueCodexStop(input: {
+  configUrl: URL; transcriptPath: string; conversationId: string; turnId: string;
+  status: string; sessionId?: string; recallTurnId?: string; sourceMemoryIds?: string[]; projectImagesEnabled?: boolean;
+}): Promise<Record<string, unknown>> {
+  const { configUrl, ...stop } = input;
+  const client = new RuntimeHttpClient(await readRuntimeConfig(configUrl, true));
+  return objectValue(await client.post("/api/v1/source-turns/codex-stop", compact(stop)));
+}
+
 /** Submit a completed native turn without opening a new runtime Session before deduplication. */
 export async function completeSourceTurn(input: {
   configUrl: URL;
   turn: SourceTurn;
+  recallTurnId?: string;
   sessionId?: string;
   sourceMemoryIds?: string[];
   profileId?: string;
@@ -295,6 +315,7 @@ export async function completeSourceTurn(input: {
       sessionKey: input.turn.conversationId,
     },
     sessionId: input.sessionId,
+    recallTurnId: input.recallTurnId,
     sourceMemoryIds: input.sourceMemoryIds,
     adapterId: input.adapterId || `memmy-${input.turn.source}-hook`,
   })));

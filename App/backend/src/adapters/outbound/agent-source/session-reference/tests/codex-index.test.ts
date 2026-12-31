@@ -10,6 +10,9 @@ import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
 import { DatabaseSync } from "node:sqlite";
 import { afterEach, describe, expect, it } from "vitest";
+import { createSourceRegistry } from "@memmy/agent-source-readers/adapters/source-registry";
+import { createLocalSessionReader } from "../local-session-reader.js";
+import { createSessionGrouper, readCodexProjects } from "../session-group.js";
 import type { SourceAdapter } from "@memmy/agent-source-readers/adapters/types";
 import { codexSessionFileFor, listCodexIndexSessions } from "../session-metadata/codex-index.js";
 
@@ -35,6 +38,99 @@ interface ThreadSeed {
 }
 
 describe("codex index listing", () => {
+  it("uses sidebar assignments even when the original cwd is also registered in the destination", async () => {
+    const { adapter, root } = setup({
+      threads: ["moved", "stays", "detached", "native", "unknown"].map(id => thread({ id, name: id, cwd: "/B" })),
+      projectRoots: [["A", "Alpha", "/A"], ["B", "Beta", "/B"]]
+    });
+    const db = new DatabaseSync(join(root, "state_5.sqlite"));
+    db.exec(`
+      ALTER TABLE threads ADD COLUMN project_id TEXT;
+      UPDATE threads SET project_id = 'A' WHERE id = 'native';
+      INSERT INTO project_roots VALUES ('A', '/B', 1);
+    `);
+    db.close();
+    const desktop = new DatabaseSync(join(root, ".codex-global-state.sqlite"));
+    desktop.exec("PRAGMA journal_mode=WAL; CREATE TABLE settings(scope TEXT, key TEXT PRIMARY KEY, value TEXT)");
+    const set = (key: string, value: unknown) =>
+      desktop.prepare("INSERT OR REPLACE INTO settings VALUES ('global', ?, ?)").run(key, JSON.stringify(value));
+    try {
+      set("app-server-project-id-by-legacy-project-id-by-host", { [`local:${root}`]: { oldA: "A" } });
+      set("thread-project-assignments", {
+        moved: { projectKind: "local", projectId: "oldA" },
+        unknown: { projectKind: "local", projectId: "removed" }
+      });
+      set("projectless-thread-ids", ["detached"]);
+      const reader = createLocalSessionReader({ registry: createSourceRegistry([adapter]), now: () => 0 });
+      const groups = async () => Object.fromEntries((await reader.available({})).sessions.map(s => [s.conversationId, s.group?.id]));
+      expect(await groups()).toEqual({ moved: "A", stays: "B", detached: undefined, native: "A", unknown: undefined });
+      expect(createSessionGrouper(adapter)({ conversationId: "moved", workspacePath: "/B" })).toEqual({
+        id: "A", label: "Alpha", path: null
+      });
+      // No new turn, no rollout mtime change, and still inside the normal snapshot TTL.
+      set("thread-project-assignments", { moved: { projectKind: "local", projectId: "B" } });
+      expect((await groups()).moved).toBe("B");
+      set("projectless-thread-ids", ["moved"]);
+      expect((await groups()).moved).toBeUndefined();
+    } finally {
+      desktop.close();
+    }
+  });
+
+  it("honors older JSON assignments and does not use sidebar order to resolve identical roots", async () => {
+    const { adapter, root } = setup({
+      threads: ["linked", "ambiguous"].map(id => thread({ id, name: id, cwd: "/shared" })),
+      projectRoots: [["A", "Alpha", "/shared"], ["B", "Beta", "/shared"]]
+    });
+    writeFileSync(join(root, ".codex-global-state.json"), JSON.stringify({
+      "thread-project-assignments": { linked: { projectKind: "local", projectId: "B" } }
+    }));
+    const sessions = await listCodexIndexSessions(adapter, 100);
+    expect(sessions?.find(s => s.conversationId === "linked")?.group?.id).toBe("B");
+    expect(sessions?.find(s => s.conversationId === "ambiguous")?.group).toBeNull();
+  });
+
+  it("uses the sidebar ID for both the picker and live recall even when an app-server ID exists", async () => {
+    const { adapter, root } = setup({
+      threads: ["picked", "outside"].map(id => thread({ id, name: id, cwd: "/repo" })),
+      projectRoots: [["server", "Old name", "/repo"]]
+    });
+    const db = new DatabaseSync(join(root, ".codex-global-state.sqlite"));
+    try {
+      db.exec("CREATE TABLE settings(scope TEXT, key TEXT, value TEXT)");
+      const save = db.prepare("INSERT INTO settings VALUES ('global', ?, ?)");
+      save.run("local-projects", JSON.stringify({ desktop: { name: "Renamed", rootPaths: ["/repo"] } }));
+      save.run("app-server-project-id-by-legacy-project-id-by-host", JSON.stringify({ [`local:${root}`]: { desktop: "server" } }));
+      save.run("thread-project-assignments", JSON.stringify({ picked: { projectKind: "local", projectId: "desktop" } }));
+      const reader = createLocalSessionReader({ registry: createSourceRegistry([adapter]) });
+      const index = await reader.indexedCodexSessions!();
+      expect(index?.get("picked")?.group).toEqual({ id: "desktop", label: "Renamed", path: null });
+      expect(reader.codexAssignment!("picked")).toEqual({ groupId: "desktop" });
+      expect(index?.get("outside")?.group).toBeNull();
+      expect(reader.codexAssignment!("outside")).toEqual({ groupId: null });
+      db.exec("UPDATE settings SET value='broken' WHERE key='thread-project-assignments'");
+      expect(reader.codexAssignment!("picked")).toBe("unavailable");
+    } finally {
+      db.close();
+    }
+  });
+
+  it("uses the sidebar name for a linked rollout even when the transcript only contains a question", async () => {
+    const { adapter, root } = setup({
+      threads: [thread({ id: "task", name: "优化全部事项加载速度", cwd: "/repo", firstUserMessage: "全部事项的加载还是有点慢" })]
+    });
+    const timestamp = "2026-12-29T04:05:00.000Z";
+    writeFileSync(join(root, "sessions/2026/11/24/rollout-task.jsonl"), [
+      JSON.stringify({ type: "session_meta", timestamp, payload: { id: "task", cwd: "/repo" } }),
+      JSON.stringify({ type: "response_item", timestamp, payload: {
+        type: "message", role: "user", content: [{ type: "input_text", text: "全部事项的加载还是有点慢" }]
+      } })
+    ].join("\n"));
+    const reader = createLocalSessionReader({ registry: createSourceRegistry([adapter]) });
+    const batch = await reader.readMany({ sourceId: "codex", conversationIds: ["task"], linked: true });
+    expect(batch.sessions[0]).toMatchObject({ title: "优化全部事项加载速度", lastQuestion: "全部事项的加载还是有点慢" });
+  });
+
   it("lists people's own threads with the title Codex gave them and the project they ran in", async () => {
     const { adapter } = setup({
       threads: [
@@ -55,6 +151,66 @@ describe("codex index listing", () => {
     // scan.
     expect(sessions?.[0]?.group).toEqual({ id: "p-1", label: "Memmy", path: null });
     expect(sessions?.[0]?.updatedAt).toBe(new Date(1_795_514_529_000).toISOString());
+  });
+
+  it("respects desktop assignments even with shared roots and a stale legacy project", async () => {
+    const { root, adapter } = setup({
+      threads: ["web", "memory", "removed", "missing", "remote", "unknown"].map(id =>
+        thread({ id, name: id, cwd: "/repo" })),
+      projectRoots: [["old", "Old", "/repo"]]
+    });
+    const db = new DatabaseSync(join(root, ".codex-global-state.sqlite"));
+    try {
+      db.exec("CREATE TABLE settings (scope TEXT, key TEXT, value TEXT, PRIMARY KEY (scope,key))");
+      const save = db.prepare("INSERT OR REPLACE INTO settings VALUES ('global', ?, ?)");
+      const projects = {
+        a: { id: "a", name: "Website", rootPaths: ["/repo"] },
+        b: { id: "b", name: "Memory", rootPaths: ["/repo", "/docs"] }
+      };
+      const local = (projectId: string) => ({ projectKind: "local", projectId });
+      save.run("local-projects", JSON.stringify(projects));
+      save.run("thread-project-assignments", JSON.stringify({
+        web: local("a"), memory: local("b"), removed: local("a"), unknown: local("deleted"),
+        remote: { projectKind: "remote", projectId: "a" }
+      }));
+      save.run("projectless-thread-ids", JSON.stringify(["removed"]));
+      const indexed = await listCodexIndexSessions(adapter, 100);
+      expect(Object.fromEntries(indexed!.map(s => [s.conversationId, s.group?.id ?? null]))).toEqual({
+        web: "a", memory: "b", removed: null, missing: null, remote: null, unknown: null
+      });
+      expect(readCodexProjects(root)).toEqual([
+        { id: "a", name: "Website", roots: ["/repo"] }, { id: "b", name: "Memory", roots: ["/repo", "/docs"] }
+      ]);
+      expect(createSessionGrouper(adapter)({ workspacePath: null, conversationId: "web" })?.id).toBe("a");
+
+      const reader = createLocalSessionReader({
+        registry: createSourceRegistry([adapter]), snapshotTtlMs: 60_000,
+        offloadScan: async () => new Map([["codex", indexed!]])
+      });
+      const groups = async () => (await reader.available({})).sessions.filter(s => s.group)
+        .map(s => [s.conversationId, s.group?.id, s.group?.label]);
+      expect(await groups()).toHaveLength(2);
+      projects.b.name = "Renamed";
+      save.run("local-projects", JSON.stringify(projects));
+      save.run("thread-project-assignments", JSON.stringify({ web: local("b") }));
+      expect(await groups()).toEqual([["web", "b", "Renamed"]]);
+      save.run("thread-project-assignments", "{}");
+      expect(await groups()).toEqual([]);
+      save.run("thread-project-assignments", "broken");
+      expect(await groups()).toEqual([]);
+    } finally {
+      db.close();
+    }
+  });
+
+  it("does not choose a legacy project by order when both have the same longest root", async () => {
+    const { adapter } = setup({
+      threads: [thread({ id: "same", name: "same", cwd: "/repo" }), thread({ id: "nested", name: "nested", cwd: "/repo/web" })],
+      projectRoots: [["a", "A", "/repo"], ["b", "B", "/repo/"], ["web", "Web", "/repo/web"]]
+    });
+    const sessions = await listCodexIndexSessions(adapter, 10);
+    expect(sessions?.find(s => s.conversationId === "same")?.group).toBeNull();
+    expect(sessions?.find(s => s.conversationId === "nested")?.group?.id).toBe("web");
   });
 
   it("leaves out archived threads and the ones Codex started itself", async () => {
@@ -89,6 +245,7 @@ describe("codex index listing", () => {
     expect(sessions?.map((session) => session.conversationId)).toEqual(["compressed"]);
     await expect(codexSessionFileFor(adapter, "compressed")).resolves.toEqual({
       path: join(root, "sessions", "2026", "11", "24", "rollout-old.jsonl.zst"),
+      nativeTitle: "压过的会话",
       compressed: true,
       workspacePath: "/repo"
     });
@@ -121,6 +278,7 @@ describe("codex index listing", () => {
     await expect(codexSessionFileFor(adapter, "put-away")).resolves.toEqual({ blocked: "userArchived" });
     await expect(codexSessionFileFor(adapter, "kept")).resolves.toEqual({
       path: join(tempDir!, "sessions", "2026", "11", "24", "rollout-kept.jsonl.zst"),
+      nativeTitle: "留着的",
       compressed: true,
       workspacePath: "/repo"
     });

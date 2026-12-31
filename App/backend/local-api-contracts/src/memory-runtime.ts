@@ -139,11 +139,45 @@ const MemoryCaptureDiagnosticsSchema = z.object({
   }).optional()
 });
 
+export const ProjectRecallReferenceSchema = z.object({
+  id: NonEmptyStringSchema,
+  projectId: NonEmptyStringSchema,
+  kind: z.enum(["topics", "decisions", "experiences", "timelines", "episodes", "messages"])
+});
+export type ProjectRecallReference = z.infer<typeof ProjectRecallReferenceSchema>;
+
+export const ProjectRecallCandidateSchema = ProjectRecallReferenceSchema.extend({
+  score: z.number().optional(),
+  ranking: z.enum(["kept", "llm_filtered", "not_ranked"])
+});
+export type ProjectRecallCandidate = z.infer<typeof ProjectRecallCandidateSchema>;
+const JointRecallCandidateSchema = z.union([
+  z.object({ project: ProjectRecallReferenceSchema, score: z.number().optional() }),
+  z.object({ localIds: z.array(NonEmptyStringSchema) })
+]);
+export const JointRecallRankingSchema = z.object({
+  kept: z.array(JointRecallCandidateSchema),
+  llmFiltered: z.array(JointRecallCandidateSchema),
+  llmApplied: z.boolean(),
+  projectRecalled: z.number().int().nonnegative()
+});
+export type JointRecallRanking = z.infer<typeof JointRecallRankingSchema>;
+export const ProjectRecallScopeSchema = z.object({
+  source: NonEmptyStringSchema, sessionId: NonEmptyStringSchema, turnId: NonEmptyStringSchema,
+  query: z.string().optional()
+});
+export type ProjectRecallScope = z.infer<typeof ProjectRecallScopeSchema>;
+
 export const RecallEvidenceOutputSchema = z.object({
   recallEventId: NonEmptyStringSchema,
   queryId: NonEmptyStringSchema,
   query: z.string(),
-  hits: z.array(RecallHitSchema),
+  hits: z.array(RecallHitSchema.extend({ injectedContent: z.string().optional() })),
+  projectMemories: z.array(ProjectRecallReferenceSchema.extend({
+    position: z.number().int().nonnegative().optional(),
+    injectedContent: z.string().optional()
+  })).optional(),
+  projectRecallScope: ProjectRecallScopeSchema.optional(),
   diagnostics: z.object({
     candidateMemoryIds: z.array(NonEmptyStringSchema),
     injectedMemoryIds: z.array(NonEmptyStringSchema),
@@ -367,7 +401,8 @@ export type MemoryReloadConfigOutput = z.infer<typeof MemoryReloadConfigOutputSc
 
 const LegacyOpenSessionInputSchema = RuntimeRequestFieldsSchema.extend({
   sessionId: NonEmptyStringSchema.optional(),
-  workspacePath: z.string().optional()
+  workspacePath: z.string().optional(),
+  meta: UnknownRecordSchema.optional()
 }).strict();
 
 const V2OpenSessionInputSchema = L3WorldModelRequestEnvelopeSchema.safeExtend({
@@ -432,14 +467,37 @@ export const StartTurnInputSchema = RuntimeRequestFieldsSchema.extend({
   sessionId: NonEmptyStringSchema,
   query: NonEmptyStringSchema,
   turnId: NonEmptyStringSchema.optional(),
+  limit: z.number().int().positive().optional(),
   contextHints: UnknownRecordSchema.optional(),
   /** Estimated recalled-context token limit; fixed task instructions are exempt. Default: 1800. */
   contextBudget: z.number().int().nonnegative().optional()
 });
 export type StartTurnInput = z.infer<typeof StartTurnInputSchema>;
 
+export const ProjectRecallSchema = z.object({
+  selectedIds: z.array(NonEmptyStringSchema),
+  blocks: z.array(z.string()),
+  header: z.string().optional(),
+  followUp: z.string().optional(),
+  tokenEstimate: z.number().int().nonnegative()
+});
+export { isStructuredProjectMemoryId } from "@memmy/agent-source-core/project-memory-id";
+export { normalizeProjectImageUrl, PROJECT_MEMORY_MAX_REQUEST_BYTES } from "@memmy/agent-source-core/project-image";
+export { prepareTurnQuery } from "@memmy/agent-source-core/project-attachments";
+const ProjectDegradationSchema = z.array(z.union([z.string(), UnknownRecordSchema]));
+export const ProjectCaptureSchema = z.object({
+  submissions: z.array(z.object({
+    project_id: NonEmptyStringSchema, submission_id: NonEmptyStringSchema, status: NonEmptyStringSchema,
+    task_id: NonEmptyStringSchema.optional(), error: z.string().optional()
+  })).optional(),
+  degraded: ProjectDegradationSchema.optional()
+});
+
 /** Schema for start turn output. */
 export const StartTurnOutputSchema = z.object({
+  projectImagesEnabled: z.boolean().optional(),
+  projectMemory: ProjectRecallSchema.optional(),
+  degraded: ProjectDegradationSchema.optional(),
   turnId: NonEmptyStringSchema,
   contextPacketId: NonEmptyStringSchema,
   sessionId: NonEmptyStringSchema,
@@ -454,6 +512,7 @@ export type StartTurnOutput = z.infer<typeof StartTurnOutputSchema>;
 
 /** Definition for complete turn input. */
 export const CompleteTurnInputSchema = RuntimeRequestFieldsSchema.extend({
+  projectImages: z.array(z.string()).optional(),
   sessionId: NonEmptyStringSchema,
   episodeId: NonEmptyStringSchema.optional(),
   query: NonEmptyStringSchema,
@@ -475,6 +534,7 @@ export type CompleteTurnInput = z.infer<typeof CompleteTurnInputSchema>;
 
 /** Schema for complete turn output. */
 export const CompleteTurnOutputSchema = z.object({
+  projectMemory: ProjectCaptureSchema.optional(),
   turnId: NonEmptyStringSchema,
   sessionId: NonEmptyStringSchema,
   episodeId: NonEmptyStringSchema.optional(),
@@ -495,6 +555,7 @@ export type CompleteTurnOutput = z.infer<typeof CompleteTurnOutputSchema>;
 
 /** Completed native Agent turn shared by Hook and automatic scanning. */
 export const SourceTurnCompleteInputSchema = CompleteTurnInputSchema.omit({ sessionId: true }).extend({
+  recallTurnId: NonEmptyStringSchema.optional(),
   sessionId: NonEmptyStringSchema.optional(),
   sourceTurn: z.object({
     source: NonEmptyStringSchema,
@@ -514,6 +575,7 @@ export const SourceTurnCompleteInputSchema = CompleteTurnInputSchema.omit({ sess
 export type SourceTurnCompleteInput = z.infer<typeof SourceTurnCompleteInputSchema>;
 
 export const SourceTurnCompleteOutputSchema = z.object({
+  projectMemory: ProjectCaptureSchema.optional(),
   status: z.enum(["stored", "existing", "rejected", "pending", "conflict"]),
   reason: z.string().optional(),
   result: CompleteTurnOutputSchema.partial({ changeSeq: true }).optional()
@@ -526,6 +588,7 @@ export const SearchInputSchema = RuntimeRequestFieldsSchema.extend({
   sessionId: z.string().optional(),
   episodeId: z.string().optional(),
   turnId: z.string().optional(),
+  limit: z.number().int().positive().optional(),
   layers: z.array(MemoryLayerSchema).optional(),
   recordEvent: z.boolean().optional(),
   verbose: z.boolean().optional()
@@ -565,6 +628,8 @@ export const DefaultSearchOutputSchema = z.object({
 }).strict();
 
 export const VerboseSearchDebugSchema = z.object({
+  projectMemory: ProjectRecallSchema.optional(),
+  degraded: ProjectDegradationSchema.optional(),
   searchEventId: NonEmptyStringSchema,
   hits: z.array(RecallHitSchema),
   sourceMemoryIds: z.array(NonEmptyStringSchema),
@@ -1069,7 +1134,9 @@ export const PanelLogsInputSchema=MemoryApiLogsInputSchema.extend({skillId:z.str
 export type PanelLogsInput=z.infer<typeof PanelLogsInputSchema>;
 export const PanelLogsOutputSchema=MemoryApiLogsOutputSchema.extend({nextCursor:z.string().optional()});
 export type PanelLogsOutput=z.infer<typeof PanelLogsOutputSchema>;
-export const PanelLogDetailOutputSchema=z.object({log:MemoryApiLogSchema,serverTime:IsoTimeSchema});
+export const PanelLogDetailOutputSchema=z.object({
+  log:MemoryApiLogSchema,projectRecallScope:ProjectRecallScopeSchema.optional(),serverTime:IsoTimeSchema
+});
 export type PanelLogDetailOutput=z.infer<typeof PanelLogDetailOutputSchema>;
 
 

@@ -21,20 +21,22 @@ export async function* readCursorVscdb(path: string, signal?: AbortSignal): Asyn
 export async function* streamCursorVscdb(
   path: string,
   signal?: AbortSignal,
-  recentLimit?: number
+  recentLimit?: number,
+  wanted?: ReadonlySet<string>
 ): AsyncIterable<RawCursorMessage> {
   const db = new Database(path, { readonly: true });
   try {
-    yield* readComposers(createSource(db, recentLimit), signal);
+    yield* readComposers(createSource(db, recentLimit), signal, wanted);
   } finally {
     db.close();
   }
 }
 
-async function* readComposers(source: CursorVscdbSource | null, signal?: AbortSignal): AsyncIterable<RawCursorMessage> {
+async function* readComposers(source: CursorVscdbSource | null, signal?: AbortSignal, wanted?: ReadonlySet<string>): AsyncIterable<RawCursorMessage> {
   if (!source) return;
   for (const composerId of source.mainComposerIds()) {
     signal?.throwIfAborted();
+    if (wanted && !wanted.has(composerId)) continue;
     // Cursor names a chat in its composer data; that name is what the chat list shows.
     const sessionTitle = composerTitle(source.composerData(composerId));
     for await (const message of readCursorComposer(source, composerId, signal)) {

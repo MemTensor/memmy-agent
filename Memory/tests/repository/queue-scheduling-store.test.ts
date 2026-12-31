@@ -51,6 +51,7 @@ afterEach(() => {
 });
 
 function removeSchedulingSchema(db: MemoryDb): void {
+  db.db.exec("DROP INDEX evolution_jobs_foreground_fifo");
   for (const table of ["evolution_jobs", "embedding_retry_queue"]) {
     for (const suffix of ["enqueue_sequence", "policy_dirty"]) db.db.exec(`DROP TRIGGER ${table}_${suffix}`);
     db.db.exec(`DROP INDEX ${pendingPolicyIndex(table)}`);
@@ -100,6 +101,7 @@ describe("queue scheduling metadata and read-only candidates", () => {
     resources.find(r => r.root === h.root)!.db = reopened;
     const runtime = new Repositories(reopened.db).runtime;
     expect(reopened.schemaVersion().version).toBe(SCHEMA_VERSION);
+    expect(reopened.db.prepare("SELECT 1 FROM sqlite_schema WHERE type='index' AND name='evolution_jobs_foreground_fifo'").get()).toBeDefined();
     expect(existsSync(`${path}.pre-v${SCHEMA_VERSION}.bak`)).toBe(true);
     expect(runtime.getJob("first-main")).toMatchObject({ enqueueSeq: 1, firstQueuedAt: "2026-10-22T00:00:01.000Z", status: "queued" });
     expect(runtime.getEmbeddingRetry("middle-retry")).toMatchObject({ enqueueSeq: 2, firstQueuedAt: "2026-10-22T00:00:02.000Z", status: "pending" });

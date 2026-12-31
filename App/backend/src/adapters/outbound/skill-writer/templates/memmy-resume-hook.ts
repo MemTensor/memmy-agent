@@ -24,6 +24,7 @@ import {
   loadRuntimeL3,
   notifyRuntimeBoundary,
   openRuntimeSession,
+  prepareTurnQuery,
   startRuntimeTurn
 } from "./memmy-workspace-bridge.mjs";
 
@@ -190,12 +191,17 @@ function isL3LifecycleEvent(payload) {
 }
 
 async function openHookRuntimeSession(payload, transition) {
+  const launchFolder = normalizeText(payload.cwd) || normalizeText(payload.workspace_path || payload.workspacePath);
+  const roots = payload.workspace_roots || payload.workspaceRoots;
+  const workspaceRoots = Array.isArray(roots) ? roots : undefined;
   return openRuntimeSession({
     configUrl: CONFIG_URL,
     source: SOURCE,
     adapterId: "memmy-" + SOURCE + "-hook",
     sessionKey: memoryExternalSessionId(payload),
-    workspaceRoot: workspacePath(payload) || null,
+    workspaceRoot: launchFolder || workspaceRoots?.find(root => typeof root === "string" && root) || null,
+    launchFolder: launchFolder || null,
+    workspaceRoots,
     transition,
     pinnedOwner: true
   }, { timeoutMs: LIFECYCLE_CONTEXT_BUDGET_MS });
@@ -332,6 +338,7 @@ async function captureCodexSourceTurn(payload) {
   const parsed = await readCodexSourceTurn(transcriptPath, {
     turnId: expectedTurnId || undefined,
     conversationId: expectedConversationId || undefined,
+    projectImagesEnabled: pending?.projectImagesEnabled === true,
     stop: status === "succeeded"
   });
   if (!parsed.turn) {
@@ -407,6 +414,7 @@ async function submitSourceTurn(turn, pending, payload) {
   const result = await completeSourceTurn({
     configUrl: CONFIG_URL,
     turn,
+    recallTurnId: normalizeText(pending && pending.turnId) || undefined,
     sessionId: normalizeText(pending && pending.sessionId) || undefined,
     sourceMemoryIds: Array.isArray(pending && pending.sourceMemoryIds) ? pending.sourceMemoryIds : undefined,
     adapterId: "memmy-" + SOURCE + "-hook"
@@ -428,7 +436,15 @@ function reportCaptureFailure(reason, error, payload = {}) {
 }
 
 async function startCapturedTurn(payload, prompt) {
-  const query = sanitizeCaptureText(prompt);
+  let query = sanitizeCaptureText(prompt);
+  if (MODE === "codex") {
+    // Keep bytes out of recall and the pending hook file. A non-text submit
+    // still needs a turn scope before Stop can read the actual attachments.
+    query = prepareTurnQuery(query).text;
+    if (!prompt && payload.prompt === "" && hookEventName(payload) === "userpromptsubmit" && platformTurnId(payload)) {
+      query = "[attachment]";
+    }
+  }
   if (!query) {
     return null;
   }
@@ -442,6 +458,7 @@ async function startCapturedTurn(payload, prompt) {
     createdAt: new Date().toISOString(),
     sessionId,
     turnId: normalizeText(turn && turn.turnId) || requestedTurnId,
+    projectImagesEnabled: turn?.projectImagesEnabled === true || undefined,
     episodeId: normalizeText(turn && turn.episodeId) || undefined,
     query,
     sourceMemoryIds: Array.isArray(turn && turn.sourceMemoryIds) ? turn.sourceMemoryIds : undefined,
@@ -657,18 +674,6 @@ function platformTurnId(payload) {
     normalizeText(payload.generationId) ||
     normalizeText(payload.prompt_id) ||
     normalizeText(payload.promptId);
-}
-
-function workspacePath(payload) {
-  const direct = normalizeText(payload.cwd) || normalizeText(payload.workspace_path || payload.workspacePath);
-  if (direct) {
-    return direct;
-  }
-  const roots = Array.isArray(payload.workspace_roots) ? payload.workspace_roots : payload.workspaceRoots;
-  if (!Array.isArray(roots)) {
-    return "";
-  }
-  return roots.map(item => normalizeText(item)).find(Boolean) || "";
 }
 
 function completedTurnStatus(payload) {

@@ -4,7 +4,7 @@ import type { QueueEligibilityOptions } from "../../storage/queue-eligibility.js
 import type { SchedulingCandidate } from "../../storage/queue-scheduling-store.js";
 import { LaneQueueSelector } from "./lane-queue-selector.js";
 import { AdmissionLaneQueueSelector, type LaneQueueTurns } from "./admission-lane-queue-selector.js";
-import { QUEUE_LANES, type QueueLane } from "./job-policy-registry.js";
+import { FOREGROUND_TURN_PRIORITY, QUEUE_LANES, type QueueLane } from "./job-policy-registry.js";
 import type { ResolvedWorkerSchedulingOptions } from "./worker-scheduling-options.js";
 import { WorkerAdmissionWaitSet } from "./worker-admission-wait-set.js";
 
@@ -28,7 +28,8 @@ const CURSOR_KEY = "worker.scheduler.wrr_cursor.v1";
 export const FAIR_CLAIM_BATCH_LIMIT = 200;
 
 export const FAIR_SCAN_CANDIDATE_LIMIT = 64;
-type ScanBucket = { lane: SchedulingCandidate["lane"]; queue: SchedulingCandidate["queue"]; after: number; exhausted: boolean };
+type ScanBucket = { lane: SchedulingCandidate["lane"]; queue: SchedulingCandidate["queue"]; after: number;
+  exhausted: boolean; foreground?: boolean };
 type ScanContinuation = {
   fingerprint: string;
   buckets: ScanBucket[];
@@ -140,12 +141,13 @@ export function claimFairWorkerBatch(
     const claimed: FairClaimedWork[] = [];
     while (claimed.length < limit && candidates.length > 0) {
       const before = selector.getCursor();
-      const chosen = selector.select(candidates, 1).selected[0];
+      const foreground = candidates.find(candidate => candidate.basePriority === FOREGROUND_TURN_PRIORITY);
+      const chosen = foreground ?? selector.select(candidates, 1).selected[0];
       if (!chosen) break;
       candidates.splice(candidates.findIndex((item) => item.queue === chosen.queue && item.id === chosen.id), 1);
       if (chosen.queue === "main") {
         const job = repos.runtime.claimQueuedJob(chosen.id, request);
-        if (job) claimed.push({ queue: "main", job, selectionReason: "wrr" });
+        if (job) claimed.push({ queue: "main", job, selectionReason: foreground ? "interactive" : "wrr" });
         else selector.setCursor(before);
       } else {
         const retry = repos.runtime.claimEmbeddingRetryById(chosen.id, {
@@ -225,9 +227,12 @@ function claimAdmittedWorkerBatch(
       const state: ScanContinuation = continuing ? { ...continuing, mainDone: false,
         buckets: continuing.buckets.map(bucket => ({ ...bucket, exhausted: false })),
         candidates: [...continuing.candidates], agingSkippedLanes: [...continuing.agingSkippedLanes], mainSeen: [...continuing.mainSeen], retrySeen: [...continuing.retrySeen]
-      } : { fingerprint, buckets: QUEUE_LANES.flatMap(lane =>
-        (input.includeRetries ? ["main", "embedding_retry"] as const : ["main"] as const)
-          .map(queue => ({ lane, queue, after: 0, exhausted: false }))), candidates: [],
+      } : { fingerprint, buckets: QUEUE_LANES.flatMap(lane => [
+        ...(lane === "interactive" ? [{ lane, queue: "main" as const, foreground: true, after: 0, exhausted: false }] : []),
+        ...(input.includeRetries ? ["main", "embedding_retry"] as const : ["main"] as const)
+          .map(queue => ({ lane, queue, foreground: lane === "interactive" && queue === "main" ? false : undefined,
+            after: 0, exhausted: false }))
+      ]), candidates: [],
         mainSeen: [], retrySeen: [], mainDone: false, retryDone: false, agingSkippedLanes: [] };
       let inspected = 0;
       const inspectLimit = scan ? FAIR_SCAN_CANDIDATE_LIMIT : Number.POSITIVE_INFINITY;
@@ -305,7 +310,8 @@ function claimAdmittedWorkerBatch(
       const { buckets, candidates } = state;
       function refill() {
         for (const bucket of buckets) {
-          if (bucket.exhausted || candidates.some(candidate => candidate.queue === bucket.queue && candidate.lane === bucket.lane)) continue;
+          if (bucket.exhausted || candidates.some(candidate => candidate.queue === bucket.queue && candidate.lane === bucket.lane &&
+              (bucket.foreground === undefined || (candidate.basePriority === FOREGROUND_TURN_PRIORITY) === bucket.foreground))) continue;
           const page = repos.runtime.scheduling.candidatePage({ ...request, ...bucket, limit: 200,
             afterEnqueueSeq: bucket.after, includeUnregistered: true, includeDependencyBlocked: true });
           if (page.length) bucket.after = page[page.length - 1]!.enqueueSeq;
@@ -337,7 +343,9 @@ function claimAdmittedWorkerBatch(
         selector.dropEmpty(new Set(QUEUE_LANES.filter(lane =>
           buckets.filter(bucket => bucket.lane === lane).every(bucket => bucket.after === 0 && bucket.exhausted) &&
           !selectable.some(candidate => candidate.lane === lane))));
-        const interactive = state.interactiveDenied ? undefined : selector.chooseInteractive(selectable);
+        const foreground = selector.chooseInteractive(
+          available.filter(candidate => candidate.basePriority === FOREGROUND_TURN_PRIORITY), true);
+        const interactive = foreground ?? (state.interactiveDenied ? undefined : selector.chooseInteractive(selectable));
         const aged = !interactive && input.options.aging?.enabled ? selector.chooseAged(selectable, Date.parse(input.at),
           input.options.aging.thresholdMs, new Set(state.agingSkippedLanes)) : undefined;
         const chosen = interactive ?? aged ?? selector.choose(selectable);
@@ -366,7 +374,7 @@ function claimAdmittedWorkerBatch(
           const retry = repos.runtime.getEmbeddingRetry(chosen.id);
           if (retry) result = tryClaim({ queue: "embedding_retry", retry }, chosen);
         }
-        if (!result && (blocked || admissionBlocked)) deniedLanes.add(chosen.lane);
+        if (!foreground && !result && (blocked || admissionBlocked)) deniedLanes.add(chosen.lane);
         if (!result && admissions.length > acquiredBefore && scan && repos.runtime.scheduling.isEligibleCandidate(chosen, input.at, request)) {
           // A transient CAS miss must not permanently hide a still-runnable row.
           // Retry on the next fill, preserving its original sequence.
@@ -374,7 +382,9 @@ function claimAdmittedWorkerBatch(
         }
         if (result) {
           claimed.push({ ...result, selectionReason: interactive ? "interactive" : aged ? "aging" : "wrr" });
-          selector.commit(chosen.lane, aged !== undefined);
+          // Current-turn work has its own precedence. It must not spend the
+          // interactive tickets available to other user-visible jobs.
+          if (!foreground) selector.commit(chosen.lane, aged !== undefined);
         }
         else if (aged && admissions.length === acquiredBefore) {
           // A busy aged lane must not make every later candidate in that lane
@@ -382,7 +392,7 @@ function claimAdmittedWorkerBatch(
           // changes; ordinary FIFO scanning remains available in this fill.
           state.agingSkippedLanes.push(chosen.lane);
         }
-        if (interactive && !result && admissions.length === acquiredBefore) state.interactiveDenied = true;
+        if (!foreground && interactive && !result && admissions.length === acquiredBefore) state.interactiveDenied = true;
       }
       scan?.waiting.release(["claim_retry"]);
       state.turns = selector.snapshot();

@@ -1,3 +1,5 @@
+import { ProjectMemoryService } from "./project-memory/service.js";
+import { getActiveAccountUuid } from "../infrastructure/app-state-store/account-context.js";
 import { createPluginSkillContentService, type PluginSkillContentService } from "./plugin-skill-content-service.js";
 import { MEMMY_VERSION } from "../project-version.js";
 import { createGeneratedPluginSkills } from "./plugin-generated-skills.js";
@@ -6,7 +8,7 @@ import { createPluginUpdateService } from "./plugin-update-service.js";
 import type { AccountChannel } from "@memmy/local-api-contracts";
 import { homedir } from "node:os";
 import { dirname, join, resolve } from "node:path";
-import { resolveCloudClientConfig, resolvePluginRegistryBaseUrl } from "../config/service-urls.js";
+import { isPublicHttpDevelopmentCloud, resolveCloudClientConfig, resolvePluginRegistryBaseUrl } from "../config/service-urls.js";
 import type { AppStateStore } from "../infrastructure/app-state-store/index.js";
 import { type MemmyConfigWriter } from "../infrastructure/memmy-config/index.js";
 import type { ScanPreferencesStore } from "../infrastructure/memmy-config/agent-access.js";
@@ -71,6 +73,7 @@ import {
 } from "./onboarding-insight-service.js";
 import { createOnboardingFirstReportMemoryWriter } from "./onboarding-first-report-memory-writer.js";
 import { createPanelService, type PanelService } from "./panel-service.js";
+import { ProjectActivity } from "./project-memory/activity.js";
 import { createProgressBus, type ProgressBus } from "./progress-bus.js";
 import { createSearchService, type SearchService } from "./search-service.js";
 import { createSessionService, type SessionService } from "./session-service.js";
@@ -98,6 +101,7 @@ import { createPluginHostServiceRouter } from "./plugin-host-service-router.js";
 import { resolvePluginModelSelection } from "./plugin-model-policy.js";
 
 export interface BackendServices {
+  projectMemory: ProjectMemoryService;
   generatedSkills?: ReturnType<typeof createGeneratedPluginSkills>;
   credits: CreditsService;
   memoryClient: MemoryClient;
@@ -193,6 +197,9 @@ export function createBackendServices(options: CreateBackendServicesOptions): Ba
   const memmyConfigWriter = options.memmyConfigWriter ?? createUnavailableMemmyConfigWriter();
   const accountSessionRepository = options.appStateStore.repositories.accountSession;
   const pluginRepository = options.appStateStore.repositories.plugins;
+  const cloudBaseUrl = resolveCloudClientConfig(process.env).baseUrl;
+  const pluginRegistryBaseUrl = resolvePluginRegistryBaseUrl(process.env);
+  const privateCloudPluginsEnabled = !isPublicHttpDevelopmentCloud(process.env, cloudBaseUrl);
   const isEntitlementGranted = (entitlement: string) => accountSessionRepository.getEntitlements().includes(entitlement);
   /** Lets the plugin registry gate entitlement-restricted releases and downloads. */
   const pluginRegistryAuthHeaders = (): Record<string, string> => {
@@ -209,7 +216,7 @@ export function createBackendServices(options: CreateBackendServicesOptions): Ba
     getSession: asrService.getSession,
     bootstrapRepository: options.appStateStore.repositories.bootstrap,
     accountSessionRepository: options.appStateStore.repositories.accountSession,
-    cloudBaseUrl: resolveCloudClientConfig(process.env).baseUrl
+    cloudBaseUrl
   });
   const agentWorkspace = resolveAgentWorkspace(process.env);
   const uploadedMediaRoot = join(resolveAgentDataRoot(process.env), "media");
@@ -220,11 +227,12 @@ export function createBackendServices(options: CreateBackendServicesOptions): Ba
   // ASR only needs audio upload locations; do not let it turn an arbitrary
   // workspace file into a base64 cloud request merely because it has a path.
   const pluginAudioRoots = [uploadedMediaRoot, join(agentWorkspace, "recordings")];
-  const pluginSkillContent = createPluginSkillContentService({
-    baseUrl: resolvePluginRegistryBaseUrl(process.env) ?? resolveCloudClientConfig(process.env).baseUrl,
+  const pluginSkillBaseUrl = pluginRegistryBaseUrl ?? (privateCloudPluginsEnabled ? cloudBaseUrl : undefined);
+  const pluginSkillContent = pluginSkillBaseUrl ? createPluginSkillContentService({
+    baseUrl: pluginSkillBaseUrl,
     getPlugin: (id) => plugins.list().find(plugin => plugin.id === id) ?? null,
     authHeaders: pluginRegistryAuthHeaders
-  });
+  }) : undefined;
   const pluginModelInference = createPluginModelInferenceService({
     resolveModel: (pluginId, requestedPreset) => resolvePluginModelSelection({
       accountOnly: pluginRepository.get(pluginId)?.manifest.modelPolicy?.requiredSource === "account",
@@ -248,13 +256,19 @@ export function createBackendServices(options: CreateBackendServicesOptions): Ba
     language: () => options.appStateStore.repositories.bootstrap.getAppSettings().language });
   const pluginHostServices = options.pluginHostServices ?? createPluginHostServiceRouter([
     { services: ["model-inference", "embedding-inference"], invoker: pluginModelInference },
-    { services: ["asset-key"], invoker: createPluginAssetKeyService({
-      baseUrl: resolveCloudClientConfig(process.env).baseUrl,
-      getPlugin: (id) => pluginRepository.get(id),
-      authHeaders: pluginRegistryAuthHeaders,
-      isEntitlementGranted
-    }) },
-    { services: ["asr"], invoker: createPluginAsrService({ asr: asrService, audioRoots: pluginAudioRoots }) },
+    ...(privateCloudPluginsEnabled ? [{
+      services: ["asset-key"],
+      invoker: createPluginAssetKeyService({
+        baseUrl: cloudBaseUrl,
+        getPlugin: (id) => pluginRepository.get(id),
+        authHeaders: pluginRegistryAuthHeaders,
+        isEntitlementGranted
+      })
+    }] : []),
+    {
+      services: ["asr"],
+      invoker: createPluginAsrService({ asr: asrService, audioRoots: pluginAudioRoots })
+    },
     { services: ["plugin-context", "skills", "event-sessions"], invoker: native.hostServices }
   ]);
   const staticPluginSkills = createPluginSkillManager({ skillsRoot: join(agentWorkspace, "skills") });
@@ -265,7 +279,7 @@ export function createBackendServices(options: CreateBackendServicesOptions): Ba
     },
     deactivate: (id: string) => staticPluginSkills.deactivate(id)
   };
-  const trustedNativeOrigins = [...(options.trustedNativeRegistryOrigins ?? [new URL(resolveCloudClientConfig(process.env).baseUrl).origin])];
+  const trustedNativeOrigins = [...(options.trustedNativeRegistryOrigins ?? (privateCloudPluginsEnabled ? [new URL(cloudBaseUrl).origin] : []))];
   if (process.env.MEMMY_TRUST_LOCAL_PLUGIN_REGISTRY === "1" && process.env.MEMMY_PLUGIN_REGISTRY_URL) {
     const local = new URL(process.env.MEMMY_PLUGIN_REGISTRY_URL);
     if (local.protocol === "http:" && ["127.0.0.1", "localhost", "[::1]"].includes(local.hostname)) {
@@ -306,10 +320,10 @@ export function createBackendServices(options: CreateBackendServicesOptions): Ba
     artifactManager: options.pluginArtifactManager ?? createPluginArtifactManager({
       installRoot: join(dirname(options.appStateStore.databasePath), "plugins"),
       trustedLocalRoots: options.trustedBundledPluginRoots,
-      authOrigin: resolvePluginRegistryBaseUrl(process.env),
+      authOrigin: pluginRegistryBaseUrl,
       authHeaders: pluginRegistryAuthHeaders
     }),
-    onSkillContentInvalidated: (id) => pluginSkillContent.clear(id),
+    onSkillContentInvalidated: (id) => pluginSkillContent?.clear(id),
     skillManager: pluginSkills,
     hostVersion: MEMMY_VERSION, platform: options.pluginPlatform, hasResourceLease: native.isBusy,
     releaseResources: native.release, activateGeneratedSkills: id => generated.activate(id),
@@ -413,6 +427,11 @@ export function createBackendServices(options: CreateBackendServicesOptions): Ba
   });
 
   return {
+    projectMemory: new ProjectMemoryService(options.appStateStore.db, () => {
+      const id = getActiveAccountUuid(options.appStateStore.db);
+      const credential = options.appStateStore.repositories.accountSession.getCloudUuid();
+      return id && credential ? { id, credential } : null;
+    }, options.cloudClient, () => options.appStateStore.repositories.bootstrap.getPrivacySettings().localOnlyMode),
     memoryClient: options.memoryClient,
     credits: createCreditsService(options.cloudClient, options.appStateStore.repositories.accountSession),
     agentAdapterRegistry: options.agentAdapterRegistry,
@@ -442,7 +461,7 @@ export function createBackendServices(options: CreateBackendServicesOptions): Ba
           toolOwner = owner;
           await options.personalToolsChanged?.();
         }
-        pluginSkillContent.clear();
+        pluginSkillContent?.clear();
         const failures = await reconcileEntitledPlugins({
           plugins,
           userUninstalledIds: new Set(pluginRepository.listUserUninstalledIds()),
@@ -518,6 +537,8 @@ export function createBackendServices(options: CreateBackendServicesOptions): Ba
       memoryClient: options.memoryClient
     }),
     panel: createPanelService({
+      projectActivity: new ProjectActivity(options.appStateStore.db, () =>
+        options.appStateStore.repositories.accountSession.getCloudUuid() ? getActiveAccountUuid(options.appStateStore.db) : null),
       memoryClient: options.memoryClient,
       getUserId: resolveMemoryUserId
     }),

@@ -174,6 +174,13 @@ or set `MEMMY_MEMORY_URL` and `MEMMY_MEMORY_TOKEN` together. The legacy
 and upgrade require a matching credential if the shell supplies a token for
 another origin and the target configuration has none.
 
+With the desktop Memory service, `add`, `get` and `search` use the current
+directory or an explicit `--workspace-path`. A project binding covers that
+directory and its descendants. In a bound directory, `add` also submits the
+entry to project memory, `get` can read project IDs and `search` ranks project
+results together with local results. Outside a binding, only local memory is
+available. An explicit session keeps its original workspace when known.
+
 `memmy-memory get` prints compact, agent-readable content by default. Add
 `--verbose` to inspect the complete JSON detail response.
 

@@ -46,6 +46,8 @@ export const DEFAULT_MEMOS_MEMORY_TIMEOUT_MS = 60_000;
  * 30 seconds. A best-effort enrichment must never outlast the path it decorates.
  */
 export const INTERACTIVE_MEMORY_TIMEOUT_MS = 8_000;
+// Turn start and explicit searches share the server's interactive retrieval budget.
+export const INTERACTIVE_RECALL_TIMEOUT_MS = INTERACTIVE_MEMORY_TIMEOUT_MS;
 const RETRIEVAL_BUDGET_HEADER = "x-memmy-retrieval-budget-ms";
 
 export class MemmyMemoryClient {

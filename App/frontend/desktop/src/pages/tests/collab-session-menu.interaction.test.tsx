@@ -120,6 +120,7 @@ describe("collab session row menu", () => {
 
   afterEach(async () => {
     await act(async () => root.unmount());
+    vi.unstubAllGlobals();
     container.remove();
     resetCollabProjectsStore();
   });
@@ -173,6 +174,60 @@ describe("collab session row menu", () => {
     await flush();
 
     expect(mocks.readSessionDetail).toHaveBeenCalledWith(session.id);
+  });
+
+  it("jumps to the end of a long session and stays there as deferred replies render", async () => {
+    const notifyResize = new Map<Element, () => void>();
+    vi.stubGlobal("ResizeObserver", class {
+      constructor(private readonly callback: () => void) {}
+      observe(target: Element) {
+        notifyResize.set(target, this.callback);
+      }
+      unobserve() {}
+      disconnect() {}
+    });
+    mocks.readSessionDetail.mockResolvedValue({
+      session,
+      turns: Array.from({ length: 12 }, (_, index) => ({
+        question: "再检查一遍",
+        reply: "已经检查。",
+        steps: [],
+        startedAt: new Date(Date.UTC(2026, 9, 26, 15, index)).toISOString()
+      }))
+    });
+    await act(async () => row().querySelector<HTMLElement>("span")!.click());
+    await flush();
+
+    const panel = document.querySelector<HTMLElement>("[data-collab-reader]")!;
+    const viewport = panel.querySelector<HTMLDivElement>("div[tabindex='-1']")!;
+    const content = viewport.firstElementChild!;
+    const jump = () => panel.querySelector<HTMLButtonElement>('button[aria-label="跳到底部"]');
+    let scrollHeight = 300;
+    Object.defineProperties(viewport, {
+      scrollHeight: { get: () => scrollHeight },
+      clientHeight: { value: 300 }
+    });
+    expect(jump()).toBeNull();
+
+    scrollHeight = 1200;
+    act(() => notifyResize.get(content)!());
+    expect(jump()).toBeTruthy();
+    act(() => jump()!.click());
+    expect(viewport.scrollTop).toBe(900);
+    expect(document.activeElement).toBe(viewport);
+    expect(jump()).toBeNull();
+
+    scrollHeight = 1500;
+    act(() => notifyResize.get(content)!());
+    expect(viewport.scrollTop).toBe(1200);
+    expect(jump()).toBeNull();
+
+    viewport.scrollTop = 800;
+    act(() => viewport.dispatchEvent(new Event("scroll")));
+    scrollHeight = 1600;
+    act(() => notifyResize.get(content)!());
+    expect(viewport.scrollTop).toBe(800);
+    expect(jump()).toBeTruthy();
   });
 
   it("copies the same reference from the reader header", async () => {

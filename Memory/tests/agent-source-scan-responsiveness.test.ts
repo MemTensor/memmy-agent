@@ -1,3 +1,4 @@
+import { projectMemoryStub } from "./fixtures/http-project-memory.js";
 import { withUnrestrictedScanPermit } from "./fixtures/scan-admission-fixture.js";
 import { existsSync, mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
@@ -81,6 +82,7 @@ describe("standalone scan HTTP responsiveness", () => {
     });
     const { server, url } = await listenMemoryHttpServer({
       service: { withAgentSourceScanPermit: withUnrestrictedScanPermit,
+        ...projectMemoryStub,
         health: () => ({ ok: true, scanRunning: executor.scanStatus().running }),
         setAppBudgetReconcileListener: () => undefined,
         setWorkerStartupBarrier: () => undefined,

@@ -93,8 +93,8 @@ export class AdmissionLaneQueueSelector {
 
   /** Prefer already assigned interactive tickets. Old ambiguous state may
    * advance one ticket from the next turn once, never a newly minted quota. */
-  chooseInteractive<T extends LaneQueueCandidate>(candidates: readonly T[]): T | undefined {
-    return this.interactiveSpent && !this.upgradeAdvance ? undefined : this.heads(candidates).get("interactive");
+  chooseInteractive<T extends LaneQueueCandidate>(candidates: readonly T[], foreground = false): T | undefined {
+    return !foreground && this.interactiveSpent && !this.upgradeAdvance ? undefined : this.heads(candidates).get("interactive");
   }
 
   private heads<T extends LaneQueueCandidate>(candidates: readonly T[]): Map<QueueLane, T> {

@@ -1,3 +1,4 @@
+import { projectMemoryStub } from "./fixtures/http-project-memory.js";
 import type { Server } from "node:http";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { createMemoryHttpServer, type MemoryService } from "../src/index.js";
@@ -334,6 +335,7 @@ function stubService(reconcile: () => void): StartupServiceStub {
   let listener: (() => void) | undefined;
   let persistListener: (() => void) | undefined;
   return {
+    ...projectMemoryStub,
     health() {
       return { ok: true };
     },

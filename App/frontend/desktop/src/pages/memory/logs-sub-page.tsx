@@ -3,7 +3,11 @@ import { usePanelReadGuard } from "./panel-visibility.js";
 import {usePanelLoad} from "./use-panel-load.js";
 import {isUnsupportedPanelRoute} from "../../api/memory-runtime-client.js";
 import { useEffect, useMemo, useRef, useState } from "react";
-import type { MemoryApiLog, MemoryApiLogsOutput, MemoryApiLogToolName } from "@memmy/local-api-contracts";
+import type {
+  MemoryApiLog, MemoryApiLogsOutput, MemoryApiLogToolName, PanelLogDetailOutput,
+  JointRecallRanking, ProjectRecallCandidate, ProjectRecallReference, ProjectRecallScope
+} from "@memmy/local-api-contracts";
+import { JointRecallRankingSchema, ProjectRecallCandidateSchema, ProjectRecallReferenceSchema } from "@memmy/local-api-contracts";
 import ReactMarkdown, { type Components } from "react-markdown";
 import remarkBreaks from "remark-breaks";
 import remarkGfm from "remark-gfm";
@@ -17,6 +21,7 @@ import {
 import { useAnalytics } from "../../analytics/use-analytics.js";
 import { MEMORY_ADD_STATUS_SUMMARIES, type MessageKey, type MessageValues } from "../../i18n/messages.js";
 import type { MemoryRuntimeClient } from "../../api/memory-runtime-client.js";
+import { projectRecallKinds, type ProjectRecallDetail } from "../../api/project-memory-reader.js";
 import { formatUserDateTime } from "../../lib/user-time-zone.js";
 import { useTranslation } from "../../i18n/use-translation.js";
 import {
@@ -34,10 +39,12 @@ import {
 } from "./memory-panel-cache.js";
 import { MemoryPagination, type MemoryPageInfo, normalizePage } from "./memory-pagination.js";
 import { MemoryRefreshButton } from "./memory-refresh-button.js";
+import { projectRecallKey, useProjectRecallDetails } from "./project-recall-list.js";
 import { type RemoteData, toErrorMessage } from "./remote-state.js";
 
 const VISIBLE_TOOLS: MemoryApiLogToolName[] = ["memory_add", "memory_search"];
 const LOGS_PAGE_SIZE = 20;
+const CANDIDATE_PAGE_SIZE = 20;
 const LOGS_CACHE_SECTION = "logs";
 const ADD_STATUS_SUMMARIES = new Set<string>(MEMORY_ADD_STATUS_SUMMARIES);
 const LOG_MARKDOWN_COMPONENTS: Components = {
@@ -223,6 +230,7 @@ export function LogsSubPageView(props: LogsSubPageViewProps) {
     const output = parseJson(log.outputJson);
     const isExpanded = expanded.has(log.id);
     const summary = buildSummary(log, input, output, t);
+    const historical = asRecord(output).projectCall === true && asRecord(output).historical === true;
     return (
       <article key={log.id} className={`memory-log-card${isExpanded ? " memory-log-card--expanded" : ""}`}>
         <button
@@ -235,8 +243,8 @@ export function LogsSubPageView(props: LogsSubPageViewProps) {
           </span>
           <span className={`memory-log-card__summary${summary.tail ? " memory-log-card__summary--with-tail" : ""}`}>{summary.text}</span>
           {summary.tail && <span className="memory-log-card__summary-tail">{summary.tail}</span>}
-          <span className="memory-log-card__meta">{formatDuration(log.durationMs)}</span>
-          <span className="memory-log-card__meta">{formatDate(log.calledAt)}</span>
+          <span className="memory-log-card__meta">{historical ? "—" : formatDuration(log.durationMs)}</span>
+          <span className="memory-log-card__meta">{historical ? t("memory.logs.project.history") : formatDate(log.calledAt)}</span>
           <span className="memory-log-card__action">{isExpanded ? t("memory.logs.collapse") : t("memory.logs.expand")}</span>
         </button>
         {isExpanded && (
@@ -341,6 +349,10 @@ interface SearchOutput {
   candidates?: SearchCandidate[];
   filtered?: SearchCandidate[];
   droppedByLlm?: SearchCandidate[];
+  injectedProjectMemories?: ProjectRecallReference[];
+  injectedLocalIds?: string[];
+  projectRecall?: ProjectRecallCandidate[];
+  jointRanking?: JointRecallRanking;
   stats?: SearchStats;
   error?: string;
 }
@@ -349,6 +361,9 @@ interface SearchStats {
   raw?: number;
   ranked?: number;
   finalReturned?: number;
+  injectedProjectCount?: number;
+  projectRankedCount?: number;
+  incompleteRanking?: number;
   llmFilter?: {
     kept?: number;
     dropped?: number;
@@ -368,6 +383,7 @@ export interface SearchCandidate {
   origin?: string;
   role?: string;
   owner?: string;
+  project?: ProjectRecallReference;
 }
 
 interface AddInput {
@@ -403,128 +419,199 @@ interface AddDetail {
 
 function ExpandedLog(props:{client?:MemoryRuntimeClient|null;log:MemoryApiLog}) {
   const visible = usePanelVisible();
-  const [data,setData]=useState(props.log.detailAvailable ? undefined : props.log);
+  const [data,setData]=useState<Pick<PanelLogDetailOutput, "log" | "projectRecallScope"> | undefined>(
+    props.log.detailAvailable ? undefined : { log: props.log });
   const [error,setError]=useState<string>();const {t}=useTranslation();
   useEffect(()=>{let active=true;const controller=new AbortController();
-    setError(undefined);setData(props.log.detailAvailable ? undefined : props.log);
-    if(visible&&props.log.detailAvailable&&props.client?.getPanelLogDetail) void props.client.getPanelLogDetail(props.log.id,controller.signal).then(result=>{if(active)setData(result.log);}).catch(error=>{if(active)setError(toErrorMessage(error));});
+    setError(undefined);setData(props.log.detailAvailable ? undefined : { log: props.log });
+    if(visible&&props.log.detailAvailable&&props.client?.getPanelLogDetail) void props.client.getPanelLogDetail(props.log.id,controller.signal).then(result=>{if(active)setData(result);}).catch(error=>{if(active)setError(toErrorMessage(error));});
     return()=>{active=false;controller.abort();};
   },[props.client,props.log.id,visible]);
   if(error)return <div role="alert">{error}</div>;
-  return data?<LogDetail log={data} input={parseJson(data.inputJson)} output={parseJson(data.outputJson)} />:<StateBox message={t("common.loading")} />;
+  return data ? <LogDetail log={data.log} input={parseJson(data.log.inputJson)} output={parseJson(data.log.outputJson)}
+    projectRecallScope={data.projectRecallScope} readProjectMemory={props.client?.readProjectRecallItem} />
+    : <StateBox message={t("common.loading")} />;
 }
 
-function LogDetail(props: { log: MemoryApiLog; input: unknown; output: unknown }) {
+interface ProjectRecallDisplay {
+  projectRecallScope?: ProjectRecallScope;
+  readProjectMemory?: MemoryRuntimeClient["readProjectRecallItem"];
+}
+
+function LogDetail(props: { log: MemoryApiLog; input: unknown; output: unknown } & ProjectRecallDisplay) {
+  const { t } = useTranslation();
+  const output = asRecord(props.output);
+  if (output.projectCall === true) {
+    const spaces = projectCallSpaces(props.input);
+    return <div className="memory-log-detail"><LogMetaList items={[
+      { label: t("memory.logs.sourceAgent"), value: props.log.sourceAgent ?? "", tone: "agent" },
+      { label: t("memory.logs.project.session"), value: String(asRecord(props.input).sessionId ?? "") },
+      spaces ? { label: t("memory.logs.project.spaces"), value: spaces } : null,
+      { label: t("memory.logs.project.title"), value: projectCallStatus(output, t) }
+    ]} /></div>;
+  }
   if (props.log.toolName === "memory_search") {
-    return <MemorySearchDetail sourceAgent={props.log.sourceAgent} input={props.input} output={props.output} />;
+    return <MemorySearchDetail sourceAgent={props.log.sourceAgent} input={props.input} output={props.output}
+      projectRecallScope={props.projectRecallScope} readProjectMemory={props.readProjectMemory} />;
   }
   return <MemoryAddDetail sourceAgent={props.log.sourceAgent} input={props.input} output={props.output} />;
 }
 
-export function MemorySearchDetail(props: { sourceAgent?: string; input: unknown; output: unknown }) {
+function memorySearchGroups(output: SearchOutput) {
+  const candidates = memorySearchCandidates(output);
+  const joint = JointRecallRankingSchema.safeParse(output.jointRanking).data;
+  if (joint) {
+    const byId = new Map(candidates.map(row => [row.refId, row]));
+    const resolve = (row: JointRecallRanking["kept"][number]): SearchCandidate => {
+      if ("project" in row) return row;
+      const members = row.localIds.flatMap(id => byId.get(id) ?? []);
+      if (!members.length) return { content: row.localIds.join(", ") };
+      if (members.length === 1) return members[0]!;
+      return {
+        ...members[0],
+        content: members.map(member => member.content ?? member.snippet ?? member.summary).filter(Boolean).join("\n\n")
+      };
+    };
+    return { kept: joint.kept.map(resolve), filtered: joint.llmFiltered.map(resolve), joint };
+  }
+
+  // Older logs may only identify project items that made it into the prompt.
+  const recalled = ProjectRecallCandidateSchema.array().safeParse(output.projectRecall).data ?? [];
+  const injected = ProjectRecallReferenceSchema.array().safeParse(output.injectedProjectMemories).data ?? [];
+  const legacy = injected.length > 0 || recalled.length > 0;
+  const keptKeys = new Set(output.filtered?.map(memorySearchCandidateKey));
+  const kept = legacy && output.injectedLocalIds
+    ? output.injectedLocalIds.flatMap(id => candidates.find(row => row.refId === id) ?? [])
+    : candidates.filter(row => keptKeys.has(memorySearchCandidateKey(row)));
+  const filtered = legacy ? [] : candidates.filter(row => !keptKeys.has(memorySearchCandidateKey(row)));
+  for (const project of recalled) {
+    const row = { project, score: project.score };
+    if (project.ranking === "kept") kept.push(row);
+    if (project.ranking === "llm_filtered") filtered.push(row);
+  }
+  if (!recalled.length) kept.push(...injected.map(project => ({ project })));
+  return { kept, filtered, legacy };
+}
+
+export function MemorySearchDetail(props: { sourceAgent?: string; input: unknown; output: unknown } & ProjectRecallDisplay) {
   const { t } = useTranslation();
   const input = asRecord(props.input) as SearchInput;
   const output = asRecord(props.output) as SearchOutput;
-  const candidates = memorySearchCandidates(output);
-  const filtered = output.filtered ?? [];
-  const keptCandidateKeys = new Set(filtered.map(memorySearchCandidateKey));
   const sourceAgent = firstLogText(props.sourceAgent);
+  const groups = useMemo(() => memorySearchGroups(output), [output]);
+  const [keptLimit, setKeptLimit] = useState(CANDIDATE_PAGE_SIZE);
+  const [filteredLimit, setFilteredLimit] = useState(CANDIDATE_PAGE_SIZE);
+  const visibleProjects = useMemo(() => [
+    ...groups.kept.slice(0, keptLimit), ...groups.filtered.slice(0, filteredLimit)
+  ].flatMap(row => row.project ?? []), [groups, keptLimit, filteredLimit]);
+  const details = useProjectRecallDetails(props.readProjectMemory, props.projectRecallScope, visibleProjects);
+  const loading = Boolean(props.projectRecallScope && props.readProjectMemory);
+  const projectCount = [...groups.kept, ...groups.filtered].filter(row => row.project).length;
+  const projectSummary = groups.joint ? t(groups.joint.llmApplied
+    ? "memory.logs.search.projectRanked" : "memory.logs.search.projectFallback",
+    { total: groups.joint.projectRecalled, count: projectCount })
+    : groups.legacy ? t("memory.logs.search.legacyRanking") : undefined;
 
   return (
     <div className="memory-log-detail">
       <LogMetaList
         items={[
-          sourceAgent ? { label: t("memory.logs.sourceAgent"), value: sourceAgent, tone: "agent" as const } : null
+          sourceAgent ? { label: t("memory.logs.sourceAgent"), value: sourceAgent, tone: "agent" as const } : null,
+          projectSummary ? { label: t("memory.logs.search.projectRecalled"), value: projectSummary } : null
         ]}
       />
       {input.query && <LogTextBlock label={t("memory.logs.search.query")} value={input.query} tone="query" />}
       {output.error ? (
         <LogTextBlock label="Error" value={output.error} tone="error" />
       ) : (
-        <CandidateSection
-          rows={candidates}
-          keptCandidateKeys={keptCandidateKeys}
-          t={t}
-        />
+        <section className="memory-log-section">
+          <div className="memory-log-candidate-groups">
+            <CandidateGroup
+              title={t("memory.logs.search.keptColumn")}
+              rows={groups.kept} limit={keptLimit} onShowMore={() => setKeptLimit(limit => limit + CANDIDATE_PAGE_SIZE)}
+              emptyLabel={t("memory.logs.search.emptyKept")} details={details} loading={loading}
+            />
+            <CandidateGroup
+              title={t("memory.logs.search.filteredColumn")}
+              rows={groups.filtered} limit={filteredLimit} onShowMore={() => setFilteredLimit(limit => limit + CANDIDATE_PAGE_SIZE)}
+              emptyLabel={t(groups.legacy ? "memory.logs.search.missingFilter" : "memory.logs.search.emptyFiltered")}
+              incomplete={groups.legacy} details={details} loading={loading} tone="muted"
+            />
+          </div>
+        </section>
       )}
     </div>
   );
 }
 
-function CandidateSection(props: {
-  rows: SearchCandidate[];
-  keptCandidateKeys: Set<string>;
-  t: Translate;
+function CandidateGroup(props: {
+  title: string; rows: SearchCandidate[]; emptyLabel: string; tone?: "muted";
+  limit: number; onShowMore: () => void;
+  details?: Map<string, ProjectRecallDetail | null>; loading: boolean; incomplete?: boolean;
 }) {
-  const keptRows = props.rows.filter((candidate) => props.keptCandidateKeys.has(memorySearchCandidateKey(candidate)));
-  const droppedRows = props.rows.filter((candidate) => !props.keptCandidateKeys.has(memorySearchCandidateKey(candidate)));
-
-  return (
-    <section className="memory-log-section">
-      <div className="memory-log-candidate-groups">
-        <CandidateGroup
-          title={props.t("memory.logs.search.keptColumn")}
-          count={keptRows.length}
-          rows={keptRows}
-          emptyLabel={props.t("memory.logs.search.emptyKept")}
-        />
-        <CandidateGroup
-          title={props.t("memory.logs.search.filteredColumn")}
-          count={droppedRows.length}
-          rows={droppedRows}
-          emptyLabel={props.t("memory.logs.search.emptyFiltered")}
-          tone="muted"
-        />
-      </div>
-    </section>
-  );
-}
-
-function CandidateGroup(props: { title: string; count: number; rows: SearchCandidate[]; emptyLabel: string; tone?: "muted" }) {
-  const visibleRows = props.rows.slice(0, 20);
+  const { t } = useTranslation();
+  const more = Math.min(CANDIDATE_PAGE_SIZE, props.rows.length - props.limit);
   return (
     <div className={`memory-log-candidate-group${props.tone === "muted" ? " memory-log-candidate-group--muted" : ""}`}>
       <div className="memory-log-section__header memory-log-section__header--group">
         <span className="memory-log-section__title">{props.title}</span>
-        <span className="memory-log-count">{props.count}</span>
+        <span className="memory-log-count">{props.incomplete && !props.rows.length ? "—" : props.rows.length}</span>
       </div>
       {props.rows.length === 0 ? (
         <div className="memory-log-empty">{props.emptyLabel}</div>
       ) : (
         <div className="memory-log-candidate-list">
-          {visibleRows.map((candidate, index) => (
-            <CandidateRow
-              candidate={candidate}
-              isMuted={props.tone === "muted"}
-              key={`${candidate.refId ?? "candidate"}-${index}`}
-            />
-          ))}
-          {props.rows.length > 20 && <div className="memory-log-empty">+{props.rows.length - 20} more</div>}
+          {props.rows.slice(0, props.limit).map((candidate, index) => {
+            const projectKey = candidate.project && projectRecallKey(candidate.project);
+            return (
+              <CandidateRow
+                key={`${projectKey ?? candidate.refId ?? "candidate"}-${index}`}
+                candidate={candidate}
+                detail={projectKey ? props.details?.get(projectKey) : undefined}
+                loading={props.loading}
+                isMuted={props.tone === "muted"}
+              />
+            );
+          })}
+          {more > 0 && (
+            <button type="button" className="memory-log-empty text-left hover:underline" onClick={props.onShowMore}>
+              {t("memory.logs.search.showMore", { count: more })}
+            </button>
+          )}
         </div>
       )}
     </div>
   );
 }
 
-function CandidateRow(props: { candidate: SearchCandidate; isMuted?: boolean }) {
+function CandidateRow(props: {
+  candidate: SearchCandidate; isMuted?: boolean; detail?: ProjectRecallDetail | null; loading: boolean
+}) {
   const [isExpanded, setIsExpanded] = useState(false);
+  const { t } = useTranslation();
   const candidate = props.candidate;
   const score = typeof candidate.score === "number" ? candidate.score : 0;
-  const text = candidate.content ?? candidate.snippet ?? candidate.summary ?? "";
-  const displayText = text || "(empty)";
-  const layer = memorySearchCandidateLayerLabel(candidate);
+  const { project } = candidate;
+  const text = project ? [props.detail?.title, props.detail?.content].filter(Boolean).join("\n\n")
+    : candidate.content ?? candidate.snippet ?? candidate.summary;
+  const pending = props.detail === undefined && props.loading;
+  const displayText = text || (project
+    ? `${project.id} · ${t(pending ? "common.loading" : "home.memoryEvidence.projectUnavailable")}`
+    : "(empty)");
+  const layer = project ? projectRecallKinds[project.kind] : memorySearchCandidateLayerLabel(candidate);
   return (
     <details
-      className={`memory-log-candidate${props.isMuted ? " memory-log-candidate--dropped" : ""}`}
+      className={`memory-log-candidate${props.isMuted ? " memory-log-candidate--dropped" : ""}${project ? " memory-log-candidate--project" : ""}`}
       onToggle={(event) => setIsExpanded(event.currentTarget.open)}
     >
       <summary className="memory-log-candidate__summary">
-        <span className="memory-log-score">{score.toFixed(3)}</span>
+        <span className="memory-log-score">{candidate.project && candidate.score === undefined ? "—" : score.toFixed(3)}</span>
         <span className="memory-log-candidate__tags">
           <span className="memory-log-layer">{layer}</span>
         </span>
         <span className="memory-log-candidate__text">{displayText}</span>
       </summary>
+      {isExpanded && project && text && <code className="px-2 text-xs text-text-ink/50">{project.id}</code>}
       {isExpanded && <MemoryLogMarkdown className="memory-log-candidate__markdown" text={displayText} />}
     </details>
   );
@@ -665,17 +752,35 @@ interface LogSummary {
   tail?: string;
 }
 
+function projectCallSpaces(input: unknown) {
+  const ids = asRecord(input).projectIds;
+  return Array.isArray(ids) ? ids.filter(id => typeof id === "string").join(", ") : "";
+}
+
+function projectCallStatus(output: Record<string, unknown>, t: Translate) {
+  const count = Number(output.count ?? 0);
+  switch (output.status) {
+    case "accepted": return t("memory.logs.project.accepted");
+    case "success": return t("memory.logs.project.search", { count });
+    case "partial": return t("memory.logs.project.partial", { count });
+    case "unknown": return t("memory.logs.project.unknown");
+    default: return t("memory.logs.project.failed");
+  }
+}
+
 function buildSummary(log: MemoryApiLog, input: unknown, output: unknown, t: Translate): LogSummary {
+  const metadata = asRecord(output);
+  if (metadata.projectCall === true) {
+    return { text: [t("memory.logs.project.title"), projectCallStatus(metadata, t), projectCallSpaces(input),
+      asRecord(input).sessionId].filter(Boolean).join(" · ") };
+  }
   if (log.toolName === "memory_search") {
     const searchInput = asRecord(input) as SearchInput;
     const searchOutput = asRecord(output) as SearchOutput;
     const query = searchInput.query?.trim();
     const counts = memorySearchSummaryCounts(searchOutput);
-    const result = t("memory.logs.search.summary", {
-      beforeLlm: counts.beforeLlm,
-      afterLlm: counts.afterLlm
-    });
-    return query ? { text: query, tail: `· ${result}` } : { text: result };
+    const tail = counts ? t("memory.logs.search.summary", counts) : t("memory.logs.search.legacyRanking");
+    return query ? { text: query, tail: `· ${tail}` } : { text: tail };
   }
   const addInput = asRecord(input) as AddInput;
   const addOutput = asRecord(output) as AddOutput;
@@ -733,7 +838,12 @@ function usableAddSummary(value: string | null | undefined): string | undefined 
   return text;
 }
 
-function memorySearchSummaryCounts(output: SearchOutput): { beforeLlm: number; afterLlm: number } {
+function memorySearchSummaryCounts(output: SearchOutput): { beforeLlm: number; afterLlm: number } | undefined {
+  const joint = JointRecallRankingSchema.safeParse(output.jointRanking).data;
+  if (joint) return { beforeLlm: joint.kept.length + joint.llmFiltered.length, afterLlm: joint.kept.length };
+  // Cached cards from older builds only have the project counts.
+  if (output.stats?.incompleteRanking || output.stats?.injectedProjectCount || output.stats?.projectRankedCount
+    || output.injectedProjectMemories?.length || output.projectRecall?.length) return undefined;
   const afterLlm = firstNonNegativeInt(output.stats?.llmFilter?.kept, output.stats?.finalReturned)
     ?? output.filtered?.length
     ?? 0;

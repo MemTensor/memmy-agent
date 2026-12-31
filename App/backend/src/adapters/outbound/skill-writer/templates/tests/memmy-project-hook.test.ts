@@ -285,7 +285,8 @@ function installFixture(mode: "claude-code" | "codex" | "cursor"): ProjectHookFi
   writeFileSync(script, renderMemmyProjectHookScript({ source: sourceFor(mode), mode }));
   writeFileSync(join(dirname(script), "memmy-project-runtime.mjs"), runtimeAsset);
   writeFileSync(join(dirname(script), "memmy-project-config.json"), JSON.stringify({
-    memmy_config_path: join(memmyHome, "config.yaml")
+    memmy_config_path: join(memmyHome, "config.yaml"),
+    codex_home: join(tempDir, "codex")
   }));
   // 默认按「已授权协作、没有关掉的 Agent」起一份，授权与开关的差异放在各自用例里改。
   writeFileSync(join(memmyHome, "collab-agent-access.json"), JSON.stringify({

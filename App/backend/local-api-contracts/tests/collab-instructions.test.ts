@@ -8,10 +8,12 @@ import { describe, expect, it } from "vitest";
 import {
   MAX_COLLAB_INSTRUCTIONS_CHARS,
   MAX_COLLAB_PROJECT_MEMBERS,
+  collabInstructionMatches,
   collabInstructionsFor,
   emptyCollabInstructionsFile,
   parseCollabInstructionsFile,
-  renderCollabProjectContext
+  renderCollabProjectContext,
+  renderCollabProjectsContext
 } from "../src/collab-instructions.js";
 
 const DIRECTORY = "/Users/me/.memmy/local-projects/MemOS";
@@ -78,6 +80,30 @@ describe("parseCollabInstructionsFile", () => {
 });
 
 describe("collabInstructionsFor", () => {
+  it("includes every linked space once across group and session links, preserving exact Codex ownership", () => {
+    const group = { sourceId: "codex", groupId: "workspace", roots: [DIRECTORY] };
+    const thread = { sourceId: "codex", groupId: "thread" };
+    const entry = { updatedAt: "2026-10-28T12:00:00.000Z", text: "" };
+    const file = parseCollabInstructionsFile({ version: 1, projects: {
+      direct: { ...entry, scopes: [thread], name: "会话" },
+      first: { ...entry, scopes: [group, thread], name: "研发", text: "研发约定" },
+      second: { ...entry, scopes: [group], name: "发布", members: ["成员甲"] },
+      excluded: { ...entry, scopes: [{ ...group, excluded: ["thread"] }] },
+      other: { ...entry, scopes: [{ ...group, groupId: "different" }] },
+      cursor: { ...entry, scopes: [{ ...group, sourceId: "cursor" }] }
+    } });
+    const hits = collabInstructionMatches(file, { ...group, directory: DIRECTORY, conversationId: "thread", unitIsExact: true });
+    expect(hits.map(hit => hit.projectId)).toEqual(["first", "second", "direct"]);
+    const context = renderCollabProjectsContext(hits.map(hit => hit.entry));
+    expect(context.match(/<collab_project\b/gu)).toHaveLength(3);
+    expect(context.match(/memmy-project session search/gu)).toHaveLength(1);
+    expect(context).toContain("检索全部关联项目");
+    expect(context).toContain("研发约定");
+    expect(context).toContain("「发布」，成员有成员甲");
+    expect(context).not.toContain("在本项目的任务里查");
+    expect(renderCollabProjectsContext([])).toBe("");
+  });
+
   it("matches an entry that carries no rules: the project is there, the text is empty", () => {
     const file = parseCollabInstructionsFile(fileWith({
       scopes: [{ sourceId: "memmy", groupId: DIRECTORY }],

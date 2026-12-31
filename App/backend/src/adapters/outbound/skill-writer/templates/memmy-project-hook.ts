@@ -18,6 +18,7 @@ export function renderMemmyProjectHookScript(options: RenderMemmyProjectHookScri
   return String.raw`#!/usr/bin/env node
 import { readFile } from "node:fs/promises";
 import {
+  codexProjectMemory,
   readCollabProjectInstructions,
   readProjectHookAccess,
   readProjectInstructions,
@@ -38,6 +39,10 @@ async function main() {
   }
   // Cursor 会执行一遍从 Claude 设置导入的钩子；它自己的钩子负责这些事件，这里直接跳过，免得同一段输出两遍。
   if (MODE === "claude-code" && normalizeText(payload.cursor_version)) return;
+  if (MODE === "codex" && hookEventName(payload) === "stop") {
+    await codexProjectMemory({ configUrl: CONFIG_URL, conversationId: sessionStateKey(payload), cwd: workspacePath(payload) });
+    return;
+  }
   if (isPromptSubmitEvent(payload)) {
     await writePromptSubmitContext(payload, extractPrompt(payload));
     return;
@@ -58,7 +63,11 @@ async function writePromptSubmitContext(payload, prompt) {
       sections.push(await localProjectContext(payload), await collabProjectContextFor(payload));
     }
     if (MODE !== "cursor") {
-      sections.push(await projectKnowledgeContext(payload, prompt));
+      const memory = MODE === "codex" ? codexProjectMemory({
+        configUrl: CONFIG_URL, conversationId: sessionStateKey(payload), cwd: workspacePath(payload),
+        turnId: normalizeText(payload.turn_id || payload.turnId), query: sanitizeCaptureText(prompt)
+      }).catch(() => "") : "";
+      sections.push(...await Promise.all([projectKnowledgeContext(payload, prompt), memory]));
     }
     writePromptOutput(joinSections(sections));
   } catch {
@@ -125,20 +134,10 @@ async function collabProjectContextFor(payload) {
       directory: workspacePath(payload) || null,
       conversationId: sessionStateKey(payload)
     });
-    return collabProjectContext(hit);
+    return normalizeText(hit?.context);
   } catch {
     return "";
   }
-}
-
-/**
- * 协作项目段唯一的输出处。入参是 readCollabProjectInstructions 的结果 { projectId, context }：
- * context 已由契约里的 renderCollabProjectContext 渲染成完整的 <collab_project> 段，
- * 文字只在契约里维护一份，Memmy 自己的任务用的也是它。空串表示这一段没有内容。
- */
-function collabProjectContext(hit) {
-  if (!hit) return "";
-  return normalizeText(hit.context);
 }
 
 /**
