@@ -4,11 +4,20 @@
  * the task page. Colors come from the existing mint theme variables only.
  */
 
-.route {
+.route, .participant, .agentIdentity {
   display: inline-flex;
   align-items: center;
   gap: 6px;
   min-width: 0;
+}
+
+.route, .participant {
+  flex-wrap: wrap;
+  row-gap: 2px;
+}
+
+.agentIdentity {
+  gap: 4px;
 }
 
 .agentLogo {

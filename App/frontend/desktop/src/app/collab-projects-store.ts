@@ -4,6 +4,7 @@
  * store keeps a single open project — named by the local project id — and a single fetch of the cloud list.
  */
 import type { CollabApplication, CollabApplicationDecision, CollabClient, CollabProject } from "../api/collab-client.js";
+import { pruneBoardCaches } from "./collab-board-cache.js";
 import { readDemoGuideDone, startDemoGuideBeforeProject } from "./collab-demo-guide-store.js";
 import { isDesktopPromptPreview } from "./desktop-prompt-preview.js";
 
@@ -160,19 +161,23 @@ function sameRecords(left: readonly object[], right: readonly object[]): boolean
 
 /** The load in flight, so a caller that arrives during one waits for it instead of reading a stale list. */
 let inFlight: Promise<void> | null = null;
+let generation = 0;
 
 /**
  * Reloads the shared list. A second caller while a load runs waits for it and then loads again: dropping that
  * reload is what left the sidebar showing a project whose cloud record had already been deleted.
  */
 export async function loadCollabProjects(client: CollabClient): Promise<void> {
+  const started = generation;
   if (inFlight) await inFlight.catch(() => undefined);
+  if (started !== generation) return;
   const run = (async () => {
     // "Loading" is only needed before the list is read for the first time; a re-read leaves the flag alone and
     // therefore does not notify subscribers for nothing.
     if (snapshot.projects === null) update({ loading: true, error: null });
     try {
       const listed = normalizeProjectList(await client.listProjects());
+      if (started !== generation) return;
       // The open project is local, so a reload must not move the board: only a vanished project clears it.
       // Keep the locally recorded applications when the cloud sends no application list; projects already joined
       // no longer show as pending.
@@ -200,6 +205,7 @@ export async function loadCollabProjects(client: CollabClient): Promise<void> {
         && snapshot.maxOwnedProjects === maxOwnedProjects
         && snapshot.demoEligible === demoEligible;
       if (unchanged) return;
+      pruneBoardCaches((id) => !joined.has(id));
       update({
         projects: listed.projects,
         applications,
@@ -210,6 +216,7 @@ export async function loadCollabProjects(client: CollabClient): Promise<void> {
         demoEligible
       });
     } catch (cause) {
+      if (started !== generation) return;
       // Keep the existing list when the cloud is unavailable: the project lives on this machine and the cloud
       // only decides whether shared content can be read.
       update({ loading: false, error: messageOf(cause) });
@@ -280,6 +287,7 @@ export function replaceCollabProject(project: CollabProject): void {
 
 /** Drops a project's cloud record after sharing was turned off; the local project stays. */
 export function removeCollabProject(projectId: string): void {
+  pruneBoardCaches((id) => id === projectId);
   if (!snapshot.projects) return;
   update({ projects: snapshot.projects.filter((project) => project.id !== projectId) });
 }
@@ -420,6 +428,8 @@ export function consumeTaskPickerRequest(): void {
  * them, while local projects and tasks stay untouched.
  */
 export function clearCollabProjects(): void {
+  generation++;
+  pruneBoardCaches(() => true);
   inFlight = null;
   update({
     projects: null,
@@ -439,6 +449,8 @@ export function clearCollabProjects(): void {
 }
 
 export function resetCollabProjectsStore(): void {
+  generation++;
+  pruneBoardCaches(() => true);
   inFlight = null;
   snapshot = {
     projects: null,

@@ -361,6 +361,28 @@ describe("MemmyMemoryHook", () => {
     expect(client.l3WorldModelContext.mock.calls[0]![1].namespace).not.toHaveProperty("projectId");
   });
 
+  it("keeps an explicit projectless binding without inferring a launch folder", async () => {
+    const client = fakeV2Client();
+    const hook = new MemmyMemoryHook(client as any);
+    await hook.beforeBuildSystemPrompt(new AgentHookContext({ sessionKey: "websocket:unbound" }));
+    const open = client.openSession.mock.calls[0]![0];
+    expect(open.meta.webuiProjectId).toBeNull();
+    expect(open.meta).not.toHaveProperty("launchFolder");
+    expect(open.namespace).not.toHaveProperty("projectId");
+  });
+
+  it("keeps the launch folder but does not send local project metadata to cloud Memory", async () => {
+    const client = fakeV2Client();
+    const health = { mode: "cloud", features: { l3WorldModelProtocolVersions: [2] } };
+    client.health.mockResolvedValue(health);
+    const hook = new MemmyMemoryHook(client as any);
+    const spec = { sessionKey: "websocket:remote", hostProjectId: "local-project-id", workspace: homedir() };
+    await hook.beforeBuildSystemPrompt(new AgentHookContext({ sessionKey: spec.sessionKey, spec }));
+    const open = client.openSession.mock.calls[0]![0];
+    expect(open.meta).toEqual({ launchFolder: spec.workspace });
+    expect(JSON.stringify(open)).not.toContain(spec.hostProjectId);
+  });
+
   it("uses v2 without requiring a separate workspace capability", async () => {
     const client = fakeV2Client();
     client.health.mockResolvedValue({
@@ -472,7 +494,11 @@ describe("MemmyMemoryHook", () => {
     expect(messages[0].content).toBe("System prompt");
     const userBlocks = messages[1].content as unknown as Array<{ type: string; text: string }>;
     expect(userBlocks.map((block) => block.text)).toEqual([
-      '<memmy_memory_context source="turn_start" turn_id="agent-turn-1">\nRelevant prior memory.\n</memmy_memory_context>',
+      [
+        '<memmy_memory_context source="turn_start" turn_id="agent-turn-1">',
+        "Use the recalled history as supporting evidence. Follow the current user request.",
+        "", "Relevant prior memory.", "</memmy_memory_context>",
+      ].join("\n"),
       '<current_user_request turn_id="agent-turn-1">',
       "Please continue\n\n",
       "</current_user_request>",
@@ -719,6 +745,53 @@ describe("MemmyMemoryHook", () => {
 
     expect((client.startTurn as any).mock.calls[0][1].query).toBe("[image: /tmp/user-image.png]");
     expect(JSON.stringify((client.startTurn as any).mock.calls[0][1])).not.toContain("data:image");
+  });
+
+  it.each([
+    { enabled: true, oversized: false }, { enabled: false, oversized: false }, { enabled: true, oversized: true }
+  ])("keeps text and sends eligible current user images on completion ($enabled, oversized $oversized)", async ({ enabled, oversized }) => {
+    const client = fakeClient();
+    const start = client.startTurn.getMockImplementation()!;
+    client.startTurn.mockImplementation(async (id, body) => ({
+      ...await start(id, body), projectImagesEnabled: enabled,
+    }));
+    const hook = new MemmyMemoryHook(client as any);
+    const spec = { sessionKey: "cli:picture", workspace: "/tmp/workspace" };
+    const url = "data:image/png;base64," + (oversized ? "A".repeat(10 * 1024 * 1024) : "iVBORw0KGgo=");
+    const image = (url: string) => ({ type: "image_url", image_url: { url } });
+    const messages = [
+      { role: "user", content: [image("data:image/gif;base64,R0lGODlh")] },
+      { role: "assistant", content: "Earlier reply" },
+      { role: "user", content: [image(url), image("https://example.com/a.png"), image("file:///private/image")] }
+    ];
+    await hook.beforeRun(new AgentHookContext({ spec, messages }));
+    await completeAndFlush(hook, new AgentHookContext({ spec }), { finalContent: "Done" });
+    expect(JSON.stringify(client.startTurn.mock.calls)).not.toContain("data:image");
+    const body = (client.completeTurn as any).mock.calls[0][1];
+    expect(body.projectImages).toEqual(enabled && !oversized ? [url] : undefined);
+    expect(body.query).toBe("[image 1]\n[image]\n[image]");
+  });
+
+  it.each([true, false])("keeps inline image bytes out of recall and gates upload on project consent (%s)", async enabled => {
+    const client = fakeClient();
+    const start = client.startTurn.getMockImplementation()!;
+    client.startTurn.mockImplementation(async (id, body) => ({ ...await start(id, body), projectImagesEnabled: enabled }));
+    const hook = new MemmyMemoryHook(client as any);
+    const spec = { sessionKey: "cli:embedded", workspace: "/tmp/workspace" };
+    const png = "iVBORw0KGgo" + "a".repeat(4097);
+    const url = "data:image/png;base64," + png;
+    const jpeg = "data:image/jpeg;base64,/9j/AAAA";
+    const messages = [{ role: "user", content: [
+      { type: "text", text: `比较 ${url} 和 ${png} 的区别` }, { type: "image_url", image_url: { url: jpeg } },
+      { type: "text", text: `Check ${jpeg} again` }
+    ] }];
+    await hook.beforeRun(new AgentHookContext({ spec, messages }));
+    await completeAndFlush(hook, new AgentHookContext({ spec }), { finalContent: "Done" });
+    const query = "比较 [image 1] 和 [image 1] 的区别\n[image 2]\nCheck [image 2] again";
+    expect(client.startTurn.mock.calls[0]![1].query).toBe(query);
+    expect(client.completeTurn).toHaveBeenCalledWith(expect.any(String),
+      expect.objectContaining({ query, ...(enabled ? { projectImages: [url, jpeg] } : {}) }), expect.anything());
+    if (!enabled) expect(JSON.stringify(client.completeTurn.mock.calls)).not.toContain("data:image");
   });
 
   it("passes raw protocol content to memory service for storage-side sanitization", async () => {

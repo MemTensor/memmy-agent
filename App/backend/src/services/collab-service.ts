@@ -6,14 +6,16 @@
  * Collaboration tasks are kept in the cloud only: this computer keeps no copy of the body, so reading, linking
  * and searching all go to the cloud and none of them work offline.
  */
+import type { Stats } from "node:fs";
 import { mkdir, readdir, readFile, rename, rm, stat, writeFile } from "node:fs/promises";
 import { homedir } from "node:os";
 import { dirname, join, posix, win32 } from "node:path";
+import { interleave } from "../shared/project-search.js";
 import { loadCollabAgents, submittedConversationId } from "./collab-added-agents.js";
-import { locateRecordFile, readRecordFile, type RecordBinding } from "./collab-record-file.js";
+import { locateRecordFile, readCoversSubmitted, readRecordFile, type RecordBinding, type RecordedTurn } from "./collab-record-file.js";
 import type { ApiErrorCode } from "./error-envelope.js";
 import { CLAUDE_CODE_SOURCE_ID } from "../adapters/outbound/agent-source/session-reference/claude-session-file.js";
-import { ARCHIVED_SESSION_TEXT, LocalSessionReadError, type LocalSessionReader } from "../adapters/outbound/agent-source/session-reference/local-session-reader.js";
+import { ARCHIVED_SESSION_TEXT, currentSessionGroup, LocalSessionReadError, type LocalSessionReader } from "../adapters/outbound/agent-source/session-reference/local-session-reader.js";
 import {
   formatAdded,
   formatAlready,
@@ -540,16 +542,18 @@ interface SyncedSession {
   claudeTranscriptRevision?: number;
 }
 
+export type TaskShareMode = "project_info" | "full_task";
+
 interface StoredLinks extends CollabLinks {
   projectId: string;
   accountId: string;
   /** The local Memmy project bound to this online project, once the person created it. */
   localProjectId: string | null;
-  /**
-   * Memmy tasks the person chose to share with the project, by conversation id. Sharing is per task and off by
-   * default: a task of the bound project reaches the cloud only when it is listed here, or was uploaded before
-   * this list existed (`synced`).
-   */
+  /** New three-state sharing choices, keyed by Memmy conversation id. Missing entries retain legacy behavior. */
+  taskModes: Record<string, TaskShareMode>;
+  /** Default for newly created tasks in this project; absent on old links means full_task. */
+  defaultTaskMode?: TaskShareMode;
+  /** Full transcripts only. Older desktop versions read this list to decide what to upload. */
   sharedSessions: string[];
   /** Memmy tasks deleted from the project, so the next sync does not upload them again. */
   removedSessions: string[];
@@ -641,6 +645,11 @@ export interface SubmittedTask {
   sourcePath?: string;
 }
 
+export interface ExplicitSessionLink extends CollabSessionLink {
+  accountId: string;
+  projectId: string;
+}
+
 export interface CollabService {
   listProjects(): Promise<{
     projects: CollabProject[];
@@ -684,6 +693,12 @@ export interface CollabService {
   demoEnd(projectId: string, reason: DemoEndReason): Promise<{ ok: true }>;
   /** Records which local Memmy project runs this online project's tasks. */
   bindLocalProject(projectId: string, localProjectId: string): Promise<{ ok: true }>;
+  /**
+   * Makes sure the project has a project memory space. A project created before this existed has none; the cloud
+   * queues one and builds it in the background, so opening the board never waits on it. `queued` says whether this
+   * call is what put it in the queue.
+   */
+  ensureMemorySpace(projectId: string): Promise<{ queued: boolean }>;
   /**
    * The Memmy project this cloud project corresponds to on this computer; null while unbound. When Memmy executes a
    * member assist it creates the task here.
@@ -749,19 +764,16 @@ export interface CollabService {
    * The Memmy sessions of the project's local folder, each saying whether the project includes it. Sharing a
    * project uploads only the included ones; the rest stay on this computer.
    */
-  listProjectTasks(projectId: string): Promise<{ tasks: ProjectTaskSession[] }>;
+  listProjectTasks(projectId: string): Promise<{ tasks: ProjectTaskSession[]; defaultTaskMode: TaskShareMode }>;
   /**
    * Saves which of those sessions the project includes and queues what is missing. Unchecked sessions are taken
    * out of the project, both from the cloud and from later uploads.
    */
-  saveProjectTasks(projectId: string, included: readonly string[]): Promise<CollabSyncResult>;
+  saveProjectTasks(projectId: string, included: readonly string[], shareMode?: TaskShareMode): Promise<CollabSyncResult>;
   /** Whether a Memmy task is shared in this project; the switch next to the input shows the current state from it. */
   getTaskSharing(projectId: string, conversationId: string): Promise<TaskSharing>;
-  /**
-   * Turn sharing for a Memmy task on or off. Turning it on queues an upload (a task that was just created and has
-   * no rounds yet waits for its first message); turning it off deletes the cloud copy and keeps the local task.
-   */
-  setTaskSharing(projectId: string, conversationId: string, shared: boolean): Promise<TaskSharing & { started: number }>;
+  /** The legacy boolean route is retained; optional shareMode is the new three-state extension. */
+  setTaskSharing(projectId: string, conversationId: string, shared: boolean, shareMode?: TaskShareMode): Promise<TaskSharing & { started: number }>;
   /**
    * Shares the Memmy task in progress with the collaboration project it belongs to, for `memmy-project session
    * share`. When sharing is not on for the project, or the task belongs to no project, only the message to show
@@ -787,10 +799,13 @@ export interface CollabService {
   removeSession(projectId: string, sessionId: string): Promise<{ ok: true }>;
   removeSessions(projectId: string, sessionIds: readonly string[]): Promise<CollabSessionDeletion>;
   /**
-   * Sessions of every project the person is in that match an agent's keywords. A session shared to several
+   * Search the session's projects, or all memberships when unbound. A session shared to several
    * projects is listed once with all their names; `sinceMs` keeps the ones active within that window.
    */
-  searchSessions(input: SessionSearchInput): Promise<{ sessions: SessionSearchHit[] }>;
+  searchSessions(input: SessionSearchInput): Promise<{
+    sessions: SessionSearchHit[];
+    projects?: Array<{ id: string; name: string; failed: boolean }>;
+  }>;
   /** Reads a referenced session from the cloud; a `view` picks the turns to print. Nothing is saved locally. */
   readSession(reference: string, view?: SessionView): Promise<CollabSessionReference>;
   /**
@@ -810,7 +825,7 @@ export interface CollabService {
      * adding another.
      */
     submission?: SubmittedTask;
-  }): Promise<{ text: string; ok?: true }>;
+  }): Promise<{ text: string; ok?: true; linkedSession?: ExplicitSessionLink }>;
   /** Who is in the project and how people join it; owners and admins also get the requests waiting for them. */
   listMembers(projectId: string): Promise<CollabMembers>;
   /**
@@ -856,6 +871,7 @@ export interface CollabService {
 }
 
 export interface SessionSearchInput {
+  session?: { sourceId: string; conversationId: string };
   query?: string;
   member?: string;
   project?: string;
@@ -891,8 +907,10 @@ export interface ProjectTaskSession {
   lastQuestion: string;
   updatedAt: string;
   turnCount: number;
-  /** Included in the project, so it is (or will be) on the board. */
+  /** Selected for project information or full task sharing. */
   included: boolean;
+  /** How the task participates; old callers only use `included` and `synced`. */
+  shareMode?: TaskShareMode;
   /** Already uploaded at least once. */
   synced: boolean;
   /**
@@ -902,10 +920,24 @@ export interface ProjectTaskSession {
   archived: boolean;
 }
 
-/** The share state of a Memmy task in that project; `synced` means the cloud already holds a copy of it. */
+/** The share state of a Memmy task in that project; `shared` stays for old clients. */
 export interface TaskSharing {
+  /** Legacy Boolean: true only when a complete task is shared. */
   shared: boolean;
+  /** Without a mode, the legacy shared flag determines participation. */
+  shareMode?: TaskShareMode;
   synced: boolean;
+}
+
+/** Restrict background indexing to agents with an actual saved selection. */
+export function linkedSourceIds(selections: readonly CollabLinks[], disabled: readonly string[]): string[] {
+  const ids = new Set<string>();
+  for (const selection of selections) {
+    for (const { sourceId } of [...selection.groups, ...selection.sessions]) {
+      if (sourceId !== MEMMY_SOURCE_ID && !disabled.includes(sourceId)) ids.add(sourceId);
+    }
+  }
+  return [...ids];
 }
 
 /** Identifies a local session across agents. */
@@ -935,10 +967,22 @@ export function linkedSessionKeys(links: CollabLinks, candidates: readonly LinkC
  * Whether a Memmy task is shared with this project: tasks you turned on manually and those uploaded before
  * this version both count. Deleted tasks are no longer shared even if they were uploaded before.
  */
-export function isTaskShared(stored: Pick<StoredLinks, "removedSessions" | "sharedSessions" | "synced">, conversationId: string): boolean {
-  if (stored.removedSessions.includes(conversationId)) return false;
-  return stored.sharedSessions.includes(conversationId)
-    || Boolean(stored.synced[sessionKey({ sourceId: MEMMY_SOURCE_ID, conversationId })]);
+export function taskShareMode(stored: Pick<StoredLinks, "removedSessions" | "sharedSessions" | "synced" | "taskModes">, conversationId: string): TaskShareMode | null {
+  if (stored.removedSessions.includes(conversationId)) return null;
+  const explicit = stored.taskModes?.[conversationId];
+  if (explicit === "project_info" || explicit === "full_task") return explicit;
+  // A legacy shared task was always visible in full, including when the mode file did not exist yet.
+  if (stored.sharedSessions.includes(conversationId)
+    || Boolean(stored.synced[sessionKey({ sourceId: MEMMY_SOURCE_ID, conversationId })])) return "full_task";
+  return null;
+}
+
+export function isTaskShared(stored: Pick<StoredLinks, "removedSessions" | "sharedSessions" | "synced" | "taskModes">, conversationId: string): boolean {
+  return taskShareMode(stored, conversationId) !== null;
+}
+
+function taskModeSharesFullTask(stored: Pick<StoredLinks, "removedSessions" | "sharedSessions" | "synced" | "taskModes">, conversationId: string): boolean {
+  return taskShareMode(stored, conversationId) === "full_task";
 }
 
 /**
@@ -1223,6 +1267,16 @@ export function createCollabService(options: CollabServiceOptions): CollabServic
     return { sessions, refreshing: data.refreshing };
   }
 
+  const hasLinkedIndex = Boolean(options.localSessions?.linkedSessions);
+
+  async function listForSync(selections: readonly CollabLinks[]): Promise<LocalAgentSession[]> {
+    const reader = options.localSessions;
+    if (!reader?.linkedSessions) return (await listLocalSessions({ limit: MAX_LOCAL_SESSIONS })).sessions;
+    const access = await requireAgentAccess();
+    const ids = linkedSourceIds(selections, access.disabledAgents);
+    return ids.length ? reader.linkedSessions(ids) : [];
+  }
+
   /** Upload progress per project, kept in memory: the board polls it while sessions arrive. */
   const syncProgress = new Map<string, CollabSyncProgress>();
 
@@ -1285,33 +1339,71 @@ export function createCollabService(options: CollabServiceOptions): CollabServic
 
   /** The share state of one task in the project, read by the switch next to the input. */
   function taskSharingOf(stored: StoredLinks, conversationId: string): TaskSharing {
+    const mode = taskShareMode(stored, conversationId);
     return {
-      shared: isTaskShared(stored, conversationId),
+      // Keep the old field stable: only a complete task was `shared` in the old contract.
+      shared: mode === "full_task",
+      ...(mode && stored.taskModes[conversationId] ? { shareMode: mode } : {}),
       synced: Boolean(stored.synced[sessionKey({ sourceId: MEMMY_SOURCE_ID, conversationId })])
     };
   }
 
-  /**
-   * Turn sharing for a Memmy task on or off. Turning it on only changes the local list and queues an upload: the
-   * file does not exist yet for a task that was just created and has no rounds, so it is uploaded once the next
-   * message writes it. Turning it off also deletes the cloud copy.
-   */
+  // Keep the legacy upload list limited to full tasks. A board removal never deletes memory sources.
+  async function saveTaskChoices(stored: StoredLinks, choices: Map<string, TaskShareMode | null>): Promise<number> {
+    const listing = createListingReader(stored.projectId);
+    const full = new Set(stored.sharedSessions);
+    const excluded = new Set(stored.removedSessions);
+    function apply(id: string, mode: TaskShareMode | null) {
+      if (mode === "full_task") full.add(id);
+      else full.delete(id);
+      if (mode === null) excluded.add(id);
+      else excluded.delete(id);
+      if (mode === "project_info") stored.taskModes[id] = mode;
+      else delete stored.taskModes[id];
+    }
+    function updateLists() {
+      stored.sharedSessions = [...full];
+      stored.removedSessions = [...excluded];
+    }
+
+    let removed = 0;
+    const pending = new Map<string, TaskShareMode | null>();
+    for (const [id, mode] of choices) {
+      const key = sessionKey({ sourceId: MEMMY_SOURCE_ID, conversationId: id });
+      const synced = stored.synced[key];
+      if (mode === "full_task" || !synced) {
+        pending.set(id, mode);
+        continue;
+      }
+      if (requireAccount().accountId !== stored.accountId) throw new CollabError("unauthorized", "账号已切换");
+      await deleteCloudSession(stored.projectId, synced.cloudSessionId, listing);
+      delete stored.synced[key];
+      apply(id, mode);
+      // Persist each removal before the next network call. New shares wait until all deletes succeed.
+      updateLists();
+      await writeLinks(stored);
+      removed++;
+    }
+    for (const [id, mode] of pending) apply(id, mode);
+    updateLists();
+    return removed;
+  }
+
+  /** A new draft may not have a session file yet. Its first message uses this saved choice. */
   function applyTaskSharing(
     projectId: string,
     accountId: string,
     conversationId: string,
-    shared: boolean
+    shared: boolean,
+    requestedMode?: TaskShareMode
   ): Promise<TaskSharing & { started: number }> {
-    return exclusive(async () => {
+    const save = () => exclusive(async () => {
       const stored = await readLinks(projectId, accountId);
       const localProjectId = stored.localProjectId;
       if (!localProjectId) throw new CollabError("not_found", "这个项目里没有这条任务");
 
       const tasks = await listMemmyTaskSessions(localProjectId);
-      const key = sessionKey({ sourceId: MEMMY_SOURCE_ID, conversationId });
       if (!tasks.some((task) => task.conversationId === conversationId)) {
-        // The first message may write the session after the directory listing. Include it in this upload if it
-        // belongs to the project. If it has not been written yet, keep the choice for the next sync.
         const records = await readSessionRecords(join(agentSessionsDir, `websocket_${conversationId}.jsonl`));
         if (records && (records.projectId !== localProjectId || records.conversationId !== conversationId)) {
           throw new CollabError("not_found", "这个项目里没有这条任务");
@@ -1319,28 +1411,19 @@ export function createCollabService(options: CollabServiceOptions): CollabServic
         if (records) tasks.push(toMemmyTaskSession(records));
       }
 
-      if (shared) {
-        if (!stored.sharedSessions.includes(conversationId)) stored.sharedSessions.push(conversationId);
-        stored.removedSessions = stored.removedSessions.filter((id) => id !== conversationId);
-        const pending = sessionsToUpload(stored, tasks);
-        await writeLinks(stored);
-        if (!pending.length) return { ...taskSharingOf(stored, conversationId), started: 0 };
+      const before = taskShareMode(stored, conversationId);
+      const mode = shared ? requestedMode ?? before ?? stored.defaultTaskMode ?? "full_task" : null;
+      await saveTaskChoices(stored, new Map([[conversationId, mode]]));
+      await writeLinks(stored);
+      const pending = mode === "full_task" ? sessionsToUpload(stored, tasks) : [];
+      if (pending.length) {
         syncProgress.set(projectId, { running: true, total: pending.length, completed: 0, failed: 0 });
         enqueueUpload(projectId, () => runUpload(projectId, accountId));
-        return { ...taskSharingOf(stored, conversationId), started: pending.length };
       }
-
-      stored.sharedSessions = stored.sharedSessions.filter((id) => id !== conversationId);
-      const synced = stored.synced[key];
-      if (synced) {
-        await deleteCloudSession(projectId, synced.cloudSessionId, createListingReader(projectId));
-        delete stored.synced[key];
-        // Remember this cancellation, otherwise the next sync uploads it again as a shared task.
-        if (!stored.removedSessions.includes(conversationId)) stored.removedSessions.push(conversationId);
-      }
-      await writeLinks(stored);
-      return { ...taskSharingOf(stored, conversationId), started: 0 };
+      return { ...taskSharingOf(stored, conversationId), started: pending.length };
     });
+    // Let a pending upload finish recording its cloud ID before removing that board copy.
+    return !shared || requestedMode === "project_info" ? writeProjectSessions(projectId, save) : save();
   }
 
   /**
@@ -1351,7 +1434,7 @@ export function createCollabService(options: CollabServiceOptions): CollabServic
   function sessionsToUpload(stored: StoredLinks, local: readonly LocalAgentSession[]): LocalAgentSession[] {
     const covered = linkedSessionKeys(stored, linkCandidates(stored, local));
     const inScope = local.filter((session) => session.sourceId === MEMMY_SOURCE_ID
-      ? isTaskShared(stored, session.conversationId)
+      ? taskModeSharesFullTask(stored, session.conversationId)
       : covered.has(sessionKey(session)));
     return inScope
       // Sessions that survive only compressed are included: the body is decompressed on demand before the upload (see
@@ -1394,7 +1477,8 @@ export function createCollabService(options: CollabServiceOptions): CollabServic
         next += 1;
         const session = pending[index]!;
         try {
-          const cloudSessionId = await uploadSession(stored.projectId, session, await preload(session));
+          const cloudSessionId = await uploadSession(stored, session, await preload(session));
+          if (cloudSessionId === null) continue;
           synced[sessionKey(session)] = {
             cloudSessionId,
             updatedAt: session.updatedAt,
@@ -1424,7 +1508,11 @@ export function createCollabService(options: CollabServiceOptions): CollabServic
     if (!Object.keys(synced).length) return;
     await exclusive(async () => {
       const latest = await readLinks(projectId, accountId);
-      Object.assign(latest.synced, synced);
+      for (const [key, entry] of Object.entries(synced)) {
+        const { sourceId, conversationId } = parseSessionKey(key);
+        if (sourceId === MEMMY_SOURCE_ID && !taskModeSharesFullTask(latest, conversationId)) continue;
+        latest.synced[key] = entry;
+      }
       await writeLinks(latest);
     });
   }
@@ -1450,9 +1538,7 @@ export function createCollabService(options: CollabServiceOptions): CollabServic
 
   async function runUpload(projectId: string, accountId: string, known: readonly LocalAgentSession[] = []): Promise<void> {
     const stored = await readLinks(projectId, accountId);
-    const { sessions: local } = await listLocalSessions({ limit: MAX_LOCAL_SESSIONS })
-      .then((listing) => listing)
-      .catch(() => ({ sessions: [] as LocalAgentSession[] }));
+    const local = await listForSync([stored]).catch(() => []);
     const candidates = [...withKnownSessions(local, known), ...await projectTaskSessions(stored)];
     const pending = sessionsToUpload(stored, candidates);
     syncProgress.set(projectId, { running: true, total: pending.length, completed: 0, failed: 0 });
@@ -1479,7 +1565,7 @@ export function createCollabService(options: CollabServiceOptions): CollabServic
       const remaining = sessionsToUpload(latest, candidates).filter((session) => !attempted.has(sessionKey(session)));
       reportProgress(projectId, {
         running: remaining.length > 0,
-        total: pending.length,
+        total: result.uploaded + result.failed,
         completed: result.uploaded + result.failed,
         failed: result.failed
       });
@@ -1527,7 +1613,7 @@ export function createCollabService(options: CollabServiceOptions): CollabServic
       if (!chunk) return null;
       let load = loads.get(chunk);
       if (!load) {
-        load = readLocal((reader) => reader.readMany({ sourceId: session.sourceId, conversationIds: chunk }))
+        load = readLocal((reader) => reader.readMany({ sourceId: session.sourceId, conversationIds: chunk, linked: true }))
           .then((data) => {
             const byId = new Map<string, PreloadedSession>(data.sessions.map((raw) => [raw.conversationId, record(raw)] as const));
             // An implementation without the unreadable field (the cloud memory service) reports nothing unreadable
@@ -1550,13 +1636,15 @@ export function createCollabService(options: CollabServiceOptions): CollabServic
    * size limit.
    */
   async function uploadSession(
-    projectId: string,
-    session: { sourceId: string; conversationId: string },
+    stored: StoredLinks,
+    session: LocalAgentSession,
     preloaded: PreloadedSession = null
-  ): Promise<string> {
+  ): Promise<string | null> {
+    const { projectId } = stored;
     if (session.sourceId === MEMMY_SOURCE_ID) {
       // Memmy's own tasks are not an external agent source; their turns live in this agent's session files.
       const task = await readMemmyTask(session.conversationId);
+      if (!stored.localProjectId || task.projectId !== stored.localProjectId || task.conversationId !== session.conversationId) return null;
       return putCloudSession(projectId, MEMMY_SOURCE_ID, session.conversationId, task.title, task.updatedAt, task.turns);
     }
     if (preloaded === "missing") {
@@ -1566,9 +1654,29 @@ export function createCollabService(options: CollabServiceOptions): CollabServic
       throw new CollabError("toolkit_unsupported", ARCHIVED_SESSION_TEXT);
     }
     const local = preloaded
-      ?? record(await readLocal((reader) => reader.read({ sourceId: session.sourceId, conversationId: session.conversationId })));
-    const turns = list(local.turns).slice(-MAX_UPLOAD_TURNS).map(toUploadTurn);
-    return putCloudSession(projectId, session.sourceId, session.conversationId, text(local.title), isoOrNull(local.updatedAt), turns);
+      ?? record(await readLocal((reader) => reader.read({ sourceId: session.sourceId, conversationId: session.conversationId, linked: true })));
+    // A move or a change in selection can happen while preloading a batch. Independent picks follow the thread.
+    if ((local.sourceId && local.sourceId !== session.sourceId)
+      || (local.conversationId && local.conversationId !== session.conversationId)) return null;
+    if ((await requireAgentAccess()).disabledAgents.includes(session.sourceId)) return null;
+    const latest = await readLinks(projectId, stored.accountId);
+    if (!sessionInProject(latest, { ...session, groupId: null })) {
+      const observed = toGroup(local.group)?.id ?? null;
+      if (local.group !== undefined && !sessionInProject(latest, { ...session, groupId: observed })) return null;
+      const groupId = await currentAgentGroup(session, local);
+      if (!sessionInProject(latest, { ...session, groupId })) return null;
+    }
+    if (requireAccount().accountId !== stored.accountId) return null;
+    const turns = list(local.turns).slice(-MAX_UPLOAD_TURNS).map((raw) => {
+      if (session.sourceId !== "codex") return toUploadTurn(raw);
+      const turn = toTurn(raw);
+      // Extract before clipping: attachment metadata can fill the entire cloud preview.
+      const question = turn.question.trim().replace(/^# (?:Files mentioned by the user|Response annotations):[\s\S]*?^## My request:[ \t]*\r?\n/imu, "");
+      return toUploadTurn({ ...turn, question: question.replace(/(?:\s*\[image \d+\])+\s*$/iu, "") });
+    });
+    // The listing includes names from Agent indexes that the transcript alone may lack.
+    const title = session.title.trim() || text(local.title);
+    return putCloudSession(projectId, session.sourceId, session.conversationId, title, isoOrNull(local.updatedAt), turns);
   }
 
   /**
@@ -1626,12 +1734,12 @@ export function createCollabService(options: CollabServiceOptions): CollabServic
     return { archived, titles };
   }
 
-  async function readMemmyTask(conversationId: string): Promise<{ title: string; updatedAt: string; turns: CollabSessionTurn[] }> {
+  async function readMemmyTask(conversationId: string): Promise<MemmySessionRecords> {
     const records = await readSessionRecords(join(agentSessionsDir, `websocket_${conversationId}.jsonl`));
     if (!records) {
       throw new CollabError("not_found", "无法读取该 Memmy 任务");
     }
-    return { title: records.title, updatedAt: records.updatedAt, turns: records.turns.slice(-MAX_UPLOAD_TURNS).map(toUploadTurn) };
+    return { ...records, turns: records.turns.slice(-MAX_UPLOAD_TURNS).map(toUploadTurn) };
   }
 
   async function putCloudSession(
@@ -1647,7 +1755,9 @@ export function createCollabService(options: CollabServiceOptions): CollabServic
       timeoutMs: UPLOAD_TIMEOUT_MS,
       body: { sessions: [{ source, sourceSessionId, title, lastActiveAt, turns }] }
     });
-    return text(record(list(data.sessions)[0]).id);
+    const id = text(record(list(data.sessions)[0]).id);
+    if (!id) throw new CollabError("not_found", "云端未共享该任务。");
+    return id;
   }
 
   /**
@@ -1722,8 +1832,10 @@ export function createCollabService(options: CollabServiceOptions): CollabServic
       for (const [key, synced] of entries) {
         const { sourceId, conversationId } = parseSessionKey(key);
         delete stored.synced[key];
-        if (sourceId === MEMMY_SOURCE_ID && !stored.removedSessions.includes(conversationId)) {
-          stored.removedSessions.push(conversationId);
+        if (sourceId === MEMMY_SOURCE_ID) {
+          stored.sharedSessions = stored.sharedSessions.filter(id => id !== conversationId);
+          delete stored.taskModes[conversationId];
+          if (!stored.removedSessions.includes(conversationId)) stored.removedSessions.push(conversationId);
         }
         const group = stored.groups.find((link) => link.sourceId === sourceId && link.groupId === synced.groupId);
         if (group && !group.excluded.includes(conversationId)) group.excluded.push(conversationId);
@@ -1741,7 +1853,7 @@ export function createCollabService(options: CollabServiceOptions): CollabServic
     // Links saved by another account on this computer are not this person's.
     return stored && stored.projectId === projectId && stored.accountId === accountId
       ? stored
-      : { projectId, accountId, localProjectId: null, sharedSessions: [], removedSessions: [], workingDirectory: null, directoryChosen: false, groups: [], sessions: [], synced: {} };
+      : { projectId, accountId, localProjectId: null, taskModes: {}, sharedSessions: [], removedSessions: [], workingDirectory: null, directoryChosen: false, groups: [], sessions: [], synced: {} };
   }
 
   async function readAllLinks(accountId: string): Promise<StoredLinks[]> {
@@ -1807,6 +1919,8 @@ export function createCollabService(options: CollabServiceOptions): CollabServic
     stored.groups = [];
     stored.sessions = [];
     stored.synced = {};
+    stored.taskModes = {};
+    delete stored.defaultTaskMode;
     stored.sharedSessions = [];
     stored.removedSessions = [];
     await exclusive(() => writeLinks(stored)).catch((error: unknown) => {
@@ -1876,7 +1990,7 @@ export function createCollabService(options: CollabServiceOptions): CollabServic
   async function updateInstructionScopes(projectId: string, stored: StoredLinks): Promise<void> {
     if (!options.collabInstructions) return;
     const scopes = instructionScopes(stored);
-    if (!scopes.length) return;
+    if (!scopes.length) return forgetInstructions(projectId);
     try {
       await options.collabInstructions.updateScopes(projectId, scopes);
     } catch (error) {
@@ -2007,9 +2121,15 @@ export function createCollabService(options: CollabServiceOptions): CollabServic
    * of other members or other agents stay null.
    */
   function withLocalConversation(stored: StoredLinks, session: CollabProjectSession): CollabProjectSession {
-    if (!session.mine || session.source !== MEMMY_SOURCE_ID) return session;
+    if (!session.mine) return session;
     const entry = Object.entries(stored.synced).find(([, synced]) => synced.cloudSessionId === session.id);
-    return entry ? { ...session, conversationId: parseSessionKey(entry[0]).conversationId } : session;
+    if (!entry) return session;
+    const { sourceId, conversationId } = parseSessionKey(entry[0]);
+    if (session.source === MEMMY_SOURCE_ID) return { ...session, conversationId };
+    // Earlier clients recorded the sidebar title but uploaded the transcript fallback.
+    const title = entry[1].title?.trim();
+    if (sourceId !== session.source || !title || title === session.title) return session;
+    return { ...session, title, shareText: shareTextFor(title, session.link) };
   }
 
   /**
@@ -2100,13 +2220,50 @@ export function createCollabService(options: CollabServiceOptions): CollabServic
         updatedAt: full.updatedAt,
         turnCount: full.turns.length
       };
-      if (!options.needGroup || session.group) return session;
+      if (!options.needGroup || full.group !== undefined) return session;
     } catch (error) {
       if (!(error instanceof CollabError && error.code === "not_found")) throw error;
+      if (options.needGroup) return null;
     }
     const listed = await readLocal((reader) => reader.available({ sourceIds: [sourceId], limit: ADD_CANDIDATE_LIMIT, fresh: true }));
     return listed.sessions.map(toLocalSession)
       .find((session) => session.sourceId === sourceId && session.conversationId === conversationId) ?? null;
+  }
+
+  async function currentAgentGroup(
+    session: { sourceId: string; conversationId: string }, preloaded?: Record<string, unknown>
+  ): Promise<string | null> {
+    const { sourceId, conversationId } = session;
+    const reader = options.localSessions;
+    if (!reader) return null;
+    if (reader.groupForSession || (sourceId === "codex" && (reader.codexAssignment || reader.indexedCodexSessions))) {
+      return await currentSessionGroup(reader, session) ?? null;
+    }
+    // Older readers return the current group on read, or only on the listing.
+    if (!preloaded) return (await sessionByIdentity(sourceId, conversationId, { needGroup: true }))?.group?.id ?? null;
+    if (preloaded.group !== undefined) return toGroup(preloaded.group)?.id ?? null;
+    const listing = await reader.available({ sourceIds: [sourceId], limit: MAX_LOCAL_SESSIONS, fresh: true });
+    return listing.sessions.find(s => sessionKey(s) === sessionKey(session))?.group?.id ?? null;
+  }
+
+  // null means an unbound conversation can use the usual account-wide task search.
+  // An empty list means its project access was disabled or explicitly excluded.
+  async function sessionProjectScope(
+    sourceId: string, conversationId: string, purpose: "tasks" | "knowledge"
+  ): Promise<CollabProject[] | null> {
+    const account = requireAccount();
+    const ownTask = purpose === "tasks" && sourceId === MEMMY_SOURCE_ID;
+    if (!ownTask && (await requireAgentAccess()).disabledAgents.includes(sourceId)) return [];
+    const projects = list((await cloud("/projects")).projects).map(toProject);
+    const records = await Promise.all(projects.map(async project => ({ project, links: await readLinks(project.id, account.accountId) })));
+    // A previous upload cannot establish current ownership after a sidebar move.
+    const needsGroup = records.some(({ links }) => links.groups.some(group => group.sourceId === sourceId));
+    const groupId = needsGroup ? await currentAgentGroup({ sourceId, conversationId }) : null;
+    const linked = records.filter(({ links }) => sessionInProject(links, { sourceId, conversationId, groupId }));
+    if (linked.length) return linked.map(({ project }) => project);
+    const excluded = records.some(({ links }) => links.groups.some(group => group.sourceId === sourceId
+      && group.groupId === groupId && group.excluded.includes(conversationId)));
+    return excluded ? [] : null;
   }
 
   /**
@@ -2196,7 +2353,7 @@ export function createCollabService(options: CollabServiceOptions): CollabServic
         ...(submission.sourcePath?.trim() ? { sourcePath: submission.sourcePath.trim() } : {})
       })
       : null;
-    const bound = located ? await bindRecordFile(matched.project.id, account.accountId, key, located, title) : false;
+    const bound = located ? await bindRecordFile(matched.project.id, account.accountId, key, located, title, turns) : false;
     if (!located) {
       void locateWithinDeadline({
         skillDirectory: known?.skillDirectory ?? "",
@@ -2204,7 +2361,7 @@ export function createCollabService(options: CollabServiceOptions): CollabServic
         ...(submission.sourcePath?.trim() ? { sourcePath: submission.sourcePath.trim() } : {})
       }).then(async (late) => {
         if (!late) return;
-        await bindRecordFile(matched.project.id, account.accountId, key, late, title).catch(() => undefined);
+        await bindRecordFile(matched.project.id, account.accountId, key, late, title, turns).catch(() => undefined);
       }).catch(() => undefined);
     }
     const count = String(turns.length);
@@ -2239,11 +2396,19 @@ export function createCollabService(options: CollabServiceOptions): CollabServic
     accountId: string,
     key: string,
     binding: RecordBinding,
-    title: string
+    title: string,
+    submitted: RecordedTurn[]
   ): Promise<boolean> {
+    const info = await stat(binding.path).catch(() => null);
+    if (!info?.isFile()) return false;
     const fileTurns = await readRecordFile(binding.path, binding.reader).catch(() => []);
-    if (!fileTurns.length) return false;
+    if (!fileTurns.length || !readCoversSubmitted(fileTurns, submitted)) return false;
+    const after = await stat(binding.path).catch(() => null);
+    if (!after || !sameRecordFile(info, after)) return false;
+    binding.identity = recordIdentity(info, fileTurns);
     const { sourceId, conversationId } = parseSessionKey(key);
+    const latest = await readLinks(projectId, accountId);
+    if (!latest.sessions.some(s => sessionKey(s) === key) || options.getAccount()?.accountId !== accountId) return false;
     try {
       const cloudSessionId = await putCloudSession(
         projectId,
@@ -2274,6 +2439,15 @@ export function createCollabService(options: CollabServiceOptions): CollabServic
     }
   }
 
+  function sameRecordFile(before: Stats, after: Stats): boolean {
+    return before.dev === after.dev && before.ino === after.ino && before.ctimeMs === after.ctimeMs && before.size === after.size;
+  }
+
+  function recordIdentity(info: Stats, turns: RecordedTurn[]): string {
+    // A path can be reused, and a log can be overwritten in place. Keep only a digest of the first question.
+    return submittedConversationId([info.dev, info.ino, info.birthtimeMs].join("/"), turns.find(t => t.question)?.question ?? "");
+  }
+
   /**
    * Tasks with a bound record: when the file changes it is re-read with the bound reading mode and uploaded
    * again; when the file is gone, syncing stops and the content stays in the project. The title stays the one
@@ -2284,23 +2458,40 @@ export function createCollabService(options: CollabServiceOptions): CollabServic
     if (!Object.values(stored.synced).some((entry) => entry.source)) return { uploaded: 0, failed: 0 };
     let uploaded = 0;
     let failed = 0;
-    let changed = false;
+    const changed = new Map<string, string>();
     for (const [key, synced] of Object.entries(stored.synced)) {
       const binding = synced.source;
-      if (!binding) continue;
+      if (!binding || !stored.sessions.some(s => sessionKey(s) === key)) continue;
+      const original = JSON.stringify(synced);
       // An agent turned off in settings no longer has its record file read: tasks already in the project are kept and
       // only updates pause.
       if (skipSourceIds.includes(parseSessionKey(key).sourceId)) continue;
       const info = await stat(binding.path).catch(() => null);
       if (!info?.isFile()) {
         delete synced.source;
-        changed = true;
+        changed.set(key, original);
         continue;
       }
-      if (info.mtimeMs === binding.mtimeMs) continue;
+      if (binding.identity && info.mtimeMs === binding.mtimeMs) continue;
       const turns = await readRecordFile(binding.path, binding.reader).catch(() => []);
       if (!turns.length) continue;
       const { sourceId, conversationId } = parseSessionKey(key);
+      const after = await stat(binding.path).catch(() => null);
+      if (!after || !sameRecordFile(info, after)) continue;
+      const identity = recordIdentity(info, turns);
+      if (!binding.identity) {
+        // Legacy records used the agent name and original question as the session identity.
+        if (binding.mtimeMs && Math.floor(info.birthtimeMs) > Math.floor(binding.mtimeMs)) continue;
+        const agent = (await loadCollabAgents()).find(item => item.sourceId === sourceId);
+        if (!agent || !turns.some(t => submittedConversationId(agent.displayName, t.question) === conversationId)) continue;
+        binding.identity = identity;
+        changed.set(key, original);
+        if (info.mtimeMs === binding.mtimeMs) continue;
+      }
+      if (binding.identity !== identity) continue;
+      const latest = await readLinks(projectId, accountId);
+      if (!latest.sessions.some(s => sessionKey(s) === key) || options.getAccount()?.accountId !== accountId
+        || JSON.stringify(latest.synced[key]) !== original) continue;
       try {
         synced.cloudSessionId = await putCloudSession(
           stored.projectId,
@@ -2318,12 +2509,19 @@ export function createCollabService(options: CollabServiceOptions): CollabServic
         synced.updatedAt = new Date().toISOString();
         binding.mtimeMs = info.mtimeMs;
         uploaded += 1;
-        changed = true;
+        changed.set(key, original);
       } catch {
         failed += 1;
       }
     }
-    if (changed) await exclusive(() => writeLinks(stored));
+    if (changed.size) await exclusive(async () => {
+      // A slow upload must not undo an unlink or a new selection saved while it ran.
+      const latest = await readLinks(projectId, accountId);
+      for (const [key, original] of changed) {
+        if (JSON.stringify(latest.synced[key]) === original) latest.synced[key] = stored.synced[key]!;
+      }
+      await writeLinks(latest);
+    });
     return { uploaded, failed };
   }
 
@@ -2435,6 +2633,13 @@ export function createCollabService(options: CollabServiceOptions): CollabServic
       });
     },
 
+    async ensureMemorySpace(projectId) {
+      // Fire-and-forget on the cloud side: it only queues the space for a project that has none, so a failure here
+      // must never keep the board from opening. The caller decides what to do with `queued`.
+      const data = await cloud(`/projects/${encodeURIComponent(projectId)}/memory-space/ensure`, { method: "POST", body: {} });
+      return { queued: data.queued === true };
+    },
+
     async localProjectIdFor(projectId) {
       const account = requireAccount();
       return (await readLinks(projectId, account.accountId)).localProjectId;
@@ -2476,20 +2681,7 @@ export function createCollabService(options: CollabServiceOptions): CollabServic
     },
 
     async projectsForAgentSession(sourceId, conversationId) {
-      const account = requireAccount();
-      // A command started by an agent checks the authorization first: without it the components are usually not even
-      // installed, but those installed before an upgrade still call in.
-      await requireAgentAccess();
-      const projects = list((await cloud("/projects")).projects).map(toProject);
-      const records = await Promise.all(projects.map(async (project) => ({ project, links: await readLinks(project.id, account.accountId) })));
-      const key = sessionKey({ sourceId, conversationId });
-      // Prefer the current group for group links; uploaded records can resolve a session not in the local scan.
-      const needsGroup = records.some(({ links }) => links.groups.some((group) => group.sourceId === sourceId));
-      const session = needsGroup ? await sessionByIdentity(sourceId, conversationId, { needGroup: true }) : null;
-      return records.filter(({ links }) => {
-        const groupId = session?.group?.id ?? links.synced[key]?.groupId ?? null;
-        return sessionInProject(links, { sourceId, conversationId, groupId });
-      }).map(({ project }) => project);
+      return await sessionProjectScope(sourceId, conversationId, "knowledge") ?? [];
     },
 
     listSessions,
@@ -2512,7 +2704,12 @@ export function createCollabService(options: CollabServiceOptions): CollabServic
     async readSessionDetail(sessionId) {
       // Same payload the reference reads, and the reader stays a viewer.
       const data = record((await cloud(`/sessions/${encodeURIComponent(sessionId)}`)).session);
-      return { session: withLink(data), turns: list(data.turns).map(toTurn) };
+      const session = withLink(data);
+      if (session.mine && session.projectId) {
+        const stored = await readLinks(session.projectId, requireAccount().accountId);
+        return { session: withLocalConversation(stored, session), turns: list(data.turns).map(toTurn) };
+      }
+      return { session, turns: list(data.turns).map(toTurn) };
     },
 
 
@@ -2569,7 +2766,8 @@ export function createCollabService(options: CollabServiceOptions): CollabServic
         // The selection is saved before any upload, so closing the board or the app never loses it.
         const pending = sessionsToUpload(stored, [...local, ...tasks]);
         await writeLinks(stored);
-        if (!pending.length) {
+        // Old members of a group may be absent from the picker. Discover them off the save path.
+        if (!pending.length && !(stored.groups.length && hasLinkedIndex)) {
           syncProgress.delete(projectId);
           return { uploaded: 0, removed, failed: 0 };
         }
@@ -2586,13 +2784,21 @@ export function createCollabService(options: CollabServiceOptions): CollabServic
 
     async getTaskSharing(projectId, conversationId) {
       const account = requireAccount();
-      const stored = await readLinks(projectId, account.accountId);
-      return taskSharingOf(stored, conversationId);
+      // A fast first turn may complete while its draft is still saving the sharing choice.
+      const stored = await exclusive(() => readLinks(projectId, account.accountId));
+      const sharing = taskSharingOf(stored, conversationId);
+      if (sharing.shared || sharing.shareMode === "project_info") {
+        const current = await readSessionRecords(join(agentSessionsDir, `websocket_${conversationId}.jsonl`));
+        if (current && (current.projectId !== stored.localProjectId || current.conversationId !== conversationId)) {
+          return { shared: false, synced: false };
+        }
+      }
+      return sharing;
     },
 
-    setTaskSharing(projectId, conversationId, shared) {
+    setTaskSharing(projectId, conversationId, shared, shareMode) {
       const account = requireAccount();
-      return applyTaskSharing(projectId, account.accountId, conversationId, shared);
+      return applyTaskSharing(projectId, account.accountId, conversationId, shared, shareMode);
     },
 
     async listProjectTasks(projectId) {
@@ -2603,6 +2809,7 @@ export function createCollabService(options: CollabServiceOptions): CollabServic
       // statistics still count every task in the project.
       const sidebar = await readSidebarTaskView();
       return {
+        defaultTaskMode: stored.defaultTaskMode ?? "full_task",
         tasks: [...tasks]
           .sort((left, right) => (right.updatedAt ?? "").localeCompare(left.updatedAt ?? ""))
           .map((task) => ({
@@ -2615,56 +2822,32 @@ export function createCollabService(options: CollabServiceOptions): CollabServic
             // Only tasks you turned sharing on for (including those on by default at creation) or that were uploaded
             // before this version count; unrecorded ones do not.
             included: isTaskShared(stored, task.conversationId),
+            shareMode: taskShareMode(stored, task.conversationId) ?? undefined,
             synced: Boolean(stored.synced[sessionKey(task)]),
             archived: sidebar.archived.has(task.conversationId)
           }))
       };
     },
 
-    saveProjectTasks(projectId, included) {
+    saveProjectTasks(projectId, included, shareMode) {
       const account = requireAccount();
-      return exclusive(async () => {
+      return writeProjectSessions(projectId, () => exclusive(async () => {
         const stored = await readLinks(projectId, account.accountId);
         const tasks = await projectTaskSessions(stored);
-        // Archived tasks do not appear in the dialog and therefore are not in the selection: saving treats them as
-        // unchanged,
-        // deleting no cloud copy and leaving the share list alone — archiving is a local view and changing
-        // it must not remove a task on the other side.
         const sidebar = await readSidebarTaskView();
-        const isArchived = (conversationId: string) => sidebar.archived.has(conversationId);
-        const shown = tasks.filter((task) => !isArchived(task.conversationId));
         const keep = new Set(included);
-        const onDisk = new Set(tasks.map((task) => task.conversationId));
-        // Exclusions for sessions that are gone stay as they were; the ones here follow this selection.
-        const nextRemovedSessions = [
-          ...stored.removedSessions.filter((conversationId) => !onDisk.has(conversationId) || isArchived(conversationId)),
-          ...shown.filter((task) => !keep.has(task.conversationId)).map((task) => task.conversationId)
-        ];
-
-        let removed = 0;
-        const listing = createListingReader(projectId);
-        for (const task of shown) {
-          if (keep.has(task.conversationId)) continue;
-          const key = sessionKey(task);
-          const synced = stored.synced[key];
-          if (!synced) continue;
-          await deleteCloudSession(projectId, synced.cloudSessionId, listing);
-          delete stored.synced[key];
-          if (!stored.removedSessions.includes(task.conversationId)) stored.removedSessions.push(task.conversationId);
-          await writeLinks(stored);
-          removed += 1;
+        const choices = new Map<string, TaskShareMode | null>();
+        for (const { conversationId: id } of tasks) {
+          // Archived tasks are not displayed. Do not apply a new default or revoke them on save.
+          if (sidebar.archived.has(id)) continue;
+          const before = taskShareMode(stored, id);
+          const mode = keep.has(id) ? shareMode ?? before ?? stored.defaultTaskMode ?? "full_task" : null;
+          if (before !== mode) choices.set(id, mode);
         }
-
-        stored.removedSessions = nextRemovedSessions;
-        // The selection is the shared list itself: what is checked here is what the project holds.
-        // Archived tasks are not in the selection and stay on the list unchanged (what was shared stays shared).
-        stored.sharedSessions = tasks
-          .filter((task) => keep.has(task.conversationId)
-            || (isArchived(task.conversationId) && stored.sharedSessions.includes(task.conversationId)))
-          .map((task) => task.conversationId);
-        // Saved before any upload, so closing the board or the app never loses the choice.
-        const pending = sessionsToUpload(stored, tasks);
+        const removed = await saveTaskChoices(stored, choices);
+        if (shareMode) stored.defaultTaskMode = shareMode;
         await writeLinks(stored);
+        const pending = sessionsToUpload(stored, tasks);
         if (!pending.length) {
           syncProgress.delete(projectId);
           return { uploaded: 0, removed, failed: 0 };
@@ -2672,7 +2855,7 @@ export function createCollabService(options: CollabServiceOptions): CollabServic
         syncProgress.set(projectId, { running: true, total: pending.length, completed: 0, failed: 0 });
         enqueueUpload(projectId, () => runUpload(projectId, account.accountId));
         return { uploaded: 0, removed, failed: 0, started: pending.length };
-      });
+      }));
     },
 
     async deleteProject(projectId) {
@@ -2904,13 +3087,8 @@ export function createCollabService(options: CollabServiceOptions): CollabServic
         if (!access.granted) return total;
         const projects = await stillJoined(await readAllLinks(account.accountId), account.accountId);
         if (!projects.length) return total;
-        // The Memory service only holds the other agents' sessions; Memmy's own tasks must still sync without it.
-        // A cached list is enough here: forcing a rescan every minute would re-walk every agent's history.
-        // The reader now checks each store's digest before reading it, so this call costs a few stat calls and only
-        // reads the stores that actually changed.
-        const local = await listLocalSessions({ limit: MAX_LOCAL_SESSIONS })
-          .then((listing) => listing.sessions)
-          .catch(() => []);
+        // Discover before applying the board's per-member quota, so activity in unrelated groups cannot hide a move.
+        const local = await listForSync(projects).catch(() => []);
         for (const { projectId } of projects) {
           await writeProjectSessions(projectId, async () => {
             const bound = await syncBoundRecords(projectId, account.accountId, access.disabledAgents);
@@ -2976,15 +3154,32 @@ export function createCollabService(options: CollabServiceOptions): CollabServic
       // parameter, the local filter below still applies, and both sides can ship independently.
       if (input.since) query.set("since", input.since);
       query.set("limit", String(CLOUD_SEARCH_LIMIT));
-      const data = await cloud(`/sessions/search?${query.toString()}`);
-      const found = list(data.sessions)
-        .map((raw) => withSearchHits(withLink(raw), raw))
-        .filter((session) => !mineOnly || session.mine);
       const cutoff = input.sinceMs === undefined ? null : now().getTime() - input.sinceMs;
-      const recent = cutoff === null
-        ? found
-        : found.filter((session) => session.lastActiveAt !== null && Date.parse(session.lastActiveAt) >= cutoff);
-      return { sessions: mergeShared(recent).slice(0, input.limit ?? DEFAULT_SEARCH_RESULTS) };
+      const search = async (projectId?: string) => {
+        const params = new URLSearchParams(query);
+        if (projectId) params.set("projectId", projectId);
+        const data = await cloud(`/sessions/search?${params.toString()}`);
+        return list(data.sessions)
+          .map((raw) => withSearchHits(withLink(raw), raw))
+          .filter(session => !projectId || session.projectId === projectId)
+          .filter(session => !mineOnly || session.mine)
+          .filter(session => cutoff === null || (session.lastActiveAt !== null && Date.parse(session.lastActiveAt) >= cutoff));
+      };
+      const limit = input.limit ?? DEFAULT_SEARCH_RESULTS;
+      const linked = input.session && !input.project
+        ? await sessionProjectScope(input.session.sourceId, input.session.conversationId, "tasks")
+        : null;
+      if (linked === null) return { sessions: mergeShared(await search()).slice(0, limit) };
+      if (!linked.length) return { sessions: [] };
+
+      // Apply the cloud page limit separately so a busy space cannot hide another one's hits.
+      const results = await Promise.allSettled(linked.map(project => search(project.id)));
+      const lists = results.flatMap(result => result.status === "fulfilled" ? [result.value] : []);
+      if (!lists.length && results[0]?.status === "rejected") throw results[0].reason;
+      return {
+        projects: linked.map(({ id, name }, i) => ({ id, name, failed: results[i]?.status === "rejected" })),
+        sessions: mergeShared(interleave(lists)).slice(0, limit)
+      };
     },
 
     async readSession(reference, view) {
@@ -3047,22 +3242,30 @@ export function createCollabService(options: CollabServiceOptions): CollabServic
 
       const account = requireAccount();
       const stored = await readLinks(matched.project.id, account.accountId);
+      const identity = { sourceId: session.sourceId, conversationId: session.conversationId };
+      const linkedSession = { accountId: account.accountId, projectId: matched.project.id, ...identity };
       const inProject = sessionInProject(stored, {
-        sourceId: session.sourceId,
-        conversationId: session.conversationId,
+        ...identity,
         groupId: session.group?.id ?? null
       });
       if (inProject) {
         const groupId = session.group?.id ?? "";
         const viaGroup = stored.groups.some((group) =>
           group.sourceId === session.sourceId && group.groupId === groupId && !group.excluded.includes(session.conversationId));
-        return { text: formatAlready(session, matched.project.name, viaGroup) };
+        const explicitlyLinked = stored.sessions.some(link => sessionKey(link) === sessionKey(identity));
+        return {
+          text: formatAlready(session, matched.project.name, viaGroup),
+          ...(explicitlyLinked ? { linkedSession } : {})
+        };
       }
       const saved = await this.saveLinks(matched.project.id, {
         groups: stored.groups,
-        sessions: [...stored.sessions, { sourceId: session.sourceId, conversationId: session.conversationId }]
+        sessions: [...stored.sessions, identity]
       }, { knownSessions: [session] });
-      return { text: formatAdded(session, matched.project.name, (saved.started ?? 0) > 0 || saved.uploaded > 0) };
+      return {
+        text: formatAdded(session, matched.project.name, (saved.started ?? 0) > 0 || saved.uploaded > 0),
+        linkedSession
+      };
     },
 
     async shareCurrentTask(input) {
@@ -3104,19 +3307,25 @@ export function createCollabService(options: CollabServiceOptions): CollabServic
       const name = projects.find((project) => project.id === stored.projectId)?.name ?? "";
       const members = projects.find((project) => project.id === stored.projectId)?.memberCount ?? 0;
       const before = await readLinks(stored.projectId, account.accountId);
-      const wasShared = isTaskShared(before, input.conversationId);
-      if (wasShared === input.shared) {
+      const current = taskShareMode(before, input.conversationId);
+      if (input.shared && current === "project_info") {
+        return { text: `当前任务「${records.title}」已向项目「${name}」共享项目信息，成员可在项目概览中追溯来源。` };
+      }
+      if ((current !== null) === input.shared) {
         return {
           text: input.shared
             ? `当前任务「${records.title}」已经在协作项目「${name}」中共享。`
             : `当前任务「${records.title}」没有在协作项目「${name}」中共享。`
         };
       }
-      await applyTaskSharing(stored.projectId, account.accountId, input.conversationId, input.shared);
+      const result = await applyTaskSharing(stored.projectId, account.accountId, input.conversationId, input.shared);
+      if (result.shareMode === "project_info") {
+        return { text: `已向项目「${name}」共享当前任务「${records.title}」的项目信息，成员可在项目概览中追溯来源。` };
+      }
       return {
         text: input.shared
           ? `已把当前任务「${records.title}」共享给协作项目「${name}」，${members} 位成员可以查看与引用；之后的对话也会继续更新。`
-          : `已停止共享当前任务「${records.title}」：协作项目「${name}」的成员不再看到它，本机任务保留。`
+          : `已停止共享当前任务「${records.title}」：本机任务保留，项目中已同步的信息和来源仍可查看。`
       };
     }
   };
@@ -3357,11 +3566,12 @@ function oneLine(value: string, maxChars: number): string {
  */
 function linkCandidates(stored: StoredLinks, local: readonly LocalAgentSession[]): LinkCandidate[] {
   const candidates = new Map<string, LinkCandidate>();
-  for (const [key, synced] of Object.entries(stored.synced)) {
-    candidates.set(key, { ...parseSessionKey(key), groupId: synced.groupId });
-  }
+  // Resolve changes in listing order, independent of the order concurrent uploads finished in.
   for (const session of local) {
     candidates.set(sessionKey(session), { sourceId: session.sourceId, conversationId: session.conversationId, groupId: session.group?.id ?? null });
+  }
+  for (const [key, synced] of Object.entries(stored.synced)) {
+    if (!candidates.has(key)) candidates.set(key, { ...parseSessionKey(key), groupId: synced.groupId });
   }
   return [...candidates.values()];
 }
@@ -3561,6 +3771,7 @@ function parseStoredLinks(content: string): StoredLinks | null {
             source: {
               path: sourcePath,
               reader: text(source.reader) as RecordBinding["reader"],
+              ...(text(source.identity) ? { identity: text(source.identity) } : {}),
               mtimeMs: typeof source.mtimeMs === "number" ? source.mtimeMs : 0
             }
           }
@@ -3568,10 +3779,16 @@ function parseStoredLinks(content: string): StoredLinks | null {
       };
     }
   }
+  const taskModes: StoredLinks["taskModes"] = Object.create(null);
+  for (const [conversationId, mode] of Object.entries(record(raw.taskModes))) {
+    if (mode === "project_info" || mode === "full_task") taskModes[conversationId] = mode;
+  }
   return {
     projectId,
     accountId,
     localProjectId: nullableText(raw.localProjectId),
+    ...(raw.defaultTaskMode === "project_info" || raw.defaultTaskMode === "full_task" ? { defaultTaskMode: raw.defaultTaskMode } : {}),
+    taskModes,
     sharedSessions: list(raw.sharedSessions).filter((id): id is string => typeof id === "string"),
     removedSessions: list(raw.removedSessions).filter((id): id is string => typeof id === "string"),
     workingDirectory: nullableText(raw.workingDirectory),

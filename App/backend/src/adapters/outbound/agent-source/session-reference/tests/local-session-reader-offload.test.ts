@@ -9,6 +9,48 @@ import {
 } from "../local-session-reader.js";
 
 describe("local session reader with the scan offloaded", () => {
+  it("shares a full scan of only the linked agent without changing the picker window", async () => {
+    const asked: LocalSessionScanRequest[] = [];
+    const reader = createLocalSessionReader({
+      registry: createSourceRegistry(adapters([])),
+      storeDigest: async () => "same",
+      offloadScan: async requests => {
+        asked.push(...requests);
+        return new Map(requests.map(r => [r.sourceId, [session(r.sourceId, r.limit === null ? "old" : "recent")]]));
+      }
+    });
+    const scan = () => reader.linkedSessions!(["pi"]);
+    const [first, second] = await Promise.all([scan(), scan()]);
+    expect(first).toMatchObject([{ sourceId: "pi", conversationId: "old" }]);
+    expect(first).toEqual(second);
+    expect(await scan()).toEqual(first);
+    expect(asked).toEqual([{ sourceId: "pi", dataPath: "/fake/pi", limit: null }]);
+    expect((await reader.available({ sourceIds: ["pi"] })).sessions).toMatchObject([{ conversationId: "recent" }]);
+    expect(await scan()).toEqual(first);
+    expect(asked.map(r => r.limit)).toEqual([null, 100, 100]);
+  });
+
+  it("invalidates a linked index when only the second history location changes", async () => {
+    const id = "deepseek_harness";
+    const adapter = { ...counting(id, "old", "问题", []), historyPaths: ["/cli", "/desktop"] };
+    let folder = "A", scans = 0;
+    const reader = createLocalSessionReader({
+      registry: createSourceRegistry([adapter]),
+      storeDigest: async path => path === "/cli" ? "absent" : folder,
+      offloadScan: async () => {
+        scans++;
+        return new Map([[id, [{ ...session(id, "old"), workspacePath: "/" + folder }]]]);
+      }
+    });
+    const list = () => reader.linkedSessions!([id]);
+    expect(await list()).toMatchObject([{ group: { id: "/A" } }]);
+    await list();
+    expect(scans).toBe(1);
+    folder = "B";
+    expect(await list()).toMatchObject([{ group: { id: "/B" } }]);
+    expect(scans).toBe(2);
+  });
+
   it("asks one request per source and lists what came back, in adapter order", async () => {
     const asked: LocalSessionScanRequest[][] = [];
     const scans: string[] = [];

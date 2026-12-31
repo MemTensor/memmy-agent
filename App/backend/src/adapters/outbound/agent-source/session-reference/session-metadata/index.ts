@@ -14,11 +14,11 @@ import { createSessionScanCaches, type SessionScanCaches } from "./file-facts-ca
 import { listJsonlSessions } from "./jsonl-facts.js";
 import { planJsonlSessions } from "./jsonl-sources.js";
 
-/** How wide the recent window is, in files, as the scan path computes it. */
+/** The picker supplies a window. Linked sync omits both bounds. */
 export interface MetadataListOptions {
-  limit: number;
+  limit?: number;
   /** Files one source may look at, from `recentScanWindow`. */
-  window: number;
+  window?: number;
   /** Conclusions from the previous scan; when omitted, the set shared by this thread is used. */
   cache?: SessionScanCaches;
 }

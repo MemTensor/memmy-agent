@@ -2,6 +2,7 @@ import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { AgentHookContext, SystemPromptBuildContext } from "../../src/core/agent-runtime/hook.js";
 import { AgentRunner, AgentRunSpec } from "../../src/core/agent-runtime/runner.js";
 import { LLMResponse } from "../../src/providers/base.js";
+import { INTERACTIVE_RECALL_TIMEOUT_MS } from "../../src/memmy-memory/client.js";
 import { MemmyMemoryHook } from "../../src/memmy-memory/hook.js";
 import { MemoryWriteQueue } from "../../src/memmy-memory/lifecycle.js";
 
@@ -101,7 +102,7 @@ describe("memory deadlines on the real AgentRunner", () => {
       expect(f.client.l3WorldModelContext).not.toHaveBeenCalled();
     },
   );
-  it("gives recall eight seconds after six seconds of initialization", async () => {
+  it("gives recall its full budget after six seconds of initialization", async () => {
     const f = fixture();
     const ready = deferred();
     const recall = deferred();
@@ -112,7 +113,7 @@ describe("memory deadlines on the real AgentRunner", () => {
     ready.resolve(health);
     await prep;
     const run = f.runner.run(f.spec);
-    await vi.advanceTimersByTimeAsync(7_999);
+    await vi.advanceTimersByTimeAsync(INTERACTIVE_RECALL_TIMEOUT_MS - 1);
     expect(f.model).not.toHaveBeenCalled();
     await vi.advanceTimersByTimeAsync(1);
     expect((await run).finalContent).toBe("回答成功");
@@ -133,7 +134,7 @@ describe("memory deadlines on the real AgentRunner", () => {
       if (stage === "l3WorldModelContext") await vi.advanceTimersByTimeAsync(8_000);
       await prep;
       const run = f.runner.run(f.spec);
-      if (stage === "startTurn") await vi.advanceTimersByTimeAsync(8_000);
+      if (stage === "startTurn") await vi.advanceTimersByTimeAsync(INTERACTIVE_RECALL_TIMEOUT_MS);
       const result = await run;
       const before = JSON.stringify(result.messages);
       pending.resolve({

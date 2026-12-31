@@ -15,6 +15,8 @@ export interface LlmCompletionOptions {
   /** Keep a length retry within this output cap when input has a fixed budget. */
   retryTokenCeiling?: number;
   timeoutMs?: number;
+  /** Stops waiting for model capacity before the provider request starts. */
+  admissionSignal?: AbortSignal;
   maxRetries?: number;
   jsonMode?: boolean;
   jsonSchema?: Record<string,unknown>;
@@ -42,7 +44,7 @@ export interface Embedder {
   readonly config: EmbeddingConfig;
   isRemote(): boolean;
   embed(texts: string[], role?: "query" | "document"): Promise<number[][]>;
-  embedOne(text: string, role?: "query" | "document"): Promise<number[]>;
+  embedOne(text: string, role?: "query" | "document", options?: { admissionSignal?: AbortSignal }): Promise<number[]>;
   status(): ModelStatus;
 }
 

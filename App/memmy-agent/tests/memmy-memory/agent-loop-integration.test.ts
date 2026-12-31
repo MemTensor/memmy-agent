@@ -195,12 +195,15 @@ describe("AgentLoop memmy memory integration", () => {
 
     const opened = requests.find((request) => request.path === "/api/v1/sessions/open")!;
     expect(opened.body).toMatchObject({
+      meta: { launchFolder: binding.cwd, webuiWorkspaceCwd: binding.cwd },
       l3WorldModelProtocolVersion: 2,
       workspaceUri: expect.stringMatching(/^file:\/\//u),
       workspaceHostId: expect.stringMatching(/^[a-f0-9]{64}$/u),
       namespace: { sessionKey: "websocket:memory-project", userId: "__memmy_device_memory__" },
     });
-    expect(JSON.stringify(opened.body)).not.toContain(project.id);
+    const { webuiProjectId, ...otherMeta } = opened.body.meta;
+    expect(webuiProjectId).toBe(project.id);
+    expect(JSON.stringify({ ...opened.body, meta: otherMeta })).not.toContain(project.id);
     expect(requests.filter((request) => request.path === "/api/v1/sessions/open")).toHaveLength(1);
     expect(requests.filter((request) => request.path.endsWith("/context"))).toHaveLength(3);
 

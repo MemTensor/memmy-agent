@@ -1,4 +1,5 @@
 import "../fixtures/isolated-user-home.js";
+import { DesktopProjectMemory } from "../../src/server/project-memory.js";
 import { assignedEpisodeId } from "../fixtures/memory-service-fixture.js";
 import { mkdtempSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
@@ -581,6 +582,264 @@ describe("MemoryService / REST contract", () => {
       expect(invalid.status).toBe(400);
       expect((await invalid.json() as { error: { code: string } }).error.code).toBe("invalid_argument");
       expect(counts()).toEqual(afterRecorded);
+    });
+    db.close();
+  });
+
+  it("ranks workspace search results without requiring a turn and keeps explicit turns scoped", async () => {
+    const { db, service } = createTestService();
+    const projectMemory = new DesktopProjectMemory();
+    const call = vi.spyOn(projectMemory, "call").mockImplementation(async path => path === "search/workspace"
+      ? { project_mem: { decisions: [{ id: "d", project_id: "A", content: "Require release review." }] } }
+      : {});
+    const rank = vi.spyOn(service, "rankProjectRecall").mockResolvedValue({ indices: [0], status: ["llm_filter:llm_filtered"] });
+    const server = createMemoryHttpServer({ auth: { localServiceToken: "workspace-test" }, service, projectMemory });
+    await withServerClosed(server, async () => {
+      await new Promise<void>(resolve => server.listen(0, "127.0.0.1", resolve));
+      const address = server.address();
+      if (!address || typeof address === "string") throw new Error("expected TCP address");
+      const client = new MemoryRestClient({ endpoint: `http://127.0.0.1:${address.port}`, token: "workspace-test" });
+      const request = { query: "Release review", workspacePath: join(tmpdir(), "parent", "child"), limit: 3 };
+      const result = await client.search(request) as { injectedContext: string };
+      expect(result.injectedContext).toContain("Require release review.");
+      expect(result.injectedContext).not.toContain("MUST call");
+      expect(rank).toHaveBeenCalledOnce();
+      expect(call).toHaveBeenCalledExactlyOnceWith("search/workspace", expect.objectContaining({
+        cwd: request.workspacePath, query: request.query, limit: 3, source: "memmy-agent"
+      }));
+      call.mockClear();
+      await client.search({ query: request.query });
+      await client.search({ ...request, workspacePath: "relative" });
+      expect(call).not.toHaveBeenCalled();
+      const { sessionId } = await client.openSession({ source: "codex", workspacePath: request.workspacePath }) as { sessionId: string };
+      call.mockClear();
+      await client.search({ ...request, workspacePath: tmpdir(), sessionId, turnId: "turn-1" });
+      expect(call).toHaveBeenCalledExactlyOnceWith("search", {
+        source: "codex", conversation_id: sessionId, turn_id: "turn-1", query: request.query, limit: 3
+      });
+    });
+    db.close();
+  });
+
+  it("returns the same project guidance to every turn adapter without requesting another search in search results", async () => {
+    const { db, service } = createTestService();
+    const projectMemory = new DesktopProjectMemory();
+    const evidence = { project_mem: { decisions: [
+      { id: "d", project_id: "p", content: "Require approval before release." }
+    ] } };
+    vi.spyOn(projectMemory, "call").mockImplementation(async path => path === "search" ? evidence : {});
+    vi.spyOn(service, "rankProjectRecall").mockResolvedValue({ indices: [0], status: ["llm_filter:llm_filtered"] });
+    const server = createMemoryHttpServer({ auth: { localServiceToken: "guidance-test" }, service, projectMemory });
+    await withServerClosed(server, async () => {
+      await new Promise<void>(resolve => server.listen(0, "127.0.0.1", resolve));
+      const address = server.address();
+      if (!address || typeof address === "string") throw new Error("expected TCP address");
+      const client = new MemoryRestClient({ endpoint: `http://127.0.0.1:${address.port}`, token: "guidance-test" });
+      const packets = new Set<string>();
+      for (const [source, adapterId] of [
+        ["memmy-agent", "memmy-agent"], ["codex", "memmy-codex-hook"],
+        ["claude_code", "memmy-claude_code-hook"], ["opencode", "memmy-opencode-plugin"]
+      ] as const) {
+        const { sessionId } = await client.openSession({ source, adapterId }) as { sessionId: string };
+        const request = { source, adapterId, sessionId, turnId: `turn-${source}`, query: "Prepare a release" };
+        const turn = await client.startTurn(request) as {
+          injectedContext: { markdown: string };
+          projectMemory: { header: string; blocks: string[]; followUp: string };
+        };
+        const { header, blocks, followUp } = turn.projectMemory;
+        expect(followUp, adapterId).toContain("MUST call `memmy_memory_search` once");
+        expect(turn.injectedContext.markdown).toBe([header, ...blocks, followUp].join("\n\n"));
+        packets.add(turn.injectedContext.markdown);
+        const search = await client.search({ ...request, query: "Release approvals" }) as { injectedContext: string };
+        expect(search.injectedContext).toContain("Require approval before release.");
+        expect(search.injectedContext).not.toContain("MUST call");
+      }
+      expect(packets.size).toBe(1);
+    });
+    db.close();
+  });
+
+  it("checks project and local access without retrieving or ranking again", async () => {
+    const { db, service } = createTestService();
+    const projectMemory = new DesktopProjectMemory();
+    const scope = "a".repeat(64);
+    const call = vi.spyOn(projectMemory, "call").mockResolvedValue({ scopes: [scope] });
+    const search = vi.spyOn(projectMemory, "searchTurn").mockResolvedValue({
+      recall_scope: scope, project_mem: { episodes: [
+        { id: "e", project_id: "p", content: "Project memory summary ".repeat(500) },
+        { id: "other", project_id: "p", content: "Project memory to filter out" }
+      ] }
+    });
+    const rank = vi.spyOn(service, "rankProjectRecall").mockResolvedValue({ indices: [0], status: ["llm_filter:llm_filtered"] });
+    const server = createMemoryHttpServer({ auth: { localServiceToken: "replay-test" }, service, projectMemory });
+    await withServerClosed(server, async () => {
+      await new Promise<void>(resolve => server.listen(0, "127.0.0.1", resolve));
+      const address = server.address();
+      if (!address || typeof address === "string") throw new Error("expected TCP address");
+      const post = async (path: string, fields: Record<string, unknown>) => {
+        const response = await fetch(`http://127.0.0.1:${address.port}/api/v1/${path}`, {
+          method: "POST", headers: { "content-type": "application/json", authorization: "Bearer replay-test" },
+          body: JSON.stringify({ adapterId: "memmy-agent", source: "memmy-agent", sessionId: "replay", ...fields })
+        });
+        expect(response.status).toBe(200);
+        return await response.json() as { sessionId: string; valid: string[]; projectMemory: { replay: object; blocks: string[] } };
+      };
+      const { sessionId } = await post("sessions/open", {});
+      const first = await post("turns/start", { sessionId, turnId: "one", query: "Apply team conventions" });
+      const projectMemories = [{ id: "e", projectId: "p", kind: "episodes" }];
+      const projectRecallScope = { sessionId, turnId: "one", source: "memmy-agent" };
+      expect(service.recallEvidence("one")).toMatchObject({ projectMemories, projectRecallScope });
+      const readEvidence = async () => {
+        const response = await fetch(`http://127.0.0.1:${address.port}/api/v1/memory/recalls/one`, {
+          headers: { authorization: "Bearer replay-test" }
+        });
+        expect(response.status).toBe(200);
+        return await response.json() as { projectMemories: unknown[] };
+      };
+      const injectedContent = first.projectMemory.blocks[0]!;
+      expect(injectedContent).toContain("Project memory summary");
+      expect(injectedContent.length).toBeLessThan(1000);
+      call.mockClear();
+      expect((await readEvidence()).projectMemories).toEqual([{ ...projectMemories[0], position: 0, injectedContent }]);
+      expect(call).toHaveBeenCalledExactlyOnceWith("validate", {
+        source: "memmy-agent", conversation_id: sessionId, turn_ids: ["one"]
+      });
+      expect(db.db.prepare("SELECT request_json FROM recall_events WHERE query_id='one'").pluck().get())
+        .not.toContain("Project memory summary");
+      call.mockResolvedValueOnce({ scopes: [] });
+      expect((await readEvidence()).projectMemories).toEqual(projectMemories);
+      const searchLogs = service.apiLogs({ tools: ["memory_search"] }).logs;
+      expect(searchLogs).toHaveLength(1);
+      expect(JSON.parse(searchLogs[0]!.outputJson)).toMatchObject({
+        injectedProjectMemories: projectMemories,
+        jointRanking: {
+          kept: [{ project: projectMemories[0] }],
+          llmFiltered: [{ project: { id: "other", projectId: "p", kind: "episodes" } }],
+          llmApplied: true, projectRecalled: 2
+        }
+      });
+      expect(searchLogs[0]!.outputJson).not.toContain("Project memory");
+      const projected = await service.readPanel<{ logs: Array<{ outputJson: string }> }>("logs", [{ tools: ["memory_search"] }]);
+      expect(JSON.parse(projected.data.logs[0]!.outputJson)).toMatchObject({
+        stats: { ranked: 2, finalReturned: 1 }
+      });
+      const logDetail = await fetch(`http://127.0.0.1:${address.port}/api/v1/panel/logs/${searchLogs[0]!.id}`, {
+        headers: { authorization: "Bearer replay-test" }
+      });
+      expect(logDetail.status).toBe(200);
+      expect(await logDetail.json()).toMatchObject({ projectRecallScope });
+      db.db.prepare("UPDATE api_logs SET output_json = json_remove(output_json, '$.jointRanking') WHERE id = ?")
+        .run(searchLogs[0]!.id);
+      db.db.prepare("UPDATE recall_events SET request_json = json_set(request_json, '$.recallEvidence.hits', json(?)) WHERE id = ?")
+        .run(JSON.stringify([{ id: "trace_legacy" }]), JSON.parse(searchLogs[0]!.inputJson).searchEventId);
+      const historical = await fetch(`http://127.0.0.1:${address.port}/api/v1/panel/logs/${searchLogs[0]!.id}`, {
+        headers: { authorization: "Bearer replay-test" }
+      });
+      const history = await historical.json() as { log: { outputJson: string } };
+      expect(JSON.parse(history.log.outputJson)).toMatchObject({
+        injectedLocalIds: ["trace_legacy"], injectedProjectMemories: projectMemories
+      });
+      const check = first.projectMemory.replay;
+      expect(check).toEqual({ scope, turnId: "one", local: [] });
+      const validate = async (entry: object) => (await post("project-memory/validate", { sessionId, checks: [entry] })).valid;
+      expect(await validate(check)).toEqual([scope]);
+      expect(await validate({ ...check, local: [["removed", "revision"]] })).toEqual([]);
+      const req = { namespace: { source: "memmy-agent", profileId: "default", userId: "local-user" } };
+      const memory = service.addMemory({ ...req, layer: "L1", content: "original trace" });
+      const local = service.projectReplayAccess([memory.id], req);
+      expect(local).toHaveLength(1);
+      db.db.prepare("UPDATE memories SET version = version + 1, updated_at = ? WHERE id = ?")
+        .run(new Date().toISOString(), memory.id);
+      expect(await validate({ ...check, local })).toEqual([scope]);
+      db.db.prepare("UPDATE memories SET status = 'resolving' WHERE id = ?").run(memory.id);
+      const resolving = service.projectReplayAccess([memory.id], req);
+      expect(resolving).toHaveLength(1);
+      expect(await validate({ ...check, local: resolving })).toEqual([scope]);
+      db.db.prepare("UPDATE memories SET status = 'archived' WHERE id = ?").run(memory.id);
+      expect(await validate({ ...check, local: resolving })).toEqual([]);
+      expect(await validate({ ...check, local })).toEqual([]);
+      call.mockResolvedValueOnce({ scopes: [] });
+      expect(await validate(check)).toEqual([]);
+      expect(search).toHaveBeenCalledOnce();
+      expect(rank).toHaveBeenCalledOnce();
+    });
+    db.close();
+  });
+
+  it.each(["during", "after"])("merges project-only recall and local diagnostics when local search finishes %s the fallback", async (timing) => {
+    const { db, service } = createTestService();
+    const projectMemory = new DesktopProjectMemory();
+    vi.spyOn(projectMemory, "call").mockResolvedValue({});
+    vi.spyOn(projectMemory, "searchTurn").mockResolvedValue({
+      project_mem: { decisions: [{ id: "decision_backup", project_id: "p", content: "Shared backup rule" }] }
+    });
+    let rankingStarted!: () => void;
+    let releaseRanking!: () => void;
+    const rankingStart = new Promise<void>(resolve => { rankingStarted = resolve; });
+    const rankingGate = new Promise<void>(resolve => { releaseRanking = resolve; });
+    vi.spyOn(service, "rankProjectRecall").mockImplementation(async () => {
+      rankingStarted();
+      await rankingGate;
+      return { indices: [0], status: [] };
+    });
+    vi.spyOn(service, "startTurn").mockRejectedValueOnce(new Error("local unavailable"));
+    const server = createMemoryHttpServer({ auth: { localServiceToken: "project-test" }, service, projectMemory });
+    await withServerClosed(server, async () => {
+      await new Promise<void>(resolve => server.listen(0, "127.0.0.1", resolve));
+      const address = server.address();
+      if (!address || typeof address === "string") throw new Error("expected TCP address");
+      const post = async (path: string, fields: Record<string, unknown>) => {
+        const response = await fetch(`http://127.0.0.1:${address.port}/api/v1/${path}`, {
+          method: "POST", headers: { "content-type": "application/json", authorization: "Bearer project-test" },
+          body: JSON.stringify({ adapterId: "memmy-agent", source: "memmy-agent", ...fields })
+        });
+        expect(response.status).toBe(200);
+        return await response.json() as {
+          sessionId: string; searchEventId: string; sourceMemoryIds: string[]; status: string[];
+          projectMemory?: { selectedIds: string[] };
+        };
+      };
+      const { sessionId } = await post("sessions/open", {});
+      const turn = { sessionId, turnId: "project-fallback", query: "How do we run backups?" };
+      const resultPending = post("turns/start", turn);
+      await rankingStart;
+      const finishLocal = () => service.startTurn({ ...turn, prepareProjectRecall: { available: Promise.resolve(true) } });
+      if (timing === "during") await finishLocal();
+      releaseRanking();
+      const result = await resultPending;
+      if (timing === "after") await finishLocal();
+      expect(result.status).toContain("local_unavailable");
+      expect(result.sourceMemoryIds).toEqual([]);
+      expect(result.projectMemory?.selectedIds).toEqual(["decision_backup"]);
+      const projectMemories = [{ id: "decision_backup", projectId: "p", kind: "decisions" }];
+      const evidence = async () => {
+        const response = await fetch(`http://127.0.0.1:${address.port}/api/v1/memory/recalls/${turn.turnId}`, {
+          headers: { authorization: "Bearer project-test" }
+        });
+        expect(response.status).toBe(200);
+        return response.json();
+      };
+      expect(await evidence()).toMatchObject({ recallEventId: result.searchEventId, hits: [], projectMemories });
+      const outputForFallback = () => {
+        const logs = service.apiLogs({ tools: ["memory_search"] }).logs;
+        expect(logs).toHaveLength(1);
+        expect(JSON.parse(logs[0]!.inputJson)).toMatchObject({
+          turnId: turn.turnId, searchEventId: result.searchEventId
+        });
+        return logs[0]!.outputJson;
+      };
+      expect(JSON.parse(outputForFallback())).toMatchObject({
+        injectedProjectMemories: projectMemories, candidates: [], stats: { injectedCount: 0, raw: 0 }
+      });
+      expect(outputForFallback()).not.toContain("Shared backup rule");
+      const recallApplied = timing === "after";
+      await post(`turns/${turn.turnId}/complete`, { ...turn, answer: "Recorded response", recallApplied });
+      if (recallApplied) expect(await evidence()).toMatchObject({ projectMemories });
+      else expect(await evidence()).not.toHaveProperty("projectMemories");
+      expect(JSON.parse(outputForFallback())).toMatchObject({
+        injectedProjectMemories: recallApplied ? projectMemories : [],
+        jointRanking: { kept: [{ project: projectMemories[0] }], llmApplied: false, llmFiltered: [] }
+      });
     });
     db.close();
   });

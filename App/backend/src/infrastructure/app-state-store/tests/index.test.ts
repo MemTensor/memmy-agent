@@ -122,6 +122,7 @@ describe("app state store migrations", () => {
 
     const secondStore = createAppStateStore({ databasePath });
     const secondMigrations = getAppliedMigrationNames(secondStore.db);
+    const projectBodyCache = secondStore.db.prepare("SELECT name FROM sqlite_schema WHERE name = ?").get("project_memory_cache");
     const settings = secondStore.repositories.bootstrap.getAppSettings();
     const agentSources = secondStore.repositories.agentSources.listSources();
     const pluginColumns = secondStore.db.prepare("PRAGMA table_info(installed_plugins)").all().map(row => row.name);
@@ -139,6 +140,7 @@ describe("app state store migrations", () => {
     expect(agentSources).toEqual([]);
     expect(firstMigrations).toEqual(expectedMigrations);
     expect(secondMigrations).toEqual(firstMigrations);
+    expect(projectBodyCache).toBeUndefined();
     expect(pluginColumns).toEqual(expect.arrayContaining(["native_execution_allowed", "registry_origin", "desired_enabled"]));
   });
 

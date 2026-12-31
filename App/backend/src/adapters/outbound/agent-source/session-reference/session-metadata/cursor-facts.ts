@@ -36,7 +36,7 @@ export interface CursorMetadataPlan {
 }
 
 /** Returns the stores to read, or `null` when this agent is not Cursor or its store is gone. */
-export async function planCursorSessions(adapter: SourceAdapter, window: number): Promise<CursorMetadataPlan | null> {
+export async function planCursorSessions(adapter: SourceAdapter, window?: number): Promise<CursorMetadataPlan | null> {
   if (adapter.descriptor.sourceId !== CURSOR_SOURCE_ID) {
     return null;
   }
@@ -60,7 +60,7 @@ export async function planCursorSessions(adapter: SourceAdapter, window: number)
 export async function listCursorSessions(
   adapter: SourceAdapter,
   plan: CursorMetadataPlan,
-  options: { limit: number; window: number }
+  options: { limit?: number; window?: number }
 ): Promise<LocalSession[]> {
   const grouper = createSessionGrouper(adapter);
   const builders = new Map<string, SessionBuilder>();
@@ -100,7 +100,7 @@ interface CursorChatFacts {
   title: string;
 }
 
-function readTarget(target: CursorTarget, composerLimit: number): CursorChatFacts[] {
+function readTarget(target: CursorTarget, composerLimit?: number): CursorChatFacts[] {
   let db: DatabaseSync | null = null;
   try {
     db = new DatabaseSync(target.stateDbPath, { readOnly: true });
@@ -108,9 +108,9 @@ function readTarget(target: CursorTarget, composerLimit: number): CursorChatFact
     if (!hasTable(db, "composerHeaders") || !hasTable(db, "cursorDiskKV")) {
       return [];
     }
-    const rows = db.prepare(
-      `SELECT composerId FROM composerHeaders WHERE isSubagent = 0 AND composerId IS NOT NULL ORDER BY lastUpdatedAt DESC LIMIT ${Math.max(1, Math.trunc(composerLimit))}`
-    ).all() as unknown as Array<{ composerId: string }>;
+    const query = "SELECT composerId FROM composerHeaders WHERE isSubagent = 0 AND composerId IS NOT NULL";
+    const rows = (composerLimit === undefined ? db.prepare(query).all()
+      : db.prepare(query + " ORDER BY lastUpdatedAt DESC LIMIT ?").all(Math.max(1, Math.trunc(composerLimit)))) as unknown as Array<{ composerId: string }>;
     const reader = createRowReader(db);
     const facts: CursorChatFacts[] = [];
     for (const row of rows) {

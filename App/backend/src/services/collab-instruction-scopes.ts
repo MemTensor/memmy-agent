@@ -19,7 +19,7 @@ export interface InstructionScopeLinks {
   /** 这个项目自己的任务跑在哪。 */
   workingDirectory: string | null;
   /** 整组关联的 Agent 单位。 */
-  groups: ReadonlyArray<{ sourceId: string; groupId: string }>;
+  groups: ReadonlyArray<{ sourceId: string; groupId: string; excluded?: readonly string[] }>;
   /** 单独关联的会话。 */
   sessions: ReadonlyArray<{ sourceId: string; conversationId: string }>;
 }
@@ -46,7 +46,11 @@ export function instructionScopesFrom(
     const groupId = group.groupId?.trim();
     if (!sourceId || !groupId) continue;
     const roots = rootsFor(sourceId, groupId, options);
-    scopes.push(roots.length ? { sourceId, groupId, roots } : { sourceId, groupId });
+    scopes.push({
+      sourceId, groupId,
+      ...(roots.length ? { roots } : {}),
+      ...(group.excluded?.length ? { excluded: [...group.excluded] } : {})
+    });
   }
 
   for (const session of links.sessions) {

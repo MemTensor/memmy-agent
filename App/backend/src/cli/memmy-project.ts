@@ -227,8 +227,21 @@ export async function runMemmyProject(argv: readonly string[], deps: MemmyProjec
       const value = optionString(parsed, name);
       if (value) params.set(name, value);
     }
+    const running = !params.has("project") && runningConversation(deps.env ?? process.env);
+    if (running) {
+      params.set("sourceId", running.sourceId);
+      params.set("conversationId", running.conversationId);
+    }
     const result = await localApi(deps, "GET", `/api/collab/sessions/search?${params.toString()}`);
     const sessions = Array.isArray(result.sessions) ? result.sessions.filter(isRecord) : [];
+    const scope = Array.isArray(result.projects) ? result.projects.filter(isRecord) : [];
+    if (scope.length) {
+      const names = scope.map(project => `${text(project.name)} ${projectTag(text(project.id))}${project.failed ? "（检索失败）" : ""}`);
+      return [
+        `本次检索的关联项目：${names.join("、")}`,
+        ...(sessions.length ? sessions.map(formatSearchLine) : [NO_MATCH])
+      ].join("\n");
+    }
     if (!sessions.length) {
       return noMatchMessage(deps);
     }

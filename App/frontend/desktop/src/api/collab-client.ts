@@ -283,15 +283,20 @@ const ProjectTaskSchema = z.object({
   updatedAt: z.string(),
   turnCount: z.number(),
   included: z.boolean(),
+  shareMode: z.enum(["project_info", "full_task"]).optional(),
   synced: z.boolean(),
   // An old backend does not return this field, so a missing value counts as not archived and the dialog lists all
   // tasks as before.
   archived: z.boolean().default(false)
 });
-const ProjectTasksResponseSchema = z.object({ tasks: z.array(ProjectTaskSchema) });
+const ProjectTasksResponseSchema = z.object({
+  tasks: z.array(ProjectTaskSchema),
+  defaultTaskMode: z.enum(["project_info", "full_task"]).default("full_task")
+});
 /** Sharing state of one Memmy task; `started` is the number of tasks queued for upload this time. */
 const TaskSharingSchema = z.object({
   shared: z.boolean(),
+  shareMode: z.enum(["project_info", "full_task"]).optional(),
   synced: z.boolean(),
   started: z.number().nullish().transform((value) => value ?? 0)
 });
@@ -313,6 +318,11 @@ const MemberSchema = z.object({
   /** True on the demo member's row, which the member list marks as official without trusting any userId or nickname. */
   demo: z.boolean().nullish().transform((value) => value ?? false)
 });
+// Restore only the first list window. Project metadata always comes from the current membership.
+export const cachedTaskPageSchema = ProjectSessionsResponseSchema.omit({ project: true, limits: true })
+  .extend({ total: z.number(), sessionsPerMember: z.number() });
+export const cachedMembersSchema = z.array(MemberSchema.pick({ userId: true, name: true, mine: true, acceptAssist: true }));
+
 const JoinRequestSchema = z.object({
   userId: z.string(),
   name: z.string(),
@@ -790,6 +800,12 @@ export interface CollabClient {
   /** Records which local Memmy project runs this online project's tasks. */
   bindLocalProject(projectId: string, localProjectId: string): Promise<void>;
   /**
+   * Makes sure the project has a project memory space. A project created before project memory existed has none, and
+   * the cloud builds it in the background, so opening the board never waits for it. `queued` says whether this call
+   * is what put it in the queue.
+   */
+  ensureMemorySpace?(projectId: string): Promise<{ queued: boolean }>;
+  /**
    * Deletes the shared project and keeps the local project, so its tasks stay on this computer.
    * `instructions` says where the background and rules went: `saved` means they were written into the local project,
    * `none` means there was nothing to write back.
@@ -863,12 +879,13 @@ export interface CollabClient {
   /** The Memmy sessions of the project's local folder, each saying whether the project includes it. */
   listProjectTasks(projectId: string): Promise<CollabProjectTask[]>;
   /** Keeps only the listed sessions in the project and queues what is missing. */
-  saveProjectTasks(projectId: string, included: readonly string[]): Promise<CollabSyncResult>;
+  saveProjectTasks(projectId: string, included: readonly string[], shareMode?: "project_info" | "full_task"): Promise<CollabSyncResult>;
   /** Whether one Memmy task is shared in this project, which the switch beside the input box shows. */
   taskSharing(projectId: string, conversationId: string): Promise<CollabTaskSharing>;
+  projectTaskSettings(projectId: string): Promise<z.infer<typeof ProjectTasksResponseSchema>>;
   /** Toggles sharing: turning it on queues an upload, and turning it off deletes the cloud copy while the local
   * task stays. */
-  setTaskSharing(projectId: string, conversationId: string, shared: boolean): Promise<CollabTaskSharing>;
+  setTaskSharing(projectId: string, conversationId: string, shared: boolean, shareMode?: "project_info" | "full_task"): Promise<CollabTaskSharing>;
   getSyncProgress(projectId: string): Promise<CollabSyncProgress>;
   removeSession(projectId: string, sessionId: string): Promise<void>;
   removeSessions(projectId: string, sessionIds: readonly string[]): Promise<z.infer<typeof SessionDeletionSchema>>;
@@ -985,6 +1002,11 @@ function toAgentAccessView(result: { granted: boolean; askedInProject: boolean; 
 
 /** Online projects through the desktop's local API, which signs cloud requests with the person's account. */
 export function createHttpCollabClient(config: RuntimeConfig): CollabClient {
+  const projectTaskSettings = (projectId: string) => requestJson({
+    config,
+    path: `/api/collab/projects/${encodeURIComponent(projectId)}/tasks`,
+    schema: ProjectTasksResponseSchema
+  });
   return {
     async listProjects() {
       const result = await requestJson({ config, path: "/api/collab/projects", schema: ProjectsResponseSchema });
@@ -1097,6 +1119,17 @@ export function createHttpCollabClient(config: RuntimeConfig): CollabClient {
         body: { localProjectId },
         init: { method: "PUT" }
       });
+    },
+
+    async ensureMemorySpace(projectId) {
+      const result = await requestJson({
+        config,
+        path: `/api/collab/projects/${encodeURIComponent(projectId)}/memory-space/ensure`,
+        schema: z.object({ queued: z.boolean().optional() }),
+        body: {},
+        init: { method: "POST" }
+      });
+      return { queued: result.queued === true };
     },
 
     async listSessions(projectId, options) {
@@ -1221,20 +1254,18 @@ export function createHttpCollabClient(config: RuntimeConfig): CollabClient {
       });
     },
 
+    projectTaskSettings,
+
     async listProjectTasks(projectId) {
-      return (await requestJson({
-        config,
-        path: `/api/collab/projects/${encodeURIComponent(projectId)}/tasks`,
-        schema: ProjectTasksResponseSchema
-      })).tasks;
+      return (await projectTaskSettings(projectId)).tasks;
     },
 
-    async saveProjectTasks(projectId, included) {
+    async saveProjectTasks(projectId, included, shareMode) {
       return requestJson({
         config,
         path: `/api/collab/projects/${encodeURIComponent(projectId)}/tasks`,
         schema: SyncResponseSchema,
-        body: { included },
+        body: { included, ...(shareMode ? { shareMode } : {}) },
         init: { method: "PUT" }
       });
     },
@@ -1247,12 +1278,12 @@ export function createHttpCollabClient(config: RuntimeConfig): CollabClient {
       });
     },
 
-    async setTaskSharing(projectId, conversationId, shared) {
+    async setTaskSharing(projectId, conversationId, shared, shareMode) {
       return requestJson({
         config,
         path: `/api/collab/projects/${encodeURIComponent(projectId)}/tasks/${encodeURIComponent(conversationId)}/sharing`,
         schema: TaskSharingSchema,
-        body: { shared },
+        body: { shared, ...(shareMode ? { shareMode } : {}) },
         init: { method: "PUT" }
       });
     },

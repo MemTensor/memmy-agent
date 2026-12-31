@@ -57,6 +57,25 @@ function localEntry(text: string) {
 }
 
 describe("collab project instructions", () => {
+  it("injects all spaces sharing the same workspace into one section", () => {
+    const root = tempRoot();
+    const file = writeCollab(root, {
+      first: collabEntry(root, "上线约定", { name: "发布" }),
+      second: collabEntry(root, "", { name: "测试" }),
+      other: collabEntry(root, "其他来源", { sourceId: "cursor" })
+    });
+    const prompt = new ContextBuilder({ workspace: root }).buildSystemPrompt(
+      null, null, null, createCollabInstructionsHook(createCollabInstructionsSource({ filePath: file })),
+      null, "webui:session-1", false, root
+    );
+    expect(prompt.match(/<collab_project\b/gu)).toHaveLength(2);
+    expect(prompt).toContain("检索全部关联项目");
+    expect(prompt).toContain('<collab_project name="发布">');
+    expect(prompt).toContain("上线约定");
+    expect(prompt).toContain('<collab_project name="测试">');
+    expect(prompt).not.toContain("其他来源");
+  });
+
   it("reads the instructions of the project the workspace belongs to, including its subdirectories", () => {
     const root = tempRoot();
     const project = path.join(root, "MemOS");

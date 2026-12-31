@@ -1,3 +1,5 @@
+import { registerProjectMemoryRoutes } from "./routes/project-memory.js";
+import type { LinkedProjectMemory } from "../../../services/project-memory/linked-sessions.js";
 /** Memmy local API contract. */
 import { SseEventSchema, type SseEvent } from "@memmy/local-api-contracts";
 import Fastify, { type FastifyInstance, type FastifyReply, type FastifyRequest } from "fastify";
@@ -43,6 +45,7 @@ const FILE_ORIGIN = "file://";
 export interface CreateLocalApiServerOptions {
   onSkillPageTiming?: AgentRuntimeRouteDeps["onSkillPageTiming"];
   knowledge?: ManagedKnowledgeOptions;
+  linkedProjectMemory?: LinkedProjectMemory;
   /** Online projects; absent in tests that do not exercise them. */
   collab?: CollabService;
   /**
@@ -193,10 +196,13 @@ export function createLocalApiServer(options: CreateLocalApiServerOptions): Fast
     localData: options.services.localData,
     authenticateRuntimeToken
   });
+  const registerLinkedSession = registerProjectMemoryRoutes(app, { services: options.services, authenticateRuntimeToken },
+    options.linkedProjectMemory);
   if (options.collab) {
     const knowledge = options.knowledge ? new ManagedKnowledgeClient(options.knowledge) : null;
     registerCollabRoutes(app, {
       collab: options.collab, authenticateRuntimeToken,
+      ...(registerLinkedSession ? { registerLinkedSession } : {}),
       ...(options.collabAgentAccess ? { agentAccess: options.collabAgentAccess } : {}),
       ...(knowledge ? { recallProjectKnowledge: (query: string, projectId: string) => recallProjectBases(knowledge, query, projectId) } : {})
     });

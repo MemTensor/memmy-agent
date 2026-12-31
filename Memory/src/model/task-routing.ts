@@ -16,6 +16,7 @@ export type MemoryModelRole = "summary" | "evolution";
 
 export interface MemoryModelTaskContext {
   sessionId?: string;
+  foreground?: boolean;
   config: MemmyConfig;
   summary: LlmClient;
   evolution: LlmClient;
@@ -48,6 +49,10 @@ export class MemoryModelTaskRouter {
     return this.storage.getStore() ?? this.resolveContext();
   }
 
+  isForeground(): boolean {
+    return this.storage.getStore()?.foreground === true;
+  }
+
   /** Resolve once before admission; execution must use precisely these delegates. */
   snapshot(): MemoryModelTaskContext {
     return Object.freeze({ ...this.resolveContext() });
@@ -59,8 +64,13 @@ export class MemoryModelTaskRouter {
     return this.track(() => withoutInteractiveModelRequest(() => this.storage.run(context, operation)));
   }
 
-  request<T>(config: LlmClient["config"] | Embedder["config"], operation: () => Promise<T>, embedding = false,
-    kind: "summary" | "evolution" | "embedding" = embedding ? "embedding" : "summary", batchSize?: number): Promise<T> {
+  request<T>(
+    config: LlmClient["config"] | Embedder["config"],
+    operation: () => Promise<T>,
+    kind: "summary" | "evolution" | "embedding",
+    { batchSize, admissionSignal }: { batchSize?: number; admissionSignal?: AbortSignal } = {}
+  ): Promise<T> {
+    const embedding = kind === "embedding";
     const signal = interactiveModelSignal();
     const invoke = async () => {
       interactiveModelSignal()?.throwIfAborted();
@@ -88,7 +98,9 @@ export class MemoryModelTaskRouter {
       }
     } : invoke;
     return this.concurrency
-      ? this.concurrency.runRequest(descriptor, measured, embedding, signal)
+      ? this.concurrency.runRequest(descriptor, measured, embedding, signal, {
+          foreground: this.isForeground(), admissionSignal
+        })
       : measured();
   }
 
@@ -96,12 +108,13 @@ export class MemoryModelTaskRouter {
     return this.concurrency?.limits.embeddingBatchSize ?? 16;
   }
 
-  run<T>(operation: () => T, sessionId?: string): T {
+  run<T>(operation: () => T, sessionId?: string, foreground?: boolean): T {
     const current = this.storage.getStore();
-    if (current && this.isActiveTask()) return sessionId
-      ? this.storage.run({ ...current, sessionId }, operation) : operation();
+    if (current && this.isActiveTask()) return sessionId || foreground !== undefined
+      ? this.storage.run({ ...current, sessionId: sessionId ?? current.sessionId, foreground: foreground ?? current.foreground }, operation)
+      : operation();
     if (this.closing) throw new Error("Model task router is closing");
-    const start = () => this.storage.run({ ...this.resolveContext(), ...(sessionId ? { sessionId } : {}) }, operation);
+    const start = () => this.storage.run({ ...this.resolveContext(), ...(sessionId ? { sessionId } : {}), foreground }, operation);
     return this.track(() => this.concurrency ? this.concurrency.runNewForegroundTask(start) : start());
   }
 
@@ -166,17 +179,18 @@ class TaskRoutedEmbedder implements Embedder {
       // Memory retrieval). Limit actual requests without charging extra jobs.
       for (let offset = 0; offset < texts.length; offset += batchSize) {
         const batch = texts.slice(offset, offset + batchSize);
-        vectors.push(...await this.router.request(delegate.config, () => delegate.embed(batch, role), true, "embedding", batch.length));
+        vectors.push(...await this.router.request(delegate.config, () => delegate.embed(batch, role), "embedding", { batchSize: batch.length }));
       }
       return vectors.map(vector => rememberEmbeddingIdentity(vector, identity));
     });
   }
 
-  embedOne(text: string, role?: "query" | "document"): Promise<number[]> {
+  embedOne(text: string, role?: "query" | "document", options?: { admissionSignal?: AbortSignal }): Promise<number[]> {
     return this.router.run(async () => {
       const delegate = this.delegate();
       const identity = embeddingIdentity(delegate.config);
-      const vector = await this.router.request(delegate.config, () => delegate.embedOne(text, role), true, "embedding", 1);
+      const vector = await this.router.request(delegate.config, () => delegate.embedOne(text, role), "embedding",
+        { batchSize: 1, admissionSignal: options?.admissionSignal });
       return rememberEmbeddingIdentity(vector, identity);
     });
   }
@@ -212,7 +226,7 @@ class TaskRoutedLlmClient implements LlmClient {
       const delegate = this.delegate();
       const sessionId = options.sessionId ?? this.router.currentOrResolve().sessionId;
       return this.router.request(delegate.config,
-        () => delegate.complete(messages, sessionId ? { ...options, sessionId } : options), false, this.role);
+        () => delegate.complete(messages, sessionId ? { ...options, sessionId } : options), this.role, options);
     });
   }
 
@@ -224,7 +238,7 @@ class TaskRoutedLlmClient implements LlmClient {
       const delegate = this.delegate();
       const sessionId = options.sessionId ?? this.router.currentOrResolve().sessionId;
       return this.router.request(delegate.config,
-        () => delegate.completeJson<T>(messages, sessionId ? { ...options, sessionId } : options), false, this.role);
+        () => delegate.completeJson<T>(messages, sessionId ? { ...options, sessionId } : options), this.role, options);
     });
   }
 

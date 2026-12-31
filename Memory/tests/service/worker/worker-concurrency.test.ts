@@ -211,6 +211,52 @@ describe("atomic worker admission and real model requests", () => {
     await Promise.all([invoke(), invoke(), invoke(), invoke()]);
     expect(maximum).toBe(2); expect(c.snapshot().providers).toEqual({});
   });
+  it("admits one extra project rerank across models on a busy provider before ordinary requests", async () => {
+    const c = new WorkerConcurrencyController({}, {});
+    const config = { provider: "openai_compatible", endpoint: "https://example.test/v1" };
+    const evolution = providerDescriptor({ ...config, model: "evolution" }, c.limits);
+    const rerank = providerDescriptor({ ...config, model: "summary" }, c.limits);
+    const first = c.tryAcquire(req({ providers: evolution.providers }))!;
+    const second = c.tryAcquire(req({ providers: evolution.providers }))!;
+    let finishFirstRerank!: () => void;
+    let finishSecondRerank!: () => void;
+    const firstGate = new Promise<void>(resolve => { finishFirstRerank = resolve; });
+    const secondGate = new Promise<void>(resolve => { finishSecondRerank = resolve; });
+    const started: string[] = [];
+    const ordinary = c.runRequest(rerank, async () => { started.push("ordinary"); });
+    const firstRerank = c.runRequest(rerank, async () => {
+      started.push("first rerank");
+      await firstGate;
+    }, false, undefined, { foreground: true });
+    const secondRerank = c.runRequest(rerank, async () => {
+      started.push("second rerank");
+      await secondGate;
+    }, false, undefined, { foreground: true });
+    const provider = evolution.providers[0]!.key;
+    await tick();
+    try {
+      expect(started).toEqual(["first rerank"]);
+      expect(c.snapshot().providers[provider]).toBe(3);
+      expect(c.tryAcquire(req({ providers: evolution.providers }))).toBeUndefined();
+      first.release();
+      await tick();
+      expect(started).toEqual(["first rerank", "second rerank"]);
+      expect(c.snapshot().providers[provider]).toBe(3);
+      finishFirstRerank();
+      await firstRerank;
+      expect(started).toEqual(["first rerank", "second rerank"]);
+      second.release();
+      await ordinary;
+      expect(started).toEqual(["first rerank", "second rerank", "ordinary"]);
+    } finally {
+      first.release();
+      second.release();
+      finishFirstRerank();
+      finishSecondRerank();
+      await Promise.all([ordinary, firstRerank, secondRerank]);
+    }
+    expect(c.snapshot().providers).toEqual({});
+  });
   it("refuses a model that was not part of the worker admission snapshot", async () => {
     const c = new WorkerConcurrencyController({}, {});
     const a = providerDescriptor({ provider: "local", model: "a" }), b = providerDescriptor({ provider: "local", model: "b" });
@@ -341,6 +387,29 @@ describe("retrieval request pools", () => {
     expect(invoked).toBe(1);
     expect(c.snapshot().providers).toEqual({});
     await c.close();
+  });
+
+  it.each([false, true])("expires a foreground rerank without exceeding the local model limit (retrieval=%s)", async retrieval => {
+    const c = new WorkerConcurrencyController({}, {});
+    const local = providerDescriptor({ provider: "local", model: "shared" }, c.limits);
+    const busy = c.tryAcquire(req({ providers: local.providers }))!;
+    const caller = new AbortController();
+    const admission = new AbortController();
+    let invoked = false;
+    const waiting = c.runRequest(local, async () => { invoked = true; }, false, retrieval ? caller.signal : undefined,
+      { foreground: true, admissionSignal: admission.signal });
+    try {
+      await tick();
+      expect(invoked).toBe(false);
+      const expired = expect(waiting).rejects.toMatchObject({ name: "TimeoutError" });
+      admission.abort(new DOMException("Ranking expired", "TimeoutError"));
+      await expired;
+      expect(caller.signal.aborted).toBe(false);
+    } finally {
+      busy.release();
+      await c.close();
+    }
+    expect(invoked).toBe(false);
   });
 
   it("parses independent request-pool limits", () => {

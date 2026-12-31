@@ -1,7 +1,7 @@
 import { mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { afterEach, describe, expect, it, vi } from "vitest";
+import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { runCommand } from "../src/cli/commands.js";
 import { PROJECT_VERSION } from "../src/cli/project-version.js";
 
@@ -15,7 +15,9 @@ interface CapturedRequest {
 const baseUrl = "http://memmy.test";
 const roots: string[] = [];
 
+beforeEach(() => { vi.stubEnv("CODEX_THREAD_ID", undefined); });
 afterEach(() => {
+  vi.unstubAllEnvs();
   for (const root of roots.splice(0)) {
     rmSync(root, { recursive: true, force: true });
   }
@@ -151,7 +153,8 @@ describe("memmy CLI command map", () => {
       method: "POST",
       path: "/api/v1/memory/search",
       body: {
-        query: "test failures"
+        query: "test failures",
+        workspacePath: process.cwd()
       }
     },
     {
@@ -161,14 +164,16 @@ describe("memmy CLI command map", () => {
       path: "/api/v1/memory/add",
       body: {
         content: "remember this",
-        source: "manual"
+        source: "manual",
+        workspacePath: process.cwd()
       }
     },
     {
       name: "get",
       argv: ["get", "mem_l1_1"],
       method: "GET",
-      path: "/api/v1/memory/mem_l1_1"
+      path: "/api/v1/memory/mem_l1_1",
+      query: { workspacePath: process.cwd() }
     },
     {
       name: "delete",
@@ -250,12 +255,17 @@ describe("memmy CLI command map", () => {
     const { requests } = await runMappedCommand([
       "search", "test failures",
       "--session-id", "se_123",
+      "--turn-id", "t_1",
+      "--limit", "3",
       "--layers", "L1,L2"
     ]);
 
     expect(requests[0]?.body).toEqual({
       query: "test failures",
       sessionId: "se_123",
+      turnId: "t_1",
+      limit: 3,
+      workspacePath: process.cwd(),
       layers: ["L1", "L2"]
     });
   });
@@ -268,8 +278,38 @@ describe("memmy CLI command map", () => {
 
     expect(requests[0]?.body).toEqual({
       query: "test failures",
+      workspacePath: process.cwd(),
       verbose: true
     });
+  });
+
+  it.each(["add", "get", "search"])("resolves an explicit directory for %s", async command => {
+    const { requests } = await runMappedCommand([command, "example", "--workspace-path", "project/child"]);
+    const request = requests[0]!;
+    const expected = join(process.cwd(), "project", "child");
+    if (command === "get") expect(new URL(request.url).searchParams.get("workspacePath")).toBe(expected);
+    else expect(request.body).toMatchObject({ workspacePath: expected });
+  });
+
+  it.each(["search", "add", "get"])("passes the Codex thread only to project memory for %s in the current workspace", async command => {
+    vi.stubEnv("CODEX_THREAD_ID", "native-thread");
+    const scope = async (...args: string[]) => {
+      const { requests } = await runMappedCommand([command, "example", ...args]);
+      const request = requests[0]!;
+      return command === "get" ? Object.fromEntries(new URL(request.url).searchParams) : request.body;
+    };
+    const implicit = await scope();
+    expect(implicit).toMatchObject({ codexThreadId: "native-thread" });
+    expect(implicit).not.toHaveProperty("sessionId");
+    expect(await scope("--source", "codex")).toMatchObject({ codexThreadId: "native-thread" });
+    expect(await scope("--source", "cursor")).not.toHaveProperty("codexThreadId");
+    expect(await scope("--session-id", "registered")).not.toHaveProperty("codexThreadId");
+    expect(await scope("--workspace-path", "another")).not.toHaveProperty("codexThreadId");
+  });
+
+  it("does not silently write to the working directory on an invalid workspace override", async () => {
+    await expect(runMappedCommand(["add", "note", "--workspace-path="])).rejects.toThrow("--workspace-path");
+    await expect(runMappedCommand(["add", "note", "--json", '{"workspacePath":false}'])).rejects.toThrow("--workspace-path");
   });
 
   it("formats memory get responses for direct agent injection by default", async () => {

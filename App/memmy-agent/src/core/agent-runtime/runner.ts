@@ -917,6 +917,7 @@ export class AgentRunner {
       ? this.toolDefinitions(spec)
       : options.toolsOverride;
     const previousRefs = JSON.stringify(spec.privateSkillRefs);
+    await spec.memoryTurnContext?.validateRecall?.();
     const publicMessages = messages;
     try {
       messages = await projectPrivateSkillInstructions(publicMessages, spec.privateSkillRefs, spec.tools, spec.abortSignal, spec.sessionKey, !spec.privateSkillRequestStarted,
