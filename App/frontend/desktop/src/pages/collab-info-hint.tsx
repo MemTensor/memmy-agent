@@ -6,7 +6,7 @@ import styles from "./collab-page.module.css";
  * 行尾的小问号：说明放在点击之后出现的小浮层里，平时不占版面。创建项目与项目设置共用。
  * 打开时用捕获阶段监听，Escape 只关这一层说明，不连带关掉整个弹窗。
  */
-export function InfoHint(props: { label: string; text: string; placement?: "below" | "above" }) {
+export function InfoHint(props: { label: string; text: string; placement?: "below" | "above" | "inline" }) {
   const [open, setOpen] = useState(false);
   const rootRef = useRef<HTMLSpanElement | null>(null);
 
@@ -44,7 +44,9 @@ export function InfoHint(props: { label: string; text: string; placement?: "belo
       {open ? (
         <span
           role="note"
-          className={`${styles.simpleHintPopover}${props.placement === "above" ? ` ${styles.simpleHintPopoverAbove}` : ""}`}
+          className={props.placement === "inline"
+            ? styles.simpleHintInline
+            : `${styles.simpleHintPopover}${props.placement === "above" ? ` ${styles.simpleHintPopoverAbove}` : ""}`}
         >
           {props.text}
         </span>

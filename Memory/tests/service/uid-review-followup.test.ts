@@ -285,6 +285,7 @@ function restoreV9Queue(db: MemoryDb): void {
     for (const index of ['worker_main_deadline', 'worker_main_lease_deadline', 'worker_retry_lease_deadline'])
         db.db.exec(`DROP INDEX ${index}`);
     db.db.exec('DROP TABLE worker_deadline_revision');
+    db.db.exec('DROP INDEX evolution_jobs_foreground_fifo');
     for (const table of ['evolution_jobs', 'embedding_retry_queue']) {
         for (const suffix of ['enqueue_sequence', 'policy_dirty'])
             db.db.exec(`DROP TRIGGER ${table}_${suffix}`);

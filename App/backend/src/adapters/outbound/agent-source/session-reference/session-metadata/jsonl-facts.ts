@@ -653,7 +653,7 @@ export async function listJsonlSessions(
   adapter: SourceAdapter,
   source: JsonlMetadataSource,
   files: readonly JsonlSessionFile[],
-  limit: number,
+  limit: number | undefined,
   cache?: FileFactsCache
 ): Promise<LocalSession[]> {
   const grouper = createSessionGrouper(adapter);

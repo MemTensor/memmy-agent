@@ -7,7 +7,9 @@
  * uploaded. The rules therefore live here, once, and both paths finish a session through {@link finishSession}.</p>
  */
 import type { ConversationMessage, SourceAdapter } from "@memmy/agent-source-readers/adapters/types";
+import { hasStagedSourceTurn, projectQuestionText, redactSecrets, sourceTurnFromMessages } from "@memmy/agent-source-core";
 import type { LocalSession, LocalSessionTurn } from "./local-session-reader.js";
+import { memoryChatTime, nativeMemoryTurn } from "./linked-memory-turn.js";
 import { directoryName } from "./session-group.js";
 import type { SessionGrouper } from "./session-group.js";
 
@@ -22,6 +24,11 @@ export interface SessionBuilder {
   inheritedTurns?: LocalSessionTurn[];
   /** The title the agent generated; the last one seen wins, since an agent may retitle as the work changes. */
   nativeTitle: string;
+  /** A full-store index only needs the title and activity, never accumulated replies or tools. */
+  summaryOnly?: boolean;
+  captureProjectMemory?: boolean;
+  memoryTarget?: LocalSessionTurn;
+  memorySourceTurnId?: unknown;
 }
 
 /**
@@ -40,17 +47,42 @@ export function appendMessage(builder: SessionBuilder, message: ConversationMess
   if (nativeTitle) {
     builder.nativeTitle = nativeTitle;
   }
-  if (message.role === "system") {
-    return;
-  }
   if (message.role === "user") {
+    builder.memoryTarget = undefined;
+    builder.memorySourceTurnId = undefined;
     // What the host and the agent itself write into a user message does not count as a question: interrupt markers,
     // workspace descriptions, skill bodies.
     if (isInternalUserMessage(message.content)) return;
-    builder.turns.push({ question: stripInjectedContext(message.content), reply: "", steps: [], startedAt: message.createdAt });
+    const question = stripInjectedContext(projectQuestionText(message.content));
+    const turn: LocalSessionTurn = { question, reply: "", steps: [], startedAt: message.createdAt };
+    if (builder.captureProjectMemory && question) {
+      builder.memoryTarget = turn;
+      builder.memorySourceTurnId = message.rawMeta.sourceTurnId;
+      if (!hasStagedSourceTurn(message)) {
+        turn.projectMemory = { id: message.messageId, messages: [
+          { role: "user", content: redactSecrets(question), chat_time: memoryChatTime(message.createdAt) }
+        ] };
+      }
+    }
+    if (builder.summaryOnly) {
+      if (!question) return;
+      if (builder.turns.length > 1) builder.turns.pop();
+    }
+    builder.turns.push(turn);
     return;
   }
+  if (builder.summaryOnly) return;
   let turn = builder.turns.at(-1);
+  // Codex puts the completed turn on a synthetic system marker. Read its metadata
+  // before discarding the marker, without displaying it or creating an empty turn.
+  if (turn && builder.memoryTarget === turn && hasStagedSourceTurn(message)
+    && (message.role !== "system" || message.sourceId === "codex")) {
+    const native = sourceTurnFromMessages([message]);
+    if (native?.status === "succeeded" && native.turnId === builder.memorySourceTurnId) {
+      turn.projectMemory = nativeMemoryTurn(native);
+    }
+  }
+  if (message.role === "system") return;
   if (!turn) {
     turn = { question: "", reply: "", steps: [], startedAt: message.createdAt };
     builder.turns.push(turn);
@@ -59,6 +91,9 @@ export function appendMessage(builder: SessionBuilder, message: ConversationMess
     const text = message.content.trim();
     if (text) {
       turn.reply = turn.reply ? `${turn.reply}\n\n${text}` : text;
+      if (builder.memoryTarget === turn && turn.projectMemory && !hasStagedSourceTurn(message)) turn.projectMemory.messages.push({
+        role: "assistant", content: redactSecrets(text), chat_time: memoryChatTime(message.createdAt)
+      });
     }
     return;
   }

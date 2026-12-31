@@ -2,7 +2,8 @@
 import type { FastifyInstance, FastifyReply, FastifyRequest } from "fastify";
 import { z } from "zod";
 import { MAX_COLLAB_INSTRUCTIONS_CHARS } from "@memmy/local-api-contracts";
-import { CollabError, sinceWindowMs, type CollabService, type DemoEndReason } from "../../../../services/collab-service.js";
+import { CollabError, sinceWindowMs, type CollabService, type DemoEndReason,
+  type ExplicitSessionLink } from "../../../../services/collab-service.js";
 import type { CollabAgentAccessService } from "../../../../services/collab-agent-access-service.js";
 import { connectCollabAgent, removeCollabAgent } from "../../../../services/collab-added-agents.js";
 import { withErrorEnvelope } from "../../../../services/error-envelope.js";
@@ -13,6 +14,7 @@ export interface RegisterCollabRoutesOptions {
    * write it. */
   agentAccess?: CollabAgentAccessService;
   authenticateRuntimeToken: (request: FastifyRequest, reply: FastifyReply) => Promise<unknown>;
+  registerLinkedSession?: (session: ExplicitSessionLink) => Promise<void>;
   recallProjectKnowledge?: (query: string, projectId: string) => Promise<{ enabled: boolean; evidence: unknown[]; projectOnly?: boolean }>;
 }
 
@@ -95,12 +97,14 @@ const LocalSessionsSchema = z.object({
 }).strict();
 const SearchSchema = z.object({
   q: z.string().max(200).optional(),
+  sourceId: SourceIdSchema.optional(),
+  conversationId: ConversationIdSchema.optional(),
   member: z.string().max(100).optional(),
   project: z.string().max(100).optional(),
   limit: z.coerce.number().int().min(1).max(20).optional(),
   since: z.string().max(10).optional()
     .refine((value) => value === undefined || sinceWindowMs(value) !== null, "--since 的写法如 7d、24h 或 2w")
-});
+}).refine((value) => Boolean(value.sourceId) === Boolean(value.conversationId), "会话身份不完整");
 const TurnNumberSchema = z.number().int().min(1).max(100_000);
 /** What `sessions read` prints inline; the CLI always sends one, the @ menu never does. */
 const ReadViewSchema = z.object({
@@ -155,11 +159,16 @@ const InstructionsSchema = z.object({
     .optional()
 }).strict();
 const ProjectTasksSchema = z.object({
-  /** Conversation ids of the project's Memmy sessions that members may read. */
-  included: z.array(ConversationIdSchema).max(500)
+  /** Selected Memmy tasks. The mode determines whether members may read the transcript. */
+  included: z.array(ConversationIdSchema).max(500),
+  /** New clients may choose whether selected tasks expose full transcripts or only project memory. */
+  shareMode: z.enum(["project_info", "full_task"]).optional()
 }).strict();
-/** The sharing switch of one task. */
-const TaskSharingSchema = z.object({ shared: z.boolean() }).strict();
+/** The switch uses the saved project preference when no mode was specified. */
+const TaskSharingSchema = z.object({
+  shared: z.boolean(),
+  shareMode: z.enum(["project_info", "full_task"]).optional()
+}).strict();
 /** Opens or closes this task's sharing with `memmy-project session share` inside a Memmy task. */
 const ShareCurrentTaskSchema = z.object({
   conversationId: ConversationIdSchema,
@@ -282,7 +291,7 @@ export function registerCollabRoutes(app: FastifyInstance, options: RegisterColl
   app.put<{ Params: { projectId: string } }>("/api/collab/projects/:projectId/tasks", guard, withErrorEnvelope(async (request, reply) => {
     const projectId = ProjectIdSchema.parse((request.params as { projectId: string }).projectId);
     const input = ProjectTasksSchema.parse(request.body ?? {});
-    return reply.send(await options.collab.saveProjectTasks(projectId, input.included));
+    return reply.send(await options.collab.saveProjectTasks(projectId, input.included, input.shareMode));
   }));
 
   // The sharing switch of one Memmy task: with no record it counts as unshared, only opening it uploads, and closing it
@@ -302,7 +311,8 @@ export function registerCollabRoutes(app: FastifyInstance, options: RegisterColl
     return reply.send(await options.collab.setTaskSharing(
       ProjectIdSchema.parse(params.projectId),
       ConversationIdSchema.parse(params.conversationId),
-      input.shared
+      input.shared,
+      input.shareMode
     ));
   }));
 
@@ -364,6 +374,11 @@ export function registerCollabRoutes(app: FastifyInstance, options: RegisterColl
 
   app.post<{ Params: { projectId: string } }>("/api/collab/projects/:projectId/leave", guard, withErrorEnvelope(async (request, reply) =>
     reply.send(await options.collab.leaveProject(ProjectIdSchema.parse((request.params as { projectId: string }).projectId)))));
+
+  // Opening a board makes sure the project has a project memory space: one created before this existed has none, and
+  // the cloud builds it in the background. Nothing here waits for that.
+  app.post<{ Params: { projectId: string } }>("/api/collab/projects/:projectId/memory-space/ensure", guard, withErrorEnvelope(async (request, reply) =>
+    reply.send(await options.collab.ensureMemorySpace(ProjectIdSchema.parse((request.params as { projectId: string }).projectId)))));
 
   app.post<{ Params: { projectId: string; userId: string } }>("/api/collab/projects/:projectId/requests/:userId/approve", guard, withErrorEnvelope(async (request, reply) => {
     const params = request.params as { projectId: string; userId: string };
@@ -470,6 +485,7 @@ export function registerCollabRoutes(app: FastifyInstance, options: RegisterColl
   app.get("/api/collab/sessions/search", guard, withErrorEnvelope(async (request, reply) => {
     const input = SearchSchema.parse(request.query ?? {});
     return reply.send(await options.collab.searchSessions({
+      ...(input.sourceId && input.conversationId ? { session: { sourceId: input.sourceId, conversationId: input.conversationId } } : {}),
       ...(input.q === undefined ? {} : { query: input.q }),
       ...(input.member === undefined ? {} : { member: input.member }),
       ...(input.project === undefined ? {} : { project: input.project }),
@@ -534,14 +550,23 @@ export function registerCollabRoutes(app: FastifyInstance, options: RegisterColl
 
   app.post("/api/collab/sessions/add", guard, withErrorEnvelope(async (request, reply) => {
     const input = AddSessionSchema.parse(request.body ?? {});
-    return reply.send(await options.collab.addCurrentSession({
+    const { linkedSession, ...result } = await options.collab.addCurrentSession({
       ...(input.project === undefined ? {} : { project: input.project }),
       ...(input.cwd === undefined ? {} : { cwd: input.cwd }),
       ...(input.hint === undefined ? {} : { hint: input.hint }),
       ...(input.sourceId === undefined ? {} : { sourceId: input.sourceId }),
       ...(input.conversationId === undefined ? {} : { conversationId: input.conversationId }),
       ...(input.submission === undefined ? {} : { submission: input.submission })
-    }));
+    });
+    if (linkedSession && options.registerLinkedSession) {
+      try {
+        await options.registerLinkedSession(linkedSession);
+      } catch (error) {
+        request.log.warn(error, "Failed to register linked session for project memory");
+        return reply.send({ ...result, text: `${result.text}\n项目记忆同步未启动，可重试同一条关联命令。` });
+      }
+    }
+    return reply.send(result);
   }));
 
   // One Memmy task shares or stops sharing itself with its own project. The reply is the text `session share` prints.

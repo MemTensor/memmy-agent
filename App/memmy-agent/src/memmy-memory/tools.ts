@@ -1,4 +1,5 @@
 import { Tool, type JsonSchema, type ToolExecutionContext } from "../core/agent-runtime/tools/base.js";
+import { isStructuredProjectMemoryId } from "@memmy/local-api-contracts";
 import { RequestContext, RequestContextStore } from "../core/agent-runtime/tools/context.js";
 import {
   MEMORY_ANALYTICS_ENTRYPOINTS,
@@ -18,7 +19,7 @@ import {
   extractCurrentUserRequestText,
   renderMemmyContextPacket,
 } from "./protocol.js";
-import type { MemmyMemoryClient } from "./client.js";
+import { MemmyMemoryHttpError, type MemmyMemoryClient } from "./client.js";
 import type { JsonRecord, MemmyMemoryToolRuntime } from "./types.js";
 
 type ToolSpec = {
@@ -36,28 +37,62 @@ function objectSchema(properties: JsonRecord, required: string[] = []): JsonSche
 const searchShape = {
   query: { type: "string" },
   sessionId: { type: "string" },
+  limit: { type: "integer", minimum: 1, description: "Maximum number of memory results." },
   layers: { type: "array", items: { type: "string", enum: ["L1", "L2", "L3", "Skill"] } }
 };
 
 export const MEMOS_MEMORY_TOOL_SPECS: ToolSpec[] = [
   {
     name: "memmy_memory_search",
-    description: "Search relevant Memmy memory traces, policies, world models, and skills for the current task.",
+    description: "Search local memory and the projects bound to this session for the current task.",
     parameters: objectSchema(searchShape, ["query"]),
     readOnly: true,
     execute: async (client, params, runtime, sessionKey, signal) => {
       const body = withSearchRuntimeDefaults(params, runtime, sessionKey);
+      if (body.sessionId !== runtime.currentSessionId(sessionKey)) delete body.turnId;
       return client.search(body, { signal });
     },
   },
   {
     name: "memmy_memory_get",
-    description: "Read one Memmy memory detail by id. Use the same tool for trace_, policy_, world_, skill_, and episode_ ids; episode_ ids expand the task timeline.",
+    description: "Read a local or project memory by the exact id shown in recall. For a project message or window, use source_read to page through an original field.",
     parameters: objectSchema({
       id: { type: "string" },
+      source_read: objectSchema({
+        message_id: { type: "string" }, source_path: { type: "string" },
+        start: { type: "integer", minimum: 0 }, limit: { type: "integer", minimum: 1, maximum: 8192 }
+      }, ["message_id", "source_path"]),
     }, ["id"]),
     readOnly: true,
-    execute: async (client, params) => client.getMemory(String(params.id)),
+    execute: async (client, params, runtime, key) => {
+      const id = String(params.id).trim();
+      const sessionId = runtime.currentSessionId(key);
+      const turnId = runtime.currentTurnId(key);
+      const readProject = (memoryId: string, projectId?: string) => {
+        if (!sessionId || !turnId) throw new Error("Project memory needs an active session and turn");
+        return client.post("/api/v1/project-memory/item", {
+          ...runtime.requestEnvelope(key), sessionId, turnId, memory_id: memoryId,
+          ...(projectId ? { project_id: projectId } : {}),
+          ...(params.source_read ? { source_read: params.source_read } : {})
+        });
+      };
+      if (id.startsWith("project:")) {
+        const parts = id.split(":");
+        if (parts.length !== 3 || !parts[1] || !parts[2]) throw new Error("Invalid project memory ID");
+        return readProject(decodeURIComponent(parts[2]), decodeURIComponent(parts[1]));
+      }
+      if (isStructuredProjectMemoryId(id) || params.source_read) return readProject(id);
+      // Local IDs are routed directly. Project evidence can have an arbitrary source ID.
+      if (!sessionId || !turnId || /^(?:trace|span|policy|world|skill|observation|memory|raw|episode|user[_-]memory)[_/-]/u.test(id)) {
+        return client.getMemory(id);
+      }
+      try {
+        return await readProject(id);
+      } catch (cause) {
+        if (!(cause instanceof MemmyMemoryHttpError) || cause.status !== 404) throw cause;
+        return client.getMemory(id);
+      }
+    },
   },
 ];
 
@@ -222,7 +257,8 @@ function withSearchRuntimeDefaults(params: JsonRecord, runtime: MemmyMemoryToolR
     sessionId: body.sessionId,
     episodeId: body.episodeId,
     turnId: body.turnId,
-    layers: body.layers
+    layers: body.layers,
+    limit: body.limit
   });
 }
 
@@ -245,7 +281,8 @@ function formatMemmyToolResult(
     return renderMemmyContextPacket(markdownFromSearchResult(result), "tool_search", currentUserRequest, turnId);
   }
   if (toolName === "memmy_memory_get") {
-    return renderMemmyContextPacket(markdownFromMemoryDetail(result), "tool_get", currentUserRequest, turnId);
+    const text = result?.memory_id ? JSON.stringify(result.content) : markdownFromMemoryDetail(result);
+    return renderMemmyContextPacket(text, "tool_get", currentUserRequest, turnId);
   }
   return extractCurrentUserRequestText(JSON.stringify(result, null, 2));
 }

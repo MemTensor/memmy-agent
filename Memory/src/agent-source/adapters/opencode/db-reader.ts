@@ -18,15 +18,16 @@ export interface RawOpencodeDatabaseMessage extends RawSourceMessage {
  * to one identity. The connection is a plain read-only handle, never `immutable`, or a
  * turn that is still only in the write-ahead log would be missed.
  */
-export async function* readOpencodeDatabase(path: string, signal?: AbortSignal): AsyncIterable<RawOpencodeDatabaseMessage> {
+export async function* readOpencodeDatabase(path: string, signal?: AbortSignal, wanted?: ReadonlySet<string>): AsyncIterable<RawOpencodeDatabaseMessage> {
   const db = new DatabaseSync(path, { readOnly: true });
   try {
     const source = createOpencodeDatabaseSource(db);
     if (!source) return;
-    const directories = new Map([...source.sessions()].map((session) => [session.id, session.directory ?? null]));
+    const sessions = [...source.sessions()].filter(session => !wanted || wanted.has(session.id));
+    const directories = new Map(sessions.map((session) => [session.id, session.directory ?? null]));
     // OpenCode names each session itself; the row is read here rather than through the turn parser.
     const titles = readSessionTitles(db);
-    for await (const message of readOpencodeSessions(source, signal)) {
+    for await (const message of readOpencodeSessions({ ...source, sessions: () => sessions }, signal)) {
       const directory = directories.get(message.conversationId) ?? null;
       const sessionTitle = titles.get(message.conversationId);
       yield { ...message, workspacePath: directory, gitRoot: directory, ...(sessionTitle ? { sessionTitle } : {}) };
@@ -37,8 +38,8 @@ export async function* readOpencodeDatabase(path: string, signal?: AbortSignal):
 }
 
 /** Streams without materialising a database-wide message array. */
-export async function* streamOpencodeDatabase(path: string, signal?: AbortSignal): AsyncIterable<RawOpencodeDatabaseMessage> {
-  yield* readOpencodeDatabase(path, signal);
+export async function* streamOpencodeDatabase(path: string, signal?: AbortSignal, wanted?: ReadonlySet<string>): AsyncIterable<RawOpencodeDatabaseMessage> {
+  yield* readOpencodeDatabase(path, signal, wanted);
 }
 
 /** Session titles, when this OpenCode stores them; older schemas have no such column. */

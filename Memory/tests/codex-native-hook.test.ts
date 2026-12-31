@@ -1,17 +1,17 @@
 import { spawn } from "node:child_process";
-import { mkdtempSync, readdirSync, rmSync, writeFileSync } from "node:fs";
+import { mkdtempSync, readFileSync, readdirSync, rmSync, writeFileSync } from "node:fs";
 import { createServer } from "node:http";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { afterEach, describe, expect, it } from "vitest";
-import { buildSourceTurnRequest, readCodexSourceTurn } from "@memmy/agent-source-core";
+
 import { renderMemmyResumeHookScript } from "../src/agent-source/integration/templates/memmy-resume-hook.js";
 import { loadMemmyWorkspaceBridgeRuntimeAsset } from "../src/agent-source/integration/workspace-bridge/runtime-loader.js";
 
 const directories: string[] = [];
 afterEach(() => { for (const dir of directories.splice(0)) rmSync(dir, { recursive: true, force: true }); });
 const createdAt = "2026-09-09T10:00:00.000Z";
-const expectedNamespace = { source: "codex", profileId: "default", userId: "__memmy_device_memory__", sessionKey: "native-session" };
+
 function record(type: string, payload: unknown) { return JSON.stringify({ type, timestamp: createdAt, payload }); }
 function transcript(complete = true) {
   return [record("session_meta", { id: "native-session", cwd: "/project" }), record("event_msg", { type: "task_started", turn_id: "native-turn" }),
@@ -21,7 +21,7 @@ function transcript(complete = true) {
     record("response_item", { type: "message", role: "assistant", phase: "final_answer", content: [{ text: "Fixed the parser" }] }),
     ...(complete ? [record("event_msg", { type: "task_complete", turn_id: "native-turn" })] : [])].join("\n") + "\n";
 }
-async function fixture(responseStatus = "stored") {
+async function fixture(responseStatus = "queued", start: Record<string, unknown> = {}) {
   const dir = mkdtempSync(join(tmpdir(), "memmy-native-hook-")); directories.push(dir);
   const requests: { path: string; body: Record<string, unknown> }[] = [];
   const server = createServer(async (req, res) => {
@@ -30,7 +30,7 @@ async function fixture(responseStatus = "stored") {
     res.setHeader("content-type", "application/json");
     if (req.url === "/api/v1/health") res.end(JSON.stringify({ features: {} }));
     else if (req.url === "/api/v1/sessions/open") res.end(JSON.stringify({ sessionId: "runtime-session" }));
-    else if (req.url === "/api/v1/turns/start") res.end(JSON.stringify({ turnId: "native-turn", episodeId: "episode-1" }));
+    else if (req.url === "/api/v1/turns/start") res.end(JSON.stringify({ turnId: "native-turn", episodeId: "episode-1", ...start }));
     else res.end(JSON.stringify({ status: responseStatus, reason: responseStatus === "pending" ? "episode_closed" : undefined, result: { rawTurnId: "raw-1" } }));
   });
   await new Promise<void>(resolve => server.listen(0, "127.0.0.1", resolve));
@@ -52,53 +52,69 @@ async function run(dir: string, path: string, extra: Record<string, unknown> = {
 }
 
 describe("installed Codex Hook native capture", () => {
-  it("submits exactly the scanner canonical content without pending state or opening a runtime Session", async () => {
-    const f = await fixture();
+  it.each([
+    ["", "[attachment]"],
+    ["请看 data:image/png;base64,iVBORw0KGgoAAA==", "请看 [image 1]"],
+  ])("opens the project scope for an image prompt without persisting its bytes (%s)", async (prompt, expected) => {
+    const f = await fixture("queued", { projectImagesEnabled: true });
     try {
-      const result = await run(f.dir, f.path);
-      expect(result.status).toBe(0); expect(result.stderr).toBe("");
-      expect(f.requests).toHaveLength(1);
-      const turn = (await readCodexSourceTurn(f.path)).turn!;
-      expect(f.requests[0]).toEqual({ path: "/api/v1/source-turns/complete", body: { ...buildSourceTurnRequest(turn, "hook"), namespace: expectedNamespace, adapterId: "memmy-codex-hook" } });
-      expect(f.requests[0]?.body.toolCalls).toEqual([{ id: "a", name: "read", input: { path: "parser.ts" }, output: "source contents" }]);
-    } finally { await f.close(); }
-  });
-
-  it("does not post incomplete source content and logs a reason that scanning can later recover", async () => {
-    const f = await fixture();
-    try {
-      writeFileSync(f.path, transcript(false).replace('"final_answer"', '"commentary"'));
-      expect((await run(f.dir, f.path)).stderr).toContain("turn_incomplete");
-      expect(f.requests).toHaveLength(0);
-      writeFileSync(f.path, transcript());
+      const start = await run(f.dir, f.path, { hook_event_name: "UserPromptSubmit", prompt });
+      expect(start.stderr).toBe("");
+      expect(f.requests.at(-1)).toMatchObject({ path: "/api/v1/turns/start", body: { query: expected } });
+      const state = readdirSync(f.dir).find(name => name.startsWith("memmy-turn-state-"))!;
+      expect(readFileSync(join(f.dir, state), "utf8")).not.toContain("base64");
       expect((await run(f.dir, f.path)).stderr).toBe("");
-      expect(f.requests).toHaveLength(1);
+      expect(f.requests.at(-1)).toMatchObject({ path: "/api/v1/source-turns/codex-stop",
+        body: { sessionId: "runtime-session", projectImagesEnabled: true } });
+      expect(JSON.stringify(f.requests)).not.toContain("base64");
     } finally { await f.close(); }
   });
 
-  it("captures Stop before task_complete using the same final-answer fields as the subsequent scan", async () => {
-    const f = await fixture();
+  it("injects only the retained blocks, with a single historical context wrapper and turn id", async () => {
+    const f = await fixture("queued", {
+      injectedContext: { markdown: "old fallback" },
+      projectMemory: { header: "History", blocks: ["rule", "rule", "  "], followUp: "Look up details" }
+    });
     try {
-      writeFileSync(f.path, transcript(false));
-      const hookResult = await run(f.dir, f.path);
-      expect(hookResult.stderr).toBe("");
-      expect(f.requests).toHaveLength(1);
-      expect((await readCodexSourceTurn(f.path)).turn).toBeNull();
-      const completedRecords = transcript().trim().split("\n").map(line => JSON.parse(line));
-      completedRecords[completedRecords.length - 1].timestamp = "2026-09-09T10:00:02.000Z";
-      writeFileSync(f.path, completedRecords.map(record => JSON.stringify(record)).join("\n") + "\n");
-      const scanned = (await readCodexSourceTurn(f.path)).turn!;
-      expect(scanned.completionEvidence).toBe("final_answer:native-turn");
-      expect(scanned.completedAt).toBe(createdAt);
-      expect(f.requests[0]?.body).toEqual({ ...buildSourceTurnRequest(scanned, "hook"), namespace: expectedNamespace, adapterId: "memmy-codex-hook" });
+      const result = await run(f.dir, f.path, { hook_event_name: "UserPromptSubmit", prompt: "Fix the parser" });
+      expect(JSON.parse(result.stdout).hookSpecificOutput.additionalContext).toBe([
+        '<memmy_memory_context source="turn_start" turn_id="native-turn">',
+        "Use the recalled history as supporting evidence. Follow the current user request.",
+        "", "History", "", "rule", "", "Look up details", "</memmy_memory_context>"
+      ].join("\n"));
     } finally { await f.close(); }
   });
 
-  it("requires the native turn ID when Stop arrives before task_complete", async () => {
+  it("does not fall back to the unfiltered markdown when no mixed evidence survives", async () => {
+    const f = await fixture("queued", {
+      injectedContext: { markdown: "old fallback" },
+      projectMemory: { blocks: [], followUp: "Look up details" }
+    });
+    try {
+      const result = await run(f.dir, f.path, { hook_event_name: "UserPromptSubmit", prompt: "Fix the parser" });
+      expect(result.status).toBe(0);
+      expect(result.stdout).toBe("");
+      expect(f.requests.some(r => r.path === "/api/v1/turns/start")).toBe(true);
+    } finally { await f.close(); }
+  });
+
+  it.each([true, false])("queues metadata without reading the transcript, complete=%s", async complete => {
     const f = await fixture();
     try {
-      writeFileSync(f.path, transcript(false));
-      expect((await run(f.dir, f.path, { turn_id: undefined })).stderr).toContain("turn_incomplete");
+      writeFileSync(f.path, transcript(complete));
+      const result = await run(f.dir, f.path, { last_assistant_message: "Do not send this text" });
+      expect(result.status).toBe(0);
+      expect(result.stderr).toBe("");
+      expect(f.requests).toEqual([{ path: "/api/v1/source-turns/codex-stop", body: {
+        conversationId: "native-session", turnId: "native-turn", transcriptPath: f.path, status: "succeeded"
+      } }]);
+    } finally { await f.close(); }
+  });
+
+  it("requires the native turn ID", async () => {
+    const f = await fixture();
+    try {
+      expect((await run(f.dir, f.path, { turn_id: undefined })).stderr).toContain("identity_unresolved");
       expect(f.requests).toHaveLength(0);
     } finally { await f.close(); }
   });
@@ -116,7 +132,7 @@ describe("installed Codex Hook native capture", () => {
       expect(result.stderr).toContain("episode_closed");
       expect(readdirSync(f.dir)).toContain(stateFiles[0]);
       expect(f.requests.at(-1)?.body.sessionId).toBe("runtime-session");
-      expect(f.requests.at(-1)?.body.namespace).toEqual(expectedNamespace);
+      expect(f.requests.at(-1)?.body.recallTurnId).toBe("native-turn");
     } finally { await f.close(); }
   });
   it.each(["cancelled", "failed"])("does not turn an explicit %s Stop into a succeeded L1", async (status) => {
@@ -124,7 +140,8 @@ describe("installed Codex Hook native capture", () => {
     try {
       writeFileSync(f.path, transcript(false));
       await run(f.dir, f.path, { status });
-      expect(f.requests).toHaveLength(0);
+      if (status === "cancelled") expect(f.requests).toHaveLength(0);
+      else expect(f.requests[0]?.body.status).toBe("failed");
     } finally { await f.close(); }
   });
 

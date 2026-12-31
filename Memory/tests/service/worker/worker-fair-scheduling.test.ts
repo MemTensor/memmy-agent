@@ -89,6 +89,18 @@ afterEach(() => {
 });
 
 describe("production WRR and runnable FIFO", () => {
+  it.each(["wrr", "legacy"] as const)("admits a live capture ahead of earlier queued work with %s", async algorithm => {
+    const h = harness({ algorithm });
+    for (let i = 0; i < 4; i++) h.job(`earlier-${i}`, "trace_summary");
+    await h.runner.runWorkerOnce(4);
+    for (let i = 0; i < 205; i++) h.job(`backlog-${i}`, "trace_summary");
+    h.job("maintenance", "project_environment_profile");
+    h.job("current-turn", "trace_summary", { payload: { foregroundTurn: true } });
+    expect((await h.runner.runWorkerOnce(1)).jobs.map(ref => ref.jobId)).toEqual(["current-turn"]);
+    expect(h.repos.runtime.getJob("maintenance")?.attempts).toBe(0);
+    expect(h.repos.runtime.getJob("backlog-0")?.attempts).toBe(0);
+  });
+
   it("keeps global lane opportunities when targeted maintenance drains interleave", async () => {
     // Keep all four selected jobs admissible: this case isolates cursor sharing,
     // while the dedicated reservation tests exercise background saturation.

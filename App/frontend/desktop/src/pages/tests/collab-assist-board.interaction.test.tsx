@@ -1,3 +1,4 @@
+import deepseekLogo from "../../assets/agent-logos/deepseek-harness.svg";
 // @vitest-environment happy-dom
 
 /**
@@ -210,8 +211,9 @@ describe("assists on the project board", () => {
     const done = thread(request("d1", "done"));
     await renderBoard([waiting, done]);
 
-    // The board carries only the task list: no tab row and no assist row.
-    expect(document.querySelector("[role='tablist']")).toBeNull();
+    // Tasks remain the default tab, with no assist tab or assist row.
+    expect(document.querySelector("[role='tab'][aria-selected='true']")?.textContent).toBe("任务");
+    expect([...document.querySelectorAll("[role='tab']")].map((tab) => tab.textContent)).toEqual(["任务", "事项"]);
     expect(document.body.textContent).toContain("分享弹窗的排查记录");
     expect(records()).toHaveLength(0);
     // The request waiting for your grant is announced above the list; finished ones are not.
@@ -392,6 +394,12 @@ describe("assists on the project board", () => {
     expect(records()).toHaveLength(0);
     const panel = () => document.querySelector<HTMLElement>("[data-collab-assist-conversation]");
     expect(panel()?.textContent).toContain("查版本");
+    const icons = [...panel()!.querySelectorAll("h2 + * img")];
+    expect(icons.map((icon) => icon.getAttribute("src"))).toEqual([
+      deepseekLogo,
+      expect.stringContaining("memmy-app-icon.png")
+    ]);
+    expect(icons.map((icon) => icon.parentElement?.nextSibling?.textContent)).toEqual(["DeepSeek Harness", "Memmy"]);
     act(() => [...panel()!.querySelectorAll<HTMLElement>("button")].find((node) => node.textContent === "删除")!.click());
     expect(document.querySelector("[data-assist-remove-confirm]")?.textContent)
       .toContain("移除后你不再看到这次协助，孙起仍能看到；你们都移除后，记录会被删除。");
@@ -420,9 +428,9 @@ describe("assists on the project board", () => {
     await renderBoard([done]);
     await flush();
 
-    // There is no tab to switch to any more: the detail stacks directly on the task list.
+    // The detail stacks directly on the task list without changing tabs.
     expect(document.querySelector("[data-collab-assist-conversation]")?.textContent).toContain("查版本");
-    expect(document.querySelector("[role='tablist']")).toBeNull();
+    expect(document.querySelector("[role='tab'][aria-selected='true']")?.textContent).toBe("任务");
     expect(getAssistFocus()).toBeNull();
     consumeAssistFocus();
   });

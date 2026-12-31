@@ -2,11 +2,13 @@
 import { RuntimeConfigSchema, type PersonalToolConfig, type AccountChannel, type AppSettingsDto, type LastLaunchMode, type RuntimeConfig } from "@memmy/local-api-contracts";
 import { randomBytes } from "node:crypto";
 import { readFileSync } from "node:fs";
+import { join } from "node:path";
 import YAML from "yaml";
 import { DEFAULT_MEMORY_URL, MEMORY_CONNECTION_ENV_ALIASES, resolveMemoryConnection, sameHttpOrigin } from "@memmy/agent-source-core/memory-connection";
 import { removeLegacyKnowledgeCredentials } from "@memmy/knowledge";
 import type { AddressInfo } from "node:net";
 import { createDefaultAgentAdapterRegistry, type AgentAdapterRegistry } from "./adapters/outbound/agent-adapter/index.js";
+import { getActiveAccountUuid } from "./infrastructure/app-state-store/account-context.js";
 import { createAppStateStore } from "./infrastructure/app-state-store/index.js";
 import { createHttpCloudClient, type CloudClient } from "./adapters/outbound/cloud-client/index.js";
 import {
@@ -31,6 +33,8 @@ import { createLocalApiServer, type CreateLocalApiServerOptions } from "./adapte
 import { createBackendServices, createCatalogAgentTaskModelResolver, type BootstrapScenario } from "./services/index.js";
 import { migrateLegacyCollabInstructions } from "./services/collab-instructions-service.js";
 import { createCollabCloudRequest, createCollabService } from "./services/collab-service.js";
+import { readCollaborationWorkspaces } from "./services/project-memory/collaboration-workspaces.js";
+import { LinkedProjectMemory } from "./services/project-memory/linked-sessions.js";
 import { createCollabAssistService } from "./services/collab-assist-service.js";
 import { createAcpAssistRunner, createAssistRunner } from "./services/assist/runner.js";
 import { createMemmyAssistRunner } from "./services/assist/memmy-runner.js";
@@ -364,30 +368,31 @@ export async function createLocalBackend(options: CreateLocalBackendOptions): Pr
       .catch((error: unknown) => {
         console.warn(`Installing memmy-project at startup did not complete: ${error instanceof Error ? error.message : String(error)}`);
       });
+    // The backend reads this machine's agent sessions itself, so association works without the Memory service.
+    const localSessions = createLocalSessionReader({
+      registry: collabAgentRegistry,
+      // None are read without authorization; a disabled agent also stays out of the scan scope rather than being
+      // filtered after the read.
+      adapters: async () => {
+        const allowed = new Set(await collabAgentAccess.readableSourceIds());
+        return collabAgentRegistry.list().filter((adapter) => allowed.has(adapter.descriptor.sourceId));
+      },
+      // Reading one store is a multi-second synchronous parse: moving it to another thread means messages, page
+      // switches and syncs that arrive meanwhile do not wait for it.
+      offloadScan: createSessionScanOffload(),
+      // An upload needs the body: Codex's index database knows where the session file is, so that one file is read
+      // directly (compressed ones included) instead of scanning the whole history.
+      locateSessionFile: async (sourceId, conversationId) => {
+        if (sourceId !== "codex") return null;
+        const adapter = collabAgentRegistry.get(sourceId);
+        return adapter ? codexSessionFileFor(adapter, conversationId) : null;
+      }
+    });
     const collab = createCollabService({
       cloudBaseUrl: cloudConfig.baseUrl,
       getAccount: getCollabAccount,
       userMode,
-      // The backend reads this machine's agent sessions itself, so association works without the Memory service.
-      localSessions: createLocalSessionReader({
-        registry: collabAgentRegistry,
-        // None are read without authorization; a disabled agent also stays out of the scan scope rather than being
-        // filtered after the read.
-        adapters: async () => {
-          const allowed = new Set(await collabAgentAccess.readableSourceIds());
-          return collabAgentRegistry.list().filter((adapter) => allowed.has(adapter.descriptor.sourceId));
-        },
-        // Reading one store is a multi-second synchronous parse: moving it to another thread means messages, page
-        // switches and syncs that arrive meanwhile do not wait for it.
-        offloadScan: createSessionScanOffload(),
-        // An upload needs the body: Codex's index database knows where the session file is, so that one file is read
-        // directly (compressed ones included) instead of scanning the whole history.
-        locateSessionFile: async (sourceId, conversationId) => {
-          if (sourceId !== "codex") return null;
-          const adapter = collabAgentRegistry.get(sourceId);
-          return adapter ? codexSessionFileFor(adapter, conversationId) : null;
-        }
-      }),
+      localSessions,
       agentAccess: () => collabAgentAccess.read(),
       ...(process.env.MEMMY_SESSION_LINK_BASE_URL?.trim() ? { linkBaseUrl: process.env.MEMMY_SESSION_LINK_BASE_URL.trim() } : {}),
       // Collaboration project instructions live in the collaboration side's own file and never affect a local
@@ -396,6 +401,32 @@ export async function createLocalBackend(options: CreateLocalBackendOptions): Pr
       // Written in one direction only: stopping sharing writes the background and conventions back to the creator's
       // local project.
       projectInstructions: services.projectInstructions
+    });
+    const collaborationProjectsDir = join(collabHome, "projects");
+    services.projectMemory.scope.setCollaborationWorkspaces(activeAccount => {
+      const account = getCollabAccount();
+      return account && getActiveAccountUuid(appStateStore.db) === activeAccount
+        ? readCollaborationWorkspaces(collaborationProjectsDir, account.accountId)
+        : new Map();
+    });
+    services.projectMemory.setTaskAccess(async (project, credential, session) => {
+      if (getCollabAccount()?.credential !== credential) throw new Error("Collaboration account changed");
+      const id = session.source === "memmy"
+        ? session.conversation_id.replace(/^memmy:/u, "")
+        : await memoryClient.desktopTaskId?.(session.conversation_id.replace(/^memmy-agent:/u, ""));
+      // A non-desktop source has no task switch and continues to use the workspace binding.
+      if (!id) return true;
+      const state = await collab.getTaskSharing(project, id);
+      return state.shared || state.shareMode === "project_info";
+    });
+    const linkedProjectMemory = new LinkedProjectMemory({
+      db: appStateStore.db,
+      memory: services.projectMemory,
+      collab,
+      reader: localSessions,
+      getCollabAccount,
+      agentAccess: () => collabAgentAccess.read(),
+      legacyProjectsDir: collaborationProjectsDir
     });
     // Groups associated with an online project pick up new sessions, and associated sessions their new turns.
     collabSyncTimer = setInterval(() => {
@@ -481,6 +512,7 @@ export async function createLocalBackend(options: CreateLocalBackendOptions): Pr
         getSession: getCloudAccount
       },
       collab,
+      linkedProjectMemory,
       collabAgentAccess,
       collabAssist,
       projectDirectory: createProjectDirectoryService(),

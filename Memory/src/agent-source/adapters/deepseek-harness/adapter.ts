@@ -40,6 +40,7 @@ export function createDeepseekHarnessSourceAdapter(
 
   return {
     descriptor,
+    historyPaths: sessionsRoots,
     scanDirectories: sessionsRoots,
     async getRetirableScanDirectories() {
       // Desktop sessions belong to the harness directory, independent of the CLI home.

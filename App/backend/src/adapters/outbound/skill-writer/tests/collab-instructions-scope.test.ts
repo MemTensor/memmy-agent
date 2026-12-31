@@ -57,6 +57,30 @@ describe("collab project instructions for Codex", () => {
     db.close();
   }
 
+  it("applies instructions by sidebar project and never by shared directory when assignments exist", async () => {
+    writeCodexState();
+    const db = new DatabaseSync(join(codexHome, ".codex-global-state.sqlite"));
+    const directory = join(root, "ws");
+    try {
+      db.exec("CREATE TABLE settings (scope TEXT, key TEXT, value TEXT)");
+      const insert = db.prepare("INSERT INTO settings VALUES ('global', ?, ?)");
+      insert.run("local-projects", JSON.stringify({
+        [PRODUCT_PROJECT]: { name: "Product", rootPaths: [directory] },
+        [SCENE_PROJECT]: { name: "Scene", rootPaths: [directory] }
+      }));
+      insert.run("thread-project-assignments", JSON.stringify({
+        product: { projectKind: "local", projectId: PRODUCT_PROJECT },
+        scene: { projectKind: "local", projectId: SCENE_PROJECT }
+      }));
+    } finally {
+      db.close();
+    }
+    const lookup = (conversationId: string) => readCollabProjectInstructions({ configUrl, sourceId: "codex", directory, conversationId });
+    expect((await lookup("product"))?.projectId).toBe("p-1");
+    expect(await lookup("scene")).toBeNull();
+    expect(await lookup("outside")).toBeNull();
+  });
+
   it("injects into the associated Codex project", async () => {
     writeCodexState();
     const hit = await readCollabProjectInstructions({

@@ -10,6 +10,7 @@ import { act } from "react";
 import type { ReactNode } from "react";
 import { createRoot, type Root } from "react-dom/client";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
+import { boardCache } from "../../app/collab-board-cache.js";
 import { resetCollabProjectsStore } from "../../app/collab-projects-store.js";
 import { I18nProvider } from "../../i18n/i18n-provider.js";
 import { CollabPage } from "../collab-page.js";
@@ -52,6 +53,7 @@ vi.mock("../../state/app-state.js", () => ({
   // be read before it is initialised.
   useOptionalAppState: () => ({
     state: {
+      account: { userId: "test-account" },
       agent: {
         projects: [{ id: "local-1", name: "Memmy 开发", rootPath: "/Users/me/Memmy", pinned: false, createdAt: "2026-10-21T03:00:00.000Z" }],
         tasks: mocks.tasks
@@ -231,6 +233,54 @@ describe("collab task list", () => {
     });
     await flush();
   }
+  it("restores the default window before refresh, independent of search and the previous renderer", async () => {
+    const page = { project: CLOUD_PROJECT, sessions: SESSIONS, sessionsPerMember: 100, total: SESSIONS.length };
+    mocks.listSessions.mockImplementation(async (_id, options) => options?.query ? { ...page, sessions: [], total: 0 } : page);
+    await renderBoard();
+    await typeSearch("不存在");
+    await flush();
+    expect(container.querySelectorAll("[data-collab-row-title]")).toHaveLength(0);
+    await act(async () => root.render(null));
+    const cache = boardCache("test-account", CLOUD_PROJECT.id);
+    cache.page = undefined;
+    cache.members = undefined;
+    let resolve!: (value: typeof page) => void;
+    const pending = new Promise<typeof page>((done) => { resolve = done; });
+    mocks.listSessions.mockReturnValue(pending);
+    await renderBoard();
+    expect(titlesIn("林晓")).toEqual(["事项页的视觉重做", "删除成员权重"]);
+    expect(container.textContent).not.toContain("加载中");
+    await act(async () => resolve({ ...page, sessions: [], total: 0 }));
+    expect(container.querySelectorAll("[data-collab-row-title]")).toHaveLength(0);
+    expect(cache.page?.total).toBe(0);
+  });
+
+  it("keeps task cards on network failure but drops them after access is revoked", async () => {
+    await renderBoard();
+    await act(async () => root.render(null));
+    mocks.listSessions.mockRejectedValue(new Error("offline"));
+    await renderBoard();
+    expect(titlesIn("林晓")).toHaveLength(2);
+    await act(async () => root.render(null));
+    const cache = boardCache("test-account", CLOUD_PROJECT.id);
+    mocks.listSessions.mockRejectedValue(Object.assign(new Error("forbidden"), { status: 403 }));
+    await renderBoard();
+    expect(cache.controller.signal.aborted).toBe(true);
+    expect(container.textContent).not.toContain("事项页的视觉重做");
+    expect(boardCache("test-account", CLOUD_PROJECT.id).read("tasks", (raw) => raw)).toBeUndefined();
+  });
+
+  it("does not let a slow opening request overwrite a later post-upload list", async () => {
+    const previous = { project: CLOUD_PROJECT, sessions: SESSIONS, total: SESSIONS.length };
+    let finish!: (value: typeof previous) => void;
+    mocks.listSessions.mockImplementationOnce(() => new Promise((resolve) => { finish = resolve; }))
+      .mockResolvedValue({ ...previous, total: 0, sessions: [] });
+    await renderBoard();
+    await act(async () => finish(previous));
+    expect(container.querySelectorAll("[data-collab-row-title]")).toHaveLength(0);
+    expect(boardCache("test-account", CLOUD_PROJECT.id).page?.total).toBe(0);
+  });
+
   it("splits the board into one section per member, with your own section first", async () => {
     await renderBoard();
     // Lin Xiao (the person) comes first, Chen Mo after; the headers carry the name and the count.

@@ -90,7 +90,7 @@ export function createHermesSourceAdapter(deps: CreateHermesSourceAdapterDeps = 
         const iterable =
           target.kind === "jsonl"
             ? streamJsonlMessages(target.session, options.signal)
-            : streamStateDbMessages(target.stateDbPath);
+            : readHermesStateDb(target.stateDbPath, options.signal, options.conversationIds);
 
         const window = streamConversationWindow(
           iterable,
@@ -155,12 +155,6 @@ async function* streamJsonlMessages(session: HermesSessionFile, signal?: AbortSi
       rawMeta: Object.freeze({})
     };
     ordinal += 1;
-  }
-}
-
-async function* streamStateDbMessages(stateDbPath: string): AsyncIterable<RawHermesStateDbMessage> {
-  for await (const rawMessage of readHermesStateDb(stateDbPath)) {
-    yield rawMessage;
   }
 }
 

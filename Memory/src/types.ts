@@ -241,6 +241,36 @@ export interface RecallHit {
   }>;
 }
 
+export interface ProjectRecallReference {
+  id: string;
+  projectId: string;
+  kind: "topics" | "decisions" | "experiences" | "timelines" | "episodes" | "messages";
+}
+
+export interface ProjectInjection {
+  reference: ProjectRecallReference;
+  position: number;
+  content: string;
+}
+
+export type JointRecallCandidate =
+  | { project: ProjectRecallReference; score?: number }
+  | { localIds: string[] };
+
+export interface JointRecallRanking {
+  kept: JointRecallCandidate[];
+  llmFiltered: JointRecallCandidate[];
+  llmApplied: boolean;
+  projectRecalled: number;
+}
+
+export interface ProjectRecallScope {
+  source: string;
+  sessionId: string;
+  turnId: string;
+  query?: string;
+}
+
 export interface InjectedContext {
   markdown: string;
   sections: Array<{
@@ -364,9 +394,12 @@ export interface TurnStartRequest extends RequestEnvelope {
   contextHints?: Record<string, unknown>;
   /** Estimated recalled-context token limit; fixed task instructions are exempt. Default: 1800. */
   contextBudget?: number;
+  limit?: number;
 }
 
 export interface TurnCompleteRequest extends RequestEnvelope {
+  /** Inline user images for the desktop project write only. Excluded from local memory. */
+  projectImages?: string[];
   /** False when automatic recall was not delivered to the model (for example, a host timeout). */
   recallApplied?: boolean;
   sessionId: string;
@@ -510,6 +543,8 @@ export interface SubagentCompleteRequest extends RequestEnvelope {
 
 export interface MemorySearchRequest extends RequestEnvelope {
   query: string;
+  /** Absolute working directory for local CLI searches outside an active turn. */
+  workspacePath?: string;
   sessionId?: string;
   episodeId?: string;
   turnId?: string;

@@ -218,9 +218,17 @@ export function CollabAssistConversation(props: {
 
   const shift = (iso: string | null) => (iso ? new Date(Date.parse(iso) + offset).toISOString() : null);
   const agentName = assistAgentName(thread.agent, t("collab.assist.executorFallback"));
-  const route = thread.agent
-    ? t("collab.assist.detail.route", { requester: thread.requester.name, via: thread.via, executor: thread.executor.name, agent: agentName })
-    : t("collab.assist.detail.routePending", { requester: thread.requester.name, via: thread.via, executor: thread.executor.name });
+  const renderParticipant = (name: string, source: string | null, label: string) => (
+    <span className={detailStyles.participant}>
+      {source ? t("collab.assist.detail.owner", { name }) : name}
+      {source && (
+        <span className={detailStyles.agentIdentity}>
+          <AssistAgentLogo agent={source} name={label} className={detailStyles.agentLogo} markClassName={detailStyles.agentMark} />
+          {label}
+        </span>
+      )}
+    </span>
+  );
   const confirmAgent = pickAssistAgent(choice, thread.agent);
   const confirmAgentName = choice?.agents.find((item) => item.sourceId === confirmAgent)?.name
     ?? assistAgentName(confirmAgent, t("collab.assist.executorFallback"));
@@ -280,10 +288,9 @@ export function CollabAssistConversation(props: {
             <h2 id={titleId} className={frame.readerTitle}>{t("collab.assist.detail.title", { title: thread.title })}</h2>
             <div className={frame.readerHeadMeta}>
               <span className={detailStyles.route}>
-                {thread.agent ? (
-                  <AssistAgentLogo agent={thread.agent} name={agentName} className={detailStyles.agentLogo} markClassName={detailStyles.agentMark} />
-                ) : null}
-                {route}
+                {renderParticipant(thread.requester.name, thread.via, thread.via)}
+                <span>→</span>
+                {renderParticipant(thread.executor.name, thread.agent, agentName)}
               </span>
             </div>
           </div>

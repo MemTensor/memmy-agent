@@ -83,7 +83,9 @@ export const CollabInstructionScopeSchema = z.object({
    * 这个单位覆盖的目录。Cursor 的 workspace 与 Codex 的项目都可能跨目录，只存单位 id 时从会话端无法匹配，
    * 所以把「它盖住哪些目录」一并记下；单位本身就是目录时可省。
    */
-  roots: z.array(z.string().max(4_096)).max(64).optional()
+  roots: z.array(z.string().max(4_096)).max(64).optional(),
+  /** 整组关联中明确排除的会话。 */
+  excluded: z.array(z.string().max(200)).max(500).optional()
 }).strict();
 export type CollabInstructionScope = z.infer<typeof CollabInstructionScopeSchema>;
 
@@ -162,7 +164,8 @@ export function normalizeScopes(scopes: readonly CollabInstructionScope[]): Coll
     kept.push({
       sourceId,
       groupId: isPathLikeGroup(groupId) ? collabInstructionsDirectoryKey(groupId) : groupId,
-      ...(roots.length ? { roots } : {})
+      ...(roots.length ? { roots } : {}),
+      ...(scope.excluded?.length ? { excluded: [...new Set(scope.excluded)] } : {})
     });
   }
   return kept;
@@ -221,36 +224,45 @@ export interface CollabInstructionQuery {
   unitIsExact?: boolean;
 }
 
-/**
- * 按会话取指令：先看单位是否正好被关联，再看目录是否落在某个目录单位里，最后看是否只关联了这个会话。
- *
- * <p>三个条件都用「这个项目关联过」这一件事做判断，只是粒度不同：Codex 的项目、Cursor 的 workspace、
- * Claude Code 的目录，或单独挑出来的一个会话。</p>
- */
-export function collabInstructionsFor(
+export interface CollabInstructionMatch {
+  projectId: string;
+  entry: CollabInstructionsEntry;
+}
+
+/** 一个单位或会话可关联多个空间。同一空间命中多个范围也只返回一次。 */
+export function collabInstructionMatches(
   file: CollabInstructionsFile,
   query: CollabInstructionQuery
-): { projectId: string; entry: CollabInstructionsEntry } | null {
+): CollabInstructionMatch[] {
   const sourceId = query.sourceId.trim();
-  if (!sourceId) return null;
+  if (!sourceId) return [];
   const groupId = query.groupId?.trim() ?? "";
   const directory = query.directory?.trim() ?? "";
   const conversationId = query.conversationId?.trim() ?? "";
-  if (!groupId && !directory && !conversationId) return null;
+  if (!groupId && !directory && !conversationId) return [];
   const unitIsExact = query.unitIsExact === true && Boolean(groupId);
 
-  let matched: { projectId: string; entry: CollabInstructionsEntry; weight: number } | null = null;
+  const matches: Array<CollabInstructionMatch & { weight: number }> = [];
+  const identity = { sourceId, groupId, directory, conversationId, unitIsExact };
   for (const [projectId, entry] of Object.entries(file.projects)) {
+    let weight = 0;
     for (const scope of entry.scopes) {
-      const weight = scopeWeight(scope, { sourceId, groupId, directory, conversationId, unitIsExact });
-      if (weight <= 0) continue;
-      if (!matched || weight > matched.weight) matched = { projectId, entry, weight };
+      weight = Math.max(weight, scopeWeight(scope, identity));
     }
+    if (weight > 0) matches.push({ projectId, entry, weight });
   }
-  return matched ? { projectId: matched.projectId, entry: matched.entry } : null;
+  return matches.sort((a, b) => b.weight - a.weight).map(({ projectId, entry }) => ({ projectId, entry }));
 }
 
-/** 命中强度：单位精确命中 > 目录覆盖 > 单会话；老数据的通配来源按目录覆盖算。 */
+/** 仅供需要单条结果的旧接口使用。会话注入使用 collabInstructionMatches。 */
+export function collabInstructionsFor(
+  file: CollabInstructionsFile,
+  query: CollabInstructionQuery
+): CollabInstructionMatch | null {
+  return collabInstructionMatches(file, query)[0] ?? null;
+}
+
+/** 命中强度只决定展示顺序。 */
 function scopeWeight(
   scope: CollabInstructionScope,
   query: { sourceId: string; groupId: string; directory: string; conversationId: string; unitIsExact: boolean }
@@ -258,6 +270,7 @@ function scopeWeight(
   const sameSource = scope.sourceId === query.sourceId;
   const anySource = scope.sourceId === ANY_SOURCE;
   if (!sameSource && !anySource) return 0;
+  if (query.conversationId && scope.excluded?.includes(query.conversationId)) return 0;
   // 单位精确命中（钩子自己算出了同一个单位 id）优先，其次单独关联的会话，最后用单位覆盖的目录兜底。
   if (sameSource && query.groupId && scope.groupId === query.groupId) return 300 + scope.groupId.length;
   if (query.conversationId && scope.groupId === query.conversationId) return 200;
@@ -328,6 +341,20 @@ export interface CollabProjectContextInput {
 }
 
 export function renderCollabProjectContext(input: CollabProjectContextInput): string {
+  return renderProjectBlock(input, "用户问到这个项目里以前做过什么、怎么定的、为什么这样做、谁在做、进展到哪时，"
+    + "即使没提成员和项目，也先用 memmy-project 在本项目的任务里查；问代码现在是什么样，以代码为准。");
+}
+
+/** 多空间共用一次检索提示，各自的成员和规范仍放在独立的项目段里。 */
+export function renderCollabProjectsContext(entries: readonly CollabProjectContextInput[]): string {
+  if (entries.length === 1) return renderCollabProjectContext(entries[0]!);
+  if (!entries.length) return "";
+  const guidance = `当前会话共关联了 ${entries.length} 个 Memmy 协作项目。用户问到以前做过什么、怎么定的、为什么这样做、谁在做或进展到哪时，`
+    + "先用 memmy-project session search 检索全部关联项目，按项目注明来源。只有用户明确指定单个项目时才加 --project。问代码现在是什么样，以代码为准。";
+  return entries.map((entry, index) => renderProjectBlock(entry, index === 0 ? guidance : "")).join("\n\n");
+}
+
+function renderProjectBlock(input: CollabProjectContextInput, guidance: string): string {
   const name = collabProjectName(input.name);
   const members = collabProjectMembers(input.members);
   const text = collabInstructionsText(input.text);
@@ -335,10 +362,9 @@ export function renderCollabProjectContext(input: CollabProjectContextInput): st
     name ? `<collab_project name="${collabProjectAttribute(name)}">` : "<collab_project>",
     `当前工作目录属于${name ? ` Memmy 协作项目「${name}」` : "一个 Memmy 协作项目"}`
       + `${members.length ? `，成员有${members.join("、")}` : ""}`
-      + "，成员在各自 Agent 里做过的任务都共享在这个项目中。",
-    "用户问到这个项目里以前做过什么、怎么定的、为什么这样做、谁在做、进展到哪时，"
-      + "即使没提成员和项目，也先用 memmy-project 在本项目的任务里查；问代码现在是什么样，以代码为准。"
+      + "，成员在各自 Agent 里做过的任务都共享在这个项目中。"
   ];
+  if (guidance) lines.push(guidance);
   if (text) lines.push("", "所有者设定了以下背景与规范，在本项目中的任务里遵循：", "", text);
   lines.push("</collab_project>");
   return lines.join("\n");

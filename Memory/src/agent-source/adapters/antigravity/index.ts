@@ -46,7 +46,7 @@ export function createAntigravitySourceAdapter(dataPath = antigravityAppDirector
       const files: TranscriptFile[] = [];
       for (const entry of await readDirectoryIfExists(brain)) {
         options.signal?.throwIfAborted();
-        if (!entry.isDirectory()) continue;
+        if (!entry.isDirectory() || (options.conversationIds && !options.conversationIds.has(entry.name))) continue;
         const logs = join(brain, entry.name, ".system_generated", "logs");
         // The finder handles optional missing transcripts. Either candidate can fail its stat.
         const file = await discoverSessionFile(join(logs, ANTIGRAVITY_FULL_TRANSCRIPT_NAME), () =>

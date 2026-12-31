@@ -9,8 +9,8 @@ export function claudeFileSessionId(filePath: string): string {
   return basename(filePath, ".jsonl");
 }
 
-export async function discoverClaudeSessionFiles(root: string, window: number) {
-  const files = await discoverClaudeCodeSessions({ root, order: "recent_first", maxSessions: window });
+export async function discoverClaudeSessionFiles(root: string, window?: number, conversationIds?: readonly string[]) {
+  const files = await discoverClaudeCodeSessions({ root, order: "recent_first", maxSessions: window, conversationIds });
   const byId = new Map<string, (typeof files)[number]>();
   for (const file of files) {
     const id = claudeFileSessionId(file.sessionFilePath);

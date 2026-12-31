@@ -154,6 +154,7 @@ function downgradeTo(db: MemoryDb, version: 9 | 12) {
   const columns = () => (db.db.prepare("PRAGMA table_info(embedding_retry_queue)").all() as Array<{ name: string }>).map(row => row.name);
   for (const column of counters) if (columns().includes(column)) db.db.exec(`ALTER TABLE embedding_retry_queue DROP COLUMN ${column}`);
   if (version === 9) {
+    db.db.exec("DROP INDEX evolution_jobs_foreground_fifo");
     for (const table of ["evolution_jobs", "embedding_retry_queue"]) {
       for (const suffix of ["enqueue_sequence", "policy_dirty"]) db.db.exec(`DROP TRIGGER ${table}_${suffix}`);
       db.db.exec(`DROP INDEX ${pendingPolicyIndex(table)}`);

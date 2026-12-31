@@ -27,6 +27,7 @@ records general tool contracts and less obvious usage patterns.
 
 - When a path is uncertain, first use `find_files` or `list_dir` to locate the workspace path, then use `read_file`.
 - Use `grep` to search content within the workspace; prefer it for ordinary searches instead of shell grep.
+- When two or more file inspections are already needed and do not depend on one another, issue their read-only tool calls together in the same assistant message. Use `grep`, `find_files`, `read_file`, or `list_dir` for these batches. For example, when locations are known, read the implementation and its tests together. Read only what you need. Keep dependent calls, edits, and checks in their required order.
 - `grep` defaults to `output_mode="files_with_matches"`; to get matching lines with context, use `output_mode="content"`.
 - Use `fixed_strings=true` for literal keywords containing regex characters.
 - Before reading full matches, use `output_mode="count"` to estimate the scale of broad searches.

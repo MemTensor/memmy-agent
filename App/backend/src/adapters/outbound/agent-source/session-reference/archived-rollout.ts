@@ -40,7 +40,9 @@ export async function readArchivedSession(
   grouper: SessionGrouper,
   conversationId: string,
   filePath: string,
-  workspacePath: string | null = null
+  workspacePath: string | null = null,
+  captureProjectMemory?: boolean,
+  nativeTitle = ""
 ): Promise<LocalSession> {
   if (!canReadArchive(adapter.descriptor.sourceId)) {
     throw new Error(`Cannot read an archived session of ${adapter.descriptor.sourceId}`);
@@ -51,18 +53,31 @@ export async function readArchivedSession(
     // stripped is what lets the parser treat it as the same session.
     const plainPath = join(workingDirectory, basename(filePath).replace(/\.(?:zst|zstd)$/iu, ""));
     await writeFile(plainPath, decompress(await readFile(filePath)));
-    const builder: SessionBuilder = { workspacePath, updatedAt: "", turns: [], nativeTitle: "" };
-    for await (const message of readCodexRollout(plainPath)) {
-      appendMessage(builder, toConversationMessage(adapter, message));
-    }
-    const session = finishSession(adapter, grouper, conversationId, builder);
-    if (!session) {
-      throw new Error(`Archived session holds no question: ${conversationId}`);
-    }
-    return session;
+    return await readIndexedRollout(adapter, grouper, conversationId, plainPath, workspacePath, captureProjectMemory, nativeTitle);
   } finally {
     await rm(workingDirectory, { recursive: true, force: true }).catch(() => undefined);
   }
+}
+
+/** Read a selected rollout directly, even if it predates the recent scan window. */
+export async function readIndexedRollout(
+  adapter: SourceAdapter,
+  grouper: SessionGrouper,
+  conversationId: string,
+  plainPath: string,
+  workspacePath: string | null,
+  captureProjectMemory?: boolean,
+  nativeTitle = ""
+): Promise<LocalSession> {
+  const builder: SessionBuilder = { workspacePath, updatedAt: "", turns: [], nativeTitle, captureProjectMemory };
+  const linked = captureProjectMemory ? new Set([conversationId]) : undefined;
+  for await (const message of readCodexRollout(plainPath, undefined, undefined, linked)) {
+    if (message.conversationId !== conversationId) continue;
+    appendMessage(builder, toConversationMessage(adapter, message));
+  }
+  const session = finishSession(adapter, grouper, conversationId, builder);
+  if (!session) throw new Error("No matching Codex conversation in rollout");
+  return session;
 }
 
 /** What the scan path would have emitted for the same row, so both paths feed the same builder rules. */

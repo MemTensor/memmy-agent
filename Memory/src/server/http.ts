@@ -1,10 +1,15 @@
 import { skillHttpTiming } from "../service/panel/skill-timing.js";
 import { INTERACTIVE_RETRIEVAL_TIMEOUT_MS, RETRIEVAL_BUDGET_HEADER, RetrievalDeadlineError, withDirectInference, withInteractiveModelRequest } from "../model/request-scope.js";
-import { isImportedSkillObservation } from "../service/import/memory-import-pipeline.js";
+import { DesktopProjectMemory, EvaluationProjectMemoryWriter, awaitLocalRecall, hasProjectRecall, mixProjectRecall, prepareProjectRecall } from "./project-memory.js";
+import { isLocalMemoryId, isStructuredProjectMemoryId } from "@memmy/agent-source-core/project-memory-id";
+import { prepareTurnQuery } from "@memmy/agent-source-core/project-attachments";
+import { normalizeProjectImageUrl, PROJECT_MEMORY_MAX_REQUEST_BYTES } from "@memmy/agent-source-core/project-image";
+import type { ProjectRecallSnapshot } from "../service/retrieval/retrieval-service.js";
+import { isAgentSourceImportMemoryAdd, isImportedSkillObservation } from "../service/import/memory-import-pipeline.js";
 import type { AgentSkillReconcileRequest } from "../service/import/agent-skill-library.js";
 import {localPanelRequest} from "../service/panel/local-read.js";
 import { assertLocalAgentSourceRequest, isAgentSourceScanPath, routeAgentSourceScan } from "./agent-source-api.js";
-import {SkillLearningInputSchema, PanelLogsInputSchema} from "../contracts/memory-runtime.js";
+import { SkillLearningInputSchema, PanelLogsInputSchema, type PanelLogDetailOutput } from "../contracts/memory-runtime.js";
 import { PanelBrowseInputSchema } from "../contracts/memory-runtime.js";
 import { PanelTaskDetailInputSchema, PanelTaskFieldInputSchema } from "../contracts/memory-runtime.js";
 import { createServer, type IncomingMessage, type Server, type ServerResponse } from "node:http";
@@ -21,6 +26,7 @@ import {
   L3ScanSessionsFreezeRequestSchema,
   L3WorldModelBoundaryRequestSchema,
   L3WorldModelRequestEnvelopeSchema,
+  ProjectReplayChecksSchema,
   OpenSessionInputSchema
 } from "../contracts/index.js";
 import { createMemoryLogger, memoryErrorFields } from "../logging/logger.js";
@@ -30,10 +36,12 @@ import type {
   ExternalEvidenceSyncRequest,
   ExternalEvidenceStatusRequest,
   ExternalEvidenceSkillSuggestionRequest,
+  InjectedContext,
   MemoryGovernanceRequest,
   MemoryLayer,
   MemoryReloadConfigRequest,
   MemorySearchRequest,
+  RecallHit,
   RequestEnvelope,
   RuntimeNamespace,
   SessionOpenRequest,
@@ -45,6 +53,9 @@ import { DEFAULT_NAMESPACE_SOURCE } from "../types.js";
 import { MemoryService } from "../service/memory-service.js";
 import { withoutWorkerSchedulerContext } from "../service/worker/worker-scheduler.js";
 import { MemoryServiceError, statusForCode } from "../utils/error.js";
+import { newId, stableHash } from "../utils/id.js";
+import { parseJson } from "../utils/json.js";
+import { sanitizeMemmyProtocolText } from "../utils/memmy-context-tags.js";
 import { resolveTimeZone } from "../utils/time.js";
 import { readDesktopAnalyticsIdentity } from "./desktop-analytics-identity.js";
 import {
@@ -94,7 +105,12 @@ export const API_ROUTES = [
   "POST /api/v1/turns/start",
   "POST /api/v1/turns/:turnId/complete",
   "POST /api/v1/source-turns/complete",
+  "POST /api/v1/source-turns/codex-stop",
   "POST /api/v1/memory/search",
+  "POST /api/v1/project-memory/validate",
+  "POST /api/v1/project-memory/item",
+  "POST /api/v1/project-memory/task-id",
+  "POST /api/v1/project-memory/compacted",
   "POST /api/v1/models/embedding/infer",
   "GET /api/v1/memory/recalls/:queryId",
   "POST /api/v1/memory/add",
@@ -132,6 +148,7 @@ export const API_ROUTES = [
 
 export interface MemoryHttpServerOptions {
   service: MemoryService;
+  projectMemory?: DesktopProjectMemory;
   /** Configured agent timezone. Request headers are used only when this is absent. */
   timeZone?: string;
   apiKey?: string;
@@ -151,6 +168,7 @@ export interface MemoryHttpServerOptions {
   onRestartRequested?: () => void | Promise<void>;
   agentSourceExecutor?: AgentSourceExecutor;
   startAgentSourceAutomation?: boolean;
+  codexSessionsDirectory?: string;
 }
 
 export interface MemoryHttpAuthOptions {
@@ -191,6 +209,7 @@ export function createMemoryHttpServer(options: MemoryHttpServerOptions): Server
     postHealthDelayMs: options.workerPostHealthDelayMs ?? DEFAULT_WORKER_POST_HEALTH_DELAY_MS,
     idlePollMs: Math.max(10, options.workerIdlePollMs ?? DEFAULT_WORKER_IDLE_POLL_MS)
   });
+  const projectMemory = options.projectMemory ?? new DesktopProjectMemory();
   const desktopIdentity = () => readDesktopAnalyticsIdentity(options.configPath);
   const pluginRuntimeAnalytics = options.pluginRuntimeAnalytics ?? createPluginRuntimeAnalytics({
     getUserId: () => desktopIdentity().userId,
@@ -206,6 +225,32 @@ export function createMemoryHttpServer(options: MemoryHttpServerOptions): Server
     legacyDatabasePath: process.env.MEMMY_APP_DATABASE,
     scheduleWorker: autoWorker.schedule,
     memoryAddAnalytics
+  });
+  const codexStops = options.service.createCodexStopQueue({
+    sessionsRoot: options.codexSessionsDirectory,
+    async local(request) {
+      if (!options.service.memoryAddEnabled()) return "rejected";
+      const result = await trackStoredExternalSourceTurnCapture(pluginRuntimeAnalytics, {
+        source: "codex", adapterId: request.adapterId, namespace: request.namespace, turnId: request.sourceTurn.turnId
+      }, request, () => options.service.completeSourceTurn(request, undefined, autoWorker.schedule));
+      if (result.result) scheduleAutoWorkerForEvolution(result.result, autoWorker);
+      if (result.status === "pending") return "pending";
+      if (!result.result || (result.status !== "stored" && result.status !== "existing")) return "rejected";
+      return { rawTurnId: result.result.rawTurnId };
+    },
+    async project({ request, rawTurnId }) {
+      if (!options.service.memoryAddEnabled()) return true;
+      const evaluation = options.service.projectMemoryEvaluationConfig();
+      if (evaluation) {
+        await new EvaluationProjectMemoryWriter(evaluation).captureTurn(
+          options.service.storedTurnForProjectMemory(rawTurnId));
+        return true;
+      }
+      if (!request.sessionId) return true;
+      const project = await projectMemory.capture({ ...request, sessionId: request.sessionId },
+        request.recallTurnId || request.sourceTurn.turnId, request.sourceTurn);
+      return !project.degraded;
+    }
   });
   const activeRequests = new Set<Promise<void>>();
   const server = createServer((request, response) => {
@@ -287,7 +332,9 @@ export function createMemoryHttpServer(options: MemoryHttpServerOptions): Server
         writeJson(response, 200, { authenticated: true, authVersion: 1 });
         return;
       }
-      const body = await readJson(request);
+      const projectCompletion = authenticated?.kind === "local" && request.method === "POST"
+        && /^\/api\/v1\/(?:turns\/[^/]+|source-turns)\/complete$/.test(url.pathname);
+      const body = await readJson(request, projectCompletion ? PROJECT_MEMORY_MAX_REQUEST_BYTES : undefined);
       if (viewerRequest) {
         const viewerResult = await routeViewerRequest({
           service: options.service,
@@ -321,6 +368,16 @@ export function createMemoryHttpServer(options: MemoryHttpServerOptions): Server
           ? viewerPrincipal() : authenticate(request, url, options))),
         timeZone
       };
+      if (request.method === "POST" && url.pathname === "/api/v1/source-turns/codex-stop") {
+        assertLocalAgentSourceRequest(request, principal.kind);
+        requireMemoryWrite(principal);
+        if (!options.service.memoryAddEnabled()) throw new MemoryServiceError("forbidden", "Memory writes disabled");
+        writeJson(response, 200, await codexStops.enqueue(body));
+        return;
+      }
+      const closing = request.method === "POST" && principal.kind === "local" &&
+        match(url.pathname, /^\/api\/v1\/sessions\/([^/]+)\/close$/);
+      if (closing) await codexStops.waitForLocal(decodeMatchSegment(closing, 1));
       if (isAgentSourceScanPath(url.pathname)) {
         assertLocalAgentSourceRequest(request, principal.kind);
         const scanResult = await routeAgentSourceScan(agentSources, request.method, url, body);
@@ -340,7 +397,10 @@ export function createMemoryHttpServer(options: MemoryHttpServerOptions): Server
         pluginRuntimeAnalytics,
         agentSources,
         requestId,
-        controller.signal
+        controller.signal,
+        principal.kind === "local" ? projectMemory : undefined,
+        principal.kind === "local" || (principal.kind === "anonymous" &&
+          /^(?:127\.[\d.]+|::1|::ffff:127\.[\d.]+)$/u.test(request.socket.remoteAddress ?? ""))
       );
       const timing = method === "POST" && url.pathname === "/api/v1/panel/browse"
         ? skillHttpTiming(request.headers["x-memmy-skill-trace"], body, startedAtMonotonic) : undefined;
@@ -390,11 +450,13 @@ export function createMemoryHttpServer(options: MemoryHttpServerOptions): Server
     }
   }
   server.once("listening", () => {
+    codexStops.start();
     autoWorker.start();
     if (options.startAgentSourceAutomation) agentSources.startAutomation();
   });
   let cleanup: Promise<void> | undefined;
   const dispose = () => cleanup ??= Promise.all([
+    codexStops.dispose(),
     autoWorker.dispose(),
     agentSources.dispose(),
     ...activeRequests,
@@ -678,12 +740,15 @@ async function routeRequest(
   pluginRuntimeAnalytics: PluginRuntimeAnalytics,
   agentSources: AgentSourceExecutor,
   requestId: string,
-  signal?: AbortSignal
+  signal?: AbortSignal,
+  projects?: DesktopProjectMemory,
+  allowProjectEvaluation = false
 ): Promise<unknown> {
   const localPanel=principal.kind==="local"||principal.kind==="anonymous"||principal.kind==="viewer";
   const panelEnvelope=localPanelRequest({namespace:principal.namespace,timeZone:principal.timeZone},localPanel);
   const readPanel = (method:string,args:unknown[]) => service.readPanel(method,args,signal);
   const path = url.pathname;
+  const evaluationConfig = allowProjectEvaluation ? service.projectMemoryEvaluationConfig() : undefined;
 
   if (method === "GET" && (path === "/health" || path === "/api/v1/health")) {
     // Local cache preparation starts with the ready service, without a login or
@@ -748,6 +813,7 @@ async function routeRequest(
       () => service.openSession(publicRequest)
     ), signal);
     if (request.l3WorldModelProtocolVersion === 2 && result.projectId) autoWorker.schedule();
+    await projects?.open(request, result.sessionId);
     return publicOpenSessionResponse(result);
   }
 
@@ -791,7 +857,10 @@ async function routeRequest(
       () => service.l3WorldModelBoundary(sessionId, request)
     );
     scheduleAutoWorkerForEvolution(result, autoWorker);
-    if (request.trigger === "token_compaction") autoWorker.schedule();
+    if (request.trigger === "token_compaction") {
+      autoWorker.schedule();
+      await projects?.call("sessions/compacted", projects.session(request, sessionId));
+    }
     return result;
   }
 
@@ -859,6 +928,8 @@ async function routeRequest(
     const request = requestWithPrincipal<TurnStartRequest>(body, "turn.start", principal);
     requireStringField(request, "sessionId", "turn.start");
     requireStringField(request, "query", "turn.start");
+    // Retrieval only needs the text. The completion carries the actual images.
+    if (projects || evaluationConfig) request.query = prepareTurnQuery(request.query).text;
     const publicRequest: TurnStartRequest = {
       requestId: request.requestId,
       adapterId: request.adapterId,
@@ -867,17 +938,46 @@ async function routeRequest(
       sessionId: request.sessionId,
       query: request.query,
       turnId: request.turnId,
+      limit: recallRequestLimit(request.limit),
       layers: normalizeLayerSelection(request.layers),
       contextHints: request.contextHints,
       contextBudget: request.contextBudget
     };
-    const result = await trackExternalHookRecall(pluginRuntimeAnalytics, request, () =>
-      service.idempotent("turn.start", publicRequest, { request: publicRequest }, () =>
-        service.startTurn(publicRequest as TurnStartRequest & Record<string, unknown>)
-      )
-    );
-    scheduleAutoWorkerForEvolution(result, autoWorker);
-    return publicStartTurnResponse(result);
+    return trackExternalHookRecall(pluginRuntimeAnalytics, request, async () => {
+      const startedAt = Date.now();
+      const limit = projectRecallLimit(publicRequest.limit ?? service.recallLimit("turn_start"));
+      const recall = (turnId: string) => projects?.searchTurn(request, turnId, limit);
+      const turnId = request.turnId ?? (projects ? newId("turn") : undefined);
+      const parallel: { cloud?: ReturnType<typeof recall>; prepared?: ReturnType<typeof prepareProjectRecall> } = {};
+      const local = service.idempotent("turn.start", publicRequest, { request: publicRequest }, () => {
+        // Fresh turns start both recalls here. Replays reuse the recorded turn ID below.
+        if (turnId) parallel.cloud = recall(turnId);
+        if (parallel.cloud) parallel.prepared = prepareProjectRecall(parallel.cloud);
+        return service.startTurn({ ...publicRequest, turnId, prepareProjectRecall: parallel.prepared });
+      });
+      const { local: result, found } = await awaitLocalRecall(local, parallel.cloud);
+      // A newly bound project can have an empty recall. Use the turn scope, not the number of hits.
+      const acceptsImages = (scope?: Record<string, unknown>) => typeof scope?.recall_scope === "string"
+        && !evaluationConfig && service.memoryAddEnabled();
+      if (!result) {
+        const eventId = `project:${stableHash([request.sessionId, turnId])}`;
+        const fallback = { injectedContext: { markdown: "", sections: [] }, sourceMemoryIds: [], hits: [],
+          projectRecallSnapshot: [], turnId, sessionId: request.sessionId, status: ["local_unavailable"],
+          contextPacketId: eventId, searchEventId: eventId, serverTime: new Date().toISOString(),
+        };
+        return publicStartTurnResponse(await finishProjectRecall(service, fallback, found, { ...request, turnId },
+          { limit, budget: request.contextBudget, mode: "turn_start", startedAt }), acceptsImages(found));
+      }
+      scheduleAutoWorkerForEvolution(result, autoWorker);
+      const projectResult = found ?? await recall(result.turnId);
+      const ranked = await finishProjectRecall(service, result, projectResult, { ...request, turnId: result.turnId }, {
+        limit, budget: request.contextBudget, mode: "turn_start", startedAt,
+        refresh: available => service.startTurn({
+          ...publicRequest, turnId: result.turnId, recordEvent: false, prepareProjectRecall: { available: Promise.resolve(available) }
+        })
+      });
+      return publicStartTurnResponse(ranked, acceptsImages(projectResult));
+    });
   }
 
   if (method === "POST" && path === "/api/v1/source-turns/complete") {
@@ -900,6 +1000,10 @@ async function routeRequest(
     const request = strictEnvelopeWithPrincipal({ ...input, namespace }, scopedPrincipal) as unknown as SourceTurnCompleteRequest;
     requireStringField(request, "query", "source-turn.complete");
     requireStringField(request, "answer", "source-turn.complete");
+    validateProjectImages(request.projectImages);
+    const evaluation = evaluationConfig && request.channel === "hook" && request.status !== "cancelled"
+      ? new EvaluationProjectMemoryWriter(evaluationConfig) : undefined;
+    const embeddedImages = (projects || evaluation) && request.channel === "hook" ? separateQueryImages(request) : undefined;
     const completeSourceTurn = () => service.completeSourceTurn({
       namespace: request.namespace, timeZone: request.timeZone, source: request.source,
       sourceTurn: request.sourceTurn, channel: request.channel, workspacePath: request.workspacePath,
@@ -927,6 +1031,15 @@ async function routeRequest(
       )
       : await completeSourceTurn();
     if (result.result) scheduleAutoWorkerForEvolution(result.result, autoWorker);
+    if (evaluation && result.result && (result.status === "stored" || result.status === "existing")) {
+      return { ...result, projectMemory: await evaluation.captureTurn(service.storedTurnForProjectMemory(result.result.rawTurnId), embeddedImages) };
+    }
+    if (!evaluation && projects && service.memoryAddEnabled() && request.channel === "hook" && request.sessionId && request.status !== "cancelled"
+        && (result.status === "stored" || result.status === "existing")) {
+      const startId = typeof input.recallTurnId === "string" ? input.recallTurnId : request.sourceTurn.turnId;
+      const project = await projects.capture({ ...request, sessionId: request.sessionId }, startId, request.sourceTurn);
+      if (project.submissions || project.degraded) return { ...result, projectMemory: project };
+    }
     return result;
   }
 
@@ -937,7 +1050,11 @@ async function routeRequest(
     requireStringField(request, "sessionId", "turn.complete");
     requireStringField(request, "query", "turn.complete");
     requireStringField(request, "answer", "turn.complete");
+    validateProjectImages(request.projectImages);
     const turnId = decodeMatchSegment(turnComplete, 1);
+    const evaluation = evaluationConfig && request.status !== "cancelled"
+      ? new EvaluationProjectMemoryWriter(evaluationConfig) : undefined;
+    const embeddedImages = projects || evaluation ? separateQueryImages(request) : undefined;
     const publicRequest: TurnCompleteRequest = {
       ...(typeof request.recallApplied === "boolean" ? { recallApplied: request.recallApplied } : {}),
       requestId: request.requestId,
@@ -969,13 +1086,25 @@ async function routeRequest(
           signal
         )
     );
+    if (projects && request.recallApplied === false) await service.clearUnappliedProjectRecall(request.sessionId, turnId);
     scheduleAutoWorkerForEvolution(result, autoWorker);
-    return publicCompleteTurnResponse(result);
+    const response = publicCompleteTurnResponse(result);
+    if (evaluation) {
+      if (!result.l1MemoryIds.length) {
+        throw new MemoryServiceError("conflict", "The turn did not produce a local L1 memory for evaluation dual write");
+      }
+      return { ...response, projectMemory: await evaluation.captureTurn(service.storedTurnForProjectMemory(result.rawTurnId), embeddedImages) };
+    }
+    if (projects && request.status !== "cancelled" && service.memoryAddEnabled()) {
+      const added = await projects.capture(request, turnId);
+      if (added.submissions || added.degraded) return { ...response, projectMemory: added };
+    }
+    return response;
   }
 
   if (method === "POST" && path === "/api/v1/memory/search") {
     requireMemoryRead(principal);
-    const request = requestWithPrincipal<MemorySearchRequest>(body, "memory.search", principal);
+    const request = requestWithPrincipal<MemorySearchRequest & ProjectCliScope>(body, "memory.search", principal);
     requireStringField(request, "query", "memory.search");
     if (request.recordEvent !== undefined && typeof request.recordEvent !== "boolean") {
       throw new MemoryServiceError("invalid_argument", "memory.search recordEvent must be a boolean");
@@ -991,9 +1120,7 @@ async function routeRequest(
       turnId: request.turnId,
       layers: normalizeLayers(request.layers),
       tags: Array.isArray(request.tags) ? request.tags.filter((tag): tag is string => typeof tag === "string") : undefined,
-      limit: typeof request.limit === "number" && Number.isFinite(request.limit)
-        ? Math.max(1, Math.trunc(request.limit))
-        : undefined,
+      limit: recallRequestLimit(request.limit),
       contextBudget: typeof request.contextBudget === "number" && Number.isFinite(request.contextBudget)
         ? Math.max(0, Math.trunc(request.contextBudget))
         : undefined,
@@ -1001,15 +1128,80 @@ async function routeRequest(
       recordEvent: request.recordEvent,
       verbose: request.verbose === true
     };
-    return publicSearchResponse(await trackExternalToolCall(
+    const mixed = await trackExternalToolCall(
       pluginRuntimeAnalytics,
       { ...request, toolName: "memmy_memory_search" },
-      () =>
-        service.idempotent("memory.search", publicRequest, { path, request: publicRequest }, () =>
-          service.search(publicRequest)
-        ),
+      async () => {
+        const startedAt = Date.now();
+        const limit = projectRecallLimit(publicRequest.limit ?? service.recallLimit("search"));
+        service.assertMemorySearchEnabled();
+        const session = projects && request.workspacePath && request.sessionId
+          ? service.storedSessionForProjectMemory(request.sessionId) : undefined;
+        const cloud = projects?.search(session ? {
+          ...request, source: session.source, workspacePath: session.workspacePath || request.workspacePath
+        } : { ...request, ...codexProjectSession(request) }, limit);
+        const prepared = cloud && prepareProjectRecall(cloud);
+        const search = service.idempotent("memory.search", publicRequest, { path, request: publicRequest }, () =>
+          service.search({ ...publicRequest, prepareProjectRecall: prepared })
+        );
+        const { local: retrieved, found } = await awaitLocalRecall(search, cloud);
+        const local = retrieved ?? { searchEventId: newId("recall"), serverTime: new Date().toISOString(),
+          hits: [], sourceMemoryIds: [], injectedContext: { markdown: "", sections: [] }, projectRecallSnapshot: [],
+          verbose: publicRequest.verbose, status: ["local_unavailable"] };
+        return finishProjectRecall(service, local, found, request, {
+          limit, budget: publicRequest.contextBudget, mode: "search", startedAt, recordEvent: publicRequest.recordEvent,
+          refresh: available => service.search({
+            ...publicRequest, recordEvent: false, prepareProjectRecall: { available: Promise.resolve(available) }
+          })
+        });
+      },
       (result) => ({ hit_count: hitCountFromSearchResponse(result) }),
-    ));
+    );
+    return publicSearchResponse(mixed);
+  }
+
+  if (method === "POST" && path === "/api/v1/project-memory/task-id") {
+    requireMemoryRead(principal);
+    if (!projects) throw new MemoryServiceError("forbidden", "Local session required");
+    const input = asObject(body, "project-memory.task-id");
+    requireStringField(input, "sessionId", "project-memory.task-id");
+    return { taskId: service.desktopTaskId(input.sessionId as string) };
+  }
+
+  if (method === "POST" && path === "/api/v1/project-memory/validate") {
+    requireMemoryRead(principal);
+    if (!projects) throw new MemoryServiceError("forbidden", "Local session required");
+    const req = requestWithPrincipal<TurnStartRequest>(body, "project-memory.validate", principal);
+    requireStringField(req, "sessionId", "project-memory.validate");
+    const checks = ProjectReplayChecksSchema.safeParse(asObject(body, "project-memory.validate").checks);
+    if (!checks.success) throw new MemoryServiceError("invalid_argument", "Invalid recall checks");
+    const result = await projects.call("validate", {
+      ...projects.session(req, req.sessionId), turn_ids: checks.data.map(check => check.turnId)
+    }, true);
+    const scopes = new Set(Array.isArray(result.scopes) ? result.scopes : []);
+    const ids = [...new Set(checks.data.flatMap(check => check.local.map(([id]) => id)))];
+    const access = new Map(service.projectReplayAccess(ids, req));
+    return { valid: checks.data.filter(check => scopes.has(check.scope) &&
+      check.local.every(([id, key]) => access.get(id) === key)
+    ).map(check => check.scope) };
+  }
+
+  if (method === "POST" && path === "/api/v1/project-memory/compacted") {
+    requireMemoryWrite(principal);
+    if (!projects) throw new MemoryServiceError("forbidden", "Local session required");
+    const req = requestWithPrincipal<TurnStartRequest>(body, "compacted", principal);
+    requireStringField(req, "sessionId", "compacted");
+    return projects.call("sessions/compacted", projects.session(req, req.sessionId));
+  }
+  if (method === "POST" && path === "/api/v1/project-memory/item") {
+    requireMemoryRead(principal);
+    if (!projects) throw new MemoryServiceError("forbidden", "Local session required");
+    const req = requestWithPrincipal<MemorySearchRequest>(body, "project-memory", principal);
+    requireStringField(req, "sessionId", "project-memory");
+    requireStringField(req, "turnId", "project-memory");
+    const session = { ...projects.session(req, req.sessionId!), turn_id: req.turnId };
+    const input = asObject(body, "project-memory.item");
+    return projects.call("read", { ...session, project_id: input.project_id, memory_id: input.memory_id, source_read: input.source_read }, true);
   }
 
   if (method === "POST" && path === "/api/v1/models/embedding/infer") {
@@ -1023,12 +1215,20 @@ async function routeRequest(
     requireMemoryRead(principal);
     const queryId = decodeMatchSegment(recallEvidence, 1);
     const request = ownerBoundRequest(envelopeWithPrincipal({}, principal), principal) as RequestEnvelope;
+    if (projects) {
+      return service.localRecallEvidence(queryId, request, async (turn, scope) => {
+        const result = await projects.call("validate", {
+          source: turn.source, conversation_id: turn.sessionId, turn_ids: [turn.turnId]
+        });
+        return Array.isArray(result.scopes) && result.scopes.includes(scope);
+      });
+    }
     return service.recallEvidence(queryId, request, localPanel);
   }
 
   if (method === "POST" && path === "/api/v1/memory/add") {
     requireMemoryWrite(principal);
-    const request = requestWithPrincipal<MemoryAddRequest>(body, "memory.add", principal);
+    const request = requestWithPrincipal<MemoryAddRequest & ProjectCliScope>(body, "memory.add", principal);
     requireStringField(request, "content", "memory.add");
     const publicRequest: MemoryAddRequest = {
       requestId: request.requestId,
@@ -1050,17 +1250,35 @@ async function routeRequest(
       sourceSkillVersion: typeof request.sourceSkillVersion === "string" ? request.sourceSkillVersion : undefined,
       sourceContentHash: typeof request.sourceContentHash === "string" ? request.sourceContentHash : undefined
     };
+    const evaluation = evaluationConfig && (publicRequest.layer ?? "L1") === "L1"
+      ? new EvaluationProjectMemoryWriter(evaluationConfig) : undefined;
+    const persist = () => service.idempotent("memory.add", publicRequest, { path, request: publicRequest }, () =>
+      service.addMemory(publicRequest));
     const result = await trackStoredExternalMemoryAdd(
       pluginRuntimeAnalytics,
       { ...request, layer: publicRequest.layer },
       () => isImportedSkillObservation(publicRequest)
         ? service.addMemory(publicRequest)
-        : service.idempotent("memory.add", publicRequest, { path, request: publicRequest }, () =>
-            service.addMemory(publicRequest)
-          ),
+        : publicRequest.deferProcessing || isAgentSourceImportMemoryAdd(publicRequest) ? persist()
+          : service.withForegroundWrite(persist, signal),
     );
     if (!publicRequest.deferProcessing) {
       autoWorker.schedule();
+    }
+    if (evaluation) {
+      const source = publicRequest.source?.trim() || publicRequest.namespace?.source?.trim() || "memmy-agent";
+      const sessionId = publicRequest.sessionId || publicRequest.namespace?.sessionKey || result.id;
+      return { ...result, projectMemory: await evaluation.submit(source, sessionId, result.id, result.createdAt,
+        [{ role: "user", content: publicRequest.content }]) };
+    }
+    if (projects && typeof request.workspacePath === "string" && !isImportedSkillObservation(publicRequest)) {
+      const session = service.storedSessionForProjectMemory(publicRequest.sessionId);
+      const added = await projects.captureManual({ ...publicRequest, source: session?.source ?? publicRequest.source,
+        ...codexProjectSession(request) },
+        result, session?.workspacePath || request.workspacePath);
+      if (added.degraded || (Array.isArray(added.submissions) && added.submissions.length)) {
+        return { ...result, projectMemory: added };
+      }
     }
     return result;
   }
@@ -1212,8 +1430,24 @@ async function routeRequest(
     if(!input.success) throw new MemoryServiceError("invalid_argument","Invalid log query");
     return (await readPanel("logs",[input.data,{namespace:panelEnvelope.namespace}])).data;
   }
-  const logDetail=path.match(/^\/api\/v1\/panel\/logs\/(\d+)$/u);
-  if(method==="GET"&&logDetail) {requirePanelRead(principal);return (await readPanel("logDetail",[Number(logDetail[1]),{namespace:panelEnvelope.namespace}])).data;}
+  const logDetail = path.match(/^\/api\/v1\/panel\/logs\/(\d+)$/u);
+  if (method === "GET" && logDetail) {
+    requirePanelRead(principal);
+    const { data } = await service.readPanel<PanelLogDetailOutput>("logDetail",
+      [Number(logDetail[1]), { namespace: panelEnvelope.namespace }], signal);
+    if (!localPanel || data.log.toolName !== "memory_search") return data;
+    const input = parseJson<unknown>(data.log.inputJson, undefined);
+    if (!isRecord(input) || typeof input.searchEventId !== "string") return data;
+    const { projectRecallScope, injectedLocalIds } = service.projectRecallLogContext(input.searchEventId);
+    // Older joint logs contain pre-ranking local candidates. Only the linked
+    // recall event can confirm which of those made it into the prompt.
+    const output = parseJson<unknown>(data.log.outputJson, undefined);
+    if (injectedLocalIds && isRecord(output) && !output.jointRanking && Array.isArray(output.injectedProjectMemories)) {
+      const outputJson = JSON.stringify({ ...output, injectedLocalIds });
+      return { ...data, projectRecallScope, log: { ...data.log, outputJson } };
+    }
+    return projectRecallScope ? { ...data, projectRecallScope } : data;
+  }
   if (method === "GET" && path === "/api/v1/panel/stats") {
     requirePanelRead(principal);
     return service.panelStatsSnapshot(panelEnvelope,localPanel);
@@ -1304,6 +1538,20 @@ async function routeRequest(
   const memoryGet = match(path, /^\/api\/v1\/memory\/([^/]+)$/);
   if (method === "GET" && memoryGet) {
     requireMemoryRead(principal);
+    const id = decodeMatchSegment(memoryGet, 1);
+    const workspacePath = url.searchParams.get("workspacePath");
+    const readProject = projects && workspacePath ? () => {
+      const sessionId = sourceString(url.searchParams.get("sessionId"));
+      const session = service.storedSessionForProjectMemory(sessionId);
+      const source = session?.source || sourceString(url.searchParams.get("projectSource"));
+      return projects.readWorkspaceItem(id, {
+        cwd: session?.workspacePath || workspacePath,
+        source: source || "memmy-agent",
+        sessionId,
+        ...codexProjectSession({ sessionId, source, codexThreadId: url.searchParams.get("codexThreadId") }),
+        turnId: sourceString(url.searchParams.get("turnId"))
+      });
+    } : undefined;
     return trackExternalToolCall(
       pluginRuntimeAnalytics,
       {
@@ -1312,12 +1560,21 @@ async function routeRequest(
         namespace: principal.namespace,
         toolName: "memmy_memory_get",
       },
-      () =>
-        service.getMemory(
-          decodeMatchSegment(memoryGet, 1),
-          ownerBoundRequest({ namespace: principal.namespace, timeZone: principal.timeZone }, principal),
-          localPanel
-        ),
+      async () => {
+        if (readProject && (isStructuredProjectMemoryId(id) || id.startsWith("project:"))) {
+          service.assertMemorySearchEnabled();
+          return readProject();
+        }
+        try {
+          return service.getMemory(id,
+            ownerBoundRequest({ namespace: principal.namespace, timeZone: principal.timeZone }, principal),
+            localPanel);
+        } catch (cause) {
+          // Episodes and source messages can have opaque IDs. Their project lookup is still scoped to the workspace.
+          if (!readProject || isLocalMemoryId(id) || !(cause instanceof MemoryServiceError) || cause.status !== 404) throw cause;
+          return readProject();
+        }
+      },
       (result) => ({ hit_count: hitCountFromGetResponse(result) }),
     );
   }
@@ -1426,10 +1683,83 @@ function publicCompleteTurnResponse(result: unknown): Record<string, unknown> {
   };
 }
 
-function publicStartTurnResponse(result: unknown): Record<string, unknown> {
+type LocalRecallResult = {
+  searchEventId: string;
+  injectedContext: InjectedContext;
+  sourceMemoryIds: string[];
+  hits: RecallHit[];
+  status: string[];
+  projectRecallSnapshot?: ProjectRecallSnapshot;
+};
+
+function recallRequestLimit(value: unknown): number | undefined {
+  return typeof value === "number" && Number.isFinite(value) ? Math.max(1, Math.trunc(value)) : undefined;
+}
+
+function projectRecallLimit(limit: number): number {
+  return Math.min(30, Math.max(1, Math.trunc(limit)));
+}
+
+async function finishProjectRecall<T extends LocalRecallResult>(
+  service: MemoryService,
+  local: T,
+  found: Record<string, unknown> | undefined,
+  request: RequestEnvelope & { query: string; sessionId?: string; turnId?: string },
+  options: {
+    limit: number;
+    budget?: number;
+    mode: "turn_start" | "search";
+    startedAt: number;
+    recordEvent?: boolean;
+    refresh?: (available: boolean) => Promise<LocalRecallResult>;
+  }
+) {
+  const { limit, budget, refresh } = options;
+  const available = !!found && hasProjectRecall(found);
+  let result = local;
+  // An idempotent replay rechecks project scope. Its cached local packet may
+  // have been prepared for a different project availability.
+  const refreshed = refresh && available !== (local.projectRecallSnapshot !== undefined) ? await refresh(available) : undefined;
+  if (refreshed) {
+    result = {
+      ...local,
+      hits: refreshed.hits, injectedContext: refreshed.injectedContext, sourceMemoryIds: refreshed.sourceMemoryIds,
+      status: refreshed.status, projectRecallSnapshot: refreshed.projectRecallSnapshot
+    };
+  }
+  if (!found || !available) {
+    if (refreshed && options.recordEvent !== false) {
+      await service.recordProjectRecallSelection(result.searchEventId, result.injectedContext.sections, result.hits,
+        [], undefined, request, options.mode, options.startedAt);
+    }
+    return { ...result, ...(found && Object.keys(found).length ? { degraded: found.degraded ?? [] } : {}) };
+  }
+  const snapshot = result.projectRecallSnapshot;
+  const currentQuery = sanitizeMemmyProtocolText(request.query);
+  const { rankingStatus, projectInjections = [], jointRanking, ...mixed } = await mixProjectRecall(result, found, currentQuery, {
+    budget, limit, rank: descriptions => service.rankProjectRecall(request, currentQuery, descriptions),
+    mode: options.mode,
+    currentLocalIds: snapshot && (() => service.currentProjectRecallMemoryIds(snapshot, request))
+  });
+  if (options.recordEvent !== false) {
+    await service.recordProjectRecallSelection(result.searchEventId, mixed.injectedContext.sections, mixed.hits,
+      projectInjections, jointRanking, request, options.mode, options.startedAt,
+      typeof found.recall_scope === "string" ? found.recall_scope : undefined);
+  }
+  const selected = new Set(mixed.sourceMemoryIds);
+  const localAccess = service.projectReplayAccess([...selected], request);
+  const replay = request.adapterId === "memmy-agent" && request.turnId &&
+    typeof found.recall_scope === "string" && selected.size === localAccess.length
+    ? { turnId: request.turnId, scope: found.recall_scope, local: localAccess } : undefined;
+  return { ...result, ...mixed, ...(replay && mixed.projectMemory
+    ? { projectMemory: { ...mixed.projectMemory, replay } } : {}), status: [...result.status, ...rankingStatus] };
+}
+
+function publicStartTurnResponse(result: unknown, projectImagesEnabled: boolean): Record<string, unknown> {
   const record = responseRecord(result);
   return {
     turnId: record.turnId,
+    ...(projectImagesEnabled ? { projectImagesEnabled } : {}),
     contextPacketId: record.contextPacketId,
     sessionId: record.sessionId,
     searchEventId: record.searchEventId,
@@ -1437,6 +1767,8 @@ function publicStartTurnResponse(result: unknown): Record<string, unknown> {
     sourceMemoryIds: record.sourceMemoryIds,
     hits: record.hits,
     status: record.status,
+    ...(record.projectMemory ? { projectMemory: record.projectMemory } : {}),
+    ...(record.degraded ? { degraded: record.degraded } : {}),
     serverTime: record.serverTime
   };
 }
@@ -1455,6 +1787,8 @@ function publicSearchResponse(result: unknown): Record<string, unknown> {
       searchEventId: record.searchEventId,
       hits: record.hits,
       sourceMemoryIds: record.sourceMemoryIds,
+      ...(record.projectMemory ? { projectMemory: record.projectMemory } : {}),
+      ...(Array.isArray(record.degraded) && record.degraded.length ? { degraded: record.degraded } : {}),
       status: record.status,
       sections: Array.isArray(injectedContext.sections) ? injectedContext.sections : [],
       tokenEstimate: typeof injectedContext.tokenEstimate === "number" ? injectedContext.tokenEstimate : undefined,
@@ -1530,7 +1864,24 @@ function responseRecord(value: unknown): Record<string, unknown> {
   return isRecord(value) ? value : {};
 }
 
-async function readJson(request: IncomingMessage): Promise<unknown> {
+/** Never pass embedded image bytes to local text storage or its token counters. */
+function separateQueryImages(request: { query: string; projectImages?: string[] }) {
+  const { text, images } = prepareTurnQuery(request.query);
+  request.query = text;
+  if (!images.length) return;
+  request.projectImages = [...new Set([...images, ...(request.projectImages ?? [])])];
+  // Explicit projectImages are scoped to the desktop. The standalone evaluator
+  // may only forward images that were part of the original user query.
+  return images;
+}
+
+function validateProjectImages(images: unknown) {
+  if (images !== undefined && (!Array.isArray(images) || images.some(url => !normalizeProjectImageUrl(url)))) {
+    throw new MemoryServiceError("invalid_argument", "projectImages must contain inline PNG, JPEG, GIF or WebP images");
+  }
+}
+
+async function readJson(request: IncomingMessage, maxBytes = 2 * 1024 * 1024): Promise<unknown> {
   if (request.method === "GET" || request.method === "HEAD") {
     return {};
   }
@@ -1539,7 +1890,7 @@ async function readJson(request: IncomingMessage): Promise<unknown> {
   for await (const chunk of request) {
     const buffer = Buffer.isBuffer(chunk) ? chunk : Buffer.from(chunk);
     size += buffer.length;
-    if (size > 2 * 1024 * 1024) {
+    if (size > maxBytes) {
       throw new MemoryServiceError("invalid_argument", "request body is too large");
     }
     chunks.push(buffer);
@@ -1703,6 +2054,14 @@ function namespaceFromRequest(request: IncomingMessage, url: URL): RuntimeNamesp
     profileLabel,
     sessionKey
   };
+}
+
+// A host thread can identify linked projects without being a local Memory session.
+type ProjectCliScope = { workspacePath?: string; codexThreadId?: unknown };
+function codexProjectSession(input: ProjectCliScope & { source?: string; sessionId?: string }) {
+  if (input.sessionId || (input.source && input.source !== "codex")) return {};
+  const id = typeof input.codexThreadId === "string" && input.codexThreadId.trim();
+  return id ? { source: "codex", sessionId: id } : {};
 }
 
 function sourceString(value: string | null | undefined): string | undefined {

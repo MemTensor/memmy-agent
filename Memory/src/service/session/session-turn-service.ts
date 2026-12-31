@@ -82,6 +82,7 @@ import type {
 } from "../feedback/feedback-experience.js";
 import { recordApiLog } from "../model-audit/model-call-audit.js";
 import { deduplicateCrossAccountMemoryCandidates } from "../retrieval/cross-account-candidate-dedup.js";
+import type { ProjectRecallPreparation, ProjectRecallSnapshot } from "../retrieval/retrieval-service.js";
 import {
   namespaceForRawTurn,
   namespaceForSession,
@@ -128,6 +129,10 @@ interface LegacyCaptureRow {
   created_at: string;
 }
 type CompleteTurnResponse = TurnCompletionResult;
+export type InternalTurnStartRequest = TurnStartRequest & Record<string, unknown> & {
+  prepareProjectRecall?: ProjectRecallPreparation;
+  recordEvent?: boolean;
+};
 type EndTopicDecision = TurnRelationDecision & { relation: "end_topic" };
 interface EpisodeTurnRoute { episode: EpisodeRecord; endTopicDecision?: EndTopicDecision; }
 type TurnRouteAction = "create_first" | "append" | "split" | "end_topic";
@@ -555,7 +560,8 @@ export class SessionTurnService {
     return stableHash({ user: raw.userText, assistant: raw.assistantText, tools: raw.toolResults, turnJudge });
   }
 
-  queueAssignment(raw: RawTurnRecord, turnJudge = false, requestedEpisodeId = raw.episodeId, captureOrigin?: "agent_source_scan"): EvolutionJobRecord[] {
+  queueAssignment(raw: RawTurnRecord, turnJudge = false, requestedEpisodeId = raw.episodeId,
+    captureOrigin?: "agent_source_scan", foregroundTurn = false): EvolutionJobRecord[] {
     if (!this.deps.llm.isConfigured()) return [];
     const at = nowIso();
     const generation = this.assignmentGeneration(raw, turnJudge);
@@ -565,7 +571,10 @@ export class SessionTurnService {
     } });
     return (["episode_assignment", "episode_finalize"] as const).map(jobType => this.deps.enqueueJob({
       jobType, userId: raw.userId, sessionId: raw.sessionId,
-      dedupeKey: `${jobType}:${raw.id}:${generation}`, payload: { rawTurnId: raw.id, turnAt: raw.createdAt, generation, ...(captureOrigin ? { captureOrigin } : {}) }, createdAt: at
+      dedupeKey: `${jobType}:${raw.id}:${generation}`, payload: {
+        rawTurnId: raw.id, turnAt: raw.createdAt, generation, ...(captureOrigin ? { captureOrigin } : {}),
+        ...(foregroundTurn ? { foregroundTurn } : {})
+      }, createdAt: at
     }));
   }
 
@@ -1547,7 +1556,7 @@ export class SessionTurnService {
     };
   }
 
-  async startTurn(request: TurnStartRequest & Record<string, unknown>): Promise<{
+  async startTurn(request: InternalTurnStartRequest): Promise<{
     contextPacketId: string;
     turnId: string;
     sessionId: string;
@@ -1564,6 +1573,7 @@ export class SessionTurnService {
     }>;
     status: string[];
     serverTime: string;
+    projectRecallSnapshot?: ProjectRecallSnapshot;
   }> {
     request = sanitizeTurnStartRequest(request);
     if (!this.deps.memoryAddEnabled()) {
@@ -1604,20 +1614,24 @@ export class SessionTurnService {
       layers: endTopicDecision
         ? []
         : requestedLayers,
-      limit: this.deps.turnStartRetrievalLimit(),
+      limit: request.limit ?? this.deps.turnStartRetrievalLimit(),
       contextBudget: typeof request.contextBudget === "number" ? request.contextBudget : undefined,
       includeInjectedContext: true,
       retrievalMode: "turn_start",
       contextHints,
       injectedContextQuery: request.query,
-      turnIntentDecision: intentDecision
+      turnIntentDecision: intentDecision,
+      prepareProjectRecall: request.prepareProjectRecall,
+      recordEvent: request.recordEvent
     });
     const [routeProposal, search] = await Promise.all([routeProposalPromise, searchPromise]);
-    await this.writeTransaction(() => {
-      interactiveModelSignal()?.throwIfAborted();
-      this.persistTurnStartRouteProposal(search.searchEventId, routeProposal);
-      this.deps.repos.runtime.touchSession(session.id, nowIso());
-    }, interactiveModelSignal());
+    if (request.recordEvent !== false) {
+      await this.writeTransaction(() => {
+        interactiveModelSignal()?.throwIfAborted();
+        this.persistTurnStartRouteProposal(search.searchEventId, routeProposal);
+        this.deps.repos.runtime.touchSession(session.id, nowIso());
+      }, interactiveModelSignal());
+    }
     const contextPacketId = turnContextPacketId(
       session.id,
       routeProposal.baseEpisodeId,
@@ -1633,6 +1647,7 @@ export class SessionTurnService {
       hits: search.hits,
       injectedContext: search.injectedContext,
       sourceMemoryIds: search.sourceMemoryIds,
+      ...(search.projectRecallSnapshot ? { projectRecallSnapshot: search.projectRecallSnapshot } : {}),
       droppedDueToBudget: search.droppedDueToBudget,
       status: [
         ...search.status,
@@ -2455,6 +2470,7 @@ export class SessionTurnService {
             turn_complete: {
               completed_at: at,
               source_memory_ids: sourceMemoryIds,
+              ...(typeof request.recallApplied === "boolean" ? { recall_applied: request.recallApplied } : {}),
               time_zone: request.timeZone ?? stringFromMaybeRecord(session.meta, "time_zone")
             }
           },
@@ -2516,7 +2532,8 @@ export class SessionTurnService {
       }
       if (episode) this.deps.repos.runtime.appendEpisodeRawTurn(episode?.id, rawTurn.id, activityAt);
 
-      const userMemoryCapture = this.captureUserMemory(rawTurn, request, at);
+      const foregroundTurn = captureOrigin !== "agent_source_scan";
+      const userMemoryCapture = this.captureUserMemory(rawTurn, request, at, foregroundTurn);
       const requestTags = this.deps.normalizeRequestTags(request.tags);
       const capturedSteps = this.captureEpisodeIncrementalSteps(episode, rawTurn, at, !episode || Boolean(sourceTurn))
         .map((step) => {
@@ -2529,7 +2546,9 @@ export class SessionTurnService {
       const l1MemoryIds: string[] = [];
       const captureClaimByRawTurnId = new Map<string, boolean>();
       let changeSeq = 0;
-      const jobs: EvolutionJobRecord[] = [...route.jobs, ...userMemoryCapture.jobs, ...this.queueAssignment(rawTurn, this.deps.config.algorithm.session.turnJudge && this.deps.llm.isConfigured(), request.episodeId, captureOrigin)];
+      const jobs: EvolutionJobRecord[] = [...route.jobs, ...userMemoryCapture.jobs, ...this.queueAssignment(
+        rawTurn, this.deps.config.algorithm.session.turnJudge && this.deps.llm.isConfigured(), request.episodeId, captureOrigin, foregroundTurn
+      )];
 
       for (const step of capturedSteps) {
         const stepRawTurnId = step.rawTurnId ?? rawTurn.id;
@@ -2724,6 +2743,7 @@ export class SessionTurnService {
             targetMemoryId: upsert.memory.id,
             payload: {
               source: "turn.complete.capture",
+              ...(foregroundTurn ? { foregroundTurn } : {}),
               rawTurnId: sourceRawTurn.id,
               turnAt: sourceRawTurn.createdAt,
               contentHash: upsert.memory.contentHash,
@@ -3725,7 +3745,8 @@ export class SessionTurnService {
   private captureUserMemory(
     rawTurn: RawTurnRecord,
     request: TurnCompleteRequest,
-    at: string
+    at: string,
+    foregroundTurn: boolean
   ): { memoryIds: string[]; jobs: EvolutionJobRecord[] } {
     const correction = request.userMemoryCorrection;
     if (correction) {
@@ -3762,7 +3783,7 @@ export class SessionTurnService {
       if (archived) this.appendUserMemoryChange(archived, target, "archived", at);
       return {
         memoryIds: [inserted.id],
-        jobs: upsert.created ? this.userMemoryEmbeddingJobs(inserted, rawTurn, at) : []
+        jobs: upsert.created ? this.userMemoryEmbeddingJobs(inserted, rawTurn, at, foregroundTurn) : []
       };
     }
 
@@ -3788,14 +3809,15 @@ export class SessionTurnService {
     );
     return {
       memoryIds: [upsert.memory.id],
-      jobs: upsert.created ? this.userMemoryEmbeddingJobs(upsert.memory, rawTurn, at) : []
+      jobs: upsert.created ? this.userMemoryEmbeddingJobs(upsert.memory, rawTurn, at, foregroundTurn) : []
     };
   }
 
   private userMemoryEmbeddingJobs(
     memory: { id: string; userId: string; content: string },
     rawTurn: RawTurnRecord,
-    at: string
+    at: string,
+    foregroundTurn: boolean
   ): EvolutionJobRecord[] {
     if (!this.deps.config.algorithm.capture.embedAfterCapture) return [];
     return [this.deps.enqueueJob({
@@ -3804,7 +3826,7 @@ export class SessionTurnService {
       sessionId: rawTurn.sessionId,
       episodeId: rawTurn.episodeId,
       targetMemoryId: memory.id,
-      payload: { contentHash: stableHash(memory.content) },
+      payload: { contentHash: stableHash(memory.content), ...(foregroundTurn ? { foregroundTurn } : {}) },
       maxAttempts: 6,
       createdAt: at
     })];

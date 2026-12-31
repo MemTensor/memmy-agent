@@ -1,3 +1,5 @@
+import { renderTurnStartMemory, type TurnStartRecall } from "@memmy/local-api-contracts";
+
 export const MEMMY_MEMORY_CONTEXT_TAG = "memmy_memory_context";
 export const MEMMY_MEMORY_STATUS_TAG = "memmy_memory_status";
 export const CURRENT_USER_REQUEST_TAG = "current_user_request";
@@ -12,7 +14,14 @@ const MEMORY_CONTEXT_TAGS = [
 export type MemmyMemoryReplaySnapshot = { turnId: string; content: Record<string, any>[] };
 
 /** Bound to one runner invocation, never persisted as conversation history. */
-export type MemmyMemoryTurnContext = { turnId: string; requestOnlyContext?: string };
+export type MemmyMemoryTurnContext = {
+  turnId: string;
+  requestOnlyContext?: string;
+  recall?: TurnStartRecall;
+  snapshotKey?: string;
+  history?: Map<string, string>;
+  validateRecall?: () => Promise<void>;
+};
 
 export type MemmyMemoryPromptKind = "user_request" | "user_followup" | "runtime_notification" | "hook_continuation"
   | "length_recovery" | "empty_recovery" | "delivery_retry" | "max_iterations";
@@ -49,8 +58,26 @@ export function withMemmyMemoryTurnContext(
   if (!context) return messages;
   const declaration = `<memmy_runtime_context active_turn_id="${escapeAttribute(context.turnId)}" />`;
   const projected: Record<string, any>[] = [];
+  const recallPacket = renderMixedRecall(context);
+  let activeRecallRendered = false;
   for (const message of messages) {
-    const next = projectMemmyMemoryPrompt(message);
+    let next = projectMemmyMemoryPrompt(message);
+    if (next.role === "user" && Array.isArray(next.content)) {
+      const activeRequest = (message.memmy_prompt?.kind === "user_request" && message.memmy_prompt.turnId === context.turnId) ||
+        next.content.some(block => block?.text === `<${CURRENT_USER_REQUEST_TAG}${turnIdAttribute(context.turnId)}>`);
+      // Only the runtime can resolve an opaque project marker. Local memory
+      // stays with its original request, including during tool microcompaction.
+      const content = next.content.flatMap(block => {
+        if (!block?.memmyRecall) return [block];
+        const packet = context.history?.get(block.memmyRecall);
+        return packet ? [{ type: "text", text: packet }] : [];
+      });
+      if (recallPacket && activeRequest && !activeRecallRendered) {
+        content.unshift({ type: "text", text: recallPacket });
+        activeRecallRendered = true;
+      }
+      if (activeRequest || next.content.some(block => block?.memmyRecall)) next = { ...next, content };
+    }
     const previous = projected.at(-1);
     // Providers may otherwise replace adjacent multimodal user messages. Merge
     // their content here, preserving each request/internal-prompt boundary.
@@ -63,7 +90,7 @@ export function withMemmyMemoryTurnContext(
   // The changing scope belongs at the request tail, after all user/tool data.
   // System instructions and retained history must remain a reusable prefix.
   // Background recall has no user owner and stays in this request-only suffix.
-  const suffix = [context.requestOnlyContext, declaration].filter(Boolean).join("\n\n");
+  const suffix = [context.requestOnlyContext, activeRecallRendered ? "" : recallPacket, declaration].filter(Boolean).join("\n\n");
   const last = projected.at(-1);
   if (last?.role === "user") {
     // Preserve multimodal content without introducing adjacent user messages.
@@ -75,6 +102,10 @@ export function withMemmyMemoryTurnContext(
     projected.push({ role: "user", content: suffix });
   }
   return projected;
+}
+
+export function renderMixedRecall(context: MemmyMemoryTurnContext): string {
+  return context.recall ? renderTurnStartMemory(context.recall, context.turnId) : "";
 }
 
 function appendContent(left: any, right: any): string | Record<string, any>[] {
@@ -91,6 +122,7 @@ export function turnIdAttribute(turnId?: string | null): string {
 export type MemmyMemoryContextSource = "turn_start" | "tool_search" | "tool_get" | string;
 
 export function renderMemmyMemoryContext(markdown: string, source: MemmyMemoryContextSource, turnId?: string | null): string {
+  if (source === "turn_start") return renderTurnStartMemory(markdown, turnId);
   const body = markdown.trim();
   if (!body) return "";
   return [
