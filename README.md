@@ -32,7 +32,11 @@
 
 </div>
 
-Current release branch: **v1.2.801**. Literature review card language follows the desktop interface language with plugin **0.5.66**. See [Changelog](changelog.md).
+[Latest stable release](https://github.com/MemTensor/memmy-agent/releases/latest) · [Changelog](changelog.md)
+
+On the v1.2.801 branch, literature review cards follow the desktop language when used with plugin **0.5.66**.
+
+> **SideDive for Mac (experimental)** · Control your Mac by voice or text. [Watch demos and download](https://memmy.bot/sidedive/?utm_source=github&utm_medium=referral&utm_campaign=sidedive&utm_content=main_en) · [Experimental branch](https://github.com/MemTensor/memmy-agent/blob/sidedive-experimental/README.md)
 
 <a id="what"></a>
 

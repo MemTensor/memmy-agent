@@ -27,7 +27,7 @@
         "Windows History icon reader",
         "Control-only window creates empty summary"
       ],
-      "preexistingProof": "Merged source tree is byte-identical to before merge; the same two tests are recorded in docs/verification/teach-mode-macos-sync-2026-10-26.json."
+      "preexistingProof": "Merged source tree is byte-identical to before merge; the same two tests are recorded in internal-docs/verification/teach-mode-macos-sync-2026-10-26.json."
     }
   },
   "branch": "Jovianix/memmy-agent:pxlin/dev",
@@ -101,7 +101,7 @@
         "symptom": "An empty history summary file is still created."
       }
     ],
-    "baselineEvidence": "docs/verification/teach-mode-macos-sync-2026-10-26.json; merged source tree equals the pre-merge tree."
+    "baselineEvidence": "internal-docs/verification/teach-mode-macos-sync-2026-10-26.json; merged source tree equals the pre-merge tree."
   },
   "windowsExample": {
     "sourceCommit": "c04392b01e590439cad186e6928b18284d3bae6f",
