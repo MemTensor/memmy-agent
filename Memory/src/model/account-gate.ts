@@ -38,6 +38,12 @@ function credential(config: Config) {
   return stableHash(auth?.[1] ?? config.apiKey ?? config.extraHeaders ?? "local");
 }
 
+// Check the active request without reserving a recovery probe or polling the balance.
+export function assertAccountSendAllowed() {
+  const request = current.getStore();
+  request?.gate.assertSendAllowed(request.config);
+}
+
 // Checked after concurrency admission, checkpoints and any background delay.
 export function beginAccountSend() {
   const request = current.getStore();
@@ -71,6 +77,12 @@ export class AccountModelGate {
     if (state.probe || state.kind === "risk") return Date.now() < (state.until ?? 0);
     if (state.kind === "login") return Date.now() < (state.until ?? 0) || credential(config) === state.credential;
     return !state.ready;
+  }
+
+  assertSendAllowed(config: Config) {
+    const key = accountKey(config);
+    const state = key && this.read(key);
+    if (state && this.blocked(config, state)) throw new AccountModelPausedError(state.kind);
   }
 
   // The worker uses this same decision before leasing and when choosing its next wake-up.

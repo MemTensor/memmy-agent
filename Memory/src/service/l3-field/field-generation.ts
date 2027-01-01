@@ -1,6 +1,7 @@
 import type { Repositories, EvolutionJobRecord } from "../../storage/repositories.js";
 import { newId, stableHash } from "../../utils/id.js";
 import { assertCurrentJobLease } from "../../storage/job-lease-context.js";
+import { assertAccountSendAllowed } from "../../model/account-gate.js";
 import { withModelSendGuard } from "../../model/request-scope.js";
 import { fieldSnapshot, fieldTaskJoin, fieldTaskVisible } from "./field-ownership.js";
 import {
@@ -454,12 +455,14 @@ export async function generateFieldWork(
   // Check the same live request and sources at checkpoint and publication.
   const acceptsReply = (row: Work) =>
     row.state === "sent" && !shutdown?.aborted && !!(cards ? cardSource(repos, row) : currentIntro(repos, row));
-  const claim = (_account?: boolean, step?: string) => {
+  const claim = (account?: boolean, step?: string) => {
     repos.transaction(() => {
       assertCurrentJobLease();
       if (sent || recovering) throw new Error("CREDIT_CALL_UNCERTAIN");
       blocked = dispatchBlock();
       if (blocked) throw new Error("Stale field request");
+      // Another request may have paused this account since the worker took the job.
+      if (account) assertAccountSendAllowed();
       if (cards && step) recordCardDispatch(repos, job, accepted, step, llm.config?.provider);
       const mark = db.prepare(`UPDATE field_request SET state='sent',attempts=attempts+1,sent_ms=?
         WHERE target=? AND fingerprint=? AND owner=? AND job=? AND state='queued' AND attempts=? AND attempts<2`);
