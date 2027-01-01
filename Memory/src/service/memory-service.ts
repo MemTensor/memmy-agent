@@ -630,7 +630,8 @@ export class MemoryService {
             this.repos,
             job,
             this.llm,
-            () => !this.closing && this.memoryAddEnabled() && this.l3FieldActive()
+            () => this.memoryAddEnabled() && this.l3FieldActive(),
+            this.budgetAbort.signal
           ),
         skillMaintenance: async job => {
           if (!skillMaintenanceEnabled()) throw new SummaryModelUnconfiguredError();

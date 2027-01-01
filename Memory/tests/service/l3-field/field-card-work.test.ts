@@ -7,7 +7,7 @@ import { resolveCursorDataPaths } from "../../../src/agent-source/agent-paths.js
 import { DEFAULT_MEMMY_CONFIG, MemoryDb } from "../../../src/index.js";
 import { withCreditCheckpoints } from "../../../src/model/credit-checkpoint.js";
 import { createLlmClient } from "../../../src/model/llm.js";
-import { checkModelSend } from "../../../src/model/request-scope.js";
+import { acceptsModelStep, checkModelSend } from "../../../src/model/request-scope.js";
 import { withJobLeaseGuard } from "../../../src/storage/job-lease-context.js";
 import { Repositories, type EvolutionJobRecord } from "../../../src/storage/repositories.js";
 import { setMetadata } from "../../../src/service/l3-field/field-index.js";
@@ -43,13 +43,13 @@ function next(time = now) {
   return id ? x.repos.runtime.getJob(id) : undefined;
 }
 
-async function run(job = next()!) {
+async function run(job = next()!, enabled = () => true, shutdown?: AbortSignal) {
   const { runtime } = x.repos;
   const claim = runtime.claimQueuedJob(job.id, { owner: "field-test", leaseSeconds: 60 })!;
   await withJobLeaseGuard(
     claim,
     () => runtime.isJobLeaseHeld(claim),
-    () => generateFieldWork(x.repos, claim, x.llm, () => true)
+    () => generateFieldWork(x.repos, claim, x.llm, enabled, shutdown)
   );
   expect(runtime.completeJob(job.id, undefined, claim)?.status).toBe("succeeded");
 }
@@ -279,6 +279,59 @@ async function assertMapped(count: number) {
 }
 
 describe("dispatch-time changes", () => {
+  it("keeps a repair unissued if paused before HTTP admission", async () => {
+    x.item(["side"], "上线前必须先确认，再发布。");
+    scan(true);
+    x.complete.mockResolvedValueOnce(JSON.stringify({ A: [...zh, "", ""] }));
+    await run();
+    let enabled = true;
+    let sent = 0;
+    x.complete.mockImplementationOnce(async () => {
+      enabled = false;
+      checkModelSend(true);
+      sent++;
+      return "{}";
+    });
+    await run(next(), () => enabled);
+    expect(sent).toBe(0);
+    expect(x.repos.db.prepare("SELECT state,attempts FROM field_request").get()).toEqual({
+      state: "repair",
+      attempts: 1
+    });
+    expect((await cards())[0]!.values).toEqual([...zh, null, null]);
+    x.complete.mockResolvedValueOnce(JSON.stringify({ A: enRepair }));
+    await run();
+    expect((await cards())[0]!.values).toEqual([...zh, ...enRepair]);
+    expect(next(now + day)).toBeUndefined();
+  });
+
+  it.each(["shutdown", "revoked", "deleted", "changed"])(
+    "rejects both checkpoint and final write after %s even during a config pause",
+    async (reason) => {
+      const item = x.item(["side"], facts[0]);
+      scan(true);
+      let enabled = true;
+      let checkpoint: boolean | undefined;
+      const stop = new AbortController();
+      x.complete.mockImplementationOnce(async (messages) => {
+        checkModelSend(true, "step");
+        enabled = false;
+        if (reason === "shutdown") stop.abort();
+        if (reason === "revoked") {
+          x.put("local-projects", { a: { ...x.projects.a, access: "revoked" } });
+          scan();
+        }
+        if (reason === "deleted") x.repos.l3Field.inactivateItem(item.id, { removedEvidenceAt: at });
+        if (reason === "changed") x.repos.db.exec("UPDATE l3_items SET content='正文已变化'");
+        checkpoint = acceptsModelStep("step");
+        return reply(JSON.parse(messages[1]!.content));
+      });
+      await run(next(), () => enabled, stop.signal);
+      expect(checkpoint).toBe(false);
+      expect(x.repos.db.prepare("SELECT COUNT(*) FROM field_request WHERE result IS NOT NULL").pluck().get()).toBe(0);
+    }
+  );
+
   it.each([0, 1, 2, 3])(
     "removes slot %i, rebuilding the schema and mapping without waiting for a scan",
     async (removed) => {
@@ -355,7 +408,7 @@ describe("dispatch-time changes", () => {
 
 // Stop just after the normal HTTP checkpoint commits. Simulate lease recovery
 // on another connection, leaving the surviving entries in their original slots.
-async function interrupt(job: EvolutionJobRecord) {
+async function interrupt(job: EvolutionJobRecord, pauseAfterSend = false) {
   const { runtime, db } = x.repos;
   const claim = runtime.claimQueuedJob(job.id, { owner: "before", leaseSeconds: 60 })!;
   const llm = createLlmClient({
@@ -365,7 +418,9 @@ async function interrupt(job: EvolutionJobRecord) {
     apiKey: "test",
     endpoint: "https://example.invalid/v1"
   });
+  let enabled = true;
   const wire = vi.fn<typeof fetch>(async (_, init) => {
+    if (pauseAfterSend) enabled = false;
     const body = JSON.parse(String(init?.body));
     const content = reply(JSON.parse(body.messages[1].content));
     return Response.json({ choices: [{ message: { content } }] });
@@ -385,7 +440,7 @@ async function interrupt(job: EvolutionJobRecord) {
               claim.id
             );
           },
-          () => generateFieldWork(x.repos, claim, llm, () => true)
+          () => generateFieldWork(x.repos, claim, llm, () => enabled)
         )
     )
   ).rejects.toThrow(/lease/);
@@ -410,6 +465,14 @@ async function interrupt(job: EvolutionJobRecord) {
 }
 
 describe("field card crash recovery", () => {
+  it("recovers a checkpoint saved during a config pause without resending the batch", async () => {
+    prepareGroup();
+    const restore = await interrupt(next()!, true);
+    await restore();
+    await assertMapped(4);
+    expect(next(now + day)).toBeUndefined();
+  });
+
   it.each([0, 1, 2, 3])("matches receipt slots after deleting slot %i and moving the other items", async (index) => {
     const ids = prepareGroup();
     const restore = await interrupt(next()!);

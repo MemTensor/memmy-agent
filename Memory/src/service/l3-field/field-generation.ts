@@ -334,7 +334,8 @@ export async function generateFieldWork(
   repos: Repositories,
   job: EvolutionJobRecord,
   llm: LlmClient,
-  enabled: () => boolean
+  enabled: () => boolean,
+  shutdown?: AbortSignal
 ) {
   const { db } = repos;
   const batch = db
@@ -354,7 +355,8 @@ export async function generateFieldWork(
     pauseDisplay(repos);
     return;
   }
-  if (!enabled() || (!receipt && !llm.isConfigured())) throw new Error("Field display temporarily unavailable");
+  const canSend = () => !shutdown?.aborted && enabled();
+  if (!canSend() || (!receipt && !llm.isConfigured())) throw new Error("Field display temporarily unavailable");
   const update = (r: Work, state: string, result?: unknown) => {
     // Transport errors must not erase a validated language from the first pass.
     const stored = state === "expired" ? null : result ? JSON.stringify(result) : r.result;
@@ -415,7 +417,7 @@ export async function generateFieldWork(
   // The HTTP guard runs after model admission, which may have taken much
   // longer than preparing the prompt. Re-read the entire group in one claim.
   const valid = () => {
-    if (!enabled()) return false;
+    if (!canSend()) return false;
     if (cards) {
       const scopes = accepted.map(row => cardSource(repos, row)?.scope);
       return !!scopes[0] && scopes.every(scope => scope === scopes[0]);
@@ -430,6 +432,10 @@ export async function generateFieldWork(
   }
   let sent = false;
   let stale = false;
+  // A config pause stops new calls. Only previously dispatched cards may still
+  // checkpoint and merge a reply, subject to the same live source checks.
+  const acceptsCardReply = (row: Work) =>
+    row.state === "sent" && !shutdown?.aborted && !!cardSource(repos, row);
   const claim = (_account?: boolean, step?: string) => {
     repos.transaction(() => {
       assertCurrentJobLease();
@@ -476,9 +482,7 @@ export async function generateFieldWork(
           }
         }),
       () => {
-        // After sending, the slot map is fixed. A migration or pause must
-        // not prevent saving a recoverable response for the remaining rows.
-        if (cards && sent) return enabled() && accepted.some(row => cardSource(repos, row));
+        if (cards && sent) return accepted.some(acceptsCardReply);
         return valid();
       }
     );
@@ -512,7 +516,8 @@ export async function generateFieldWork(
     repos.transaction(() => {
       assertCurrentJobLease();
       for (const [i, row] of accepted.entries()) {
-        if (!enabled() || !(cards ? cardSource(repos, row) : currentIntro(repos, row))) {
+        const current = cards ? acceptsCardReply(row) : canSend() && currentIntro(repos, row);
+        if (!current) {
           expire(row);
           continue;
         }
