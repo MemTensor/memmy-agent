@@ -450,7 +450,7 @@ function ProjectBook({
           historical: current.historical,
           agents: current.agents,
           roots: current.roots,
-          intro: current.intro ? old.view.intro : undefined,
+          intro: current.intro,
           count: kept.length,
           conversations: kept.length === current.count ? current.conversations : old.view.conversations
         };

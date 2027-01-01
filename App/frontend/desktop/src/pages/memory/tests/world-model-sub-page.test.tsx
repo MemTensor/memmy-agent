@@ -535,7 +535,7 @@ describe("project reader", () => {
   });
   it.each(["zh", "en"] as const)("shows a %s-only introduction only in its language", async (side) => {
     const text = side === "zh" ? "整理项目文档。" : "Organize project documents.";
-    x.catalog.projects![0]!.intro = side === "zh" ? { zh: text } : { en: text };
+    x.catalog.projects = [{ ...project, intro: side === "zh" ? { zh: text } : { en: text } }];
     const available = side === "zh" ? "zh-CN" : "en-US";
     const paragraph = () => x.container.querySelector(".wm-project > p");
     await x.render(available);
@@ -547,6 +547,51 @@ describe("project reader", () => {
     await x.render(available);
     expect(paragraph()?.textContent).toBe(text);
     expect(x.calls).toHaveLength(reads);
+  });
+  it("refreshes the entire introduction without changing the pinned list or reopening on language switches", async () => {
+    vi.useFakeTimers();
+    const first = { zh: "整理项目文档。", en: "Organize project documents." };
+    const next = { zh: "审阅译文。", en: "Review translations." };
+    const paragraph = () => x.container.querySelector(".wm-project > p")?.textContent;
+    x.catalog.projects = [project];
+    await x.render();
+    await x.esc();
+    await x.click("标题 card4");
+    expect(paragraph()).toBeUndefined();
+    x.change([{ ...x.refs[0]!, id: "late" }, ...x.refs.slice().reverse()]);
+    const refresh = async (intro?: FieldView["intro"]) => {
+      x.catalog.projects = [{ ...project, intro }];
+      await act(async () => vi.advanceTimersByTimeAsync(10_000));
+      expect(paragraph()).toBe(intro?.zh);
+      expect(x.get("标题 late")).toBeFalsy();
+      expect(x.container.querySelector(".wm-list button")?.textContent).toContain("标题 card0");
+      const reads = x.calls.length;
+      await x.render("en-US");
+      expect(paragraph()).toBe(intro?.en);
+      expect(x.container.querySelector(".wm-focus h2")?.textContent).toBe("Title card4");
+      await x.render("zh-CN");
+      expect(x.calls).toHaveLength(reads);
+    };
+    await refresh({ zh: first.zh });
+    await refresh(first);
+    await refresh(next);
+    await refresh({ zh: first.zh });
+    await refresh({ en: next.en });
+    await refresh(undefined);
+  });
+  it("keeps the second page selected when a missing translation arrives", async () => {
+    vi.useFakeTimers();
+    x.catalog.projects = [{ ...project, intro: { zh: "整理项目文档。" } }];
+    await x.render();
+    await x.esc();
+    await x.click("下一页");
+    const intro = { zh: "整理项目文档。", en: "Organize project documents." };
+    x.catalog.projects = [{ ...project, intro }];
+    await act(async () => vi.advanceTimersByTimeAsync(10_000));
+    await x.render("en-US");
+    expect(x.container.querySelector(".wm-project > p")?.textContent).toBe(intro.en);
+    expect(x.container.querySelector('.wm-pages [aria-live="polite"]')?.textContent).toBe("2 / 2");
+    expect(x.container.querySelector(".wm-focus")?.textContent).toContain("正文 card10");
   });
   it("renders a verified offline profile, a searchable list and the past project badge", async () => {
     await x.render();
