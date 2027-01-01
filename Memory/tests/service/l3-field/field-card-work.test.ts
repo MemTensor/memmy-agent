@@ -1,11 +1,16 @@
-import { join } from "node:path";
+import { mkdirSync, writeFileSync } from "node:fs";
+import { dirname, join } from "node:path";
+import { pathToFileURL } from "node:url";
+import Database from "better-sqlite3";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
+import { resolveCursorDataPaths } from "../../../src/agent-source/agent-paths.js";
 import { DEFAULT_MEMMY_CONFIG, MemoryDb } from "../../../src/index.js";
 import { withCreditCheckpoints } from "../../../src/model/credit-checkpoint.js";
 import { createLlmClient } from "../../../src/model/llm.js";
 import { checkModelSend } from "../../../src/model/request-scope.js";
 import { withJobLeaseGuard } from "../../../src/storage/job-lease-context.js";
 import { Repositories, type EvolutionJobRecord } from "../../../src/storage/repositories.js";
+import { setMetadata } from "../../../src/service/l3-field/field-index.js";
 import {
   enqueueFieldWork,
   generateFieldWork,
@@ -71,7 +76,72 @@ async function cards() {
   return result;
 }
 
+function cursorWorkspace() {
+  vi.stubEnv("APPDATA", undefined);
+  vi.stubEnv("XDG_CONFIG_HOME", undefined);
+  const paths = resolveCursorDataPaths({ homeDirectory: x.homeDir });
+  expect(paths.userDirectory.startsWith(x.homeDir)).toBe(true);
+  const file = join(x.homeDir, "demo.code-workspace");
+  const storage = join(paths.workspaceStorageDirectory, "multi");
+  mkdirSync(storage, { recursive: true });
+  mkdirSync(join(x.homeDir, "docs"));
+  mkdirSync(dirname(paths.globalStateDbPath), { recursive: true });
+  const db = new Database(paths.globalStateDbPath);
+  try {
+    db.exec("CREATE TABLE composerHeaders(composerId,workspaceId); INSERT INTO composerHeaders VALUES('side','multi')");
+  } finally {
+    db.close();
+  }
+  writeFileSync(join(storage, "workspace.json"), JSON.stringify({ workspace: pathToFileURL(file).href }));
+  x.repos.db.prepare("UPDATE sessions SET source='cursor', workspace_path=? WHERE id='side'").run(x.root);
+  x.repos.db.exec("UPDATE episodes SET title=''");
+  return (...roots: string[]) => {
+    writeFileSync(file, JSON.stringify({ folders: roots.map((path) => ({ path })) }));
+    scan(true);
+  };
+}
+
 describe("field card ownership and repair", () => {
+  it.each(["queued", "sent", "repair-queued", "repair-sent"])(
+    "retains a %s card while its folder is outside the Cursor workspace",
+    async (stage) => {
+      const roots = cursorWorkspace();
+      x.item(["side"], "上线前必须先确认，再发布。");
+      roots("repo", "docs");
+      const repair = stage.startsWith("repair");
+      const sent = stage.endsWith("sent");
+      if (repair) {
+        x.complete.mockResolvedValueOnce(JSON.stringify({ A: [...zh, "", ""] }));
+        await run();
+      }
+      const job = next()!;
+      if (!sent) roots("docs");
+      x.complete.mockImplementationOnce(async () => {
+        checkModelSend(true);
+        if (sent) roots("docs");
+        return JSON.stringify({ A: repair ? enRepair : [...zh, ...en] });
+      });
+      await run(job);
+      expect(x.repos.db.prepare("SELECT scope,reason FROM field_entry").get()).toEqual({
+        scope: null,
+        reason: "outside_workspace"
+      });
+      expect(await cards()).toEqual([]);
+      expect(next(now + day)).toBeUndefined();
+      expect(x.complete).toHaveBeenCalledTimes(Number(repair) + Number(sent));
+
+      roots("repo", "docs");
+      if (!sent) {
+        if (repair) expect((await cards())[0]!.values).toEqual([...zh, null, null]);
+        expect(x.repos.db.prepare("SELECT state FROM field_request").pluck().get()).toBe(repair ? "repair" : "pending");
+        await run();
+      }
+      expect((await cards())[0]!.values).toEqual([...zh, ...(repair ? enRepair : en)]);
+      expect(next(now + 8 * day)).toBeUndefined();
+      expect(x.complete).toHaveBeenCalledTimes(repair ? 2 : 1);
+    }
+  );
+
   it.each(["zh", "en"])("keeps accepted %s through repeated pauses and a move during repair", async (kept) => {
     x.item(["side"], "上线前必须先确认，再发布。");
     scan(true);
@@ -371,11 +441,41 @@ describe("field card crash recovery", () => {
 });
 
 describe("legacy unissued card recovery", () => {
-  it.each(["unsent", "active", "sent", "attempt", "partial", "repair", "unknown", "failed", "revoked", "edited"])(
+  it("revisits an unsent card once after v1, waiting for the folder to return", async () => {
+    const roots = cursorWorkspace();
+    x.item(["side"], facts[0]);
+    roots("repo", "docs");
+    const { db, runtime } = x.repos;
+    const job = next()!;
+    const claim = runtime.claimQueuedJob(job.id, { owner: "old", leaseSeconds: 60 })!;
+    runtime.completeJob(job.id, undefined, claim);
+    db.exec("UPDATE field_request SET state='expired'");
+    setMetadata(x.repos, "recovered-unsent-cards-v1", "1");
+    roots("docs");
+    const plan = () => Array.from(planFieldWork(x.repos, () => true, now));
+    plan();
+    expect(next(now + day)).toBeUndefined();
+    roots("docs", "repo");
+    const resumed = next();
+    expect(resumed).toBeDefined();
+    x.complete.mockImplementationOnce(async (messages) => reply(JSON.parse(messages[1]!.content)));
+    await run(resumed);
+    await assertMapped(1);
+    plan();
+    expect(next(now + 8 * day)).toBeUndefined();
+    expect(x.complete).toHaveBeenCalledTimes(1);
+  });
+
+  it.each([
+    "unsent", "active", "sent", "attempt", "partial", "repair", "unknown", "failed", "revoked", "edited",
+    "fieldDispatch", "modelSteps", "already-checked"
+  ])(
     "recovers only verifiably unsent rows on the first pass (%s)",
     async (mode) => {
       const { db, runtime } = x.repos;
       db.exec("UPDATE episodes SET title=''");
+      const plan = () => Array.from(planFieldWork(x.repos, () => true, now));
+      if (mode === "already-checked") plan();
       x.item(["side"], facts[0]);
       scan(true);
       const job = next()!;
@@ -388,10 +488,11 @@ describe("legacy unissued card recovery", () => {
       if (mode === "attempt") db.exec("UPDATE field_request SET attempts=1");
       if (mode === "partial") db.exec("UPDATE field_request SET result='{}'");
       if (mode === "repair") db.exec("UPDATE evolution_jobs SET payload_json=json_set(payload_json,'$.repair',1)");
+      if (mode === "fieldDispatch" || mode === "modelSteps")
+        db.prepare("UPDATE evolution_jobs SET payload_json=json_set(payload_json,?,json('{}'))").run("$." + mode);
       if (mode === "unknown" || mode === "failed") db.prepare("UPDATE field_request SET state=?").run(mode);
       if (mode === "revoked") db.exec("UPDATE field_scope SET revoked=1");
       if (mode === "edited") db.exec("UPDATE l3_items SET content='已修改'");
-      const plan = () => Array.from(planFieldWork(x.repos, () => true, now));
       plan();
       plan();
       const queued = next(now + day);

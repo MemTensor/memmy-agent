@@ -37,7 +37,8 @@ export function cardSource({ db }: Repositories, row: CardRow): CardSource | und
       AND r.state=? AND r.attempts=? AND r.version=? AND r.fingerprint=e.fingerprint||r.version
       AND i.status='active' AND ${fieldSnapshot}
       AND ((f.revoked=0 AND f.owner=u.user_id AND f.machine=u.machine_id)
-        OR (e.scope IS NULL AND e.reason IN ('projectless','unknown','conflict') AND origin.revoked=0))
+        OR (e.scope IS NULL AND e.reason IN ('projectless','unknown','conflict','outside_workspace')
+          AND origin.revoked=0))
   `
     )
     .get(row.target, row.fingerprint, row.owner, row.job, row.state, row.attempts, COPY_VERSION) as
@@ -77,7 +78,8 @@ export function continueCards(repos: Repositories, rows: CardRow[], repair: bool
 // Older builds expired an entire prepared batch. Only a closed, unsent first
 // request is recoverable. Never infer non-delivery from the absence of text.
 export function recoverUnsentCards(repos: Repositories) {
-  const marker = "recovered-unsent-cards-v1";
+  // v1 ran before cards outside a workspace could wait for their folder to return.
+  const marker = "recovered-unsent-cards-v2";
   if (metadata(repos, marker)) return;
   const rows = repos.db
     .prepare(
