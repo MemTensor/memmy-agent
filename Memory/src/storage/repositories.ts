@@ -5513,7 +5513,7 @@ export class RuntimeRepository {
   completeJob(id: string, at = nowIso(), claim?: EvolutionJobRecord): EvolutionJobRecord | undefined {
     const where = this.jobClaimWhere(claim, at);
     const result = cachedStatement(this.db, `UPDATE evolution_jobs SET status = 'succeeded',
-      payload_json = json_remove(payload_json, '$.modelSteps'),
+      payload_json = json_remove(payload_json, '$.modelSteps', '$.fieldDispatch'),
       leased_until = NULL, lease_owner = NULL, lease_token = NULL,
       available_at = NULL, blocked_reason = NULL, updated_at = ?
       WHERE id = ? AND ${where.sql}`).run(at, id, ...where.params);

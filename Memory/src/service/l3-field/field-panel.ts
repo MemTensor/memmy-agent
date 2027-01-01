@@ -47,10 +47,11 @@ type Entry = {
   sources: string;
   scope: string;
 };
-// A transport failure during repair may still leave one validated language.
-// Only settled results can enter a new reading snapshot.
+// A validated language stays published while the other one is being repaired.
+// Only the live entry grants visibility. A saved card can outlive its assignment.
 const cardJoin = `LEFT JOIN field_request r ON r.target=i.id AND r.fingerprint=e.fingerprint||?
-  AND r.op='card' AND r.state IN ('done','failed','unknown') AND r.result IS NOT NULL`;
+  AND r.owner=f.owner AND r.op='card' AND r.state IN ('repair','queued','sent','done','failed','unknown')
+  AND r.result IS NOT NULL`;
 function unavailable(): never {
   throw new MemoryServiceError("not_found", "Field record is unavailable");
 }

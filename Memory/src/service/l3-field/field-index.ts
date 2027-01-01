@@ -141,6 +141,12 @@ export function indexFieldItem(repos: Repositories, id: string) {
     decision = { scope };
   } else if (sources.some((s) => s.basis === "revoked")) {
     decision = { reason: "revoked" };
+    // Invalidate outstanding replies even if access returns before the HTTP
+    // call completes. A temporary absence of project membership is different.
+    db.prepare(
+      `UPDATE field_request SET state='unknown',job=NULL
+       WHERE target=? AND owner=? AND op='card' AND state='sent'`
+    ).run(id, unit.userId);
   } else if (
     sources.some(
       (s) =>

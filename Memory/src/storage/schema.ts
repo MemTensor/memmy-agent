@@ -915,6 +915,7 @@ export function migrate(db: Database.Database): void {
       addColumnIfMissing(db, "l3_items", "removed_evidence_at", "TEXT");
       installSkillSchema(db);
       installFieldReader(db);
+      addColumnIfMissing(db, "field_request", "resume_group", "TEXT");
       addColumnIfMissing(db, "skill_display", "rule_version", "INTEGER NOT NULL DEFAULT 0");
       addColumnIfMissing(db, "skill_display", "repair_pending", "INTEGER NOT NULL DEFAULT 0");
       addColumnIfMissing(db, "skill_display", "fallback_label", "TEXT");

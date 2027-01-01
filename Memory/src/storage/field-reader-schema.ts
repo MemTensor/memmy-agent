@@ -44,7 +44,7 @@ export function installFieldReader(db: Database.Database) {
       target TEXT NOT NULL, fingerprint TEXT NOT NULL, owner TEXT NOT NULL, scope TEXT NOT NULL,
       op TEXT NOT NULL, version TEXT NOT NULL, first_ms INTEGER NOT NULL, changed_ms INTEGER NOT NULL,
       due_ms INTEGER NOT NULL, sent_ms INTEGER, attempts INTEGER NOT NULL DEFAULT 0,
-      state TEXT NOT NULL, result TEXT, evidence TEXT, job TEXT,
+      state TEXT NOT NULL, result TEXT, evidence TEXT, job TEXT, resume_group TEXT,
       PRIMARY KEY(target,fingerprint)
     );
     CREATE INDEX IF NOT EXISTS field_request_by_state ON field_request(state,due_ms,scope);

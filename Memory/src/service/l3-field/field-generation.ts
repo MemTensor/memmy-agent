@@ -1,9 +1,15 @@
 import type { Repositories, EvolutionJobRecord } from "../../storage/repositories.js";
 import { newId, stableHash } from "../../utils/id.js";
-import { sha256Hex } from "../../contracts/index.js";
 import { assertCurrentJobLease } from "../../storage/job-lease-context.js";
 import { withModelSendGuard } from "../../model/request-scope.js";
 import { fieldSnapshot, fieldTaskJoin, fieldTaskVisible } from "./field-ownership.js";
+import {
+  cardSource,
+  continueCards,
+  readCardDispatch,
+  recordCardDispatch,
+  recoverUnsentCards
+} from "./field-card-work.js";
 import { metadata, setMetadata } from "./field-index.js";
 import { modelCreditFailure, ModelHttpError } from "../../model/http.js";
 import type { LlmClient } from "../../model/types.js";
@@ -130,6 +136,7 @@ interface Work {
   result: string | null;
   evidence: string | null;
   job: string | null;
+  resume_group: string | null;
 }
 export function readable(scopeAlias = "f") {
   return `i.status='active' AND ${fieldSnapshot}
@@ -232,6 +239,7 @@ export function* planFieldWork(repos: Repositories, enabled: () => boolean, now 
       metadata(repos, "ready") === "1" &&
       !metadata(repos, "initial-cards-planned");
     planCards(repos, now, flush);
+    recoverUnsentCards(repos);
     if (flush) setMetadata(repos, "initial-cards-planned", "1");
   }, "immediate");
   const scopes = repos.db
@@ -258,18 +266,28 @@ export function enqueueFieldWork(repos: Repositories, now = Date.now()) {
         .get()
     )
       return;
+    // An index update can precede the next planning pass. Group cards by
+    // the live entry even in the completion callback of an interrupted job.
     const ready = db
       .prepare(
-        `SELECT r.* FROM field_request r JOIN field_scope p ON r.scope=p.id
-      WHERE p.revoked=0 AND r.state IN ('pending','repair')
-      AND EXISTS (SELECT 1 FROM ${entryJoin} WHERE e.scope=r.scope AND ${readable()}
-        AND (r.op='intro' OR (r.target=i.id AND r.fingerprint=e.fingerprint||?)))
-      ORDER BY r.first_ms,r.target`
+        `SELECT * FROM (
+         SELECT r.*, f.id AS live_scope FROM ${entryJoin}
+         JOIN field_request r ON r.target=e.item AND r.owner=f.owner
+         WHERE r.op='card' AND r.state IN ('pending','repair')
+           AND r.version=? AND r.fingerprint=e.fingerprint||r.version AND ${readable()}
+         UNION ALL
+         SELECT r.*, r.scope AS live_scope FROM field_request r
+         WHERE r.op='intro' AND r.state IN ('pending','repair')
+           AND EXISTS (SELECT 1 FROM ${entryJoin} WHERE e.scope=r.scope AND f.owner=r.owner AND ${readable()})
+       ) ORDER BY resume_group IS NULL, first_ms, target`
       )
-      .all(COPY_VERSION) as Work[];
+      .all(COPY_VERSION) as (Work & { live_scope: string })[];
     const groups = new Map<string, Work[]>();
     for (const r of ready) {
-      const key = r.state === "repair" || r.op === "intro" ? JSON.stringify([r.target, r.fingerprint]) : r.scope + ":cards";
+      r.scope = r.live_scope;
+      const key = r.state === "repair" || r.op === "intro"
+        ? JSON.stringify([r.target, r.fingerprint])
+        : JSON.stringify(["cards", r.scope, r.resume_group]);
       const group = groups.get(key) ?? [];
       group.push(r);
       groups.set(key, group);
@@ -280,7 +298,7 @@ export function enqueueFieldWork(repos: Repositories, now = Date.now()) {
         first.op === "intro" || first.state === "repair" || first.due_ms === first.first_ms
           ? first.due_ms
           : Math.min(first.first_ms + 30 * minute, group.at(-1)!.due_ms);
-      if (group.length < 4 && now < due) continue;
+      if (!first.resume_group && group.length < 4 && now < due) continue;
       const batch = group.slice(0, 4);
       const at = new Date(now).toISOString();
       const job = repos.runtime.enqueueJobInTransaction({
@@ -297,29 +315,19 @@ export function enqueueFieldWork(repos: Repositories, now = Date.now()) {
         updatedAt: at
       });
       for (const r of batch)
-        db.prepare("UPDATE field_request SET state='queued',job=? WHERE target=? AND fingerprint=?").run(
-          job.id,
-          r.target,
-          r.fingerprint
-        );
+        db.prepare(`UPDATE field_request SET state='queued',job=?,scope=?,resume_group=NULL
+          WHERE target=? AND fingerprint=?`).run(job.id, r.scope, r.target, r.fingerprint);
       return job.id;
     }
   }, "immediate");
 }
 
-function current(repos: Repositories, r: Work) {
-  const data = repos.db
-    .prepare(
-      `SELECT i.content FROM ${entryJoin} WHERE e.scope=? AND f.owner=? AND ${readable()}
-    AND (?='intro' OR i.id=?) LIMIT 1`
-    )
-    .get(r.scope, r.owner, r.op, r.target) as { content: string } | undefined;
-  if (!data) return;
-  if (r.op === "intro") {
-    const input = introduction(repos, r.scope);
-    return stableHash([INTRO_VERSION, input]) === r.fingerprint ? input : undefined;
-  }
-  return sha256Hex(data.content) + COPY_VERSION === r.fingerprint ? data.content : undefined;
+function currentIntro(repos: Repositories, r: Work) {
+  const exists = repos.db.prepare(`SELECT 1 FROM ${entryJoin}
+    WHERE e.scope=? AND f.owner=? AND ${readable()} LIMIT 1`).get(r.scope, r.owner);
+  if (!exists) return;
+  const input = introduction(repos, r.scope);
+  return stableHash([INTRO_VERSION, input]) === r.fingerprint ? input : undefined;
 }
 
 export async function generateFieldWork(
@@ -333,20 +341,27 @@ export async function generateFieldWork(
     .prepare("SELECT * FROM field_request WHERE job=? AND owner=? AND state IN ('queued','sent') ORDER BY target")
     .all(job.id, job.userId) as Work[];
   if (!batch.length) return;
-  if (!enabled() || !llm.isConfigured()) throw new Error("Field display temporarily unavailable");
-  // The job checkpoint can replay a completed response locally. With no checkpoint
-  // a recovered 'sent' claim must never reach the model client again.
-  if (batch.some((row) => row.state === "sent") && !Object.keys(job.payload.modelSteps ?? {}).length) {
-    db.prepare("UPDATE field_request SET state='unknown' WHERE job=? AND state='sent'").run(job.id);
+  const repair = job.payload.repair === true;
+  const cards = batch[0]!.op === "card";
+  const recovering = batch.some(row => row.state === "sent");
+  const receipt = cards && recovering ? readCardDispatch(job, batch) : undefined;
+  // Never build a replacement for an ambiguous dispatch. Old jobs without a
+  // slot map can only replay an exact HTTP checkpoint via the old request hash.
+  const missingStep = !Object.keys(job.payload.modelSteps ?? {}).length;
+  const brokenMapping = cards && job.payload.fieldDispatch !== undefined && !receipt;
+  if (recovering && (missingStep || brokenMapping)) {
+    db.prepare("UPDATE field_request SET state='unknown' WHERE job=? AND owner=? AND state='sent'").run(job.id, job.userId);
     pauseDisplay(repos);
     return;
   }
+  if (!enabled() || (!receipt && !llm.isConfigured())) throw new Error("Field display temporarily unavailable");
   const update = (r: Work, state: string, result?: unknown) => {
     // Transport errors must not erase a validated language from the first pass.
     const stored = state === "expired" ? null : result ? JSON.stringify(result) : r.result;
     db
-      .prepare(`UPDATE field_request SET state=?,result=? WHERE job=? AND target=? AND fingerprint=?`)
-      .run(state, stored, job.id, r.target, r.fingerprint);
+      .prepare(`UPDATE field_request SET state=?,result=? WHERE job=? AND target=? AND fingerprint=?
+        AND owner=? AND op=? AND version=? AND state=? AND attempts=?`)
+      .run(state, stored, job.id, r.target, r.fingerprint, r.owner, r.op, r.version, r.state, r.attempts);
   };
   const expire = (row: Work) => {
     // A newer sample cancels the repair. Only losing the original evidence
@@ -355,13 +370,17 @@ export async function generateFieldWork(
       row.op === "intro" && row.result && row.evidence && liveIntro(repos, row.scope, JSON.parse(row.evidence));
     update(row, published ? "done" : "expired");
   };
-  const repair = job.payload.repair === true;
   const inputs: Record<string, ReturnType<typeof protectFact>> = {};
   const accepted: Work[] = [];
   let intro: ReturnType<typeof introduction>;
-  for (const row of batch) {
-    const input = current(repos, row);
-    if (!input) {
+  for (const [i, row] of batch.entries()) {
+    const source = cards ? cardSource(repos, row) : undefined;
+    if (cards && row.state === "queued" && source?.scope === null) {
+      continueCards(repos, [row], repair);
+      continue;
+    }
+    const input = cards ? source?.content : currentIntro(repos, row);
+    if (!input || (repair && cards && row.attempts < 1)) {
       expire(row);
       continue;
     }
@@ -372,7 +391,8 @@ export async function generateFieldWork(
     if (typeof input === "string") {
       const fact = protectFact(input);
       if (repair) fact.form = "T";
-      inputs["ABCD"[accepted.length]!] = fact;
+      const index = receipt ? receipt.positions[i]! : accepted.length;
+      inputs["ABCD"[index]!] = fact;
     } else intro = input;
     accepted.push(row);
   }
@@ -392,32 +412,49 @@ export async function generateFieldWork(
     },
     { role: "user" as const, content: JSON.stringify(savedIntro ? { ...intro, accepted: savedIntro } : intro ?? inputs) }
   ];
-  const valid = () =>
-    enabled() &&
-    accepted.every(
-      (row) =>
-        current(repos, row) &&
-        db
-          .prepare(
-            "SELECT 1 FROM field_request WHERE target=? AND fingerprint=? AND job=? AND state IN ('queued','sent')"
-          )
-          .get(row.target, row.fingerprint, job.id)
-    );
+  // The HTTP guard runs after model admission, which may have taken much
+  // longer than preparing the prompt. Re-read the entire group in one claim.
+  const valid = () => {
+    if (!enabled()) return false;
+    if (cards) {
+      const scopes = accepted.map(row => cardSource(repos, row)?.scope);
+      return !!scopes[0] && scopes.every(scope => scope === scopes[0]);
+    }
+    return accepted.every(row => currentIntro(repos, row) && db.prepare(
+      "SELECT 1 FROM field_request WHERE target=? AND fingerprint=? AND job=? AND state IN ('queued','sent')"
+    ).get(row.target, row.fingerprint, job.id));
+  };
+  if (cards && !recovering && !valid()) {
+    continueCards(repos, accepted, repair);
+    return;
+  }
   let sent = false;
-  const claim = () =>
+  let stale = false;
+  const claim = (_account?: boolean, step?: string) => {
     repos.transaction(() => {
       assertCurrentJobLease();
-      if (sent || accepted.some((r) => r.state === "sent")) throw new Error("CREDIT_CALL_UNCERTAIN");
-      if (!valid()) throw new Error("Stale field request");
-      for (const row of accepted)
-        db.prepare(
-          "UPDATE field_request SET state='sent',attempts=attempts+1,sent_ms=? WHERE target=? AND job=?"
-        ).run(Date.now(), row.target, job.id);
-      sent = true;
+      if (sent || recovering) throw new Error("CREDIT_CALL_UNCERTAIN");
+      if (!valid()) {
+        stale = true;
+        throw new Error("Stale field request");
+      }
+      if (cards && step) recordCardDispatch(repos, job, accepted, step, llm.config?.provider);
+      const mark = db.prepare(`UPDATE field_request SET state='sent',attempts=attempts+1,sent_ms=?
+        WHERE target=? AND fingerprint=? AND owner=? AND job=? AND state='queued' AND attempts=? AND attempts<2`);
+      for (const row of accepted) {
+        if (!mark.run(Date.now(), row.target, row.fingerprint, row.owner, job.id, row.attempts).changes)
+          throw new Error("Field request lost its claim");
+      }
     }, "immediate");
+    sent = true;
+    for (const row of accepted) {
+      row.state = "sent";
+      row.attempts++;
+    }
+  };
   let raw: string;
   try {
-    raw = await withModelSendGuard(
+    raw = receipt?.raw ?? await withModelSendGuard(
       claim,
       () =>
         llm.complete(messages, {
@@ -438,22 +475,30 @@ export async function generateFieldWork(
             if (actual.some((v, i) => v.content !== messages[i]?.content)) throw new Error("Field input too long");
           }
         }),
-      valid
+      () => {
+        // After sending, the slot map is fixed. A migration or pause must
+        // not prevent saving a recoverable response for the remaining rows.
+        if (cards && sent) return enabled() && accepted.some(row => cardSource(repos, row));
+        return valid();
+      }
     );
     // Test and offline providers may not use the HTTP dispatch guard.
-    if (!sent && !accepted.some((r) => r.state === "sent")) claim();
+    if (!sent && !recovering) claim();
   } catch (error) {
     const credit = modelCreditFailure(error);
     const rejected =
       (credit && credit !== "CREDIT_CALL_UNCERTAIN") ||
       (error instanceof ModelHttpError && [401, 403, 429].includes(error.httpStatus));
-    const uncertain = sent || accepted.some((r) => r.state === "sent");
-    if (!uncertain && !valid()) {
-      for (const row of accepted) expire(row);
+    const uncertain = sent || recovering;
+    if (!uncertain && (stale || !valid())) {
+      if (cards) continueCards(repos, accepted, repair);
+      else for (const row of accepted) expire(row);
       return;
     }
     if (!uncertain && !rejected && !(error instanceof Error && /input too long/i.test(error.message))) throw error;
-    if (rejected && accepted.every((r) => r.attempts < 1)) {
+    // An explicit rejection can go back through the shared credit gate.
+    // Preserve the attempt already marked by claim() and never reopen a repair.
+    if (!recovering && rejected && accepted.every(r => r.attempts === (sent ? 1 : 0))) {
       db.prepare("UPDATE field_request SET state='queued' WHERE job=? AND state='sent'").run(job.id);
       throw error;
     }
@@ -462,12 +507,12 @@ export async function generateFieldWork(
     if (credit) throw error;
     return;
   }
-  const parsed = parseResponse(raw, keys);
+  const parsed = parseResponse(raw, receipt?.keys ?? keys);
   const persist = () =>
     repos.transaction(() => {
       assertCurrentJobLease();
       for (const [i, row] of accepted.entries()) {
-        if (!enabled() || !current(repos, row)) {
+        if (!enabled() || !(cards ? cardSource(repos, row) : currentIntro(repos, row))) {
           expire(row);
           continue;
         }
@@ -475,14 +520,14 @@ export async function generateFieldWork(
           const brief = checkIntro(raw, savedIntro);
           if (brief) withdrawIntro(db, row.target, row.fingerprint);
           const partial = brief && (!brief.zh || !brief.en);
-          const needsRepair = partial && !repair && row.attempts === 0;
+          const needsRepair = partial && !repair && row.attempts === 1;
           update(row, needsRepair ? "repair" : brief ? "done" : "failed", brief);
           continue;
         }
         const key = keys[i]!;
         const input = inputs[key]!;
         const values = validatedCard(input, parsed[key], previous?.values);
-        const needsRepair = !repair && row.attempts === 0 && (!values || !!missingLanguage(values));
+        const needsRepair = !repair && row.attempts === 1 && (!values || !!missingLanguage(values));
         const result = values && {
           form: previous?.form ?? input.form,
           values,

@@ -4,6 +4,15 @@ import { openCodeGoLlmHeaders } from "./opencode-go.js";
 import { MEMORY_SUMMARY_MAX_TOKENS, type LlmConfig } from "../config/index.js";
 import { createMemoryLogger, memoryErrorFields } from "../logging/logger.js";
 import { resolveMemoryAgentRegion } from "./agent-region.js";
+import {
+  completionText,
+  type OpenAiResponsesResponse,
+  type OpenAiChatResponse,
+  type GeminiGenerateResponse,
+  type AnthropicResponse,
+  type BedrockResponse,
+  type HostResponse
+} from "./completion-text.js";
 import { interactiveModelSignal } from "./request-scope.js";
 import { bearer, shouldStopModelFallback, ModelInputLimitError, ModelHttpError, postJsonWithRetry, trimTrailingSlash } from "./http.js";
 import {
@@ -17,56 +26,6 @@ import type { LlmClient, LlmCompletionOptions, LlmMessage, ModelStatus } from ".
 
 const logger = createMemoryLogger("llm");
 const PROCESS_FALLBACK_SESSION_ID = randomUUID();
-
-interface OpenAiResponsesResponse {
-  status?: string;
-  output?: Array<{
-    type?: string;
-    content?: Array<{ type?: string; text?: string }>;
-  }>;
-  usage?: Record<string, unknown>;
-}
-
-interface OpenAiChatResponse {
-  choices?: Array<{
-    message?: {
-      content?: unknown;
-      reasoning_content?: unknown;
-    };
-    finish_reason?: string;
-  }>;
-  usage?: Record<string, unknown>;
-}
-
-interface GeminiGenerateResponse {
-  candidates?: Array<{
-    content?: { parts?: Array<{ text?: string }> };
-    finishReason?: string;
-  }>;
-  usageMetadata?: Record<string, unknown>;
-}
-
-interface AnthropicResponse {
-  content?: Array<{ type?: string; text?: string }>;
-  stop_reason?: string;
-  usage?: Record<string, unknown>;
-}
-
-interface BedrockResponse {
-  output?: { message?: { content?: Array<{ text?: string }> } };
-  stopReason?: string;
-  usage?: Record<string, unknown>;
-}
-
-interface HostResponse {
-  text?: string;
-  content?: string;
-  output?: string;
-  finishReason?: string;
-  finish_reason?: string;
-  stopReason?: string;
-  usage?: Record<string, unknown>;
-}
 
 interface LlmCallResult {
   text: string;
@@ -450,7 +409,7 @@ class HttpLlmClient implements LlmClient {
       response = await request("text");
     }
     const choice = response.choices?.[0];
-    const text = choice?.message?.content;
+    const text = completionText.openai_compatible(response);
     if (typeof text !== "string" || !text.trim()) {
       const reasoningContent = choice?.message?.reasoning_content;
       if (
@@ -498,12 +457,7 @@ class HttpLlmClient implements LlmClient {
         ...(this.config.extraBody ?? {})
       }
     });
-    const text = (response.output ?? [])
-      .filter((item) => item.type === "message")
-      .flatMap((item) => item.content ?? [])
-      .filter((part) => part.type === "output_text" || typeof part.text === "string")
-      .map((part) => part.text ?? "")
-      .join("");
+    const text = completionText.openai_responses(response);
     if (!text.trim()) {
       throw new Error("openai_responses response missing output text");
     }
@@ -555,7 +509,7 @@ class HttpLlmClient implements LlmClient {
       body
     });
     const candidate = response.candidates?.[0];
-    const text = candidate?.content?.parts?.map((part) => part.text ?? "").join("");
+    const text = completionText.gemini(response);
     if (typeof text !== "string") {
       throw new Error("gemini response missing candidates[0].content.parts");
     }
@@ -610,10 +564,7 @@ class HttpLlmClient implements LlmClient {
         ...(this.config.extraBody ?? {})
       }
     });
-    const text = (response.content ?? [])
-      .filter((block) => block.type === "text" && typeof block.text === "string")
-      .map((block) => block.text ?? "")
-      .join("");
+    const text = completionText.anthropic(response);
     this.recordTokenUsage(response, options);
     return { text, finishReason: normalizeFinishReason(response.stop_reason) };
   }
@@ -665,7 +616,7 @@ class HttpLlmClient implements LlmClient {
         ...(this.config.extraBody ?? {})
       }
     });
-    const text = response.output?.message?.content?.map((part) => part.text ?? "").join("");
+    const text = completionText.bedrock(response);
     if (typeof text !== "string") {
       throw new Error("bedrock response missing output.message.content");
     }
@@ -699,7 +650,7 @@ class HttpLlmClient implements LlmClient {
         ...(this.config.extraBody ?? {})
       }
     });
-    const text = response.text ?? response.content ?? response.output;
+    const text = completionText.host(response);
     if (typeof text !== "string") {
       throw new Error("host response missing text/content/output");
     }
