@@ -324,7 +324,10 @@ export function enqueueFieldWork(repos: Repositories, now = Date.now()) {
 
 function currentIntro(repos: Repositories, r: Work) {
   const exists = repos.db.prepare(`SELECT 1 FROM ${entryJoin}
-    WHERE e.scope=? AND f.owner=? AND ${readable()} LIMIT 1`).get(r.scope, r.owner);
+    JOIN field_request req ON req.scope=e.scope AND req.owner=f.owner
+    WHERE req.op='intro' AND req.target=? AND req.scope=? AND req.owner=? AND req.fingerprint=?
+      AND req.version=? AND req.job=? AND req.state=? AND req.attempts=? AND ${readable()} LIMIT 1`)
+    .get(r.target, r.scope, r.owner, r.fingerprint, INTRO_VERSION, r.job, r.state, r.attempts);
   if (!exists) return;
   const input = introduction(repos, r.scope);
   return stableHash([INTRO_VERSION, input]) === r.fingerprint ? input : undefined;
@@ -356,7 +359,6 @@ export async function generateFieldWork(
     return;
   }
   const canSend = () => !shutdown?.aborted && enabled();
-  if (!canSend() || (!receipt && !llm.isConfigured())) throw new Error("Field display temporarily unavailable");
   const update = (r: Work, state: string, result?: unknown) => {
     // Transport errors must not erase a validated language from the first pass.
     const stored = state === "expired" ? null : result ? JSON.stringify(result) : r.result;
@@ -372,6 +374,28 @@ export async function generateFieldWork(
       row.op === "intro" && row.result && row.evidence && liveIntro(repos, row.scope, JSON.parse(row.evidence));
     update(row, published ? "done" : "expired");
   };
+  // Release only the unissued job. Its request keeps the original deadline,
+  // accepted language and attempt count, including on a paused repair.
+  const releaseUnsent = (rows: Work[], reason: "paused" | "stale") => {
+    if (cards) return continueCards(repos, rows, repair);
+    repos.transaction(() => {
+      assertCurrentJobLease();
+      for (const row of rows) {
+        if (reason !== "paused" || shutdown?.aborted || row.state !== "queued" || !currentIntro(repos, row)) {
+          expire(row);
+          continue;
+        }
+        db.prepare(`UPDATE field_request SET state=?,job=NULL
+          WHERE op='intro' AND target=? AND fingerprint=? AND owner=? AND job=? AND state='queued' AND attempts=?`)
+          .run(repair ? "repair" : "pending", row.target, row.fingerprint, row.owner, row.job, row.attempts);
+      }
+    }, "immediate");
+  };
+  if (!canSend()) {
+    if (!recovering && !shutdown?.aborted) return releaseUnsent(batch, "paused");
+    throw new Error("Field display temporarily unavailable");
+  }
+  if (!receipt && !llm.isConfigured()) throw new Error("Field display temporarily unavailable");
   const inputs: Record<string, ReturnType<typeof protectFact>> = {};
   const accepted: Work[] = [];
   let intro: ReturnType<typeof introduction>;
@@ -416,34 +440,26 @@ export async function generateFieldWork(
   ];
   // The HTTP guard runs after model admission, which may have taken much
   // longer than preparing the prompt. Re-read the entire group in one claim.
-  const valid = () => {
-    if (!canSend()) return false;
-    if (cards) {
-      const scopes = accepted.map(row => cardSource(repos, row)?.scope);
-      return !!scopes[0] && scopes.every(scope => scope === scopes[0]);
-    }
-    return accepted.every(row => currentIntro(repos, row) && db.prepare(
-      "SELECT 1 FROM field_request WHERE target=? AND fingerprint=? AND job=? AND state IN ('queued','sent')"
-    ).get(row.target, row.fingerprint, job.id));
+  const dispatchBlock = () => {
+    if (!canSend()) return "paused";
+    if (!cards) return accepted.every(row => currentIntro(repos, row)) ? undefined : "stale";
+    const scopes = accepted.map(row => cardSource(repos, row)?.scope);
+    return scopes[0] && scopes.every(scope => scope === scopes[0]) ? undefined : "stale";
   };
-  if (cards && !recovering && !valid()) {
-    continueCards(repos, accepted, repair);
-    return;
-  }
+  if (cards && !recovering && dispatchBlock()) return continueCards(repos, accepted, repair);
   let sent = false;
-  let stale = false;
-  // A config pause stops new calls. Only previously dispatched cards may still
-  // checkpoint and merge a reply, subject to the same live source checks.
-  const acceptsCardReply = (row: Work) =>
-    row.state === "sent" && !shutdown?.aborted && !!cardSource(repos, row);
+  // The flag can change again before the rejected promise reaches catch.
+  let blocked: ReturnType<typeof dispatchBlock>;
+  // Pausing new calls does not invalidate a reply to an authorised request.
+  // Check the same live request and sources at checkpoint and publication.
+  const acceptsReply = (row: Work) =>
+    row.state === "sent" && !shutdown?.aborted && !!(cards ? cardSource(repos, row) : currentIntro(repos, row));
   const claim = (_account?: boolean, step?: string) => {
     repos.transaction(() => {
       assertCurrentJobLease();
       if (sent || recovering) throw new Error("CREDIT_CALL_UNCERTAIN");
-      if (!valid()) {
-        stale = true;
-        throw new Error("Stale field request");
-      }
+      blocked = dispatchBlock();
+      if (blocked) throw new Error("Stale field request");
       if (cards && step) recordCardDispatch(repos, job, accepted, step, llm.config?.provider);
       const mark = db.prepare(`UPDATE field_request SET state='sent',attempts=attempts+1,sent_ms=?
         WHERE target=? AND fingerprint=? AND owner=? AND job=? AND state='queued' AND attempts=? AND attempts<2`);
@@ -481,10 +497,7 @@ export async function generateFieldWork(
             if (actual.some((v, i) => v.content !== messages[i]?.content)) throw new Error("Field input too long");
           }
         }),
-      () => {
-        if (cards && sent) return accepted.some(acceptsCardReply);
-        return valid();
-      }
+      () => (sent || recovering) ? accepted.some(acceptsReply) : !dispatchBlock()
     );
     // Test and offline providers may not use the HTTP dispatch guard.
     if (!sent && !recovering) claim();
@@ -494,12 +507,12 @@ export async function generateFieldWork(
       (credit && credit !== "CREDIT_CALL_UNCERTAIN") ||
       (error instanceof ModelHttpError && [401, 403, 429].includes(error.httpStatus));
     const uncertain = sent || recovering;
-    if (!uncertain && (stale || !valid())) {
-      if (cards) continueCards(repos, accepted, repair);
-      else for (const row of accepted) expire(row);
-      return;
+    // A concurrent pause must not turn an input limit or credit rejection into a fresh request.
+    if (!uncertain && !rejected && !(error instanceof Error && /input too long/i.test(error.message))) {
+      const reason = blocked ?? dispatchBlock();
+      if (reason && !credit) return releaseUnsent(accepted, reason);
+      throw error;
     }
-    if (!uncertain && !rejected && !(error instanceof Error && /input too long/i.test(error.message))) throw error;
     // An explicit rejection can go back through the shared credit gate.
     // Preserve the attempt already marked by claim() and never reopen a repair.
     if (!recovering && rejected && accepted.every(r => r.attempts === (sent ? 1 : 0))) {
@@ -516,8 +529,7 @@ export async function generateFieldWork(
     repos.transaction(() => {
       assertCurrentJobLease();
       for (const [i, row] of accepted.entries()) {
-        const current = cards ? acceptsCardReply(row) : canSend() && currentIntro(repos, row);
-        if (!current) {
+        if (!acceptsReply(row)) {
           expire(row);
           continue;
         }
