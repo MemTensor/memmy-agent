@@ -158,6 +158,15 @@ function withdrawIntro(db: Repositories["db"], scope: string, keep = "") {
     WHERE target=? AND op='intro' AND result IS NOT NULL AND fingerprint<>?`).run(scope, keep);
 }
 
+function introDue(history: Work[], published: boolean, first: number, changed: number) {
+  if (!history.length) return changed;
+  const lastSent = history.reduce((last, row) => Math.max(last, row.sent_ms ?? 0), 0);
+  return Math.max(
+    lastSent ? lastSent + (published ? 72 : 1) * 60 * minute : 0,
+    Math.min(first + 30 * minute, changed + 5 * minute)
+  );
+}
+
 export function planIntro(repos: Repositories, scope: string, owner: string, now: number) {
   const { db } = repos;
   const history = db
@@ -166,7 +175,7 @@ export function planIntro(repos: Repositories, scope: string, owner: string, now
   const current = history.find((row) => row.result !== null);
   const input = introduction(repos, scope);
   const fingerprint = stableHash([INTRO_VERSION, input]);
-  const valid = current && liveIntro(repos, scope, JSON.parse(current.evidence!));
+  const valid = !!current && liveIntro(repos, scope, JSON.parse(current.evidence!));
   if (current && !valid) withdrawIntro(db, scope);
   const pending = history.find((r) => !r.result && (r.state === "pending" || r.state === "queued"));
   if (pending && pending.fingerprint !== fingerprint) {
@@ -179,17 +188,20 @@ export function planIntro(repos: Repositories, scope: string, owner: string, now
       db.prepare(`UPDATE field_request SET state='expired', job=NULL WHERE target=? AND fingerprint=?
         AND state IN ('pending','queued') AND result IS NULL`).run(scope, pending.fingerprint);
   }
+  if (!input) return;
   const existing = history.find((r) => r.fingerprint === fingerprint);
-  if (!input || (existing && (existing.state !== "expired" || existing.result !== null || existing.attempts >= 2))) return;
-  const lastSent = Math.max(...history.map((r) => r.sent_ms ?? 0), 0);
+  // A withdrawn source may already be outside the next sample. Keep the original
+  // debounce window and send history, but drop the longer publication cooldown.
+  if (!valid && existing?.state === "pending") {
+    const due = introDue(history, false, existing.first_ms, existing.changed_ms);
+    if (due < existing.due_ms)
+      db.prepare(`UPDATE field_request SET due_ms=? WHERE target=? AND fingerprint=?
+        AND state='pending' AND due_ms=?`).run(due, scope, fingerprint, existing.due_ms);
+    return;
+  }
+  if (existing && (existing.state !== "expired" || existing.result !== null || existing.attempts >= 2)) return;
   const first = pending?.first_ms ?? now;
-  // The first usable brief has no previous content to protect from rapid updates.
-  const due = history.length
-    ? Math.max(
-        lastSent ? lastSent + (valid ? 72 : 1) * 60 * minute : 0,
-        Math.min(first + 30 * minute, now + 5 * minute)
-      )
-    : now;
+  const due = introDue(history, valid, first, now);
   db.prepare(
     `INSERT INTO field_request(target,fingerprint,owner,scope,op,version,first_ms,changed_ms,due_ms,evidence,state)
     VALUES(?,?,?,?,'intro',?,?,?,?,?,'pending')
@@ -336,6 +348,13 @@ export async function generateFieldWork(
       .prepare(`UPDATE field_request SET state=?,result=? WHERE job=? AND target=? AND fingerprint=?`)
       .run(state, stored, job.id, r.target, r.fingerprint);
   };
+  const expire = (row: Work) => {
+    // A newer sample cancels the repair. Only losing the original evidence
+    // invalidates the language that readers can already see.
+    const published =
+      row.op === "intro" && row.result && row.evidence && liveIntro(repos, row.scope, JSON.parse(row.evidence));
+    update(row, published ? "done" : "expired");
+  };
   const repair = job.payload.repair === true;
   const inputs: Record<string, ReturnType<typeof protectFact>> = {};
   const accepted: Work[] = [];
@@ -343,7 +362,7 @@ export async function generateFieldWork(
   for (const row of batch) {
     const input = current(repos, row);
     if (!input) {
-      update(row, "expired");
+      expire(row);
       continue;
     }
     if (unsafe(JSON.stringify(input)) || (row.attempts >= 2 && row.state !== "sent")) {
@@ -430,7 +449,7 @@ export async function generateFieldWork(
       (error instanceof ModelHttpError && [401, 403, 429].includes(error.httpStatus));
     const uncertain = sent || accepted.some((r) => r.state === "sent");
     if (!uncertain && !valid()) {
-      for (const row of accepted) update(row, "expired");
+      for (const row of accepted) expire(row);
       return;
     }
     if (!uncertain && !rejected && !(error instanceof Error && /input too long/i.test(error.message))) throw error;
@@ -449,7 +468,7 @@ export async function generateFieldWork(
       assertCurrentJobLease();
       for (const [i, row] of accepted.entries()) {
         if (!enabled() || !current(repos, row)) {
-          update(row, "expired");
+          expire(row);
           continue;
         }
         if (intro) {

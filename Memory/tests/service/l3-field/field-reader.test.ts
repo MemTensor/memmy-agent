@@ -662,6 +662,124 @@ describe("field presentation work", () => {
     expect(enqueueFieldWork(x.repos, now + 600000)).toBeTruthy();
   });
   const brief = { zh: "你在这里维护项目文档。", en: "You maintain project docs here." };
+  describe("project changes during intro repair", () => {
+    const hour = 3_600_000;
+    const first = { zh: brief.zh };
+    const replacement = { zh: "你在这里审阅译文。", en: "You review translations here." };
+    beforeEach(() => {
+      vi.useFakeTimers({ toFake: ["Date"], now });
+    });
+    afterEach(() => vi.useRealTimers());
+
+    async function prepareRepair() {
+      x.item();
+      x.item(["other"]);
+      const db = x.repos.db;
+      db.prepare("UPDATE episodes SET status='open' WHERE id='other'").run();
+      x.scan();
+      const scope = (await x.catalog())[0]!.id;
+      const read = async () => (await x.panel.run({ op: "open", scope })).current?.intro;
+      const plan = (elapsed: number) => planIntro(x.repos, scope, x.unit.userId, now + elapsed);
+      plan(0);
+      x.complete.mockResolvedValueOnce(JSON.stringify({ ...first, en: "" }));
+      await run(enqueue());
+      const repair = enqueue();
+      expect(repair.payload.repair).toBe(true);
+      expect(await read()).toEqual(first);
+      return { db, read, plan, repair };
+    }
+
+    it.each(["queued", "before dispatch", "sent", "before planning"])(
+      "keeps the published language when a new task supersedes a repair (%s)",
+      async (phase) => {
+        const { db, read, plan, repair } = await prepareRepair();
+        const finishTask = () => {
+          db.prepare("UPDATE episodes SET status='closed' WHERE id='other'").run();
+          if (phase !== "before planning") plan(30_000);
+        };
+        if (phase === "queued" || phase === "before planning") finishTask();
+        x.complete.mockImplementationOnce(async () => {
+          if (phase === "before dispatch") finishTask();
+          checkModelSend(true);
+          if (phase === "sent") finishTask();
+          return JSON.stringify({ en: brief.en });
+        });
+        await run(repair);
+        await run(repair);
+        plan(60_000);
+        expect(await read()).toEqual(first);
+        expect(db.prepare("SELECT attempts FROM field_request WHERE result IS NOT NULL").pluck().get())
+          .toBe(phase === "sent" ? 2 : 1);
+        expect(x.complete).toHaveBeenCalledTimes(phase === "queued" || phase === "before planning" ? 1 : 2);
+        expect(enqueueFieldWork(x.repos, now + 72 * hour - 1)).toBeUndefined();
+        x.complete.mockReset().mockResolvedValueOnce(JSON.stringify(replacement));
+        const next = enqueueFieldWork(x.repos, now + 72 * hour);
+        expect(next).toBeTruthy();
+        await run(x.repos.runtime.getJob(next!)!);
+        expect(await read()).toEqual(replacement);
+        expect(x.complete).toHaveBeenCalledTimes(1);
+        expect(enqueueFieldWork(x.repos, now + 100 * hour)).toBeUndefined();
+      }
+    );
+    it("withdraws a redacted source even if its translation arrives later", async () => {
+      const { db, read, plan, repair } = await prepareRepair();
+      let duringRepair = await read();
+      x.complete.mockImplementationOnce(async () => {
+        checkModelSend(true);
+        db.prepare("UPDATE raw_turns SET redacted_at=? WHERE id='side'").run(at);
+        plan(30_000);
+        duringRepair = await read();
+        return JSON.stringify({ en: brief.en });
+      });
+      await run(repair);
+      expect(duringRepair).toBeUndefined();
+      expect(await read()).toBeUndefined();
+      expect(db.prepare("SELECT state,result,attempts FROM field_request").get())
+        .toEqual({ state: "unknown", result: null, attempts: 2 });
+      expect(enqueueFieldWork(x.repos, now + 100 * hour)).toBeUndefined();
+    });
+    it("shortens an existing update when the old source disappears outside the new sample", async () => {
+      const { db, read, plan, repair } = await prepareRepair();
+      // Only the latest task from a thread is sampled. Withdrawing the older one
+      // changes whether we can show the brief, but does not change the new input.
+      db.prepare("UPDATE episodes SET session_id='side', status='closed', opened_at=? WHERE id='other'")
+        .run(new Date(now + 1_000).toISOString());
+      db.prepare("UPDATE raw_turns SET session_id='side' WHERE id='other'").run();
+      plan(30_000);
+      await run(repair);
+      const pending = db.prepare<[], { fingerprint: string; due_ms: number }>(
+        "SELECT fingerprint,due_ms FROM field_request WHERE state='pending'"
+      );
+      const scheduled = pending.all();
+      expect(scheduled).toEqual([{ fingerprint: expect.any(String), due_ms: now + 72 * hour }]);
+      db.prepare("UPDATE raw_turns SET deleted_at=? WHERE id='side'").run(at);
+      plan(60_000);
+      plan(90_000);
+      expect(await read()).toBeUndefined();
+      expect(pending.all()).toEqual([{ ...scheduled[0], due_ms: now + hour }]);
+      expect(enqueueFieldWork(x.repos, now + hour - 1)).toBeUndefined();
+      const next = enqueueFieldWork(x.repos, now + hour);
+      expect(next).toBeTruthy();
+      x.complete.mockResolvedValueOnce(JSON.stringify(replacement));
+      await run(x.repos.runtime.getJob(next!)!);
+      expect(await read()).toEqual(replacement);
+      expect(x.complete).toHaveBeenCalledTimes(2);
+    });
+    it("keeps a valid publication if the replacement fails validation", async () => {
+      const { db, read, plan, repair } = await prepareRepair();
+      db.prepare("UPDATE episodes SET status='closed' WHERE id='other'").run();
+      plan(30_000);
+      await run(repair);
+      x.complete.mockResolvedValueOnce("{}");
+      const next = enqueueFieldWork(x.repos, now + 72 * hour);
+      expect(next).toBeTruthy();
+      await run(x.repos.runtime.getJob(next!)!);
+      plan(96 * hour);
+      expect(await read()).toEqual(first);
+      expect(enqueueFieldWork(x.repos, now + 100 * hour)).toBeUndefined();
+      expect(x.complete).toHaveBeenCalledTimes(2);
+    });
+  });
   it.each(["zh", "en"] as const)("publishes the valid %s intro before repairing only the missing language", async (kept) => {
     x.item();
     x.scan();
