@@ -102,6 +102,35 @@ function cursorWorkspace() {
 }
 
 describe("field card ownership and repair", () => {
+  it.each(["zh", "en"])("keeps %s and repairs only the missing language on a JSON-only endpoint", async (kept) => {
+    x.item(["side"], "上线前必须先确认，再发布。");
+    scan(true);
+    x.llm = createLlmClient({
+      ...DEFAULT_MEMMY_CONFIG.summary,
+      provider: "openai_compatible",
+      model: "deepseek-chat",
+      apiKey: "test",
+      endpoint: "https://api.deepseek.com/v1"
+    });
+    const initial = kept === "zh" ? [...zh, "", ""] : ["", "", ...en];
+    const responses = [initial, kept === "zh" ? enRepair : zhRepair];
+    const formats: unknown[] = [];
+    vi.stubGlobal("fetch", async (_url: string, init: RequestInit) => {
+      const { response_format } = JSON.parse(String(init.body));
+      formats.push(response_format);
+      if (response_format?.type !== "json_object") return Response.json({ error: "Unsupported format" }, { status: 400 });
+      const content = JSON.stringify({ A: responses.shift() });
+      return Response.json({ choices: [{ message: { content } }] });
+    });
+
+    await run();
+    expect((await cards())[0]!.values).toEqual(initial.map(value => value || null));
+    await run();
+    expect((await cards())[0]!.values).toEqual(kept === "zh" ? [...zh, ...enRepair] : [...zhRepair, ...en]);
+    expect(formats).toEqual([{ type: "json_object" }, { type: "json_object" }]);
+    expect(next(now + 8 * day)).toBeUndefined();
+  });
+
   it.each(["queued", "sent", "repair-queued", "repair-sent"])(
     "retains a %s card while its folder is outside the Cursor workspace",
     async (stage) => {

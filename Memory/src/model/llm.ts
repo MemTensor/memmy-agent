@@ -349,9 +349,12 @@ class HttpLlmClient implements LlmClient {
     const extraBody = { ...this.config.extraBody };
     const useCompletionTokens = isOpenAiReasoningModel(modelSlug(model)) || extraBody.max_completion_tokens !== undefined;
     if (useCompletionTokens) delete extraBody.max_tokens;
-    const explicitResponseFormat = extraBody.response_format;
-    const automaticResponseFormat = options.jsonMode && !omitJsonMode && explicitResponseFormat === undefined
-      ? this.openAiJsonResponseFormat
+    const canSetFormat = !omitJsonMode && extraBody.response_format === undefined;
+    const automaticResponseFormat = canSetFormat && options.jsonMode ? this.openAiJsonResponseFormat : undefined;
+    // Keep options.jsonSchema intact so a rejected request cannot trigger a second send as text.
+    const schemaFormat = canSetFormat && options.jsonSchema
+      ? chatSchemaFormat(url, extraBody.model ?? model, options.jsonSchema,
+          memmyAccount || this.config.actualModelContext?.source === "account")
       : undefined;
     const request = (responseFormat: "json_object" | "text" | undefined) =>
       postJsonWithRetry<OpenAiChatResponse>({
@@ -385,8 +388,8 @@ class HttpLlmClient implements LlmClient {
               : { reasoning_effort: "low" })
             : {}),
           ...(thinkingBudget !== undefined ? { thinking_budget: thinkingBudget } : {}),
-          ...(options.jsonSchema && !omitJsonMode && !explicitResponseFormat
-            ? { response_format: { type:"json_schema",json_schema:{name:"field_card",strict:true,schema:options.jsonSchema} } }
+          ...(schemaFormat
+            ? { response_format: schemaFormat }
             : responseFormat ? { response_format: { type: responseFormat } } : {}),
           ...extraBody
         }
@@ -678,6 +681,22 @@ class HttpLlmClient implements LlmClient {
       usage: extractModelTokenUsage(response)
     });
   }
+}
+
+function chatSchemaFormat(url: string, model: unknown, schema: Record<string, unknown>, account: boolean) {
+  // A proxy serving the same model may support strict schemas. Only match direct endpoints.
+  if (!account && URL.canParse(url)) {
+    const host = new URL(url).hostname;
+    const name = typeof model === "string" ? model.trim().toLowerCase() : "";
+    if (
+      host === "api.deepseek.com" ||
+      (host === "api.z.ai" && ["glm-5.4", "glm-5.3", "glm-5.3-flash"].includes(name)) ||
+      (host === "api.minimax.io" && name === "minimax-m4")
+    ) {
+      return { type: "json_object" };
+    }
+  }
+  return { type: "json_schema", json_schema: { name: "field_card", strict: true, schema } };
 }
 
 function requiresTextResponseFormat(error: unknown): boolean {
