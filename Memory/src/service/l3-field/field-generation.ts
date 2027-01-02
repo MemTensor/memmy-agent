@@ -7,8 +7,9 @@ import { fieldSnapshot, fieldTaskJoin, fieldTaskVisible } from "./field-ownershi
 import {
   cardSource,
   continueCards,
-  readCardDispatch,
-  recordCardDispatch,
+  type FieldRow,
+  readFieldDispatch,
+  recordFieldDispatch,
   recoverUnsentCards
 } from "./field-card-work.js";
 import { metadata, setMetadata } from "./field-index.js";
@@ -121,22 +122,13 @@ export function liveIntro({ db }: Repositories, scope: string, ids: string[]) {
     )
   );
 }
-interface Work {
-  target: string;
-  fingerprint: string;
-  owner: string;
-  scope: string;
-  op: "card" | "intro";
+interface Work extends FieldRow {
   version: string;
   first_ms: number;
   changed_ms: number;
   due_ms: number;
   sent_ms: number | null;
-  attempts: number;
-  state: string;
-  result: string | null;
   evidence: string | null;
-  job: string | null;
   resume_group: string | null;
 }
 export function readable(scopeAlias = "f") {
@@ -349,11 +341,11 @@ export async function generateFieldWork(
   const repair = job.payload.repair === true;
   const cards = batch[0]!.op === "card";
   const recovering = batch.some(row => row.state === "sent");
-  const receipt = cards && recovering ? readCardDispatch(job, batch) : undefined;
-  // Never build a replacement for an ambiguous dispatch. Old jobs without a
-  // slot map can only replay an exact HTTP checkpoint via the old request hash.
+  // The current endpoint may use a different response format. Reuse the original
+  // step. Only legacy jobs without a dispatch can fall back to an exact HTTP match.
+  const receipt = recovering ? readFieldDispatch(job, batch) : undefined;
   const missingStep = !Object.keys(job.payload.modelSteps ?? {}).length;
-  const brokenMapping = cards && job.payload.fieldDispatch !== undefined && !receipt;
+  const brokenMapping = job.payload.fieldDispatch !== undefined && !receipt;
   if (recovering && (missingStep || brokenMapping)) {
     db.prepare("UPDATE field_request SET state='unknown' WHERE job=? AND owner=? AND state='sent'").run(job.id, job.userId);
     pauseDisplay(repos);
@@ -463,7 +455,7 @@ export async function generateFieldWork(
       if (blocked) throw new Error("Stale field request");
       // Another request may have paused this account since the worker took the job.
       if (account) assertAccountSendAllowed();
-      if (cards && step) recordCardDispatch(repos, job, accepted, step, llm.config?.provider);
+      if (step) recordFieldDispatch(repos, job, accepted, step, llm.config?.provider);
       const mark = db.prepare(`UPDATE field_request SET state='sent',attempts=attempts+1,sent_ms=?
         WHERE target=? AND fingerprint=? AND owner=? AND job=? AND state='queued' AND attempts=? AND attempts<2`);
       for (const row of accepted) {

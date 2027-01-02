@@ -7,13 +7,16 @@ import { COPY_VERSION } from "./field-copy.js";
 import { metadata, setMetadata } from "./field-index.js";
 import { fieldSnapshot } from "./field-ownership.js";
 
-interface CardRow {
+export interface FieldRow {
   target: string;
   fingerprint: string;
   owner: string;
+  scope: string;
+  op: "card" | "intro";
   job: string | null;
   attempts: number;
   state: string;
+  result: string | null;
 }
 
 type CardSource = { content: string; scope: string | null };
@@ -21,7 +24,7 @@ type CardSource = { content: string; scope: string | null };
 // A missing scope can be a temporary display restriction. It never permits a new
 // send, but a response to an already authorised request can still be kept locally.
 // Bind the device to the original job, not to the mutable request scope.
-export function cardSource({ db }: Repositories, row: CardRow): CardSource | undefined {
+export function cardSource({ db }: Repositories, row: FieldRow): CardSource | undefined {
   const source = db
     .prepare(
       `
@@ -49,7 +52,7 @@ export function cardSource({ db }: Repositories, row: CardRow): CardSource | und
 
 // Only rows still owned by the unissued job can move. A continuation is a closed
 // set: split it by today's scope, never absorb a new fact or restart its debounce.
-export function continueCards(repos: Repositories, rows: CardRow[], repair: boolean) {
+export function continueCards(repos: Repositories, rows: FieldRow[], repair: boolean) {
   repos.transaction(() => {
     assertCurrentJobLease();
     const release = repos.db.prepare(`UPDATE field_request
@@ -93,7 +96,7 @@ export function recoverUnsentCards(repos: Repositories) {
       AND json_type(j.payload_json,'$.modelSteps') IS NULL
   `
     )
-    .all(COPY_VERSION) as CardRow[];
+    .all(COPY_VERSION) as FieldRow[];
   const resume = repos.db.prepare(`UPDATE field_request SET state='pending', job=NULL, resume_group=?
     WHERE target=? AND fingerprint=? AND state='expired'`);
   for (const row of rows) {
@@ -103,16 +106,19 @@ export function recoverUnsentCards(repos: Repositories) {
   setMetadata(repos, marker, "1");
 }
 
-function slot(row: CardRow, position: number) {
-  return stableHash([row.owner, row.job, row.target, row.fingerprint, position]);
+function slot(row: FieldRow, position: number) {
+  const identity = [row.owner, row.job, row.target, row.fingerprint, position];
+  // An intro repair also sends the accepted language. Bind it to that exact text
+  // while preserving the existing slot hashes of in-flight card batches.
+  return stableHash(row.op === "intro" ? [...identity, row.result] : identity);
 }
 
 // Persist just the ordered slot identities next to the worker's existing HTTP
 // checkpoint. No prompts, paths or second copy of the response are needed.
-export function recordCardDispatch(
+export function recordFieldDispatch(
   { db }: Repositories,
   job: EvolutionJobRecord,
-  rows: CardRow[],
+  rows: FieldRow[],
   step: string,
   provider: string
 ) {
@@ -126,19 +132,22 @@ export function recordCardDispatch(
   if (!result.changes) throw new Error("Field dispatch lost its job lease");
 }
 
-export function readCardDispatch(job: EvolutionJobRecord, rows: CardRow[]) {
+export function readFieldDispatch(job: EvolutionJobRecord, rows: FieldRow[]) {
   const dispatch = job.payload.fieldDispatch as
     | { step: string; provider: string; slots: string[]; repair: boolean }
     | undefined;
   const steps = job.payload.modelSteps as Record<string, unknown> | undefined;
-  if (!dispatch || !steps || !Object.hasOwn(steps, dispatch.step) || dispatch.repair !== (job.payload.repair === true))
+  if (!dispatch || !steps || typeof dispatch.step !== "string" || typeof dispatch.provider !== "string" ||
+      !Object.hasOwn(steps, dispatch.step) || dispatch.repair !== (job.payload.repair === true))
     return;
   const { slots } = dispatch;
+  const intro = rows.find((row) => row.op === "intro");
+  if (intro && (rows.length !== 1 || intro.target !== intro.scope || intro.scope !== job.scopeKey)) return;
   if (
     !Array.isArray(slots) ||
     slots.length > 4 ||
     new Set(slots).size !== slots.length ||
-    (dispatch.repair && slots.length !== 1) ||
+    ((intro || dispatch.repair) && slots.length !== 1) ||
     rows.some((r) => r.state !== "sent")
   )
     return;
