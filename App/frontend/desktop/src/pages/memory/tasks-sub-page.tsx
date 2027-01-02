@@ -423,7 +423,7 @@ export function TasksSubPageView(props: TasksSubPageViewProps) {
   );
 }
 
-function TaskDetailDrawer(props: { task: MemoryTask; onClose: () => void; onDelete: (task: MemoryTask) => Promise<void> }) {
+export function TaskDetailDrawer(props: { task: MemoryTask; onClose: () => void; onDelete?: (task: MemoryTask) => Promise<void>; continuation?: import("react").ReactNode }) {
   const { t } = useTranslation();
   const task = props.task;
   const skillLabel = task.skillStatus ? skillStatusLabel(task.skillStatus, t) : t("memory.tasks.skill.queued");
@@ -473,9 +473,10 @@ function TaskDetailDrawer(props: { task: MemoryTask; onClose: () => void; onDele
             ) : (
               <MemoryStateBox message={t("memory.tasks.noConversation")} />
             )}
+            {props.continuation}
           </section>
         </div>
-        <MemoryDrawerDeleteAction onDelete={() => props.onDelete(task)} />
+        {props.onDelete && <MemoryDrawerDeleteAction onDelete={() => props.onDelete!(task)} />}
       </aside>
     </div>
   );
@@ -506,7 +507,7 @@ function TaskChatBubble(props: { message: TaskChatMessage }) {
         : `${t("memory.tasks.chat.role.tool")} · ${message.tool?.name ?? "tool"}`;
 
   return (
-    <div className={`memory-chat-item memory-chat-item--${message.role}`}>
+    <div data-message-id={message.id} className={`memory-chat-item memory-chat-item--${message.role}`}>
       <div className="memory-chat-avatar" aria-hidden="true">{chatAvatar(message.role)}</div>
       <div className="memory-chat-content">
         <div className="memory-chat-meta">

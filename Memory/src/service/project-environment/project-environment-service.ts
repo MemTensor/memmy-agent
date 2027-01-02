@@ -1,3 +1,7 @@
+import { withModelSendGuard } from "../../model/request-scope.js";
+import { ModelHttpError, modelCreditFailure, shouldStopModelFallback } from "../../model/http.js";
+import { assertCurrentJobLease } from "../../storage/job-lease-context.js";
+import { currentIdentity, profileState, validProfileTarget } from "../l3-field/field-profiles.js";
 import { pathToFileURL } from "node:url";
 import { DEVICE_MEMORY_OWNER } from "../namespace/memory-owner.js";
 import type { MemoryLanguage } from "../../config/index.js";
@@ -73,27 +77,62 @@ export class ProjectEnvironmentService {
     });
   }
 
+  // Listing a folder and accepting a manual request use the same eligibility check.
+  // A clear invalidates jobs from earlier revisions, even if they are still queued.
+  canRequestL3UnitProfile(unitKey: string, state: ReturnType<typeof profileState>): boolean {
+    if (!this.deps.llm.isConfigured() || ["queued", "sent", "received", "unknown"].includes(state.state ?? ""))
+      return false;
+    return !this.deps.repos.db
+      .prepare(
+        `SELECT 1 FROM evolution_jobs WHERE job_type='project_environment_profile'
+         AND status IN ('queued','leased','failed') AND json_extract(payload_json,'$.mode')=?
+         AND json_extract(payload_json,'$.unitKey')=?
+         AND coalesce(json_extract(payload_json,'$.revision'),0)=? LIMIT 1`
+      )
+      .get(L3_FIELD_MODE, unitKey, state.revision);
+  }
+
   /**
    * New L3: queue a profile scan of one checkout of a project unit. At most one
    * such job is pending per unit, and a unit scanned in the last ten minutes is
    * not scanned again; such a request is a no-op.
    */
-  requestL3UnitProfile(input: { userId: string; unitKey: string; checkoutRoot: string; at?: string }): boolean {
+  requestL3UnitProfile(input: {
+    userId: string;
+    unitKey: string;
+    checkoutRoot: string;
+    at?: string;
+    manual?: { scope: string; revision: number };
+  }): boolean {
     const at = input.at ?? nowIso();
-    const recent = this.deps.repos.db.prepare(
-      `SELECT 1 FROM evolution_jobs
+    const { repos } = this.deps;
+    const state = profileState(repos, input.unitKey);
+    if (input.manual && (state.revision !== input.manual.revision || !this.canRequestL3UnitProfile(input.unitKey, state))) return false;
+    if (state.state === "sent" || state.state === "unknown") return false;
+    const recent = repos.db
+      .prepare(
+        `SELECT 1 FROM evolution_jobs
        WHERE job_type = 'project_environment_profile'
          AND json_extract(payload_json, '$.mode') = ?
          AND json_extract(payload_json, '$.unitKey') = ?
          AND (status IN ('queued', 'leased', 'failed') OR (status IN ('succeeded', 'dead_letter') AND updated_at > ?))
        LIMIT 1`
-    ).get(L3_FIELD_MODE, input.unitKey, new Date(Date.parse(at) - L3_UNIT_PROFILE_INTERVAL_MS).toISOString());
-    if (recent) return false;
+      )
+      .get(L3_FIELD_MODE, input.unitKey, new Date(Date.parse(at) - L3_UNIT_PROFILE_INTERVAL_MS).toISOString());
+    if (recent && !input.manual) return false;
     const scanId = newId("l3scan");
     // The immutable dedupe index never frees a key, so each request carries its own scan id.
     const dedupeKey = ["project_environment_profile", L3_FIELD_MODE, input.unitKey, scanId].join(":");
+    const id = newId("job");
+    if (input.manual)
+      repos.db
+        .prepare(
+          `INSERT INTO field_profile(unit,state,job) VALUES(?,'queued',?)
+      ON CONFLICT(unit) DO UPDATE SET state='queued',job=excluded.job`
+        )
+        .run(input.unitKey, id);
     this.deps.repos.l3WorldModels.insertImmutableJob({
-      id: newId("job"),
+      id,
       jobType: "project_environment_profile",
       status: "queued",
       dedupeKey,
@@ -103,10 +142,12 @@ export class ProjectEnvironmentService {
         userId: input.userId,
         unitKey: input.unitKey,
         checkoutRoot: input.checkoutRoot,
+        revision: state.revision,
+        scope: input.manual?.scope,
         scanId
       },
       attempts: 0,
-      maxAttempts: 3,
+      maxAttempts: input.manual ? 1 : 3,
       createdAt: at,
       updatedAt: at
     });
@@ -115,7 +156,22 @@ export class ProjectEnvironmentService {
 
   async processProfileJob(job: EvolutionJobRecord): Promise<void> {
     if (job.payload.mode === L3_FIELD_MODE) {
-      await this.processL3UnitProfileJob(job);
+      let rejected = false;
+      try {
+        await this.processL3UnitProfileJob(job);
+      } catch (error) {
+        // Only a definite refusal releases the dispatch and its fingerprint.
+        // The queue owns credit pauses, retry budgets and the next admission.
+        rejected = modelCreditFailure(error) !== "CREDIT_CALL_UNCERTAIN" &&
+          (shouldStopModelFallback(error) ||
+            (error instanceof ModelHttpError && [401, 403, 429].includes(error.httpStatus)));
+        throw error;
+      } finally {
+        this.deps.repos.db.prepare(`UPDATE field_profile SET
+          state=CASE WHEN state='sent' AND NOT @rejected THEN 'unknown' ELSE 'failed' END,
+          pending=CASE WHEN NOT @rejected THEN pending END
+          WHERE job=@job AND state IN ('queued','sent','received')`).run({ job: job.id, rejected: Number(rejected) });
+      }
       return;
     }
     const payload = projectEnvironmentProfileJobPayload(job.payload);
@@ -187,23 +243,94 @@ export class ProjectEnvironmentService {
     }
     const unit = this.deps.repos.l3Field.getUnit(unitKey);
     if (!unit || unit.userId !== userId || unit.kind !== "project") return;
+    const { repos } = this.deps;
+    const scope = typeof job.payload.scope === "string" ? job.payload.scope : undefined;
+    const revision = job.payload.revision ?? 0;
+    const valid = () => {
+      const state = profileState(repos, unitKey);
+      return (
+        state.revision === revision &&
+        (scope
+          ? state.job === job.id && validProfileTarget(repos, unit, checkoutRoot, scope)
+          : currentIdentity(checkoutRoot) === unit.projectIdentity)
+      );
+    };
+    if (!valid()) return;
     // A job queued before the unit was reset (deleted) must not bring old results back.
     if (unit.deletedAt && job.createdAt <= unit.deletedAt) return;
     // Runtime versions probed on this machine belong to the machine profile, so they are neither
     // shown to the model nor part of the fingerprint: upgrading node does not re-profile every project.
     const derived = await deriveScanEvidence(pathToFileURL(checkoutRoot).href, { withRuntimeProbes: false });
     // Unchanged since the last summary, including one that found nothing worth a profile.
-    if (unit.profileFingerprint === derived.fingerprint) return;
+    if (!valid() || (!scope && unit.profileFingerprint === derived.fingerprint)) return;
+    const state = profileState(repos, unitKey);
+    if (state.state === "sent" || state.state === "unknown" || (!scope && state.pending === derived.fingerprint))
+      return;
     const currentProfile = unit.profileText ?? null;
-    const output = await summarizeProjectProfile(this.deps, derived, currentProfile);
+    // Persist dispatch before the provider sees the request. The only second
+    // call allowed for this scan is a schema repair after a complete response.
+    let calls = 0;
+    const claim = () =>
+      repos.transaction(() => {
+        assertCurrentJobLease();
+        const latest = profileState(repos, unitKey);
+        if (
+          !valid() ||
+          calls >= 2 ||
+          (!calls && (latest.state === "sent" || latest.state === "unknown")) ||
+          (latest.state === "queued" && latest.job !== job.id)
+        )
+          throw new Error("Stale profile request");
+        repos.db
+          .prepare(
+            `INSERT INTO field_profile(unit,job,state,pending) VALUES(?,?,'sent',?)
+        ON CONFLICT(unit) DO UPDATE SET job=excluded.job,state='sent',pending=excluded.pending`
+          )
+          .run(unitKey, job.id, derived.fingerprint);
+        calls++;
+      }, "immediate");
+    const llm = this.deps.llm;
+    const output = await summarizeProjectProfile(
+      {
+        ...this.deps,
+        llm: {
+          config: llm.config,
+          isConfigured: () => llm.isConfigured(),
+          status: () => llm.status(),
+          completeJson: (...args) => llm.completeJson(...args),
+          complete: async (messages, options) => {
+            const before = calls;
+            const result = await withModelSendGuard(
+              claim,
+              () => llm.complete(messages, { ...options, maxRetries: 0 }),
+              valid
+            );
+            if (calls === before && valid()) claim();
+            repos.db.prepare("UPDATE field_profile SET state='received' WHERE job=? AND state='sent'").run(job.id);
+            return result;
+          }
+        }
+      },
+      derived,
+      scope ? null : currentProfile
+    );
+    if (!valid() || (scope && (output.op === "noop" || !output.profile?.trim()))) return;
     const latest = this.deps.repos.l3Field.getUnit(unitKey);
     if (
       !latest ||
       (latest.deletedAt && job.createdAt <= latest.deletedAt) ||
       (latest.profileText ?? null) !== currentProfile
-    ) return;
-    const nextProfile = output.op === "noop" ? currentProfile : (output.profile || null);
+    )
+      return;
+    const nextProfile = output.op === "noop" ? currentProfile : output.profile || null;
     this.deps.repos.transaction(() => {
+      if (!valid()) return;
+      repos.db
+        .prepare(
+          `INSERT INTO field_profile(unit,revision) VALUES(?,1)
+        ON CONFLICT(unit) DO UPDATE SET revision=revision+1,job=NULL,pending=NULL,state=NULL`
+        )
+        .run(unitKey);
       this.deps.repos.l3Field.setProfile(unitKey, { text: nextProfile, fingerprint: derived.fingerprint });
       if (nextProfile !== currentProfile) this.deps.repos.l3Field.refreshSnapshot(unitKey);
     });

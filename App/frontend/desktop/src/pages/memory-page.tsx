@@ -197,6 +197,8 @@ export function MemoryPage(props: MemoryPageProps) {
       ),
       "world-model": (
         <WorldModelSubPage
+          key={state.account.userId ?? "local"}
+          readerId={state.account.userId ?? "local"}
           client={client}
           openRequest={referenceRequest?.page === "world-model" ? referenceRequest : undefined}
           onOpenMemoryReference={handleOpenMemoryReference}
@@ -213,7 +215,7 @@ export function MemoryPage(props: MemoryPageProps) {
       logs: <LogsSubPage client={client} />,
       sources: <SourcesSubPage />
     }),
-    [client, clients?.memmyAgent, dispatch, handleOpenMemoryReference, handleSubPageChange, referenceRequest, historyQuotaExhausted, t]
+    [client, state.account.userId, clients?.memmyAgent, dispatch, handleOpenMemoryReference, handleSubPageChange, referenceRequest, historyQuotaExhausted, t]
   );
 
   useEffect(() => {
@@ -289,7 +291,7 @@ export interface MemoryPageViewProps {
 export function MemoryPageView(props: MemoryPageViewProps) {
   const { t } = useTranslation();
   const activePage = supportedMemorySubPage(props.activePage);
-  const retainedPages=new Set<MemorySubPageId>(["memories","tasks","policies","world-model","skills","user-memories","overview","analytics"]);
+  const retainedPages=new Set<MemorySubPageId>(["memories","tasks","policies","skills","user-memories","overview","analytics"]);
   const [visited,setVisited]=useState<MemorySubPageId[]>(retainedPages.has(activePage)?[activePage]:[]);
   useEffect(()=>{if(retainedPages.has(activePage))setVisited(current=>current.includes(activePage)?current:[...current,activePage]);},[activePage]);
   const childByPage = props.childByPage ?? createPreviewChildByPage(t);

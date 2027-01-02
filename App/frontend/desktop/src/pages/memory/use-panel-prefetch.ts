@@ -11,12 +11,11 @@ export function usePanelPrefetch(client: MemoryRuntimeClient | null, current: st
     const controller = new AbortController();
     let timer: ReturnType<typeof setTimeout> | undefined;
     let stopped = false;
-    const sections = ["L1", "tasks", "L2", "L3", "Skill", "UserMemory"];
+    const sections = ["L1", "tasks", "L2", "Skill", "UserMemory"];
     const mapped: Record<string, string> = {
       memories: "L1",
       tasks: "tasks",
       policies: "L2",
-      "world-model": "L3",
       skills: "Skill",
       "user-memories": "UserMemory"
     };

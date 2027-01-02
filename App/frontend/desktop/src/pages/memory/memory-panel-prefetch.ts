@@ -74,7 +74,6 @@ async function runMemoryPanelPrefetch(input: PrefetchMemoryPanelCachesInput): Pr
   await runPrefetchTasks([
     panelAnalysisTask(input.client),
     panelItemsTask(input.client, "policies", { layer: "L2", page: PANEL_FIRST_PAGE }),
-    panelItemsTask(input.client, "world-model", { layer: "L3", page: PANEL_FIRST_PAGE }),
     panelItemsTask(input.client, "skills", { layer: "Skill", page: PANEL_FIRST_PAGE }),
     tasksTask(input.client, input.language, input.t),
     logsTask(input.client)
@@ -110,7 +109,7 @@ function panelAnalysisTask(client: MemoryRuntimeClient): MemoryPanelPrefetchTask
   };
 }
 
-function panelItemsTask(client: MemoryRuntimeClient, section: "memories" | "policies" | "world-model" | "skills", input: PanelItemsInput): MemoryPanelPrefetchTask {
+function panelItemsTask(client: MemoryRuntimeClient, section: "memories" | "policies" | "skills", input: PanelItemsInput): MemoryPanelPrefetchTask {
   return {
     name: section,
     async run() {

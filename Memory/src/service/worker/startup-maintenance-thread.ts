@@ -3,7 +3,8 @@ import { on } from "node:events";
 import { Worker } from "node:worker_threads";
 import type { PolicyEvidenceRecovery, PolicyMaintenanceAlgorithm } from "../evolution/policy-evidence-maintenance.js";
 
-type SkillTask = { type: "skills" | "retrieval"; pageSize: number };
+type SkillTask = { type: "skills" | "retrieval"; pageSize: number } |
+  { type: "fields"; environment: import("../l3-field/session-units.js").L3FieldEnvironment };
 type PolicyTask = { type: "policies"; at: string; limit: number };
 export type MaintenanceTask = SkillTask | PolicyTask;
 
@@ -20,7 +21,7 @@ export interface MaintenanceEnvironment {
 }
 
 export type MaintenanceCommand = { type: "step"; settings: Settings } | { type: "stop" };
-export type MaintenanceReply = { type: "next" } | { type: "done"; result?: PolicyEvidenceRecovery };
+export type MaintenanceReply = { type: "next"; readOnly?:boolean } | { type: "done"; result?: PolicyEvidenceRecovery };
 
 /** A worker holds write admission for one step, including the initial connection setup. */
 export function runMaintenanceWorker(path: string, task: SkillTask, signal: AbortSignal, env: MaintenanceEnvironment): Promise<void>;
@@ -61,7 +62,7 @@ export async function runMaintenanceWorker(
           return reply.result;
         }
         release();
-        release = await env.acquire(signal);
+        release = reply.readOnly ? () => {} : await env.acquire(signal);
       }
     } finally {
       signal.removeEventListener("abort", stop);

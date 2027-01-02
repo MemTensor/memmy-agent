@@ -47,7 +47,7 @@ describe("memory panel cache prefetch", () => {
     expect(readMemoryPanelCache(memoryPanelCacheKey("memories", "", "", 1))).toMatchObject({ items: [expect.objectContaining({ memoryLayer: "L1" })] });
     expect(readMemoryPanelCache(memoryPanelLatestCacheKey("memories"))).toBeNull();
     expect(readMemoryPanelCache(memoryPanelCacheKey("policies", "", 1))).toMatchObject({ items: [expect.objectContaining({ memoryLayer: "L2" })] });
-    expect(readMemoryPanelCache(memoryPanelCacheKey("world-model", "", 1))).toMatchObject({ items: [expect.objectContaining({ memoryLayer: "L3" })] });
+    expect(readMemoryPanelCache(memoryPanelCacheKey("world-model", "", 1))).toBeNull();
     expect(readMemoryPanelCache(memoryPanelCacheKey("skills", "", 1))).toMatchObject({ items: [expect.objectContaining({ memoryLayer: "Skill" })] });
     expect(readMemoryPanelCache(memoryPanelCacheKey("tasks", "en-US", "", 1))).toMatchObject({ tasks: expect.any(Array) });
     expect(readMemoryPanelCache(memoryPanelLatestCacheKey("tasks:en-US"))).toBeNull();

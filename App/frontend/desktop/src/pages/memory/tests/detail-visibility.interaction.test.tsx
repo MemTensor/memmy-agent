@@ -5,26 +5,24 @@ import {afterEach,expect,it,vi} from "vitest";
 import {PanelVisibilityContext} from "../panel-visibility.js";
 import {UserMemoriesSubPage} from "../user-memories-sub-page.js";
 import {SkillsSubPage} from "../skills-sub-page.js";
-import {WorldModelSubPage} from "../world-model-sub-page.js";
 import {LogsSubPage} from "../logs-sub-page.js";
 import {TasksSubPage} from "../tasks-sub-page.js";
 import {AppStateProvider} from "../../../state/app-state.js";
 import {I18nProvider} from "../../../i18n/i18n-provider.js";
 import {createMemoryRuntimeClientStub,memoryDetailFixture,skillPanelDetailFixture,panelItemsOutput} from "./fixtures.js";
-import {mockMemoryDetails} from "./memory-runtime-fixtures.js";
 import {clearMemoryPanelCache} from "../memory-panel-cache.js";
 import {ApiRequestError} from "../../../api/http.js";
 import type {GetMemoryOutput,PanelTasksOutput} from "@memmy/local-api-contracts";
 globalThis.IS_REACT_ACT_ENVIRONMENT=true;
 afterEach(()=>{vi.restoreAllMocks();vi.useRealTimers();clearMemoryPanelCache();});
-it.each(["user","skill","world"] as const)("revalidates %s detail after hiding, rejects stale responses and closes safely",async kind=>{
- const base=kind==="skill"?skillPanelDetailFixture:kind==="world"?mockMemoryDetails["world_model:memory-world-1"]!:memoryDetailFixture;
+it.each(["user","skill"] as const)("revalidates %s detail after hiding, rejects stale responses and closes safely",async kind=>{
+ const base=kind==="skill"?skillPanelDetailFixture:memoryDetailFixture;
  const item={...base.item,metadata:{...base.item.metadata,fullContentAvailable:true}};
  let finishOld!:(data:GetMemoryOutput)=>void;
  const read=vi.fn((_id:string,_signal?:AbortSignal):Promise<GetMemoryOutput>=>new Promise(resolve=>{finishOld=resolve;}));
  const client=createMemoryRuntimeClientStub({getPanelMemory:read,listPanelItems:async()=>panelItemsOutput([item]),listPanelLogs:async()=>({logs:[],serverTime:base.serverTime}),checkPanelView:async()=>({updated:false})});
  const container=document.createElement("div"),root=createRoot(container);
- const render=(visible:boolean,activeClient=client)=>root.render(<AppStateProvider><I18nProvider language="en-US"><PanelVisibilityContext.Provider value={visible}>{kind==="user"?<UserMemoriesSubPage client={activeClient}/>:kind==="skill"?<SkillsSubPage client={activeClient}/>:<WorldModelSubPage client={activeClient}/>}</PanelVisibilityContext.Provider></I18nProvider></AppStateProvider>);
+ const render=(visible:boolean,activeClient=client)=>root.render(<AppStateProvider><I18nProvider language="en-US"><PanelVisibilityContext.Provider value={visible}>{kind==="user"?<UserMemoriesSubPage client={activeClient}/>:<SkillsSubPage client={activeClient}/>}</PanelVisibilityContext.Provider></I18nProvider></AppStateProvider>);
  try{
   await act(async()=>render(true));await act(async()=>container.querySelector<HTMLElement>(".memory-card")!.click());
   expect(read).toHaveBeenCalledTimes(1);const oldSignal=read.mock.calls[0]![1];

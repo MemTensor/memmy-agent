@@ -19,6 +19,7 @@ export interface LlmCompletionOptions {
   admissionSignal?: AbortSignal;
   maxRetries?: number;
   jsonMode?: boolean;
+  jsonSchema?: Record<string,unknown>;
   // Replaces the summary role's default input budget for this call only. The
   // caller is expected to have fitted its messages to this budget already.
   inputTokenBudget?: number;

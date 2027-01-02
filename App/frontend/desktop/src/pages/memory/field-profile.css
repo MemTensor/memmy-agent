@@ -1,0 +1,350 @@
+.wm .wm-profile {
+  --wm-pad: 24px;
+  width: min(562px, 100%);
+  border-left: 0;
+  color: var(--wm-ink);
+  min-width: 0;
+}
+.wm-profile:focus {
+  outline: none;
+}
+.wm-profile-bar,
+.wm-profile-bar h2,
+.wm-profile-tabs,
+.wm-profile-tabs button,
+.wm-profile-identity,
+.wm-profile-identity h2,
+.wm-profile-identity span,
+.wm-profile-footer p,
+.wm-profile-footer > div,
+.wm-profile-footer button,
+.wm-directory-name {
+  display: flex;
+  align-items: center;
+  gap: 7px;
+}
+.wm-profile-bar {
+  padding: 13px calc(var(--wm-pad) - 6px) 13px var(--wm-pad);
+  gap: 5px;
+  flex: none;
+  border-bottom: 1px solid var(--wm-line);
+}
+.wm-profile-bar h2 {
+  flex: 1;
+  gap: 8px;
+  font: 500 16px/1.4 var(--font-sans);
+}
+.wm-profile-bar h2 svg,
+.wm-profile-identity h2 svg {
+  color: var(--wm-deep);
+}
+.wm .wm-profile-bar .wm-icon {
+  width: 30px;
+  height: 30px;
+}
+.wm-profile-bar .wm-outline-toggle {
+  margin-right: 4px;
+}
+.wm-profile-bar .wm-icon:is(:hover, :focus-visible, [aria-expanded="true"]) {
+  background: var(--wm-soft);
+  color: var(--wm-deep);
+}
+.wm-outline {
+  position: absolute;
+  z-index: 2;
+  top: 49px;
+  right: calc(var(--wm-pad) + 32px);
+  max-width: calc(100% - var(--wm-pad) - 52px);
+  min-width: min(184px, 62%);
+  max-height: calc(100% - 76px);
+  overflow: auto;
+  overscroll-behavior: contain;
+  padding: 5px;
+  background: var(--wm-paper);
+  box-shadow: var(--shadow-popover);
+  border: 1px solid var(--wm-line);
+  border-radius: 10px;
+}
+.wm-outline button {
+  display: flex;
+  align-items: center;
+  gap: 9px;
+  width: 100%;
+  font: 400 13px/20px var(--font-sans);
+  min-height: 34px;
+  color: var(--wm-primary);
+  padding: 6px 12px 6px 9px;
+  border-radius: 6px;
+  text-align: left;
+}
+.wm-outline button::before {
+  content: "";
+  width: 5px;
+  height: 5px;
+  border-radius: 50%;
+  flex: none;
+}
+.wm-outline button[aria-current] {
+  color: var(--wm-deep);
+  font-weight: 550;
+}
+.wm-outline button[aria-current]::before {
+  background: currentColor;
+}
+.wm-outline button:is(:hover, :focus-visible) {
+  background: var(--wm-soft);
+}
+.wm-profile-tabs {
+  gap: 6px;
+  flex-wrap: wrap;
+  flex: none;
+  padding: 14px var(--wm-pad) 10px;
+  overflow: auto;
+  max-height: 27%;
+}
+.wm-profile-tabs:has(+ .wm-scrolled) {
+  box-shadow: 0 1px 0 var(--wm-line);
+}
+.wm-profile-tabs button {
+  gap: 6px;
+  font: 400 12px/18px var(--font-sans);
+  padding: 5px 9px;
+  min-height: 28px;
+  min-width: 0;
+  border-radius: 6px;
+  color: var(--wm-sub);
+  background: var(--wm-soft);
+}
+.wm-profile-tabs button:is(:hover, :focus-visible, [aria-pressed="true"]) {
+  color: var(--wm-deep);
+}
+.wm-profile-tabs button[aria-pressed="true"] {
+  background: var(--wm-bloom);
+  font-weight: 550;
+}
+.wm-profile-scroll {
+  flex: 1;
+  min-height: 0;
+  padding: 20px var(--wm-pad) 36px;
+  overflow: auto;
+  overscroll-behavior: contain;
+  user-select: text;
+  scrollbar-width: thin;
+  scrollbar-color: color-mix(in srgb, var(--wm-ink) 22%, transparent) transparent;
+}
+.wm-profile-tabs + .wm-profile-scroll {
+  padding-top: 10px;
+}
+.wm-profile-identity {
+  flex-wrap: wrap;
+  gap: 5px 12px;
+  justify-content: space-between;
+}
+.wm-profile-identity h2 {
+  gap: 8px;
+  min-width: 0;
+  font: 600 17px/25px var(--font-sans);
+}
+.wm-profile-identity span {
+  gap: 5px;
+  color: var(--wm-sub);
+  font: 400 12px/18px var(--font-sans);
+}
+.wm-profile-path {
+  font: 12px/19px var(--font-mono);
+  color: var(--wm-sub);
+  margin-top: 5px;
+}
+.wm-profile-body {
+  margin-top: 17px;
+  padding-top: 19px;
+  border-top: 1px solid var(--wm-line);
+}
+.wm-profile-body,
+.wm-profile-body .memory-markdown {
+  font: 400 14px/1.78 var(--font-sans);
+  color: var(--wm-body);
+  overflow-wrap: anywhere;
+}
+.wm-profile-body .memory-markdown__heading {
+  margin: 24px 0 7px;
+  font: 600 15px/23px var(--font-sans);
+  color: var(--wm-ink);
+}
+.wm-profile-body .memory-markdown__heading:first-child {
+  margin-top: 0;
+}
+.wm-profile-body .wm-landed {
+  animation: wm-heading 1.9s ease-out;
+}
+@keyframes wm-heading {
+  0%,
+  33% {
+    color: var(--wm-deep);
+    box-shadow:
+      -7px 0 var(--wm-paper),
+      -10px 0 var(--wm-deep);
+  }
+  100% {
+    color: var(--wm-ink);
+    box-shadow:
+      -7px 0 var(--wm-paper),
+      -10px 0 transparent;
+  }
+}
+@media (prefers-reduced-motion: reduce) {
+  .wm-profile-body .wm-landed {
+    animation: none;
+    color: var(--wm-deep);
+  }
+}
+.wm-profile-body .memory-markdown :is(p, ul, ol) {
+  margin: 0;
+}
+.wm-profile-body .memory-markdown :is(p, ul, ol) + :is(p, ul, ol),
+.wm-profile-body .memory-markdown li + li {
+  margin-top: 8px;
+}
+.wm-profile-body ul.memory-markdown__list {
+  padding: 0;
+  list-style: none;
+}
+.wm-profile-body ul > li {
+  position: relative;
+  padding-left: 17px;
+}
+.wm-profile-body ul > li::before {
+  content: "";
+  position: absolute;
+  left: 3px;
+  top: calc(0.89em - 2px);
+  width: 4px;
+  height: 4px;
+  background: var(--color-action-sky);
+  border-radius: 50%;
+}
+.wm-profile-body strong {
+  font-weight: 550;
+  color: var(--wm-ink);
+}
+.wm-profile-body :not(pre) > code {
+  display: inline;
+  box-decoration-break: clone;
+  -webkit-box-decoration-break: clone;
+  padding: 1px 4px;
+  background: color-mix(in srgb, var(--wm-deep) 7%, var(--wm-paper));
+  color: var(--wm-deep);
+  border-radius: 4px;
+  white-space: pre-wrap;
+  font: 12.5px/1.55 var(--font-mono);
+  overflow-wrap: anywhere;
+}
+.wm-profile-facts {
+  margin: 0;
+  display: grid;
+  grid-template-columns: fit-content(38%) minmax(0, 1fr);
+  gap: 14px 22px;
+}
+.wm-profile-facts dt {
+  color: var(--wm-sub);
+  font-weight: 400;
+}
+.wm-profile-facts dd {
+  margin: 0;
+  color: var(--wm-primary);
+}
+.wm-profile-blank {
+  display: flex;
+  align-items: center;
+  flex-direction: column;
+  text-align: center;
+  padding: 50px 8px 15px;
+  border-top: 1px solid var(--wm-line);
+  margin-top: 20px;
+  color: var(--wm-sub);
+}
+.wm-profile-blank h3 {
+  font-size: 16px;
+  font-weight: 590;
+  color: var(--wm-ink);
+  margin: 10px auto 4px;
+}
+.wm-profile-blank p {
+  max-width: 312px;
+  line-height: 1.75;
+}
+.wm-profile-footer {
+  border-top: 1px solid var(--wm-line);
+  padding: 12px var(--wm-pad);
+  flex: none;
+}
+.wm-profile-footer > div {
+  justify-content: space-between;
+  gap: 8px;
+  flex-wrap: wrap;
+}
+.wm-profile-footer .wm-clear-profile {
+  color: var(--wm-sub);
+  font: 400 13px/20px var(--font-sans);
+  padding: 7px 0;
+}
+.wm-profile-footer .wm-clear-profile:hover {
+  color: var(--wm-danger-text);
+}
+.wm-profile-footer .wm-regenerate {
+  margin-left: auto;
+  font: 500 13px/20px var(--font-sans);
+  padding: 7px 12px;
+  border-radius: 7px;
+}
+.wm-regenerate:not(.wm-primary) {
+  color: var(--wm-deep);
+  background: var(--wm-soft);
+}
+.wm-regenerate:not(.wm-primary):enabled:hover {
+  background: var(--wm-bloom);
+}
+.wm-profile-footer p {
+  font-size: 12.5px;
+  margin: 0 0 11px;
+  color: var(--wm-deep);
+}
+.wm-directory-name {
+  margin-top: 13px;
+  font-size: 14px;
+  font-weight: 560;
+}
+.wm-shared {
+  background: var(--wm-soft);
+  padding: 13px 14px 12px;
+  margin: 13px 0;
+  border-radius: 10px;
+}
+.wm-shared strong {
+  font-weight: 560;
+}
+.wm-shared > div {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 5px 8px;
+  margin-top: 9px;
+  max-height: 135px;
+  overflow: auto;
+}
+.wm-shared span {
+  font-size: 12px;
+  line-height: 1.55;
+  background: var(--wm-paper);
+  color: var(--wm-body);
+  padding: 3px 7px;
+  border: 1px solid var(--wm-line);
+  border-radius: 6px;
+}
+@media (max-width: 465px) {
+  .wm .wm-profile {
+    --wm-pad: 16px;
+  }
+  .wm-profile-scroll {
+    padding-block: 15px 28px;
+  }
+}

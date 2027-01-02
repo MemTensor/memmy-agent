@@ -38,6 +38,7 @@ import { runningExternalBrowsers } from './running-external-browsers.js';
 import { wakeExternalBrowser } from './wake-external-browser.js';
 import { LockScreenRemoteController } from "./lock-screen-remote.js";
 import { createAcPowerSource, createSystemSleepBlock } from "./system-sleep-block.js";
+import { systemFileIcon } from "./system-file-icon.js";
 import { retireLockedMacConsent } from './retire-locked-mac-consent.js';
 import { hasFullDiskAccess } from './full-disk-access.js';
 import { isMacPermissionSystemQuit, isMacSystemSessionQuit, MacPermissionRestartIntent,
@@ -72,7 +73,7 @@ import { execFileSync, spawn, spawnSync } from "node:child_process";
 import { createRequire } from "node:module";
 import { randomUUID } from "node:crypto";
 import { constants as fsConstants, existsSync, readFileSync } from "node:fs";
-import { access, appendFile, chmod, copyFile, lstat, mkdir, open, readFile, readdir, rename, rm, stat, symlink, unlink, writeFile } from "node:fs/promises";
+import { access, appendFile, chmod, copyFile, lstat, mkdir, open, readFile, readdir, realpath, rename, rm, stat, symlink, unlink, writeFile } from "node:fs/promises";
 import { homedir } from "node:os";
 import { basename, dirname, extname, isAbsolute, join, relative, resolve, sep } from "node:path";
 import {
@@ -1952,12 +1953,7 @@ function registerIpcHandlers(): void {
     if (typeof filePath !== "string" || !isAbsolute(filePath) || !existsSync(filePath)) {
       return null;
     }
-    try {
-      const icon = await app.getFileIcon(filePath, { size: "large" });
-      return icon.isEmpty() ? null : icon.toDataURL();
-    } catch {
-      return null;
-    }
+    return systemFileIcon(filePath);
   });
 
   ipcMain.handle("memmy:get-system-folder-icon", async (_event, kind: DesktopSystemFolderIconKind): Promise<DesktopSystemFileIconResult> => {
@@ -1977,6 +1973,19 @@ function registerIpcHandlers(): void {
       return icon.isEmpty() ? null : icon.toDataURL();
     } catch {
       return null;
+    }
+  });
+
+  ipcMain.handle("memmy:open-field-directory", async (event, directory: unknown): Promise<boolean> => {
+    if (!mainWindow || mainWindow.isDestroyed() || event.sender !== mainWindow.webContents ||
+        event.senderFrame !== event.sender.mainFrame || typeof directory !== "string" ||
+        !isAbsolute(directory) || /^[\\/]{2}/.test(directory) || directory.includes("\0")) return false;
+    try {
+      const target = await realpath(resolve(directory));
+      if (/\.(app|bundle|prefpane|workflow)$/i.test(target) || !(await stat(target)).isDirectory()) return false;
+      return !(await shell.openPath(target));
+    } catch {
+      return false;
     }
   });
 
@@ -6876,6 +6885,7 @@ async function cleanupBeforeQuit(): Promise<void> {
   ipcMain.removeHandler("memmy:save-image");
   ipcMain.removeHandler("memmy:get-system-file-icon");
   ipcMain.removeHandler("memmy:get-system-folder-icon");
+  ipcMain.removeHandler("memmy:open-field-directory");
   ipcMain.removeHandler("memmy:show-item-in-folder");
   ipcMain.removeHandler("memmy:save-file");
   ipcMain.removeHandler("memmy:export-memory-database");

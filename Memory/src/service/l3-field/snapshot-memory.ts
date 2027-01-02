@@ -1,4 +1,3 @@
-import type { L3WorldModelFields } from "../../contracts/index.js";
 import type { MemoryRow } from "../../types.js";
 
 type SnapshotMemory = Pick<MemoryRow, "memoryLayer" | "properties">;
@@ -17,21 +16,4 @@ export function l3FieldSnapshotUnitKey(memory: SnapshotMemory): string | null {
 
 export function isL3FieldSnapshotMemory(memory: SnapshotMemory): boolean {
   return l3FieldSnapshotUnitKey(memory) !== null;
-}
-
-/** The schema-2 fields a snapshot carries for pages that only understand the old L3 shape. */
-export function l3FieldSnapshotLegacyFields(memory: SnapshotMemory): L3WorldModelFields | null {
-  if (!l3FieldSnapshotUnitKey(memory)) return null;
-  const legacy = l3FieldInfo(memory)?.legacy_fields;
-  if (!legacy || typeof legacy !== "object" || Array.isArray(legacy)) return null;
-  const value = (key: string): string | null => {
-    const field = (legacy as Record<string, unknown>)[key];
-    return typeof field === "string" ? field : null;
-  };
-  return {
-    generalRulesAndSafetyConstraints: value("general_rules_and_safety_constraints"),
-    projectEnvironmentProfile: value("project_environment_profile"),
-    projectContract: value("project_contract"),
-    domainKnowledge: value("domain_knowledge")
-  };
 }

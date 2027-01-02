@@ -1211,7 +1211,8 @@ describe("desktop packaged runtime boundaries", () => {
     expect(mainSource).toContain('ipcMain.handle("memmy:get-system-folder-icon"');
     expect(mainSource).toContain('ipcMain.handle("memmy:show-item-in-folder"');
     expect(mainSource).toContain("shell.showItemInFolder(target)");
-    expect(mainSource).toContain('app.getFileIcon(filePath, { size: "large" })');
+    expect(mainSource).toContain("return systemFileIcon(filePath)");
+    expect(mainSource).not.toContain('app.getFileIcon(filePath, { size: "large" })');
     expect(mainSource).toContain('ipcMain.removeHandler("memmy:get-system-file-icon")');
     expect(mainSource).toContain('ipcMain.removeHandler("memmy:get-system-folder-icon")');
     expect(mainSource).toContain('ipcMain.removeHandler("memmy:show-item-in-folder")');

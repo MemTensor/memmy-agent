@@ -150,6 +150,7 @@ describe("createMockMemoryClient", () => {
       "openSession",
       "panelAnalysis",
       "panelBrowse",
+      "panelFields",
       "panelItems",
       "panelLogDetail",
       "panelLogs",

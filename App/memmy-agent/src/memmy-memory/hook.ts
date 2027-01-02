@@ -769,7 +769,11 @@ export class MemmyMemoryHook extends AgentHook implements MemmyMemoryToolRuntime
       ...openEnvelope,
       l3WorldModelProtocolVersion: 2,
       l3WorldModelTransition: "allow_legacy_rollover",
-      ...(workspacePath ? { meta: { launchFolder: workspacePath } } : {}),
+      meta: {
+        // Keep the local project binding separate from Memory's workspace identity.
+        ...(health?.mode === "cloud" ? {} : { webuiProjectId: hostProjectId, webuiWorkspaceCwd: workspacePath }),
+        ...(workspacePath ? { launchFolder: workspacePath } : {}),
+      },
       workspaceUri: workspaceUri ?? undefined,
       workspaceHostId: workspaceHostId ?? undefined,
     } : {

@@ -180,14 +180,20 @@ describe("new L3 session context", () => {
     expect(context.sourceMemoryIds).toEqual(["memory_l1"]);
   });
 
-  it("shows a snapshot on the world model page and keeps it out of full-text search", () => {
+  it("reads individual entries without synthesizing legacy world model fields and keeps snapshots out of search", async () => {
     const { service, repos, db } = setup();
     const machine = repos.l3Field.ensureMachineUnit({ userId: DEVICE_MEMORY_OWNER, machineId: MACHINE_ID });
     repos.l3Field.insertItem({ unitKey: machine.unitKey, kind: "env_fact", content: "本机用 pnpm 9", evidence: evidence(), evidenceAt: "2026-10-01T00:00:00.000Z" });
     const snapshot = repos.l3Field.refreshSnapshot(machine.unitKey);
     const { request } = open(service, "panel");
     const detail = service.getMemory(snapshot.id, request);
-    expect(JSON.stringify(detail)).toContain("\"domainKnowledge\":\"- 本机用 pnpm 9\"");
+    expect(JSON.stringify(detail)).not.toContain("domainKnowledge");
+    await service.reconcileFields();
+    const { target } = await service.panelFields({ op: "catalog", reference: snapshot.id });
+    expect(target?.item).toBeTruthy();
+    const scope = target!.scope;
+    const { refs } = await service.panelFields({ op: "open", scope });
+    expect((await service.panelFields({ op: "page", scope, refs: refs! })).cards?.[0]?.raw).toBe("本机用 pnpm 9");
     const fts = db.db.prepare(`SELECT COUNT(*) AS n FROM memories_fts WHERE id = ?`).get(snapshot.id) as { n: number };
     expect(fts.n).toBe(0);
   });

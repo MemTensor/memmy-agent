@@ -24,6 +24,7 @@ export function workerWorkRequirements(
     return { resourceClass: "database", providers: [], scopeKeys: targetId ? [JSON.stringify(["target", targetId])] : [] };
   }
   const scopeKeys = targetId ? [JSON.stringify(["target", targetId])] : [];
+  if (job?.jobType === "field_display") scopeKeys.push(JSON.stringify(["field_display"]));
   if (job?.jobType === "skill_display" || job?.jobType === "skill_guide_upgrade") {
     // Reserve the single shared slot before claiming, alongside the regular target lock.
     scopeKeys.push(JSON.stringify(["skill_maintenance"]));

@@ -4,6 +4,15 @@ import { openCodeGoLlmHeaders } from "./opencode-go.js";
 import { MEMORY_SUMMARY_MAX_TOKENS, type LlmConfig } from "../config/index.js";
 import { createMemoryLogger, memoryErrorFields } from "../logging/logger.js";
 import { resolveMemoryAgentRegion } from "./agent-region.js";
+import {
+  completionText,
+  type OpenAiResponsesResponse,
+  type OpenAiChatResponse,
+  type GeminiGenerateResponse,
+  type AnthropicResponse,
+  type BedrockResponse,
+  type HostResponse
+} from "./completion-text.js";
 import { interactiveModelSignal } from "./request-scope.js";
 import { bearer, shouldStopModelFallback, ModelInputLimitError, ModelHttpError, postJsonWithRetry, trimTrailingSlash } from "./http.js";
 import {
@@ -17,56 +26,6 @@ import type { LlmClient, LlmCompletionOptions, LlmMessage, ModelStatus } from ".
 
 const logger = createMemoryLogger("llm");
 const PROCESS_FALLBACK_SESSION_ID = randomUUID();
-
-interface OpenAiResponsesResponse {
-  status?: string;
-  output?: Array<{
-    type?: string;
-    content?: Array<{ type?: string; text?: string }>;
-  }>;
-  usage?: Record<string, unknown>;
-}
-
-interface OpenAiChatResponse {
-  choices?: Array<{
-    message?: {
-      content?: unknown;
-      reasoning_content?: unknown;
-    };
-    finish_reason?: string;
-  }>;
-  usage?: Record<string, unknown>;
-}
-
-interface GeminiGenerateResponse {
-  candidates?: Array<{
-    content?: { parts?: Array<{ text?: string }> };
-    finishReason?: string;
-  }>;
-  usageMetadata?: Record<string, unknown>;
-}
-
-interface AnthropicResponse {
-  content?: Array<{ type?: string; text?: string }>;
-  stop_reason?: string;
-  usage?: Record<string, unknown>;
-}
-
-interface BedrockResponse {
-  output?: { message?: { content?: Array<{ text?: string }> } };
-  stopReason?: string;
-  usage?: Record<string, unknown>;
-}
-
-interface HostResponse {
-  text?: string;
-  content?: string;
-  output?: string;
-  finishReason?: string;
-  finish_reason?: string;
-  stopReason?: string;
-  usage?: Record<string, unknown>;
-}
 
 interface LlmCallResult {
   text: string;
@@ -390,9 +349,12 @@ class HttpLlmClient implements LlmClient {
     const extraBody = { ...this.config.extraBody };
     const useCompletionTokens = isOpenAiReasoningModel(modelSlug(model)) || extraBody.max_completion_tokens !== undefined;
     if (useCompletionTokens) delete extraBody.max_tokens;
-    const explicitResponseFormat = extraBody.response_format;
-    const automaticResponseFormat = options.jsonMode && !omitJsonMode && explicitResponseFormat === undefined
-      ? this.openAiJsonResponseFormat
+    const canSetFormat = !omitJsonMode && extraBody.response_format === undefined;
+    const automaticResponseFormat = canSetFormat && options.jsonMode ? this.openAiJsonResponseFormat : undefined;
+    // Keep options.jsonSchema intact so a rejected request cannot trigger a second send as text.
+    const schemaFormat = canSetFormat && options.jsonSchema
+      ? chatSchemaFormat(url, extraBody.model ?? model, options.jsonSchema,
+          memmyAccount || this.config.actualModelContext?.source === "account")
       : undefined;
     const request = (responseFormat: "json_object" | "text" | undefined) =>
       postJsonWithRetry<OpenAiChatResponse>({
@@ -426,7 +388,9 @@ class HttpLlmClient implements LlmClient {
               : { reasoning_effort: "low" })
             : {}),
           ...(thinkingBudget !== undefined ? { thinking_budget: thinkingBudget } : {}),
-          ...(responseFormat ? { response_format: { type: responseFormat } } : {}),
+          ...(schemaFormat
+            ? { response_format: schemaFormat }
+            : responseFormat ? { response_format: { type: responseFormat } } : {}),
           ...extraBody
         }
       });
@@ -434,7 +398,7 @@ class HttpLlmClient implements LlmClient {
     try {
       response = await request(automaticResponseFormat);
     } catch (error) {
-      if (shouldStopModelFallback(error) || automaticResponseFormat !== "json_object" || !requiresTextResponseFormat(error)) {
+      if (options.jsonSchema || shouldStopModelFallback(error) || automaticResponseFormat !== "json_object" || !requiresTextResponseFormat(error)) {
         throw error;
       }
       this.openAiJsonResponseFormat = "text";
@@ -448,7 +412,7 @@ class HttpLlmClient implements LlmClient {
       response = await request("text");
     }
     const choice = response.choices?.[0];
-    const text = choice?.message?.content;
+    const text = completionText.openai_compatible(response);
     if (typeof text !== "string" || !text.trim()) {
       const reasoningContent = choice?.message?.reasoning_content;
       if (
@@ -496,12 +460,7 @@ class HttpLlmClient implements LlmClient {
         ...(this.config.extraBody ?? {})
       }
     });
-    const text = (response.output ?? [])
-      .filter((item) => item.type === "message")
-      .flatMap((item) => item.content ?? [])
-      .filter((part) => part.type === "output_text" || typeof part.text === "string")
-      .map((part) => part.text ?? "")
-      .join("");
+    const text = completionText.openai_responses(response);
     if (!text.trim()) {
       throw new Error("openai_responses response missing output text");
     }
@@ -553,7 +512,7 @@ class HttpLlmClient implements LlmClient {
       body
     });
     const candidate = response.candidates?.[0];
-    const text = candidate?.content?.parts?.map((part) => part.text ?? "").join("");
+    const text = completionText.gemini(response);
     if (typeof text !== "string") {
       throw new Error("gemini response missing candidates[0].content.parts");
     }
@@ -608,10 +567,7 @@ class HttpLlmClient implements LlmClient {
         ...(this.config.extraBody ?? {})
       }
     });
-    const text = (response.content ?? [])
-      .filter((block) => block.type === "text" && typeof block.text === "string")
-      .map((block) => block.text ?? "")
-      .join("");
+    const text = completionText.anthropic(response);
     this.recordTokenUsage(response, options);
     return { text, finishReason: normalizeFinishReason(response.stop_reason) };
   }
@@ -663,7 +619,7 @@ class HttpLlmClient implements LlmClient {
         ...(this.config.extraBody ?? {})
       }
     });
-    const text = response.output?.message?.content?.map((part) => part.text ?? "").join("");
+    const text = completionText.bedrock(response);
     if (typeof text !== "string") {
       throw new Error("bedrock response missing output.message.content");
     }
@@ -697,7 +653,7 @@ class HttpLlmClient implements LlmClient {
         ...(this.config.extraBody ?? {})
       }
     });
-    const text = response.text ?? response.content ?? response.output;
+    const text = completionText.host(response);
     if (typeof text !== "string") {
       throw new Error("host response missing text/content/output");
     }
@@ -725,6 +681,22 @@ class HttpLlmClient implements LlmClient {
       usage: extractModelTokenUsage(response)
     });
   }
+}
+
+function chatSchemaFormat(url: string, model: unknown, schema: Record<string, unknown>, account: boolean) {
+  // A proxy serving the same model may support strict schemas. Only match direct endpoints.
+  if (!account && URL.canParse(url)) {
+    const host = new URL(url).hostname;
+    const name = typeof model === "string" ? model.trim().toLowerCase() : "";
+    if (
+      host === "api.deepseek.com" ||
+      (host === "api.z.ai" && ["glm-5.4", "glm-5.3", "glm-5.3-flash"].includes(name)) ||
+      (host === "api.minimax.io" && name === "minimax-m4")
+    ) {
+      return { type: "json_object" };
+    }
+  }
+  return { type: "json_schema", json_schema: { name: "field_card", strict: true, schema } };
 }
 
 function requiresTextResponseFormat(error: unknown): boolean {

@@ -362,6 +362,7 @@ export function createMockMemoryClient(options: CreateMockMemoryClientOptions = 
       return { status: "ready", data: overviewData(), generatedAt: now(), serverTime: now() };
     },
 
+    async panelFields() { return { projects: [], ready: true }; },
     async panelBrowse(input) {
       failIfNeeded();
       if (input.op === "release") return { ok: true };

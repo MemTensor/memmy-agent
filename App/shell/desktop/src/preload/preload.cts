@@ -92,6 +92,7 @@ interface MemmyPreloadApi {
   getPathForFile(file: File): string;
   getSystemFileIcon(filePath: string): Promise<DesktopSystemFileIconResult>;
   getSystemFolderIcon(kind: DesktopSystemFolderIconKind): Promise<DesktopSystemFileIconResult>;
+  openFieldDirectory(directory: string): Promise<boolean>;
   showItemInFolder(filePath: string): Promise<void>;
   saveFile(request: DesktopImageActionRequest): Promise<DesktopImageSaveResult>;
   saveCreditsExport(id: string, query: CreditsUsageExportQuery): Promise<DesktopCreditsExportResult>;
@@ -380,6 +381,10 @@ const memmyPreloadApi: MemmyPreloadApi = {
 
   async getSystemFolderIcon(kind: DesktopSystemFolderIconKind): Promise<DesktopSystemFileIconResult> {
     return ipcRenderer.invoke("memmy:get-system-folder-icon", kind);
+  },
+
+  async openFieldDirectory(directory: string): Promise<boolean> {
+    return ipcRenderer.invoke("memmy:open-field-directory", directory);
   },
 
   async showItemInFolder(filePath: string): Promise<void> {

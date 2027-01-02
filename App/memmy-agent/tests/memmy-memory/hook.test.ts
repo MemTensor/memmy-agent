@@ -361,6 +361,28 @@ describe("MemmyMemoryHook", () => {
     expect(client.l3WorldModelContext.mock.calls[0]![1].namespace).not.toHaveProperty("projectId");
   });
 
+  it("keeps an explicit projectless binding without inferring a launch folder", async () => {
+    const client = fakeV2Client();
+    const hook = new MemmyMemoryHook(client as any);
+    await hook.beforeBuildSystemPrompt(new AgentHookContext({ sessionKey: "websocket:unbound" }));
+    const open = client.openSession.mock.calls[0]![0];
+    expect(open.meta.webuiProjectId).toBeNull();
+    expect(open.meta).not.toHaveProperty("launchFolder");
+    expect(open.namespace).not.toHaveProperty("projectId");
+  });
+
+  it("keeps the launch folder but does not send local project metadata to cloud Memory", async () => {
+    const client = fakeV2Client();
+    const health = { mode: "cloud", features: { l3WorldModelProtocolVersions: [2] } };
+    client.health.mockResolvedValue(health);
+    const hook = new MemmyMemoryHook(client as any);
+    const spec = { sessionKey: "websocket:remote", hostProjectId: "local-project-id", workspace: homedir() };
+    await hook.beforeBuildSystemPrompt(new AgentHookContext({ sessionKey: spec.sessionKey, spec }));
+    const open = client.openSession.mock.calls[0]![0];
+    expect(open.meta).toEqual({ launchFolder: spec.workspace });
+    expect(JSON.stringify(open)).not.toContain(spec.hostProjectId);
+  });
+
   it("uses v2 without requiring a separate workspace capability", async () => {
     const client = fakeV2Client();
     client.health.mockResolvedValue({

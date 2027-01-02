@@ -62,6 +62,7 @@ export const JobTypeSchema = z.enum([
   "skill_crystallization",
   "skill_cluster_assign",
   "skill_batch_evolve",
+  "field_display",
   "skill_display",
   "skill_guide_upgrade",
   "skill_trial_resolve",
@@ -1116,3 +1117,114 @@ export const SkillLearningOutputSchema = z.object({
   status: z.enum(["accepted", "ready", "declined"])
 });
 export type SkillLearningOutput = z.infer<typeof SkillLearningOutputSchema>;
+
+/** A field view pins item versions, not a database transaction or a mutable page number. */
+const fieldKey = z.string().min(1).max(512);
+const fieldRef = z
+  .object({
+    id: fieldKey,
+    version: fieldKey,
+    kind: z.enum(["project_constraint", "env_fact"]),
+    copy: z.boolean()
+  })
+  .strict();
+const fieldScope = z.object({
+  id: fieldKey,
+  name: z.string(),
+  kind: z.enum(["project", "workspace", "machine"]),
+  roots: z.array(z.string()),
+  historical: z.boolean(),
+  agents: z.array(z.string()),
+  count: z.number(),
+  conversations: z.number(),
+  latest: z.string(),
+  intro: z.object({ zh: z.string().min(1).optional(), en: z.string().min(1).optional() })
+    .refine((value) => !!(value.zh || value.en)).optional()
+});
+const fieldDirectory = z.object({
+  path: z.string(),
+  accessible: z.boolean(),
+  unit: fieldKey.optional(),
+  hasProfile: z.boolean(),
+  canGenerate: z.boolean().optional(),
+  generating: z.boolean().optional(),
+  revision: z.number().int().nonnegative().optional(),
+  deviceSummary: z.string().optional()
+});
+const fieldEvidence = z.object({
+  id: fieldKey,
+  agent: z.string(),
+  at: z.string(),
+  summary: z.string(),
+  task: fieldKey.optional(),
+  turn: fieldKey.optional()
+});
+const fieldCard = fieldRef.extend({
+  raw: z.string(),
+  values: z.union([
+    z.tuple([z.string(), z.string(), z.string(), z.string()]),
+    z.tuple([z.string(), z.string(), z.null(), z.null()]),
+    z.tuple([z.null(), z.null(), z.string(), z.string()])
+  ]).optional(),
+  evidence: z.array(fieldEvidence)
+});
+const fieldProfile = z.object({
+  unit: fieldKey,
+  path: z.string(),
+  accessible: z.boolean(),
+  text: z.string().optional(),
+  revision: z.number(),
+  shared: z.array(z.string()),
+  state: z.string().optional()
+});
+const fieldProfileTarget = { scope: fieldKey, unit: fieldKey, path: z.string().max(32768).optional() };
+export const FieldPanelInputSchema = z.discriminatedUnion("op", [
+  z.object({ op: z.literal("catalog"), reference: fieldKey.optional() }).strict(),
+  z.object({ op: z.literal("open"), scope: fieldKey, language: z.enum(["zh", "en"]).optional() }).strict(),
+  z.object({ op: z.literal("page"), scope: fieldKey, refs: z.array(fieldRef).max(10) }).strict(),
+  z
+    .object({
+      op: z.literal("task"),
+      scope: fieldKey,
+      ref: fieldRef,
+      memory: fieldKey,
+      offset: z.number().int().nonnegative()
+    })
+    .strict(),
+  z.object({ op: z.literal("delete"), scope: fieldKey, ref: fieldRef }).strict(),
+  z.object({ op: z.literal("profile"), ...fieldProfileTarget }).strict(),
+  z.object({ op: z.literal("clear"), ...fieldProfileTarget, revision: z.number().int().nonnegative() }).strict(),
+  z.object({ op: z.literal("refresh"), ...fieldProfileTarget, revision: z.number().int().nonnegative() }).strict()
+]);
+export const FieldPanelOutputSchema = z.object({
+  ready: z.boolean().optional(),
+  upgrade: z.boolean().optional(),
+  guideKey: z.string().optional(),
+  projects: z.array(fieldScope).optional(),
+  target: z.object({ scope: fieldKey, item: fieldKey }).optional(),
+  current: fieldScope.optional(),
+  refs: z.array(fieldRef).optional(),
+  directories: z.array(fieldDirectory).optional(),
+  cards: z.array(fieldCard).optional(),
+  profile: fieldProfile.optional(),
+  task: PanelTaskItemSchema.optional(),
+  nextOffset: z.number().optional(),
+  ok: z.boolean().optional(),
+  stats: z
+    .object({
+      generated: z.number(),
+      active: z.number(),
+      assigned: z.number(),
+      displayed: z.number(),
+      reasons: z.record(z.string(), z.number())
+    })
+    .optional()
+});
+export type FieldPanelInput = z.infer<typeof FieldPanelInputSchema>;
+export type FieldPanelOutput = z.infer<typeof FieldPanelOutputSchema>;
+export type FieldView = z.infer<typeof fieldScope>;
+export type FieldRef = z.infer<typeof fieldRef>;
+export type FieldCard = z.infer<typeof fieldCard>;
+export type FieldEvidence = z.infer<typeof fieldEvidence>;
+export type FieldDirectory = z.infer<typeof fieldDirectory>;
+export type FieldProfile = z.infer<typeof fieldProfile>;

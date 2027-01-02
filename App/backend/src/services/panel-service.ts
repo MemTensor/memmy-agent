@@ -2,7 +2,7 @@ import type { PanelTaskCheckOutput } from "@memmy/local-api-contracts";
 import type {PanelLogsInput,PanelLogsOutput,PanelLogDetailOutput} from "@memmy/local-api-contracts";
 import type {PanelStatsOutput} from "@memmy/local-api-contracts";
 import type {PanelOverviewStatsOutput} from "@memmy/local-api-contracts";
-import type { PanelBrowseInput, PanelBrowseOutput } from "@memmy/local-api-contracts";
+import type { FieldPanelInput, FieldPanelOutput, PanelBrowseInput, PanelBrowseOutput } from "@memmy/local-api-contracts";
 import type { PanelTaskSummariesOutput, PanelTaskDetailOutput, PanelTaskFieldInput, PanelTaskFieldOutput } from "@memmy/local-api-contracts";
 /** Panel service module. */
 import type {
@@ -32,6 +32,7 @@ export interface PanelService {
   logDetail(id:number,ctx:RuntimeContext):Promise<PanelLogDetailOutput>;
   stats(ctx:RuntimeContext):Promise<PanelStatsOutput>;
   overviewStats(ctx:RuntimeContext):Promise<PanelOverviewStatsOutput>;
+  fields(input: FieldPanelInput, ctx: RuntimeContext): Promise<FieldPanelOutput>;
   browse(input:PanelBrowseInput,ctx:RuntimeContext):Promise<PanelBrowseOutput>;
   taskSummaries(input: PanelTasksInput, ctx: RuntimeContext): Promise<PanelTaskSummariesOutput>;
   taskCheck(id: string, ctx: RuntimeContext): Promise<PanelTaskCheckOutput>;
@@ -71,6 +72,10 @@ export function createPanelService(deps: { memoryClient: MemoryClient; getUserId
     },
     async stats(ctx) {return deps.memoryClient.panelStats(context(ctx));},
     async overviewStats(ctx) {return deps.memoryClient.panelOverviewStats(context(ctx));},
+    async fields(input, ctx) {
+      const access = ["clear", "refresh", "delete"].includes(input.op) ? writeContext(ctx) : context(ctx);
+      return deps.memoryClient.panelFields(input, access);
+    },
     async browse(input,ctx) {
       // Every management read uses the device library; write identity stays account-scoped.
       return deps.memoryClient.panelBrowse(input,context(ctx));

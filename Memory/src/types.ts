@@ -90,6 +90,7 @@ export type JobType =
   | "skill_crystallization"
   | "skill_cluster_assign"
   | "skill_batch_evolve"
+  | "field_display"
   | "skill_display"
   | "skill_guide_upgrade"
   | "skill_trial_resolve"

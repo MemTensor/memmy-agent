@@ -91,6 +91,7 @@ export interface WorkerJobProcessors {
     extract(job: EvolutionJobRecord): MaybePromise<void>;
     flushIdle(job: EvolutionJobRecord): MaybePromise<void>;
   };
+  fieldDisplay?: (job: EvolutionJobRecord) => Promise<void>;
   skillMaintenance?: (job: EvolutionJobRecord) => Promise<void>;
   episodeTitle: {
     generate(job: EvolutionJobRecord): MaybePromise<void>;
@@ -306,6 +307,10 @@ export async function processJob(
       return;
     case "reflection":
       await deps.processors.feedback.reflectTrace(job);
+      return;
+    case "field_display":
+      if (!deps.processors.fieldDisplay) throw new Error("Field processor is unavailable");
+      await deps.processors.fieldDisplay(job);
       return;
     case "skill_display":
     case "skill_guide_upgrade":
@@ -599,6 +604,7 @@ export function workerJobCanRunInParallel(job: EvolutionJobRecord): boolean {
     job.jobType === "embedding" ||
     job.jobType === "l3_world_model_update" ||
     job.jobType === "l3_unit_update" ||
+    job.jobType === "field_display" ||
     job.jobType === "project_environment_profile";
 }
 

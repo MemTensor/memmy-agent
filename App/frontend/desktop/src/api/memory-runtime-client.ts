@@ -3,7 +3,7 @@ import {PanelLogsOutputSchema,PanelLogDetailOutputSchema,type PanelLogsInput,typ
 import {PanelStatsOutputSchema,PanelOverviewStatsOutputSchema,type PanelStatsOutput,type PanelOverviewStatsOutput} from "@memmy/local-api-contracts";
 import { PanelBrowseClient, type SkillBrowseEvents } from "./panel-browse-client.js";
 import { readProjectRecallItem, type ProjectRecallDetail } from "./project-memory-reader.js";
-import { PanelBrowseOutputSchema } from "@memmy/local-api-contracts";
+import { FieldPanelOutputSchema, type FieldPanelInput, type FieldPanelOutput, PanelBrowseOutputSchema } from "@memmy/local-api-contracts";
 import { PanelTaskSummariesOutputSchema, type PanelTaskSummariesOutput } from "@memmy/local-api-contracts";
 import {
   CloseSessionInputSchema,
@@ -96,6 +96,7 @@ export const MEMORY_RUNTIME_ENDPOINTS = [
   "DELETE /api/v1/memory/:id",
   "GET /api/v1/memory/recalls/:queryId",
   "GET /api/v1/memory/logs",
+  "POST /api/v1/panel/fields",
   "POST /api/v1/panel/browse",
   "GET /api/v1/panel/stats",
   "GET /api/v1/panel/overview-stats",
@@ -119,6 +120,7 @@ export interface SkillArchiveState {
 }
 
 export interface MemoryRuntimeClient {
+  panelFields?(input: FieldPanelInput, signal?: AbortSignal): Promise<FieldPanelOutput>;
   prefetchPanel?(section:string,signal:AbortSignal):Promise<boolean | void>;
   listPanelLogs?(input:PanelLogsInput,signal?:AbortSignal):Promise<PanelLogsOutput>;
   getPanelLogDetail?(id:number,signal?:AbortSignal):Promise<PanelLogDetailOutput>;
@@ -178,6 +180,9 @@ export function createHttpMemoryRuntimeClient(config: RuntimeConfig): MemoryRunt
     if (typeof window !== "undefined") window.dispatchEvent(new Event("memmy-panel-invalidated"));
   };
   return {
+    async panelFields(input, signal) {
+      return requestJson({ config, path: "/api/v1/panel/fields", schema: FieldPanelOutputSchema, body: input, init: { signal } });
+    },
     async prefetchPanel(section,signal) {
       if (browse.hasView(section)) return true;
       if (!panelQueue.idle || !browse.idle) return false;

@@ -16,7 +16,6 @@ describe("PoliciesSubPage", () => {
       "memories-sub-page.tsx": '<MemoryStateBox message={t("memory.memories.empty")} />',
       "tasks-sub-page.tsx": '<MemoryStateBox message={t("memory.tasks.empty")} />',
       "policies-sub-page.tsx": '<MemoryStateBox message={t("memory.policies.empty")} />',
-      "world-model-sub-page.tsx": '<MemoryStateBox message={t("memory.worldModel.empty")} />',
       "skills-sub-page.tsx": '<MemoryStateBox message={t("memory.skills.empty")} />'
     };
     const html = renderToString(<MemoryStateBox message="暂无经验" />);

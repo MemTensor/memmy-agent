@@ -60,7 +60,7 @@ export class L3UserProjectSync {
       return false;
     }
     if (snapshot.state !== "ready") return false;
-    const projects = snapshot.projects.map((project) => ({ rootPath: project.rootPath, name: project.name }));
+    const projects = snapshot.projects.map((project) => ({ id: project.id, rootPath: project.rootPath, name: project.name }));
     const standaloneRoots = this.options.standaloneRoots();
     const key = JSON.stringify({ projects, standaloneRoots });
     const now = (this.options.now ?? Date.now)();

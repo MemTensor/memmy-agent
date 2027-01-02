@@ -1,6 +1,6 @@
 import { SkillPageTiming } from "../../../../../utils/skill-page-timing.js";
 import {PanelLogsInputSchema} from "@memmy/local-api-contracts";
-import { PanelBrowseInputSchema } from "@memmy/local-api-contracts";
+import { FieldPanelInputSchema, PanelBrowseInputSchema } from "@memmy/local-api-contracts";
 import { PanelTaskDetailInputSchema, PanelTaskFieldInputSchema } from "@memmy/local-api-contracts";
 /** Memory Panel runtime routes. */
 import { PanelItemsInputSchema, PanelTasksInputSchema } from "@memmy/local-api-contracts";
@@ -69,6 +69,10 @@ export function registerPanelRoutes(app: FastifyInstance, deps: AgentRuntimeRout
   }));
   app.get("/api/v1/panel/stats",{preHandler:deps.authenticateRuntimeToken},withErrorEnvelope(async(request,reply)=>reply.send(await deps.services.panel.stats(panelRequestContext(request,reply,deps.timeZone)))));
   app.get("/api/v1/panel/overview-stats",{preHandler:deps.authenticateRuntimeToken},withErrorEnvelope(async(request,reply)=>reply.send(await deps.services.panel.overviewStats(panelRequestContext(request,reply,deps.timeZone)))));
+  app.post("/api/v1/panel/fields", { preHandler: deps.authenticateRuntimeToken }, withErrorEnvelope(async (request, reply) => {
+    const input = FieldPanelInputSchema.parse(request.body);
+    return reply.send(await deps.services.panel.fields(input, panelRequestContext(request, reply, deps.timeZone)));
+  }));
   app.post("/api/v1/panel/browse", {preHandler:deps.authenticateRuntimeToken},withErrorEnvelope(async(request,reply)=>{
     const input = PanelBrowseInputSchema.parse(request.body);
     const ctx = panelRequestContext(request, reply, deps.timeZone);

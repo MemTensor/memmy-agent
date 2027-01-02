@@ -1,775 +1,747 @@
-import {readMemoryPanelDetail} from "../../api/memory-runtime-client.js";
-import { usePanelReadGuard, usePanelVisibilityLifecycle } from "./panel-visibility.js";
-import { canPreservePanelResult } from "./panel-view-status.js";
-import { usePanelViewStatus } from "./panel-view-status.js";
-import { usePanelLoad } from "./use-panel-load.js";
-/** World model sub page module. */
-import { useEffect, useRef, useState } from "react";
+import { useCallback, useContext, useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
+import { ArrowLeft, X, ChevronDown, CircleHelp, Clock3, Folder, Monitor, Search } from "lucide-react";
 import type {
-  GetMemoryOutput,
-  MemoryListItem,
-  PanelItemsOutput,
-  PanelMemoryListItem
+  FieldCard,
+  FieldDirectory,
+  FieldPanelOutput,
+  FieldRef,
+  FieldView
 } from "@memmy/local-api-contracts";
 import type { MemoryRuntimeClient } from "../../api/memory-runtime-client.js";
-import { formatUserDateTime } from "../../lib/user-time-zone.js";
-import {
-  buildMemoryUiDeletedEvent,
-  buildMemoryUiDetailOpenedEvent,
-  buildMemoryUiPanelRefreshedEvent,
-  buildMemoryUiSearchSubmittedEvent
-} from "../../analytics/memory-ui-analytics.js";
-import { useAnalytics } from "../../analytics/use-analytics.js";
-import type { MessageKey } from "../../i18n/messages.js";
 import { useTranslation } from "../../i18n/use-translation.js";
-import { ChevronRight, Globe2, Search, X } from "./memory-prototype-icons.js";
-import { MemoryDrawerDeleteAction } from "./memory-delete-action.js";
-import { toMemoryDetailErrorMessage } from "./memory-detail-error.js";
-import { cleanMemoryBody, cleanMemoryText, drawerEyebrow } from "./memory-display.js";
-import { displayMemoryId } from "./memory-id.js";
-import { MemoryMarkdown } from "./memory-markdown.js";
+import type { MemoryReferenceOpenRequest, OpenMemoryReference } from "./memory-reference-tags.js";
+import { PanelVisibilityContext, usePanelVisible } from "./panel-visibility.js";
+import { Globe2 } from "./memory-prototype-icons.js";
 import {
-  MemoryReferenceTags,
-  type MemoryReferenceOpenRequest,
-  type MemoryReferencePage,
-  type OpenMemoryReference
-} from "./memory-reference-tags.js";
+  Agent,
+  Arrow,
+  disambiguate,
+  Folders,
+  Historical,
+  IconButton,
+  ProfileAction,
+  type ProfileTarget
+} from "./field-controls.js";
+import { ProjectPicker } from "./field-project-picker.js";
+import { Example, FirstGuide, GuideMenu, UpgradeGuide, type Guide } from "./field-guides.js";
+import { ProfileDrawer } from "./field-profile.js";
+import { DeleteInsight, SourceDrawer } from "./field-drawers.js";
 import {
-  clearMemoryPanelCache,
-  memoryPanelCacheKey,
-  memoryPanelLatestCacheKey,
-  readMemoryPanelCacheFirst,
-  writeMemoryPanelCaches
-} from "./memory-panel-cache.js";
-import { MemoryPagination, normalizePage } from "./memory-pagination.js";
-import { MemoryRefreshButton } from "./memory-refresh-button.js";
-import { MemoryStateBox } from "./memory-state-box.js";
-import { type RemoteData, toErrorMessage } from "./remote-state.js";
+  FieldReader,
+  fieldPageSize,
+  useReaderLayout,
+  itemRef,
+  nextAfterRemoval,
+  type ReadFields,
+  type SourceLink
+} from "./field-reader.js";
+import "./field-panel.css";
 
-type WorldModelDetailState = RemoteData<GetMemoryOutput> | null;
-const WORLD_MODEL_CACHE_SECTION = "world-model";
-type WorldModelStatusTone = "candidate" | "active" | "archived" | "deleted" | "unknown";
-
-interface WorldModelStructureEntry {
-  label: string;
-  description: string;
-  evidenceIds: string[];
-}
-
-interface WorldModelStructure {
-  environment: WorldModelStructureEntry[];
-  inference: WorldModelStructureEntry[];
-  constraints: WorldModelStructureEntry[];
-}
-
-interface WorldModelView {
-  schemaVersion: 1 | 2;
-  title: string;
-  status: string;
-  source?: string;
-  createdAt: string;
-  updatedAt: string;
-  body: string;
-  summary: string;
-  policyIds: string[];
-  structure: WorldModelStructure;
-  fields: Array<{ title: MessageKey; body: string }>;
-}
-
-/** Contract for world model sub page props. */
 export interface WorldModelSubPageProps {
   client: MemoryRuntimeClient | null;
+  readerId?: string;
   openRequest?: MemoryReferenceOpenRequest;
-  onOpenMemoryReference: OpenMemoryReference;
+  onOpenMemoryReference?: OpenMemoryReference;
 }
-
-/** Reads load world model data. */
-export function loadWorldModelData(client: MemoryRuntimeClient, query: string): Promise<PanelItemsOutput> {
-  return loadWorldModelDataPage(client, query, 1);
+function preference(key: string, value?: string) {
+  try {
+    if (value !== undefined) localStorage.setItem(key, value);
+    return localStorage.getItem(key);
+  } catch {
+    return null;
+  }
 }
-
-export function loadWorldModelDataPage(client: MemoryRuntimeClient, query: string, page = 1): Promise<PanelItemsOutput> {
-  return client.listPanelItems({ layer: "L3", q: query.trim() || undefined, page: normalizePage(page) });
-}
-
-/** Reads load world model detail. */
-export function loadWorldModelDetail(client: MemoryRuntimeClient, worldModelId: string, signal?: AbortSignal): Promise<GetMemoryOutput> {
-  return readMemoryPanelDetail(client,worldModelId,signal);
-}
-
-function worldModelCacheKeys(query: string, page: number): string[] {
-  return [
-    memoryPanelCacheKey(WORLD_MODEL_CACHE_SECTION, query.trim(), normalizePage(page)),
-    memoryPanelLatestCacheKey(WORLD_MODEL_CACHE_SECTION)
-  ];
-}
-
-/** Handles world model sub page. */
-export function WorldModelSubPage(props: WorldModelSubPageProps) {
-  const canRead = usePanelReadGuard(props.client);
+type Location = { scope: string; item?: string; serial: number };
+type Book = { view: FieldView; refs: FieldRef[]; directories: FieldDirectory[] };
+const preferred = (refs: FieldRef[]) => refs.find((r) => r.kind === "project_constraint") ?? refs[0];
+const matches = (a: FieldRef, b: FieldRef) => a.id === b.id && a.version === b.version;
+function LoadError({ again }: { again: () => void }) {
   const { t } = useTranslation();
-  const { track } = useAnalytics();
-  const worldModelFilterLayer = "L3";
-  const [query, setQuery] = useState("");
-  const [page, setPage] = useState(1);
-  const detailGeneration = useRef(0);
-  const detailAbort = useRef<AbortController | null>(null);
-  useEffect(() => () => { detailGeneration.current++; detailAbort.current?.abort(); }, [props.client]);
-  const requestIdRef = useRef(0);
-  const requestAbortRef = useRef<AbortController | null>(null);
-  const submitSearch = usePanelLoad({ query, identity: [props.client, page, t], load: () => search(),
-    invalidate: () => { requestIdRef.current++; requestAbortRef.current?.abort(); } });
-  const [state, setState] = useState<RemoteData<PanelItemsOutput>>({ status: "loading" });
-  const [detail, setDetail] = useState<WorldModelDetailState>(null);
-  const [selectedWorldModelId, setSelectedWorldModelId] = useState<string | null>(null);
-
-  const viewStatus=usePanelViewStatus(props.client,"L3",()=>{requestIdRef.current++; requestAbortRef.current?.abort(); closeWorldModel(); setState({status:"loading"});},()=>search());
-  function search(nextPage = page, options: { useCache?: boolean; preserve?:boolean } = {}): Promise<PanelItemsOutput | undefined> {
-    if (!canRead()) return Promise.resolve(undefined);
-    if (!props.client) {
-      const message = t("memory.clientNotReady");
-      setState({ status: "error", message });
-      return Promise.reject(new Error(message));
-    }
-
-    const normalizedPage = normalizePage(nextPage);
-    requestAbortRef.current?.abort();
-    const controller = new AbortController();
-    requestAbortRef.current = controller;
-    const requestId = ++requestIdRef.current;
-    const cacheKeys = worldModelCacheKeys(query, normalizedPage);
-    const cached = (options.useCache ?? true) && !props.client.resetPanelView ? readMemoryPanelCacheFirst<PanelItemsOutput>(cacheKeys) : null;
-    if (cached) {
-      setState({ status: "ready", data: cached });
-    } else {
-      setState((current) => current.status === "ready" ? current : { status: "loading" });
-    }
-
-    return props.client.listPanelItems({ layer: "L3", q: query.trim() || undefined, page: normalizedPage }, controller.signal)
-      .then((data) => {
-        if (requestId !== requestIdRef.current) return undefined;
-        if (!props.client?.resetPanelView) writeMemoryPanelCaches(cacheKeys, data);
-        viewStatus.clear();
-        setState({ status: "ready", data });
-        if (data.page !== normalizedPage) setPage(data.page);
-        return data;
-      })
-      .catch((error) => {
-        if (requestId !== requestIdRef.current) return undefined;
-        setState(current => options.preserve && canPreservePanelResult(error) && current.status === "ready" ? current : { status: "error", message: toErrorMessage(error) });
-        throw error;
-      });
-  }
-
-  usePanelVisibilityLifecycle(props.client, () => {
-    detailGeneration.current++; detailAbort.current?.abort(); setDetail(null);
-  }, () => { if (selectedWorldModelId) openWorldModelById(selectedWorldModelId, false); });
-
-  function openWorldModelById(id: string, trackOpen = true) {
-    if (!canRead()) return;
-    detailAbort.current?.abort();
-    const controller = new AbortController(); detailAbort.current = controller;
-    const generation = ++detailGeneration.current;
-    setSelectedWorldModelId(id);
-    if (trackOpen) track(buildMemoryUiDetailOpenedEvent({
-      subPage: "world-model",
-      filterLayer: worldModelFilterLayer
-    }));
-    if (!props.client) {
-      setDetail({ status: "error", message: t("memory.clientNotReady") });
-      return;
-    }
-
-    setDetail({ status: "loading" });
-    void loadWorldModelDetail(props.client, id, controller.signal)
-      .then((data) => { if (generation === detailGeneration.current && !controller.signal.aborted && canRead()) setDetail({ status: "ready", data }); })
-      .catch((error) => { if (generation === detailGeneration.current && !controller.signal.aborted && canRead()) setDetail({ status: "error", message: toMemoryDetailErrorMessage(error, t("memory.detailUnavailable")) }); });
-  }
-
-  function openWorldModel(item: MemoryListItem) {
-    openWorldModelById(item.id);
-  }
-
-  function closeWorldModel() {
-    detailAbort.current?.abort();
-    detailGeneration.current++;
-    setDetail(null);
-    setSelectedWorldModelId(null);
-  }
-
-  async function deleteWorldModel(id: string) {
-    if (!props.client) {
-      throw new Error(t("memory.clientNotReady"));
-    }
-
-    await props.client.deleteMemory(id);
-    track(buildMemoryUiDeletedEvent({
-      subPage: "world-model",
-      filterLayer: worldModelFilterLayer
-    }));
-    clearMemoryPanelCache();
-    closeWorldModel();
-    void viewStatus.reloadCurrent().catch(() => undefined);
-  }
-
-  function changeQuery(value: string) {
-    setQuery(value);
-    closeWorldModel();
-    setPage(1);
-  }
-
-  function runSearch() {
-    closeWorldModel();
-    setPage(1);
-    void submitSearch(() => search(1), [props.client, 1, t])
-      .then((data) => {
-        if (!data) {
-          return;
-        }
-        track(buildMemoryUiSearchSubmittedEvent({
-          subPage: "world-model",
-          filterLayer: worldModelFilterLayer,
-          resultCount: data.total
-        }));
-      })
-      .catch(() => undefined);
-  }
-
-  function changePage(nextPage: number) {
-    const normalizedPage = normalizePage(nextPage);
-    if (normalizedPage === page) {
-      return;
-    }
-
-    closeWorldModel();
-    setPage(normalizedPage);
-  }
-
-
-  useEffect(() => {
-    if (props.openRequest) {
-      openWorldModelById(props.openRequest.id);
-    }
-  }, [props.openRequest?.requestId]);
-
   return (
-    <WorldModelSubPageView
-      state={state}
-      detail={detail}
-      selectedWorldModelId={selectedWorldModelId}
-      query={query}
-      onQueryChange={changeQuery}
-      onSearch={runSearch}
-      onPageChange={changePage}
-      onRefresh={async () => {
-        props.client?.refreshPanelView?.("L3");
-        const data = await search(page, { useCache: false, preserve:true });
-        if (data) {
-          track(buildMemoryUiPanelRefreshedEvent({
-            subPage: "world-model",
-            filterLayer: worldModelFilterLayer,
-            resultCount: data.total
-          }));
-        }
-      }}
-      onOpenWorldModel={openWorldModel}
-      onDeleteWorldModel={deleteWorldModel}
-      onCloseWorldModel={closeWorldModel}
-      onOpenMemoryReference={props.onOpenMemoryReference}
-    />
+    <p className="wm-message" role="alert">
+      {t("memory.field.loadFailed")}
+      <button type="button" className="wm-link" onClick={again}>
+        {t("memory.field.retry")}
+      </button>
+    </p>
   );
 }
 
-/** Contract for world model sub page view props. */
-export interface WorldModelSubPageViewProps {
-  state: RemoteData<PanelItemsOutput>;
-  detail?: WorldModelDetailState;
-  selectedWorldModelId?: string | null;
-  query: string;
-  onQueryChange: (value: string) => void;
-  onSearch: () => void;
-  onPageChange: (page: number) => void;
-  onRefresh: () => void | Promise<void>;
-  onOpenWorldModel: (item: MemoryListItem) => void;
-  onDeleteWorldModel: (id: string) => Promise<void>;
-  onCloseWorldModel: () => void;
-  onOpenMemoryReference: OpenMemoryReference;
+export function WorldModelSubPage(props: WorldModelSubPageProps) {
+  // Memory keeps visited tabs mounted. Only leaving the tab ends a reading
+  // session; minimizing the window should suspend polling without resetting it.
+  return useContext(PanelVisibilityContext) ? <FieldPanel {...props} /> : null;
 }
 
-/** Handles world model sub page view. */
-export function WorldModelSubPageView(props: WorldModelSubPageViewProps) {
-  const { t } = useTranslation();
-
+function FieldPanel({ client, openRequest, readerId = "local" }: WorldModelSubPageProps) {
+  const { t, language } = useTranslation();
+  const catalogLanguage = useRef<"zh" | "en">("zh");
+  catalogLanguage.current = language === "en-US" ? "en" : "zh";
+  const visible = usePanelVisible();
+  const layout = useReaderLayout();
+  const deviceLayout = useReaderLayout();
+  const [visitingDevice, visitDevice] = useState(false);
+  const panel = useRef<HTMLElement>(null);
+  const savedScroll = useRef<number | undefined>(undefined);
+  const previousDevice = useRef(false);
+  const displayed = useRef("");
+  const [catalog, setCatalog] = useState<FieldPanelOutput>(),
+    [where, go] = useState<Location>();
+  const [filter, filterBy] = useState(""),
+    [help, showHelp] = useState(false),
+    [picker, showPicker] = useState(false);
+  const [guide, setGuide] = useState<Guide>(),
+    [error, fail] = useState(false),
+    [tick, refresh] = useState(0);
+  const [last, setLast] = useState("");
+  const menu = useRef<HTMLDivElement>(null);
+  const key = "memmy.fields.v1." + readerId;
+  const read = useCallback<ReadFields>(
+    (input, signal) => client?.panelFields?.(input, signal) ?? Promise.reject(Error("Unavailable")),
+    [client]
+  );
+  const projects = (catalog?.projects ?? []).filter((p) => p.kind !== "machine");
+  const computer = catalog?.projects?.find((p) => p.kind === "machine");
+  const directDevice = !!computer && where?.scope === computer.id;
+  const machine = !!computer && (directDevice || visitingDevice);
+  const previous = projects.find((p) => p.id === (directDevice ? last : where?.scope));
+  const scroller = () => panel.current?.closest(".app-frame-page-content");
+  useLayoutEffect(() => {
+    if (machine === previousDevice.current) return;
+    previousDevice.current = machine;
+    const viewport = scroller();
+    if (viewport) viewport.scrollTop = machine ? 0 : (savedScroll.current ?? 0);
+    if (!machine) {
+      savedScroll.current = undefined;
+      panel.current?.querySelector<HTMLButtonElement>(".wm-device-link")?.focus({ preventScroll: true });
+    }
+  }, [machine]);
+  useEffect(() => {
+    visitDevice(false);
+  }, [openRequest?.requestId]);
+  const choices = projects.filter((p) => !filter || p.agents.includes(filter));
+  const pos = choices.findIndex((p) => p.id === where?.scope);
+  const canStep = pos >= 0 && choices.length > 1;
+  const open = (scope: string, item?: string) => {
+    showPicker(false);
+    visitDevice(false);
+    setGuide(undefined);
+    if (scope !== computer?.id) {
+      preference(key + ".last", scope);
+      setLast(scope);
+    }
+    go((previous) => ({ scope, item, serial: (previous?.serial ?? 0) + 1 }));
+  };
+  const retry = useCallback(() => {
+    fail(false);
+    refresh((n) => n + 1);
+  }, []);
+  const invalid = useCallback(() => {
+    go(undefined);
+    setCatalog(undefined);
+    showPicker(false);
+    visitDevice(false);
+    setGuide(undefined);
+    filterBy("");
+    retry();
+  }, [retry]);
+  useEffect(() => {
+    if (!visible || !client) return;
+    const abort = new AbortController();
+    let timer: ReturnType<typeof setTimeout>;
+    async function fetch() {
+      try {
+        const data = await read({ op: "catalog", reference: openRequest?.id }, abort.signal);
+        if (abort.signal.aborted) return;
+        fail(false);
+        setCatalog(data);
+        const list = data.projects?.filter((p) => p.kind !== "machine") ?? [];
+        const current =
+          list.find((p) => p.id === preference(key + ".last")) ??
+          list.find((p) => !p.historical && p.intro?.[catalogLanguage.current]) ??
+          list.find((p) => !p.historical) ??
+          list[0];
+        setLast(current?.id ?? "");
+        go((prev) => {
+          if (prev && data.projects?.some((p) => p.id === prev.scope) && !openRequest) return prev;
+          const scope = data.target?.scope ?? current?.id;
+          return scope ? { scope, item: data.target?.item, serial: (prev?.serial ?? 0) + 1 } : undefined;
+        });
+        if (!data.ready) timer = setTimeout(() => void fetch(), 5000);
+      } catch {
+        if (!abort.signal.aborted) fail(true);
+      }
+    }
+    void fetch();
+    return () => {
+      abort.abort();
+      clearTimeout(timer);
+    };
+  }, [read, client, key, openRequest?.requestId, tick, visible]);
+  useEffect(() => {
+    if (!help) return;
+    const close = (e: Event) => {
+      if (!menu.current?.contains(e.target as Node)) showHelp(false);
+    };
+    const key = (e: KeyboardEvent) => {
+      if (e.key === "Escape") showHelp(false);
+    };
+    document.addEventListener("pointerdown", close);
+    document.addEventListener("keydown", key);
+    return () => {
+      document.removeEventListener("pointerdown", close);
+      document.removeEventListener("keydown", key);
+    };
+  }, [help]);
+  const overview = catalog?.upgrade ? "upgrade" : "first";
+  const available = !!catalog?.ready && !machine && !!where && !!projects.length;
+  const guideKey = key + "." + catalog?.guideKey + ".guide";
+  const onReady = useCallback(() => {
+    if (!available || !visible || openRequest || help || picker || guide === "example") return;
+    // Only consume the automatic tour once the matching dialog has mounted.
+    // A background catalog refresh must not replace a user-initiated guide.
+    if (guide === overview) {
+      if (displayed.current !== guideKey) {
+        displayed.current = guideKey;
+        preference(guideKey, "seen");
+      }
+    } else if (!guide && displayed.current !== guideKey && !preference(guideKey)) {
+      setGuide(overview);
+    }
+  }, [available, visible, openRequest, help, picker, guide, overview, guideKey]);
+  const pick = () => {
+    if (!openRequest) retry();
+    setGuide(undefined);
+    showPicker(true);
+  };
+  const preparing = !!catalog && !catalog.ready;
+  const closeHelp = () => {
+    showHelp(false);
+    menu.current?.querySelector("button")?.focus({ preventScroll: true });
+  };
+  const backToProject = () => {
+    visitDevice(false);
+    if (directDevice) {
+      if (previous) open(previous.id);
+      else go(undefined);
+    }
+  };
+  const renderBook = (location: Location, device: boolean) =>
+    client && (
+      <ProjectBook
+        key={location.scope + ":" + location.serial}
+        device={device}
+        layout={device ? deviceLayout : layout}
+        preparing={preparing}
+        client={client}
+        read={read}
+        visible={visible && device === machine}
+        where={location}
+        projects={projects}
+        filter={filter}
+        clear={() => filterBy("")}
+        prev={canStep ? () => open(choices.at(pos - 1)!.id) : undefined}
+        next={canStep ? () => open(choices[(pos + 1) % choices.length]!.id) : undefined}
+        pick={pick}
+        open={open}
+        invalid={invalid}
+        guide={device === machine ? guide : undefined}
+        dismiss={() => setGuide(undefined)}
+        onReady={onReady}
+        back={backToProject}
+        previous={previous?.name}
+      />
+    );
   return (
-    <section className="memory-panel">
-      <div className="memory-panel__header">
-        <div className="memory-panel__header-main">
-          <h3 className="memory-panel__title">
-            <Globe2 size={18} className="text-text-ink/60" />
-            {t("memory.worldModel.title")}
-          </h3>
-          <p className="memory-panel__subtitle">{t("memory.worldModel.description")}</p>
-        </div>
-        <MemoryRefreshButton onClick={props.onRefresh} />
-      </div>
-      <div className="memory-toolbar">
-        <label className="memory-search">
-          <Search size={15} className="memory-search__icon" />
-          <input
-            type="search"
-            value={props.query}
-            placeholder={t("memory.worldModel.searchPlaceholder")}
-            onChange={(event) => props.onQueryChange(event.target.value)}
-            onKeyDown={(event) => {
-              if (event.key === "Enter") props.onSearch();
-            }}
-            className="memory-search__input"
-          />
-        </label>
-      </div>
-      {props.state.status === "loading" && <MemoryStateBox message={t("memory.worldModel.loading")} />}
-      {props.state.status === "error" && <MemoryStateBox message={props.state.message} tone="error" />}
-      {props.state.status === "ready" && props.state.data.items.length === 0 && <MemoryStateBox message={t("memory.worldModel.empty")} />}
-      {props.state.status === "ready" && props.state.data.items.length > 0 && (
-        <>
-        <div className="memory-list">
-          {props.state.data.items.map((item) => (
+    <section ref={panel} className="memory-panel wm">
+      <header className="wm-row wm-top">
+        <h3>
+          <Globe2 size={18} />
+          {t("memory.worldModel.title")}
+        </h3>
+        <div>
+          {computer && !machine && (
             <button
-              key={item.id}
+              className="wm-link wm-device-link"
               type="button"
-              onClick={() => props.onOpenWorldModel(item)}
-              className={`memory-card${props.selectedWorldModelId === item.id ? " memory-card--selected" : ""}`}
+              onClick={() => {
+                savedScroll.current = scroller()?.scrollTop;
+                visitDevice(true);
+              }}
             >
-              <div className="memory-card__body">
-                <div className="memory-card__title">{displayWorldModelListTitle(item, t)}</div>
-                {item.worldModelScope?.kind === "project" && item.worldModelScope.workspaceDisplayPath !== null && (
-                  <div className="memory-card__summary" title={item.worldModelScope.workspaceDisplayPath}>
-                    {item.worldModelScope.workspaceDisplayPath}
-                  </div>
-                )}
-                <div className="memory-card__meta">
-                  <WorldModelStatusPill status={item.status} />
-                  <span>{t("memory.memories.updatedAt")}: {formatDateTime(item.updatedAt)}</span>
-                  {item.tags.slice(0, 4).map((tag) => (
-                    <span key={tag}>{tag}</span>
-                  ))}
-                </div>
-              </div>
-              <div className="memory-card__tail">
-                <ChevronRight size={16} />
-              </div>
+              <Monitor size={16} />
+              {t("memory.field.computer")}
             </button>
-          ))}
+          )}
+          <div className="wm-help" ref={menu}>
+            <button className="wm-link" type="button" aria-expanded={help} onClick={() => showHelp(!help)}>
+              <CircleHelp size={15} />
+              {t("memory.field.about")}
+              <ChevronDown size={13} />
+            </button>
+            {help && (
+              <GuideMenu
+                available={available}
+                close={closeHelp}
+                choose={(kind) => {
+                  closeHelp();
+                  setGuide(kind);
+                }}
+              />
+            )}
           </div>
-          <MemoryPagination data={props.state.data} onPageChange={props.onPageChange} />
+        </div>
+      </header>
+      {error ? (
+        <LoadError again={retry} />
+      ) : !catalog ? (
+        <p className="wm-message">{t("memory.field.loading")}</p>
+      ) : (
+        <>
+          <div className="wm-progress" aria-hidden={!preparing} role="status">
+            <div>
+              <p>
+                <Clock3 size={16} />
+                {where ? t("memory.field.preparingReadable") : t("memory.field.preparing")}
+              </p>
+            </div>
+          </div>
+          {where && !directDevice && (
+            <div className="wm-location" hidden={machine}>
+              {renderBook(where, false)}
+            </div>
+          )}
+          {machine && computer ? (
+            renderBook(directDevice ? where! : { scope: computer.id, serial: 0 }, true)
+          ) : where ? null : catalog.ready ? (
+            <Example />
+          ) : (
+            <div className="wm-placeholder" aria-hidden="true">
+              <div />
+              <div />
+            </div>
+          )}
         </>
       )}
-      <WorldModelDrawer
-        detail={props.detail ?? null}
-        onClose={props.onCloseWorldModel}
-        onDelete={props.onDeleteWorldModel}
-        onOpenMemoryReference={props.onOpenMemoryReference}
-      />
+      {picker && where && (
+        <ProjectPicker
+          current={where.scope}
+          projects={projects}
+          filter={filter}
+          close={() => showPicker(false)}
+          pick={(id, agent) => {
+            filterBy(agent);
+            open(id);
+          }}
+        />
+      )}
+      {guide === "example" && <Example close={() => setGuide(undefined)} />}
     </section>
   );
 }
 
-function WorldModelDrawer(props: {
-  detail: WorldModelDetailState;
-  onClose: () => void;
-  onDelete: (id: string) => Promise<void>;
-  onOpenMemoryReference: OpenMemoryReference;
+function ProjectBook({
+  device,
+  layout,
+  preparing,
+  client,
+  read,
+  visible,
+  where,
+  projects,
+  prev,
+  next,
+  pick,
+  open,
+  invalid,
+  filter,
+  clear,
+  guide,
+  dismiss,
+  back,
+  previous,
+  onReady
+}: {
+  device: boolean;
+  layout: ReturnType<typeof useReaderLayout>;
+  preparing: boolean;
+  client: MemoryRuntimeClient;
+  read: ReadFields;
+  visible: boolean;
+  where: Location;
+  projects: FieldView[];
+  prev?: () => void;
+  next?: () => void;
+  pick: () => void;
+  open: (scope: string, item?: string) => void;
+  invalid: () => void;
+  filter: string;
+  clear: () => void;
+  guide?: Guide;
+  dismiss: () => void;
+  back: () => void;
+  previous?: string;
+  onReady: () => void;
 }) {
-  const { t } = useTranslation();
-
-  if (!props.detail) {
-    return null;
-  }
-
-  const readyDetail = props.detail.status === "ready" ? props.detail.data : null;
-  const title = readyDetail ? worldModelFromDetail(readyDetail).title : t("memory.worldModel.title");
-  const eyebrow = readyDetail ? drawerEyebrow(readyDetail.item) : t("memory.worldModel.title");
-
-  return (
-    <div className="memory-drawer-backdrop" onClick={props.onClose}>
-      <button type="button" className="memory-drawer-backdrop__close" tabIndex={-1} aria-hidden="true" onClick={(e) => {
-        e.stopPropagation();
-        props.onClose();
-      }} />
-      <aside className="memory-drawer" role="dialog" aria-modal="true" aria-labelledby="memory-world-model-title" onClick={(e) => e.stopPropagation()}>
-        <header className="memory-drawer__header">
-          <div>
-            <div className="memory-drawer__identity">
-              <span className="memory-drawer__eyebrow">{eyebrow}</span>
-            </div>
-            <h4 id="memory-world-model-title" className="memory-drawer__title">{title}</h4>
-          </div>
-          <button type="button" className="memory-drawer__close" onClick={props.onClose} aria-label={t("common.close")}>
-            <X size={16} />
-          </button>
-        </header>
-        <div className="memory-drawer__body">
-          {props.detail.status === "loading" && <MemoryStateBox message={t("memory.memories.detailLoading")} />}
-          {props.detail.status === "error" && <MemoryStateBox message={props.detail.message} tone="error" />}
-          {props.detail.status === "ready" && (
-            <WorldModelDetail detail={props.detail.data} onOpenMemoryReference={props.onOpenMemoryReference} />
-          )}
-        </div>
-        {readyDetail && <MemoryDrawerDeleteAction onDelete={() => props.onDelete(readyDetail.item.id)} />}
-      </aside>
-    </div>
+  const { t, language } = useTranslation(),
+    english = language === "en-US",
+    scope = where.scope;
+  const [book, setBook] = useState<Book>(),
+    [id, select] = useState(""),
+    [cards, setCards] = useState<FieldCard[]>([]);
+  const [refresh, reload] = useState(0),
+    [error, fail] = useState(false);
+  const { dirs, showDirs } = layout;
+  const [link, setLink] = useState<SourceLink>(),
+    [remove, setRemoval] = useState<FieldCard>(),
+    [profile, setProfile] = useState<ProfileTarget>();
+  const [flash, highlight] = useState(0);
+  const [dirty, check] = useState(0);
+  const changed = useCallback(() => check((n) => n + 1), []);
+  const suspended = useRef(false);
+  const generating = book?.directories.some((d) => !d.hasProfile && d.generating);
+  const deviceBack = useRef<HTMLButtonElement>(null);
+  useLayoutEffect(() => {
+    if (book?.view.kind === "machine") deviceBack.current?.focus({ preventScroll: true });
+  }, [book?.view.kind]);
+  const notify = useRef(invalid);
+  notify.current = invalid;
+  // Sort once when opening a project. Switching languages keeps the same page and selection.
+  const openLanguage = useRef<"zh" | "en">("zh");
+  openLanguage.current = english ? "en" : "zh";
+  useEffect(() => {
+    const abort = new AbortController();
+    void read({ op: "open", scope, language: openLanguage.current }, abort.signal)
+      .then((data) => {
+        if (abort.signal.aborted) return;
+        if (!data.current || !data.refs) return notify.current();
+        const target = data.refs.find((r) => r.id === where.item);
+        setBook({ view: data.current, refs: data.refs, directories: data.directories ?? [] });
+        select((target ?? preferred(data.refs))?.id ?? "");
+        if (target) highlight((n) => n + 1);
+        fail(false);
+      })
+      .catch(() => {
+        if (!abort.signal.aborted) fail(true);
+      });
+    return () => abort.abort();
+  }, [read, scope, refresh, where.item]);
+  const refs = book?.refs;
+  const selected = refs?.find((r) => r.id === id);
+  const group = useMemo(() => refs?.filter((r) => r.kind === selected?.kind) ?? [], [refs, selected?.kind]);
+  const number = selected ? Math.floor(group.indexOf(selected) / fieldPageSize) : 0;
+  const page = useMemo(
+    () => group.slice(number * fieldPageSize, (number + 1) * fieldPageSize),
+    [group, number]
   );
-}
-
-function WorldModelDetail(props: { detail: GetMemoryOutput; onOpenMemoryReference: OpenMemoryReference }) {
-  const { t } = useTranslation();
-  const worldModel = worldModelFromDetail(props.detail);
-  const hasStructuredCognition = worldModel.structure.environment.length > 0 ||
-    worldModel.structure.inference.length > 0 ||
-    worldModel.structure.constraints.length > 0;
-
+  const apply = useCallback(
+    (fresh: FieldPanelOutput) => {
+      if (!fresh.current || !fresh.refs) return notify.current();
+      const current = fresh.current;
+      const versions = new Map(fresh.refs.map((ref) => [ref.id, ref.version]));
+      const pinned = refs?.filter((r) => versions.get(r.id) === r.version) ?? [];
+      if (!pinned.length && current.kind !== "machine") return notify.current();
+      const kept = refs && pinned.length === refs.length ? refs : pinned;
+      setBook((old) => {
+        if (!old) return old;
+        const view = {
+          ...old.view,
+          name: current.name,
+          historical: current.historical,
+          agents: current.agents,
+          roots: current.roots,
+          intro: current.intro,
+          count: kept.length,
+          conversations: kept.length === current.count ? current.conversations : old.view.conversations
+        };
+        return { view, refs: kept, directories: fresh.directories ?? [] };
+      });
+      if (refs && refs !== kept) {
+        select((active) => nextAfterRemoval(refs, active, kept) ?? "");
+        setCards((rows) => rows.filter((c) => kept.some((r) => matches(r, c))));
+        setRemoval((card) => (card && kept.some((r) => matches(r, card)) ? card : undefined));
+        setLink((old) => (old && kept.some((r) => matches(r, old.ref)) ? old : undefined));
+      }
+      setProfile((old) =>
+        old && fresh.directories?.some((d) => d.unit === old.unit && d.path === old.path) ? old : undefined
+      );
+    },
+    [refs]
+  );
+  useEffect(() => {
+    if (!visible) {
+      suspended.current = true;
+      setLink(undefined);
+      setProfile(undefined);
+      setRemoval(undefined);
+      return;
+    }
+    if (!book?.view || !refs) return;
+    const controller = new AbortController(),
+      signal = controller.signal;
+    let timer: ReturnType<typeof setTimeout>;
+    async function load(review: boolean) {
+      try {
+        if (review) {
+          const latest = await read({ op: "open", scope }, signal);
+          if (signal.aborted) return;
+          apply(latest);
+        }
+        const data = page.length ? await read({ op: "page", scope, refs: page }, signal) : { cards: [] };
+        if (signal.aborted) return;
+        const live = data.cards ?? [];
+        setCards(live);
+        fail(false);
+        setLink((old) =>
+          old &&
+          live.some(
+            (c) =>
+              matches(c, old.ref) &&
+              c.evidence.some(
+                (e) => e.id === old.source.id && (old.type === "memory" || e.task === old.source.task)
+              )
+          )
+            ? old
+            : undefined
+        );
+        if (live.length < page.length && !review) {
+          const latest = await read({ op: "open", scope }, signal);
+          if (!signal.aborted) apply(latest);
+        }
+      } catch (e) {
+        if (signal.aborted) return;
+        const { code, status } = e as { code?: string; status?: number };
+        if (code === "not_found" || code === "forbidden" || status === 403 || status === 404)
+          return notify.current();
+        if (!review) fail(true);
+      }
+      if (!signal.aborted) timer = setTimeout(() => void load(true), generating ? 2000 : 10000);
+    }
+    void load(!!dirty || suspended.current);
+    suspended.current = false;
+    return () => {
+      controller.abort();
+      clearTimeout(timer);
+    };
+  }, [read, page, scope, visible, dirty, apply, generating]);
+  const active = cards.find((c) => c.id === id);
+  useEffect(() => {
+    if (visible && active && !error && !link && !profile && !remove) onReady();
+  }, [visible, active, error, link, profile, remove, onReady]);
+  const recheck = async (ref: FieldRef, source?: SourceLink) => {
+    try {
+      const card = (await read({ op: "page", scope, refs: [itemRef(ref)] })).cards?.[0];
+      if (
+        card &&
+        (!source ||
+          card.evidence.some(
+            (e) => e.id === source.source.id && (source.type === "memory" || e.task === source.source.task)
+          ))
+      )
+        return true;
+      changed();
+    } catch {
+      fail(true);
+    }
+    return false;
+  };
+  const selectedId = useRef(id);
+  selectedId.current = id;
+  const visit = async (source: SourceLink) => {
+    if ((await recheck(source.ref, source)) && source.ref.id === selectedId.current) setLink(source);
+  };
+  const retry = () => {
+    fail(false);
+    reload((n) => n + 1);
+  };
+  const backButton = (
+    <button type="button" ref={deviceBack} className="wm-link" onClick={back}>
+      <ArrowLeft size={16} />
+      {previous ? t("memory.field.backNamed", { name: previous }) : t("memory.field.back")}
+    </button>
+  );
+  if (error || !book)
+    return (
+      <>
+        {device && <div className="wm-row wm-device-tools">{backButton}</div>}
+        {error ? <LoadError again={retry} /> : <p className="wm-message">{t("memory.field.loading")}</p>}
+      </>
+    );
+  const { view, directories } = book,
+    computer = view.kind === "machine";
+  const intro = view.intro?.[english ? "en" : "zh"];
+  const name = computer ? t("memory.field.computer") : view.name;
+  const actions = { read, scope, profile: setProfile, changed };
   return (
     <>
-      <section className="memory-detail-card memory-detail-card--meta">
-        <h5 className="memory-detail-card__label">{t("memory.memories.meta")}</h5>
-        <div className="memory-detail-metrics">
-          <Metric label={t("memory.memories.status")} value={worldModelStatusLabel(worldModel.status, t)} />
-          <Metric label={t("memory.memories.createdAt")} value={formatDateTime(worldModel.createdAt)} />
-          <Metric label={t("memory.memories.updatedAt")} value={formatDateTime(worldModel.updatedAt)} />
-          {worldModel.schemaVersion === 1 && (
-            <Metric label={t("memory.worldModel.relatedPolicies")} value={String(worldModel.policyIds.length)} />
-          )}
-        </div>
-        {worldModel.source && (
-          <div className="memory-policy-source">
-            <span>{t("memory.tasks.source")}</span>
-            {worldModel.source}
-          </div>
-        )}
-      </section>
-
-      {worldModel.schemaVersion === 2 ? (
-        worldModel.fields.map((field) => (
-          <DetailTextSection key={field.title} title={t(field.title)} body={field.body} />
-        ))
-      ) : (
+      {computer ? (
         <>
-          {worldModel.summary && <DetailTextSection title={t("memory.memories.summary")} body={worldModel.summary} />}
-          {hasStructuredCognition
-            ? <StructureSection structure={worldModel.structure} onOpenMemoryReference={props.onOpenMemoryReference} />
-            : <DetailTextSection title={t("memory.memories.body")} body={worldModel.body} />}
-          <LinkedIdsSection
-            title={t("memory.worldModel.relatedPolicies")}
-            ids={worldModel.policyIds}
-            empty={t("memory.worldModel.noRelatedPolicies")}
-            fallbackPage="policies"
-            onOpen={props.onOpenMemoryReference}
-          />
+          <section className="wm-project wm-device">
+            <span>
+              <Monitor size={30} />
+            </span>
+            <div>
+              <h2>{name}</h2>
+              {directories[0]?.deviceSummary && <p>{directories[0].deviceSummary}</p>}
+            </div>
+          </section>
+          <div className="wm-row wm-device-tools">
+            {backButton}
+            {directories[0] && <ProfileAction row={directories[0]} actions={actions} />}
+          </div>
         </>
+      ) : (
+        <section className="wm-project">
+          <header className="wm-row">
+            <h2>
+              <Folder size={16} />
+              <span>{name}</span>
+              <Historical project={view} />
+              {disambiguate(view, projects) && <small>{disambiguate(view, projects)}</small>}
+            </h2>
+            <nav className="wm-tools">
+              {filter && (
+                <span className="wm-filter">
+                  <button type="button" onClick={pick}>
+                    <Agent id={filter} />
+                  </button>
+                  <button type="button" onClick={clear} aria-label={t("memory.field.clearFilter")}>
+                    <X size={14} />
+                  </button>
+                </span>
+              )}
+              <IconButton label={t("memory.field.search")} onClick={pick}>
+                <Search size={16} />
+              </IconButton>
+              {prev && <Arrow label={t("memory.field.previousProject")} disabled={false} onClick={prev} />}
+              {next && <Arrow next label={t("memory.field.nextProject")} disabled={false} onClick={next} />}
+            </nav>
+          </header>
+          {intro && <p>{intro}</p>}
+          <div className="wm-row wm-meta">
+            <div>
+              <span>
+                {t(
+                  preparing
+                    ? "memory.field.preparedCount"
+                    : view.conversations
+                      ? "memory.field.stats"
+                      : "memory.field.rememberedCount",
+                  {
+                    count: view.count,
+                    conversations: view.conversations,
+                    insights: view.count === 1 ? "insight" : "insights",
+                    chats: view.conversations === 1 ? "chat" : "chats"
+                  }
+                )}
+              </span>
+              {!!view.agents.length && (
+                <span>
+                  {t("memory.field.source")}
+                  {view.agents.map((a) => (
+                    <Agent key={a} id={a} />
+                  ))}
+                </span>
+              )}
+            </div>
+            {!!directories.length && (
+              <button type="button" className="wm-link" aria-expanded={dirs} onClick={() => showDirs(!dirs)}>
+                <Folder size={15} />
+                {t("memory.field.folders")}
+                <small>{directories.length}</small>
+                <ChevronDown size={13} />
+              </button>
+            )}
+          </div>
+          {dirs && <Folders rows={directories} actions={actions} />}
+        </section>
+      )}
+      {book.refs.length ? (
+        <div className="wm-workspace">
+          <FieldReader
+            layout={layout}
+            refs={book.refs}
+            id={id}
+            cards={cards}
+            busy={!active}
+            computer={computer}
+            flash={flash}
+            select={(nextId) => {
+              highlight(0);
+              select(nextId);
+            }}
+            remove={setRemoval}
+            link={(source) => void visit(source)}
+            recheck={recheck}
+          />
+        </div>
+      ) : (
+        <p className="wm-message">{t("memory.field.noDiscoveries")}</p>
+      )}
+      {profile && (
+        <ProfileDrawer
+          read={read}
+          directories={directories}
+          target={profile}
+          select={setProfile}
+          scope={scope}
+          close={() => setProfile(undefined)}
+          changed={changed}
+        />
+      )}
+      {link && visible && (
+        <SourceDrawer
+          client={client}
+          scope={scope}
+          link={link}
+          read={read}
+          close={() => setLink(undefined)}
+        />
+      )}
+      {remove && (
+        <DeleteInsight
+          card={remove}
+          last={!computer && book.refs.length === 1 ? name : undefined}
+          close={() => setRemoval(undefined)}
+          remove={async () => {
+            const result = await read({ op: "delete", scope, ref: itemRef(remove) });
+            if (!result.ok) {
+              setRemoval(undefined);
+              changed();
+              return;
+            }
+            const kept = book.refs.filter((r) => r.id !== remove.id);
+            setRemoval(undefined);
+            if (!kept.length && !computer) return invalid();
+            setCards((old) => old.filter((c) => c.id !== remove.id));
+            select(nextAfterRemoval(book.refs, remove.id, kept) ?? "");
+            setBook({ ...book, refs: kept, view: { ...view, count: kept.length } });
+            changed();
+          }}
+        />
+      )}
+      {guide === "first" && active && (
+        <FirstGuide
+          project={view}
+          card={active}
+          close={dismiss}
+          reveal={async () => {
+            if ((await recheck(active)) && selectedId.current === active.id) highlight((n) => n + 1);
+            dismiss();
+          }}
+        />
+      )}
+      {guide === "upgrade" && (
+        <UpgradeGuide
+          projects={projects}
+          close={dismiss}
+          browse={pick}
+          open={(scope) => {
+            clear();
+            open(scope);
+          }}
+        />
       )}
     </>
   );
-}
-
-function Metric(props: { label: string; value: string }) {
-  return (
-    <div className="memory-detail-metric">
-      <div className="memory-detail-metric__label">{props.label}</div>
-      <div className="memory-detail-metric__value">{props.value}</div>
-    </div>
-  );
-}
-
-function DetailTextSection(props: { title: string; body?: string }) {
-  return (
-    <section className="memory-detail-card">
-      <h5 className="memory-detail-card__label">{props.title}</h5>
-      <div className="memory-policy-section-body">
-        <MemoryMarkdown text={cleanMemoryBody(props.body) || "-"} />
-      </div>
-    </section>
-  );
-}
-
-function StructureSection(props: { structure: WorldModelStructure; onOpenMemoryReference: OpenMemoryReference }) {
-  const { t } = useTranslation();
-  const sections = [
-    { title: t("memory.worldModel.environmentTopology"), entries: props.structure.environment },
-    { title: t("memory.worldModel.behaviorPatterns"), entries: props.structure.inference },
-    { title: t("memory.worldModel.constraints"), entries: props.structure.constraints }
-  ];
-  const visibleSections = sections.filter((section) => section.entries.length > 0);
-
-  if (visibleSections.length === 0) {
-    return null;
-  }
-
-  return (
-    <section className="memory-detail-card">
-      <h5 className="memory-detail-card__label">{t("memory.worldModel.structuredCognition")}</h5>
-      {visibleSections.map((section) => (
-        <div key={section.title} className="memory-policy-guidance">
-          <div className="memory-policy-guidance__title">{section.title}</div>
-          <ul className="memory-policy-guidance__list">
-            {section.entries.map((entry, index) => (
-              <li key={`${section.title}-${index}`}>
-                <strong>{entry.label}</strong>
-                {entry.description ? ` - ${entry.description}` : ""}
-                {entry.evidenceIds.length > 0 && (
-                  <MemoryReferenceTags ids={entry.evidenceIds} fallbackPage="memories" onOpen={props.onOpenMemoryReference} />
-                )}
-              </li>
-            ))}
-          </ul>
-        </div>
-      ))}
-    </section>
-  );
-}
-
-function LinkedIdsSection(props: {
-  title: string;
-  ids: string[];
-  empty: string;
-  fallbackPage: MemoryReferencePage;
-  onOpen: OpenMemoryReference;
-}) {
-  const hasIds = props.ids.some(Boolean);
-
-  return (
-    <section className="memory-detail-card">
-      <h5 className="memory-detail-card__label">{props.title}</h5>
-      {!hasIds ? (
-        <div className="memory-policy-empty">{props.empty}</div>
-      ) : (
-        <MemoryReferenceTags ids={props.ids} fallbackPage={props.fallbackPage} onOpen={props.onOpen} />
-      )}
-    </section>
-  );
-}
-
-function WorldModelStatusPill(props: { status?: string }) {
-  const { t } = useTranslation();
-
-  return <span className={`memory-pill memory-pill--world-model-${worldModelStatusTone(props.status)}`}>{worldModelStatusLabel(props.status, t)}</span>;
-}
-
-export function worldModelStatusTone(status: string | undefined): WorldModelStatusTone {
-  const toneByStatus: Record<string, WorldModelStatusTone> = {
-    resolving: "candidate",
-    candidate: "candidate",
-    activated: "active",
-    active: "active",
-    archived: "archived",
-    deleted: "deleted"
-  };
-
-  return toneByStatus[status ?? ""] ?? "unknown";
-}
-
-function worldModelStatusLabel(status: string | undefined, t: (key: MessageKey) => string): string {
-  const keyByTone: Record<WorldModelStatusTone, MessageKey> = {
-    candidate: "memory.policies.status.candidate",
-    active: "memory.policies.status.active",
-    archived: "memory.policies.status.archived",
-    deleted: "memory.memories.status.deleted",
-    unknown: "memory.policies.status.unknown"
-  };
-
-  return t(keyByTone[worldModelStatusTone(status)]);
-}
-
-function worldModelFromDetail(detail: GetMemoryOutput): WorldModelView {
-  const metadata = detail.item.metadata;
-  const properties = recordValue(metadata.properties);
-  const internalInfo = recordValue(properties.internal_info);
-  const layerWorldModel = recordValue(detail.item.worldModel);
-  const schemaVersion = layerWorldModel.schemaVersion === 2 ? 2 : 1;
-  const worldModel = recordValue(firstDefined(internalInfo.world_model, internalInfo.worldModel, metadata.world_model, metadata.worldModel));
-  const structure = readWorldModelStructure(
-    firstDefined(worldModel.structure, internalInfo.structure, properties.structure, metadata.structure)
-  );
-
-  return {
-    schemaVersion,
-    title: displayWorldModelTitle(detail.item, firstString(worldModel.title, internalInfo.title)),
-    status: firstString(worldModel.status, internalInfo.status, detail.item.status) ?? detail.item.status,
-    source: firstString(metadata.source, internalInfo.source),
-    createdAt: detail.item.createdAt,
-    updatedAt: detail.item.updatedAt,
-    body: cleanMemoryBody(detail.item.body),
-    summary: cleanWorldModelText(firstString(layerWorldModel.summary, worldModel.summary, internalInfo.summary)),
-    policyIds: stringArray(firstDefined(worldModel.policyIds, worldModel.policy_ids, internalInfo.policyIds, internalInfo.policy_ids)),
-    structure,
-    fields: schemaVersion === 2 ? v2WorldModelFields(layerWorldModel) : [],
-  };
-}
-
-function v2WorldModelFields(worldModel: Record<string, unknown>): WorldModelView["fields"] {
-  const candidates: Array<[MessageKey, unknown]> = [
-    ["memory.worldModel.generalRules", worldModel.generalRulesAndSafetyConstraints],
-    ["memory.worldModel.projectEnvironment", worldModel.projectEnvironmentProfile],
-    ["memory.worldModel.projectContract", worldModel.projectContract],
-    ["memory.worldModel.domainKnowledge", worldModel.domainKnowledge],
-  ];
-  return candidates.flatMap(([title, value]) => {
-    const body = typeof value === "string" ? value.trim() : "";
-    return body ? [{ title, body }] : [];
-  });
-}
-
-function readWorldModelStructure(value: unknown): WorldModelStructure {
-  const source = recordValue(parseJsonString(value));
-
-  return {
-    environment: structureEntries(firstDefined(source.environment, source.env, source.topology)),
-    inference: structureEntries(firstDefined(source.inference, source.inferences, source.rules)),
-    constraints: structureEntries(firstDefined(source.constraints, source.constraint, source.boundaries))
-  };
-}
-
-function structureEntries(value: unknown): WorldModelStructureEntry[] {
-  const parsed = parseJsonString(value);
-
-  if (Array.isArray(parsed)) {
-    return parsed.map((item) => structureEntry(item)).filter((entry): entry is WorldModelStructureEntry => Boolean(entry));
-  }
-
-  const record = recordValue(parsed);
-  return Object.entries(record)
-    .map(([key, item]) => structureEntry(item, key))
-    .filter((entry): entry is WorldModelStructureEntry => Boolean(entry));
-}
-
-function structureEntry(value: unknown, key?: string): WorldModelStructureEntry | null {
-  const parsed = parseJsonString(value);
-  if (typeof parsed === "string") {
-    const text = parsed.trim();
-    return text ? { label: key ?? text, description: key ? text : "", evidenceIds: [] } : null;
-  }
-
-  const record = recordValue(parsed);
-  const label = firstString(record.label, record.name, record.title, key);
-  const description = firstString(record.description, record.body, record.summary, record.text) ?? "";
-  if (!label && !description) {
-    return null;
-  }
-
-  return {
-    label: label ?? description,
-    description,
-    evidenceIds: stringArray(
-      firstDefined(record.evidenceIds, record.evidence_ids, record.sourceMemoryIds, record.source_memory_ids)
-    ).filter(isDisplayableWorldModelEvidenceId)
-  };
-}
-
-function isDisplayableWorldModelEvidenceId(value: string): boolean {
-  return /^(?:policy_|trace_|memory-(?:policy|trace)-)[a-z0-9_-]+$/i.test(value);
-}
-
-function displayWorldModelTitle(
-  item: Pick<MemoryListItem, "id" | "title" | "summary" | "memoryLayer"> & { body?: string },
-  ...candidates: Array<string | undefined>
-): string {
-  for (const value of [...candidates, item.title, item.summary, firstReadableWorldBodyLine(item.body)]) {
-    const text = cleanWorldModelText(value);
-    if (isDisplayableWorldModelText(text)) return text;
-  }
-
-  return displayMemoryId(item.id);
-}
-
-export function displayWorldModelListTitle(
-  item: PanelMemoryListItem,
-  t: (key: MessageKey) => string
-): string {
-  if (item.worldModelScope?.kind === "general") return t("memory.worldModel.generalRules");
-  if (item.worldModelScope?.kind === "project") {
-    const title = t("memory.worldModel.projectTitle");
-    return item.worldModelScope.projectLabel ? `${title} · ${item.worldModelScope.projectLabel}` : title;
-  }
-  return displayWorldModelTitle(item);
-}
-
-function firstReadableWorldBodyLine(body?: string): string | undefined {
-  return cleanMemoryBody(body)
-    .split(/\r?\n/)
-    .map(cleanWorldModelText)
-    .find(isDisplayableWorldModelText);
-}
-
-function cleanWorldModelText(value?: string): string {
-  return cleanMemoryText(value)
-    .replace(/^[*-]\s+/, "")
-    .replace(/\*\*([^*]+)\*\*/g, "$1")
-    .trim();
-}
-
-function isWorldModelSectionHeading(value: string): boolean {
-  return /^(Environment|Inference|Constraints|Environment Knowledge|\u73af\u5883|\u73af\u5883\u62d3\u6251|\u884c\u4e3a\u89c4\u5f8b|\u7ea6\u675f\u7981\u5fcc|\u7ed3\u6784\u5316\u8ba4\u77e5)$/i.test(value.trim());
-}
-
-function isInternalMemoryKey(value: string): boolean {
-  return /^(trace|policy|world|world_model|skill)[:_]/i.test(value.trim());
-}
-
-function isDisplayableWorldModelText(value: string | undefined): value is string {
-  return Boolean(value && !isWorldModelSectionHeading(value) && !isInternalMemoryKey(value));
-}
-
-function recordValue(value: unknown): Record<string, unknown> {
-  const parsed = parseJsonString(value);
-  return typeof parsed === "object" && parsed !== null && !Array.isArray(parsed) ? parsed as Record<string, unknown> : {};
-}
-
-function firstDefined(...values: unknown[]): unknown {
-  return values.find((value) => value !== undefined && value !== null);
-}
-
-function firstString(...values: unknown[]): string | undefined {
-  for (const value of values) {
-    const parsed = parseJsonString(value);
-    if (typeof parsed === "string" && parsed.trim()) {
-      return parsed.trim();
-    }
-  }
-
-  return undefined;
-}
-
-function parseJsonString(value: unknown): unknown {
-  if (typeof value !== "string") {
-    return value;
-  }
-
-  const trimmed = value.trim();
-  if (!trimmed || !/^[[{"]/.test(trimmed)) {
-    return value;
-  }
-
-  try {
-    return JSON.parse(trimmed) as unknown;
-  } catch {
-    return value;
-  }
-}
-
-function stringArray(value: unknown): string[] {
-  const parsed = parseJsonString(value);
-  if (!Array.isArray(parsed)) {
-    return [];
-  }
-
-  return parsed
-    .map((item) => firstString(item))
-    .filter((item): item is string => Boolean(item));
-}
-
-function formatDateTime(value: string | undefined): string {
-  if (!value) {
-    return "-";
-  }
-
-  return formatUserDateTime(value);
 }

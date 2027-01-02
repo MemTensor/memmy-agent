@@ -1,3 +1,4 @@
+import { fieldReaderTables } from "./field-reader-schema.js";
 import { pendingSkillAccess, skillRevision } from "./skill-permissions.js";
 import { cleanupPrefix, protectedRecords, protectApi, protectCopy, protectPayload, protectRequest, redactSkillBody, redactSkillBodyJson } from "./skill-copies.js";
 import { creditFailure } from "../model/credit-failure.js";
@@ -162,6 +163,7 @@ const BUNDLE_TABLES = [
 ] as const;
 const MAX_INLINE_IMPORT_MEMORIES = 2_000;
 const CLEAR_MEMORY_TABLES = [
+  ...fieldReaderTables,
   ...BUNDLE_TABLES,
   "codex_stop_jobs",
   "codex_rollout_cursors",
@@ -5511,7 +5513,7 @@ export class RuntimeRepository {
   completeJob(id: string, at = nowIso(), claim?: EvolutionJobRecord): EvolutionJobRecord | undefined {
     const where = this.jobClaimWhere(claim, at);
     const result = cachedStatement(this.db, `UPDATE evolution_jobs SET status = 'succeeded',
-      payload_json = json_remove(payload_json, '$.modelSteps'),
+      payload_json = json_remove(payload_json, '$.modelSteps', '$.fieldDispatch'),
       leased_until = NULL, lease_owner = NULL, lease_token = NULL,
       available_at = NULL, blocked_reason = NULL, updated_at = ?
       WHERE id = ? AND ${where.sql}`).run(at, id, ...where.params);
@@ -5563,11 +5565,23 @@ export class RuntimeRepository {
   }
 
   resumeCreditJob(id: string, at = nowIso()): EvolutionJobRecord | undefined {
-    const result = this.db.prepare(`UPDATE evolution_jobs SET last_error = NULL, updated_at = ?,
-      blocked_reason = NULL, available_at = NULL,
-      payload_json = json_remove(payload_json, '$.creditState', '$.runAfter')
-      WHERE id = ? AND status = 'queued' AND json_extract(payload_json, '$.creditState') = 'PAUSED_CREDIT'`).run(at, id);
-    return result.changes ? this.getJob(id) : undefined;
+    return this.db.transaction(() => {
+      const result = this.db.prepare(`UPDATE evolution_jobs SET last_error = NULL, updated_at = ?,
+        blocked_reason = NULL, available_at = NULL,
+        payload_json = json_remove(payload_json, '$.creditState', '$.runAfter')
+        WHERE id = ? AND status = 'queued' AND json_extract(payload_json, '$.creditState') = 'PAUSED_CREDIT'`).run(at, id);
+      if (!result.changes) return undefined;
+      const ready = this.getJob(id);
+      // Older builds marked even confirmed credit refusals unknown. Only release
+      // the matching dispatch while consuming its persisted PAUSED_CREDIT proof.
+      if (ready?.jobType === "project_environment_profile" && ready.payload.mode === "l3_field" &&
+          typeof ready.payload.unitKey === "string") {
+        this.db.prepare(`UPDATE field_profile SET state='queued', pending=NULL
+          WHERE job=? AND unit=? AND revision=? AND state IN ('failed','unknown')`)
+          .run(id, ready.payload.unitKey, ready.payload.revision ?? 0);
+      }
+      return ready;
+    }).immediate();
   }
 
   // A paid embedding job sends one HTTP batch at a time. A lease recovery
